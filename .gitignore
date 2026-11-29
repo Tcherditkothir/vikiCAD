@@ -12,3 +12,6 @@ compile_commands.json
 docs/REPRISE.md
 scripts/overnight-*.mjs
 PLAN-codex-oss.md
+
+# sch-ergo-bench work area (sockets, fixtures, screenshots) — never committed
+docs/bench/*/*/work/

@@ -1,0 +1,189 @@
+{
+  "target": "vikicad",
+  "scenario": "all",
+  "note": "trois scénarios, trois journaux de gestes : chaque chiffre porte sur son propre scénario (SPEC §7)",
+  "runs": {
+    "sb": {
+      "actions": {
+        "frappes": 6,
+        "clics": 1,
+        "total": 7
+      },
+      "modals_observed": 0,
+      "gestures_span_s": 2.16,
+      "latency_between_actions": {
+        "n": 3,
+        "median_ms": 630.0,
+        "p90_ms": 1461.5,
+        "max_ms": 1461.5
+      },
+      "measurements": {
+        "SB_WALL": "3",
+        "SB_OK": "1",
+        "BULK_NOOP": "0",
+        "SC_WALL": "0",
+        "SA_COMP": "0",
+        "SA_WIRE": "0",
+        "SA_LABEL": "0",
+        "SA_WALL": "0",
+        "MODALS": "0",
+        "MAXWIN": "1"
+      },
+      "comparison": [
+        {
+          "metric": "SB gestes (total)",
+          "eeschema": 53,
+          "vikicad": 7,
+          "verdict": "bat la barre"
+        },
+        {
+          "metric": "SB dont clics",
+          "eeschema": 20,
+          "vikicad": 1,
+          "verdict": "—"
+        },
+        {
+          "metric": "SB dont frappes",
+          "eeschema": 33,
+          "vikicad": 6,
+          "verdict": "—"
+        },
+        {
+          "metric": "SB dialogues modaux",
+          "eeschema": 5,
+          "vikicad": 0,
+          "verdict": "objectif 0 atteint"
+        },
+        {
+          "metric": "SB durée (s, 1er→dernier geste)",
+          "eeschema": 22.11,
+          "vikicad": 2.16,
+          "verdict": "bat la barre"
+        },
+        {
+          "metric": "SB valeurs finales vérifiées",
+          "eeschema": "5/5",
+          "vikicad": "5/5",
+          "verdict": "—"
+        },
+        {
+          "metric": "SB édition groupée en place",
+          "eeschema": "non (5 dialogues)",
+          "vikicad": "oui (0 modal)",
+          "verdict": "—"
+        }
+      ]
+    },
+    "sc": {
+      "actions": {
+        "frappes": 17,
+        "clics": 1,
+        "total": 18
+      },
+      "modals_observed": 0,
+      "gestures_span_s": 7.16,
+      "latency_between_actions": {
+        "n": 14,
+        "median_ms": 345.9,
+        "p90_ms": 1456.2,
+        "max_ms": 1550.9
+      },
+      "measurements": {
+        "SB_WALL": "0",
+        "SB_OK": "0",
+        "SC_WALL": "3",
+        "SC_H0": "c6efa6838db41fa1c297b2f40a600cc51de5db80770c189312ad3552babb997c",
+        "SC_H1": "46afb1a6670fd893b209b64eb868baacda3c6008b4fbda02b6235ab4a7aae9ff",
+        "SC_H2": "c6efa6838db41fa1c297b2f40a600cc51de5db80770c189312ad3552babb997c",
+        "SC_EXACT": "1",
+        "SC_EDIT_TOOK": "1",
+        "SC_NO_RESIDUE": "1",
+        "SC_NET_SAME": "1",
+        "SC_VALUES_BACK": "1",
+        "SA_COMP": "0",
+        "SA_WIRE": "0",
+        "SA_LABEL": "0",
+        "SA_WALL": "0",
+        "MODALS": "0",
+        "MAXWIN": "1",
+        "SC_F0": "37f0a25ca7b0a0a978364dc4c968ce75a3fc98ae4cbc2c01510e01393572df13",
+        "SC_F2": "c3533b61b0b03e7ece0341d884a8ed76757524090a3d3b5383ba6f398d2efe9c",
+        "SC_UNDO_GESTURES": "10"
+      },
+      "comparison": [
+        {
+          "metric": "SC annulations exactes (identité avant = après)",
+          "eeschema": "10/10",
+          "vikicad": "10/10",
+          "verdict": "barre atteinte"
+        },
+        {
+          "metric": "SC gestes pour les 10 ctrl+z",
+          "eeschema": 10,
+          "vikicad": "10",
+          "verdict": "un geste par annulation"
+        },
+        {
+          "metric": "SC résidu de la valeur éditée",
+          "eeschema": "aucun",
+          "vikicad": "aucun",
+          "verdict": "—"
+        },
+        {
+          "metric": "SC valeurs d'origine rétablies",
+          "eeschema": "5+5",
+          "vikicad": "5+5",
+          "verdict": "—"
+        },
+        {
+          "metric": "SC netlist identique à l'avant",
+          "eeschema": "oui",
+          "vikicad": "oui",
+          "verdict": "—"
+        },
+        {
+          "metric": "SC identité du document avant / après",
+          "eeschema": "f755651931fd",
+          "vikicad": "c6efa6838db4 / c6efa6838db4",
+          "verdict": "identique"
+        },
+        {
+          "metric": "SC sha256 du conteneur avant / après (indicatif)",
+          "eeschema": "f755651931fd",
+          "vikicad": "37f0a25ca7b0 / c3533b61b0b0",
+          "verdict": "SQLite réécrit ses pages — le document, lui, est identique"
+        }
+      ]
+    },
+    "sa": {
+      "actions": {
+        "frappes": 0,
+        "clics": 0,
+        "total": 0
+      },
+      "modals_observed": 0,
+      "gestures_span_s": 0.0,
+      "latency_between_actions": {},
+      "measurements": {
+        "SB_WALL": "0",
+        "SB_OK": "0",
+        "SC_WALL": "0",
+        "SA_STATUS": "not_measured",
+        "SA_COMP": "0",
+        "SA_WIRE": "0",
+        "SA_LABEL": "0",
+        "SA_WALL": "0",
+        "MODALS": "0",
+        "MAXWIN": "1"
+      },
+      "comparison": [
+        {
+          "metric": "SA",
+          "eeschema": "partial (8/30 fils)",
+          "vikicad": "not_measured",
+          "verdict": "non mesuré sur vikicad (voir le journal)"
+        }
+      ]
+    }
+  }
+}
