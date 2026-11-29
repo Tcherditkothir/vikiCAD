@@ -192,6 +192,8 @@ void registerSchCommands(CommandProcessor& p)
     registerSymbolCommands(p);
     // S3.2 — wiring: WIRE, JUNCTION, NLABEL, POWER, PORT, BUS (CommandsWiring.cpp).
     registerWiringCommands(p);
+    // S3.3 — ANNOTATE, SCHPROPS, SETPROP (CommandsSchProps.cpp).
+    registerSchPropsCommands(p);
     // S3.4 — SHEET, SHEETENTRY, SHEETINFO (CommandsHierarchy.cpp).
     registerHierarchyCommands(p);
 }
