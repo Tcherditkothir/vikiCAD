@@ -14,6 +14,7 @@
 #include "Entity.h"
 #include "Layer.h"
 #include "ParamTable.h"
+#include "SheetInfo.h"
 #include "solid/WorkPlane.h"
 
 namespace viki {
@@ -186,6 +187,14 @@ public:
     void setPcbDesign(const QJsonObject& d) { m_pcbDesign = d; }
     bool hasPcbDesign() const { return !m_pcbDesign.isEmpty(); }
 
+    // --- the sheet's TITLE BLOCK (S3.4): title, revision, date, author, sheet
+    // n/N and the page size. The field values are the truth; sch/TitleBlock
+    // projects them into frame and box entities. Persisted in the .vkd as the
+    // "sheet_info" meta object. Not journaled (v1 choice, like layers).
+    const SheetInfo& sheetInfo() const { return m_sheetInfo; }
+    void setSheetInfo(const SheetInfo& s) { m_sheetInfo = s; }
+    bool hasSheetInfo() const { return !m_sheetInfo.isEmpty(); }
+
     // --- extra snap points (transient reference targets, e.g. the sketch-on-
     // face outline). Not journaled, not persisted; SnapEngine also considers
     // them so the profile can snap to real face features. Cleared when the
@@ -236,6 +245,7 @@ private:
     std::vector<DimStyle> m_dimStyles{DimStyle{}};
     ParamTable m_params;
     QJsonObject m_pcbDesign; // net classes + design rules of an imported board
+    SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)
     LayerId m_currentLayer = 0;
     LayerId m_nextLayerId = 1;
     DisplayUnits m_displayUnits = DisplayUnits::Millimeters;

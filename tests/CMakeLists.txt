@@ -68,6 +68,7 @@ add_executable(vikicad-tests
     test_eagle_import.cpp
     test_schdoc.cpp
     test_netlist.cpp
+    test_sch_hierarchy.cpp
     test_pcbdoc.cpp
     test_pcb_netlist.cpp
     test_pcb_design.cpp

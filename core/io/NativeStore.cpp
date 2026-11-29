@@ -202,6 +202,11 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
     if (doc.hasPcbDesign())
         putMeta("pcb_design",
                 QString::fromUtf8(QJsonDocument(doc.pcbDesign()).toJson(QJsonDocument::Compact)));
+    // The title block of a schematic sheet: five strings + sheet n/N + page size.
+    if (doc.hasSheetInfo())
+        putMeta("sheet_info",
+                QString::fromUtf8(QJsonDocument(doc.sheetInfo().toJson()).toJson(
+                    QJsonDocument::Compact)));
     sqlite3_finalize(stmt);
 
     sqlite3_prepare_v2(db.get(),
@@ -435,6 +440,10 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
                     doc->setPcbDesign(jd.object());
+            } else if (key == QLatin1String("sheet_info")) {
+                const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
+                if (jd.isObject())
+                    doc->setSheetInfo(SheetInfo::fromJson(jd.object()));
             }
         }
         sqlite3_finalize(stmt);

@@ -404,9 +404,11 @@ void Builder::sheet(const Rec& r)
         m_sysFont = sys;
 
     if (m_pageW > 1.0 && m_pageH > 1.0) {
+        // Tagged: this stroke IS the sheet's frame, so SHEETINFO can replace it
+        // with a frame + title block instead of drawing a second one (S3.4).
         addStroke({Vec2d{0, 0}, Vec2d{m_pageW, 0}, Vec2d{m_pageW, m_pageH},
                    Vec2d{0, m_pageH}},
-                  true, 0.2, LSheet, ColorSpec{});
+                  true, 0.2, LSheet, ColorSpec{}, "sheetframe");
         m_res->sheetSize = QStringLiteral("%1 x %2 mm")
                                .arg(m_pageW, 0, 'f', 1)
                                .arg(m_pageH, 0, 'f', 1);
@@ -779,12 +781,30 @@ void Builder::sheetSymbol(const Rec& r)
     const double w = lenMm(r, QStringLiteral("XSIZE"));
     const double hgt = lenMm(r, QStringLiteral("YSIZE"));
     const ColorSpec color = colorOf(r);
-    addStroke({loc, Vec2d{loc.x + w, loc.y}, Vec2d{loc.x + w, loc.y + hgt},
-               Vec2d{loc.x, loc.y + hgt}},
-              true, 0.2, LSheet, color);
-    const double h = textEm(r);
     const QString file = r.s(QStringLiteral("FILENAME"));
     const QString name = r.s(QStringLiteral("SHEETNAME"));
+    // The box is what the resolver walks (S3.4): it carries the file it stands
+    // for, the sheet name, and its own geometry, so a re-imported .SchDoc keeps
+    // its hierarchy instead of a box that only looks like one.
+    {
+        std::vector<PolyVertex> verts;
+        for (const Vec2d& p : std::vector<Vec2d>{loc, Vec2d{loc.x + w, loc.y},
+                                                Vec2d{loc.x + w, loc.y + hgt},
+                                                Vec2d{loc.x, loc.y + hgt}})
+            verts.push_back(PolyVertex{p, 0.0});
+        auto box = std::make_unique<PolylineEntity>(std::move(verts), true);
+        box->setWidth(0.2);
+        box->setColor(color);
+        box->setExtraValue(QStringLiteral("sch.role"), QStringLiteral("sheetsymbol"));
+        box->setExtraValue(QStringLiteral("sch.sheetfile"), file);
+        box->setExtraValue(QStringLiteral("sch.sheetname"), name);
+        box->setExtraValue(QStringLiteral("sch.boxx"), loc.x);
+        box->setExtraValue(QStringLiteral("sch.boxy"), loc.y);
+        box->setExtraValue(QStringLiteral("sch.boxw"), w);
+        box->setExtraValue(QStringLiteral("sch.boxh"), hgt);
+        add(std::move(box), LSheet);
+    }
+    const double h = textEm(r);
     if (!file.isEmpty())
         addText(Vec2d{loc.x + 0.5, loc.y + 0.3}, h, 0.0, file, LSheet, color);
     if (!name.isEmpty())
@@ -799,10 +819,22 @@ void Builder::sheetEntry(const Rec& r)
     const double w = 2.5;
     addStroke({loc, Vec2d{loc.x + w, loc.y}, Vec2d{loc.x + w, loc.y + h * 1.4},
                Vec2d{loc.x, loc.y + h * 1.4}},
-              true, 0.2, LSheet, color);
+              true, 0.2, LSheet, color, "sheetentryglyph");
     const QString name = r.s(QStringLiteral("NAME"));
-    if (!name.isEmpty())
-        addText(Vec2d{loc.x + 0.3, loc.y + h * 0.3}, h, 0.0, name, LSheet, color);
+    if (name.isEmpty())
+        return;
+    // The entry's connection point is its LOCATION on the box border; the far
+    // end of the glyph is the second candidate, as for a port.
+    auto t = std::make_unique<TextEntity>(Vec2d{loc.x + 0.3, loc.y + h * 0.3}, h, 0.0, name);
+    t->setColor(color);
+    t->setExtraValue(QStringLiteral("sch.role"), QStringLiteral("sheetentry"));
+    t->setExtraValue(QStringLiteral("sch.name"), name);
+    t->setExtraValue(QStringLiteral("sch.sheet"), r.s(QStringLiteral("OWNERINDEX")));
+    t->setExtraValue(QStringLiteral("sch.connx"), loc.x);
+    t->setExtraValue(QStringLiteral("sch.conny"), loc.y);
+    t->setExtraValue(QStringLiteral("sch.connx2"), loc.x + w);
+    t->setExtraValue(QStringLiteral("sch.conny2"), loc.y);
+    add(std::move(t), LSheet);
 }
 
 void Builder::busEntry(const Rec& r)
