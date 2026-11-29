@@ -4,6 +4,57 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (soir) — S2 livré : netlist + BOM par coïncidence géométrique (socle A)
+
+**Périmètre.** Carte `t_1c28aaab`. La connectivité n'existait pas dans le noyau ; elle existe
+maintenant, recalculée à la demande : `core/sch/Netlist.{h,cpp}` (noyau pur, aucune mutation du
+document) + commande `NETLIST [TEXT|JSON|BOM] [path]` (`core/cmd/CommandsSch.cpp`).
+
+**Mesures.** PCBA : 172 broches, **172/172 rattachées à leur composant**, 43 désignateurs,
+36 nets (28 nommés), 28 broches orphelines. PCBB : 203 broches, 36 composants, 39 nets, 45
+orphelines. Suite complète sous Xvfb : **489 cas · 485 verts · 4 sautés · 9 806 assertions ·
+0 échec** (avant : 480/476/4/9 738 — les 9 cas et 68 assertions en plus sont les miens ; les 4
+sautés sont les fixtures absentes de BigB, inchangés). Sans Xvfb, 5 cas `[render]` sautent en
+plus (pas de contexte GL) : 480 verts / 9 sautés.
+
+**Quatre pièges mesurés, tous corrigés dans l'import (S1) ou dans le noyau :**
+
+1. **`OWNERINDEX` n'est pas 1-basé.** Sur les deux fiches S5M0 le composant à la position N du
+   flux est référencé N−2 (l'enregistrement d'en-tête du FileHeader n'est pas compté). Un vote
+   sur tout le flux (décalages 0..4, 806 voix pour +2, 6 pour +1, 4 pour 0) tranche par fichier
+   au lieu de coder en dur le décalage d'un corpus. Sans ça : 0 broche rattachée, BOM vide de
+   valeurs, netlist anonyme (`?-1`).
+2. **`RECORD=4` n'est pas une étiquette de net.** C'est un texte quelconque (les « GREEN »,
+   « BLUE », « RED » du symbole de LED) ; seul `RECORD=25` est un net label. L'import de S1 les
+   taguait tous deux `netlabel` — trois faux nets et trois faux avertissements en moins après
+   correction, et le rôle `text` les laisse visibles sans les électrifier.
+3. **Une ancre de port n'est pas toujours `LOCATION`.** Sur PCBA, 23 ports se connectent à
+   `LOCATION` et **17 à l'autre extrémité du corps** (`LOCATION + WIDTH`), 4 aux deux. L'import
+   pose donc les deux candidats (`sch.connx2`) et le noyau prend celui qui tombe sur un
+   conducteur. Corroboré par `altium2kicad`, qui avertit de son côté « Port orientation may be
+   incorrect and thus unconnected » sur le même fichier.
+4. **`C118` est utilisé par deux composants** dans le schéma source : 44 enregistrements, 43
+   désignateurs. L'import le DIT maintenant (avertissement) au lieu de fusionner en silence.
+
+**Juge tiers — écart mesuré, pas contourné.** `altium2kicad` (perl, cloné ce soir) convertit bien
+`S5M0PCBA1.SchDoc` en `.sch` legacy (1 377 lignes, 94 `$Comp`, 69 `Wire Wire`, 49 `Text Label`)
+avec son `-cache.lib`, mais **`kicad-cli` 9.0.8 exporte une netlist VIDE** de ce fichier
+(787 octets : `(components)` et `(nets)` vides) — le chargeur legacy n'est pas branché sur
+l'export CLI. Le recoupement net-par-net prévu par la carte n'est donc **pas disponible sur
+cette machine** ; c'est rapporté comme tel, sans fabriquer de netlist de référence. Ce qui reste
+vérifiable l'est : l'invariant « chaque broche une fois » (144 en net + 28 orphelines = 172),
+les noms qui viennent tous d'un port/power port réel de la fiche, et la règle géométrique de S1
+(122/172 pointes, 0 sur `LOCATION`).
+
+**Défaut de conception assumé.** Un bus est dessiné, compté, jamais étendu en membres (socle A) ;
+les deux S5M0 n'en contiennent aucun, donc aucune preuve n'est perdue ici, mais l'export S4
+devra résoudre les membres (`D[0..7]`).
+
+**Commande.** `NETLIST` ne mute rien : pas de transaction, pas d'undo, pas de cache — un fil
+déplacé change la netlist suivante.
+
+---
+
 ## 2026-11-29 (suite) — Chantier schémas : fiche de reprise, cartes S2/S3/S4 bloquées, arbitrage A/B/C en attente
 
 **Fiche de reprise du chantier** : `LSB/_1_Projets/vikicad/docs/REPRISE-schemas-electroniques.md`

@@ -462,6 +462,37 @@ private:
     void warn(const QString& w) { m_res->warnings.append(w); }
     void skip(const Rec& r, const char* kind);
 
+    // Component identity, lifted from the record tree (OWNERINDEX): the
+    // component record (RECORD=1) owns its pins (RECORD=2), its designator
+    // (RECORD=34) and its parameters (RECORD=41, NAME=Value/Footprint/...).
+    // Nothing is drawn for a component: the attributes ride on its children's
+    // `extra()` bag, so the entity count of S1 does not move.
+    struct CompInfo {
+        QString designator;
+        QString libref;
+        QString value;
+        QString footprint;
+        QString comment;
+    };
+    void buildComponentTable(const QVector<Rec>& recs);
+    const CompInfo* compFor(int ownerIndex) const
+    {
+        if (ownerIndex <= 0)
+            return nullptr;
+        const auto it = m_comp.constFind(ownerIndex + m_ownerOffset);
+        return it == m_comp.constEnd() ? nullptr : &it.value();
+    }
+    void tagComponent(Entity* e, const CompInfo& ci) const
+    {
+        e->setExtraValue(QStringLiteral("sch.comp"), ci.designator);
+        e->setExtraValue(QStringLiteral("sch.compref"), ci.libref);
+        e->setExtraValue(QStringLiteral("sch.compvalue"),
+                         ci.value.isEmpty() ? ci.comment : ci.value);
+        e->setExtraValue(QStringLiteral("sch.compfp"), ci.footprint);
+    }
+    QHash<int, CompInfo> m_comp; // key: 1-based record ordinal
+    int m_ownerOffset = 1;       // ordinal = OWNERINDEX + this
+
     // `role` lands in the entity's open JSON bag as "sch.role": the geometry
     // stays plain 2D, but the electrical meaning rides along (a net builder or
     // the inspector can tell a wire from a symbol stroke without guessing).
@@ -502,11 +533,11 @@ private:
     void ellipticalArc(const Rec& r);
     void roundRect(const Rec& r);
     void bezier(const Rec& r);
-    void wire(const Rec& r, int slot);
+    void wire(const Rec& r, int slot, const char* role);
     void junction(const Rec& r);
     void powerPort(const Rec& r);
     void port(const Rec& r);
-    void label(const Rec& r, int slot);
+    EntityId label(const Rec& r, int slot, const char* role);
     void noErc(const Rec& r);
     void warningSign(const Rec& r);
     void textFrame(const Rec& r);
@@ -641,6 +672,10 @@ void Builder::pin(const Rec& r)
         line->setExtraValue(QStringLiteral("sch.orientation"), dir);
         line->setExtraValue(QStringLiteral("sch.pinname"), r.s(QStringLiteral("NAME")));
         line->setExtraValue(QStringLiteral("sch.pinnumber"), r.s(QStringLiteral("DESIGNATOR")));
+        line->setExtraValue(QStringLiteral("sch.electrical"),
+                            r.i(QStringLiteral("ELECTRICAL"), 0));
+        if (const CompInfo* ci = compFor(r.i(QStringLiteral("OWNERINDEX"), -1)))
+            tagComponent(line.get(), *ci);
         add(std::move(line), LParts);
     }
 
@@ -806,11 +841,10 @@ void Builder::bezier(const Rec& r)
     addStroke(pts, false, lineWidthMm(r.i(QStringLiteral("LINEWIDTH"))), LParts, colorOf(r));
 }
 
-void Builder::wire(const Rec& r, int slot)
+void Builder::wire(const Rec& r, int slot, const char* role)
 {
     addStroke(vertexList(r, r.i(QStringLiteral("LOCATIONCOUNT"))), false,
-              lineWidthMm(r.i(QStringLiteral("LINEWIDTH"))), slot, colorOf(r),
-              slot == LWire ? "wire" : nullptr);
+              lineWidthMm(r.i(QStringLiteral("LINEWIDTH"))), slot, colorOf(r), role);
 }
 
 void Builder::junction(const Rec& r)
@@ -894,18 +928,27 @@ void Builder::port(const Rec& r)
     if (r.has(QStringLiteral("AREACOLOR")))
         addFill(shape, colorOf(r, QStringLiteral("AREACOLOR")), LPorts);
     addStroke(shape, true, 0.2, LPorts, color);
-    tagAnchor(addText(Vec2d{loc.x + tip + 0.3, loc.y + ht * 0.2}, h, 0.0, name, LPorts,
-                      r.has(QStringLiteral("TEXTCOLOR")) ? colorOf(r, QStringLiteral("TEXTCOLOR"))
-                                                         : color,
-                      0, "port"),
-              loc);
+    const EntityId id =
+        addText(Vec2d{loc.x + tip + 0.3, loc.y + ht * 0.2}, h, 0.0, name, LPorts,
+                r.has(QStringLiteral("TEXTCOLOR")) ? colorOf(r, QStringLiteral("TEXTCOLOR"))
+                                                   : color,
+                0, "port");
+    tagAnchor(id, loc);
+    // Altium anchors a port at LOCATION on some sheets and at the far flat end
+    // of the body on others (measured: 23 vs 17 on S5M0PCBA1, 4 with both).
+    // Both candidates are kept; the net builder takes the one that lands on a
+    // conductor.
+    if (Entity* e = m_doc->entity(id)) {
+        e->setExtraValue(QStringLiteral("sch.connx2"), loc.x + w);
+        e->setExtraValue(QStringLiteral("sch.conny2"), loc.y);
+    }
 }
 
-void Builder::label(const Rec& r, int slot)
+EntityId Builder::label(const Rec& r, int slot, const char* role)
 {
     const QString text = r.s(QStringLiteral("TEXT"));
     if (text.isEmpty())
-        return;
+        return kInvalidEntityId;
     const Vec2d loc = point(r);
     const double h = textEm(r);
     const int orient = r.i(QStringLiteral("ORIENTATION"), 0);
@@ -917,9 +960,9 @@ void Builder::label(const Rec& r, int slot)
         p.y += h * 0.25;
     else if (orient == 1)
         p.x += h * 0.25;
-    const EntityId id = addText(p, h, rotRad(orient), text, slot, colorOf(r), just,
-                               slot == LLabels ? "netlabel" : nullptr);
+    const EntityId id = addText(p, h, rotRad(orient), text, slot, colorOf(r), just, role);
     tagAnchor(id, loc);
+    return id;
 }
 
 void Builder::noErc(const Rec& r)
@@ -994,6 +1037,92 @@ void Builder::busEntry(const Rec& r)
               "busentry");
 }
 
+// Record tree: a component record (RECORD=1) owns its designator (34), its
+// parameters (41, NAME=Value/Footprint/Comment/...) and its pins (2) through
+// OWNERINDEX. The corpus numbers records from 1 at the FileHeader header
+// record; the published format description says 0-based. Decide ONCE, by
+// majority vote, instead of guessing per record — two adjacent components
+// would otherwise be confused.
+void Builder::buildComponentTable(const QVector<Rec>& recs)
+{
+    // OWNERINDEX is not 1-based on the sheets this repo has: the FileHeader's
+    // own header record is not counted, so the component at stream position N
+    // is referenced as N-2. Rather than hard-code the shift of one corpus, the
+    // offset is voted over the whole record list — the shift that lands the
+    // most OWNERINDEX values on a component record is the file's convention.
+    m_ownerOffset = 1;
+    {
+        int best = -1, bestVotes = 0;
+        for (int off = 0; off <= 4; ++off) {
+            int votes = 0;
+            for (const Rec& r : recs) {
+                const int owner = r.i(QStringLiteral("OWNERINDEX"), -1);
+                if (owner <= 0)
+                    continue;
+                const int key = owner + off; // 1-based stream position
+                if (key >= 1 && key <= recs.size()
+                    && recs[key - 1].type() == QLatin1String("1"))
+                    ++votes;
+            }
+            if (votes > bestVotes) {
+                bestVotes = votes;
+                best = off;
+            }
+        }
+        if (best >= 0)
+            m_ownerOffset = best;
+    }
+
+    for (int i = 0; i < recs.size(); ++i) {
+        const Rec& r = recs[i];
+        if (r.type() != QLatin1String("1"))
+            continue;
+        CompInfo ci;
+        ci.libref = r.s(QStringLiteral("LIBREFERENCE"));
+        for (const Rec& ch : recs) {
+            const int owner = ch.i(QStringLiteral("OWNERINDEX"), -1);
+            if (owner <= 0)
+                continue;
+            if (owner + m_ownerOffset != i + 1)
+                continue;
+            const QString t = ch.type();
+            if (t == QLatin1String("34")) {
+                if (ci.designator.isEmpty())
+                    ci.designator = ch.s(QStringLiteral("TEXT")).trimmed();
+            } else if (t == QLatin1String("41")) {
+                const QString n = ch.s(QStringLiteral("NAME"));
+                const QString v = ch.s(QStringLiteral("TEXT"));
+                if (n.compare(QLatin1String("Value"), Qt::CaseInsensitive) == 0)
+                    ci.value = v;
+                else if (n.compare(QLatin1String("Footprint"), Qt::CaseInsensitive) == 0)
+                    ci.footprint = v;
+                else if (n.compare(QLatin1String("Comment"), Qt::CaseInsensitive) == 0
+                         && ci.comment.isEmpty())
+                    ci.comment = v;
+            }
+        }
+        m_comp.insert(i + 1, ci);
+    }
+
+    int unnamed = 0;
+    QHash<QString, int> used;
+    for (auto it = m_comp.constBegin(); it != m_comp.constEnd(); ++it)
+        if (it->designator.isEmpty())
+            ++unnamed;
+        else
+            ++used[it->designator];
+    for (auto it = used.constBegin(); it != used.constEnd(); ++it)
+        if (it.value() > 1)
+            warn(QStringLiteral("designator %1 is used by %2 component records — "
+                                "their pins merge under one netlist entry")
+                     .arg(it.key())
+                     .arg(it.value()));
+    if (unnamed > 0)
+        warn(QStringLiteral("%1 component(s) carry no designator record — their pins "
+                            "cannot be named in a netlist")
+                 .arg(unnamed));
+}
+
 void Builder::run(const QVector<Rec>& recs)
 {
     m_res->records = recs.size();
@@ -1015,6 +1144,11 @@ void Builder::run(const QVector<Rec>& recs)
             break;
         }
 
+    // Pass 2: component identity (designator / value / footprint) must be known
+    // before the first pin or designator record is drawn — the record tree is
+    // flat, the children can precede nothing: the table is built once.
+    buildComponentTable(recs);
+
     for (int idx = 0; idx < recs.size(); ++idx) {
         const Rec& r = recs.at(idx);
         const QString t = r.type();
@@ -1025,8 +1159,15 @@ void Builder::run(const QVector<Rec>& recs)
             component(r, idx);
         else if (t == QLatin1String("2"))
             pin(r);
-        else if (t == QLatin1String("4"))
-            label(r, LLabels);
+        else if (t == QLatin1String("4")) {
+            // RECORD=4 is a plain Text object (symbol captions, notes): it draws
+            // like a label but carries NO electrical meaning — only RECORD=25
+            // is a net label.
+            const EntityId id = label(r, LLabels, "text");
+            const CompInfo* ci = compFor(r.i(QStringLiteral("OWNERINDEX"), -1));
+            if (Entity* e = m_doc->entity(id); e && ci)
+                tagComponent(e, *ci);
+        }
         else if (t == QLatin1String("5"))
             bezier(r);
         else if (t == QLatin1String("6"))
@@ -1065,11 +1206,13 @@ void Builder::run(const QVector<Rec>& recs)
         else if (t == QLatin1String("22"))
             noErc(r);
         else if (t == QLatin1String("25"))
-            label(r, LLabels);
+            label(r, LLabels, "netlabel");
         else if (t == QLatin1String("26"))
-            wire(r, LWire); // bus: same geometry, painted on the wire layer
+            // A bus is drawn like a wire (same layer) but carries MEMBERS, not a
+            // net: the role tag keeps the two apart for the net builder.
+            wire(r, LWire, "bus");
         else if (t == QLatin1String("27"))
-            wire(r, LWire);
+            wire(r, LWire, "wire");
         else if (t == QLatin1String("28"))
             textFrame(r);
         else if (t == QLatin1String("29"))
@@ -1082,10 +1225,20 @@ void Builder::run(const QVector<Rec>& recs)
             const QString text = r.s(QStringLiteral("TEXT"));
             const bool hidden =
                 r.s(QStringLiteral("ISHIDDEN")).compare(QLatin1String("T"), Qt::CaseInsensitive) == 0;
-            if (!hidden && !text.isEmpty())
-                addText(point(r), textEm(r), rotRad(r.i(QStringLiteral("ORIENTATION"))), text,
-                        LParts, colorOf(r), r.i(QStringLiteral("JUSTIFICATION"), 0),
-                        t == QLatin1String("34") ? "designator" : "parameter");
+            if (!hidden && !text.isEmpty()) {
+                const bool isDesignator = t == QLatin1String("34");
+                const EntityId id =
+                    addText(point(r), textEm(r), rotRad(r.i(QStringLiteral("ORIENTATION"))),
+                            text, LParts, colorOf(r), r.i(QStringLiteral("JUSTIFICATION"), 0),
+                            isDesignator ? "designator" : "parameter");
+                Entity* e = m_doc->entity(id);
+                const CompInfo* ci = compFor(r.i(QStringLiteral("OWNERINDEX"), -1));
+                if (e && ci)
+                    tagComponent(e, *ci);
+                if (e && !isDesignator)
+                    e->setExtraValue(QStringLiteral("sch.paramname"),
+                                     r.s(QStringLiteral("NAME")));
+            }
         } else if (t == QLatin1String("37"))
             busEntry(r);
         else if (t == QLatin1String("43"))

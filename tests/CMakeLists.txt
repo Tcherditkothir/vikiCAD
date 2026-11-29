@@ -65,6 +65,7 @@ add_executable(vikicad-tests
     test_mindist.cpp
     test_eagle_import.cpp
     test_schdoc.cpp
+    test_netlist.cpp
     test_iges_import.cpp
     test_anim_chain.cpp
     test_anim_clip.cpp

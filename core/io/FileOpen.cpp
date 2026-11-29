@@ -268,7 +268,7 @@ OpenFileResult openFileAny(const QString& path)
                        .arg(imp.skipped)
                        .arg(imp.skippedTypes.join(QStringLiteral(", ")));
         r.messages.append(msg);
-        r.messages.append(QStringLiteral("  geometry is viewing-grade: no nets are built"));
+        r.messages.append(QStringLiteral("  geometry is exact; run NETLIST for connectivity and BOM"));
         for (const QString& w : imp.warnings)
             r.messages.append(QStringLiteral("  %1").arg(w));
         r.ok = true;

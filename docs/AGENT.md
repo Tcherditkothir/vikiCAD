@@ -765,15 +765,37 @@ an assembly exploded across the scene).
   (the frame is). Images (RECORD=30, zlib payload in the Storage stream) are
   skipped with a warning; libraries (`.SchLib`) are refused BY NAME.
   **Connectivity is carried, not built.** Every record's electrical meaning
-  rides in the entity's open JSON bag: `sch.role` (`pin`, `wire`, `junction`,
-  `netlabel`, `powerport`, `port`, `designator`, `parameter`, …), and for
-  labels/ports the anchor they hang off (`sch.connx`/`sch.conny`). A pin stores
-  `sch.tipx`/`sch.tipy` — its ELECTRICAL end, which is `LOCATION + direction ×
-  PINLENGTH`, not `LOCATION`. That rule is measured on the sheets themselves:
+  rides in the entity's open JSON bag: `sch.role` (`pin`, `wire`, `bus`,
+  `junction`, `netlabel`, `powerport`, `port`, `designator`, `parameter`,
+  `text`, `busentry`), and for labels/ports the anchor they hang off
+  (`sch.connx`/`sch.conny`; ports also carry `sch.connx2`/`sch.conny2`, the far
+  end of the body). A pin stores `sch.tipx`/`sch.tipy` — its ELECTRICAL end,
+  which is `LOCATION + direction × PINLENGTH`, not `LOCATION`, plus
+  `sch.comp` / `sch.compref` / `sch.compvalue` / `sch.compfp` resolved through
+  the record tree (OWNERINDEX). That rule is measured on the sheets themselves:
   122 of PCBA's 172 pin tips land exactly on a wire vertex or a label anchor and
   **zero** land on `LOCATION` (PCBB: 132 of 203, zero). `query entities` / the
-  saved `.vkd` carry those keys, so a net builder starts from facts. No net
-  objects are created yet — that is step S2.
+  saved `.vkd` carry those keys, so a net builder starts from facts.
+- **NETLIST — connectivity and BOM, recomputed on demand (step S2).**
+  `$CLI open sheet.vkd --exec "NETLIST"` prints counts, one line per net
+  (`net GND kind=power pins=42: PIC24F-19(VSS_2) …`), one per orphan pin and the
+  BOM lines; `NETLIST BOM` prints the BOM alone; `NETLIST JSON out.json` writes
+  the machine twin (`stats`, `components`, `nets`, `orphan_pins`, `bom`,
+  `warnings`), printed line by line when no path is given. Rules, in the order
+  the builder applies them: a wire is one conductor; conductors join when one
+  has an ENDPOINT on the other (wire vertex or pin tip, 1e-6 mm) — an endpoint
+  landing inside another wire joins it (T), two segments crossing with no
+  junction do NOT; a junction joins every conductor through its point, interiors
+  included; a net label, power port or port names the node at its anchor, and
+  names join nodes (labels and ports on the sheet, power ports globally). A pin
+  that touches no other conductor and has no name is reported as an orphan, not
+  invented as a net. **Buses** are drawn and counted but never expanded into
+  members (a bus carries no net by itself); bus entries are counted. The
+  document is NOT modified: no transaction, nothing to undo, no stale cache —
+  an edited wire changes the next netlist immediately.
+  Measured on the two S5M0 sheets: PCBA 172 pins / 43 designators / 36 nets /
+  28 orphans; PCBB 203 pins / 36 / 39 nets / 45 orphans.
+
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable
