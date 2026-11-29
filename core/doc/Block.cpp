@@ -6,6 +6,22 @@
 
 namespace viki {
 
+namespace {
+
+// Glyph angle that stays readable: turned text is fine, upside-down text never
+// is. Used for everything DRAWN INSIDE a block reference (designators, values,
+// pin numbers) — document-level text keeps the rotation it was drawn with.
+double readableAngle(double angle)
+{
+    while (angle <= -M_PI / 2.0)
+        angle += M_PI;
+    while (angle > M_PI / 2.0)
+        angle -= M_PI;
+    return angle;
+}
+
+} // namespace
+
 // ---- AttDefEntity -------------------------------------------------------------
 
 void AttDefEntity::geomToJson(QJsonObject& obj) const
@@ -83,7 +99,7 @@ void InsertEntity::buildPrimitives(const RenderContext& ctx, PrimitiveList& out)
             TextPrimitive t;
             t.pos = xf.apply(attdef->position());
             t.height = attdef->height() * std::fabs(scale);
-            t.rotation = rotation;
+            t.rotation = readableAngle(rotation);
             t.text = value;
             t.rgb = ctx.resolvedColor;
             out.texts.push_back(std::move(t));
@@ -93,7 +109,15 @@ void InsertEntity::buildPrimitives(const RenderContext& ctx, PrimitiveList& out)
         ghost->transform(xf);
         // ByLayer colors resolve against the sub-entity's own layer.
         sub.resolvedColor = ctx.doc->resolveColor(*ghost);
+        const size_t textsBefore = out.texts.size();
         ghost->buildPrimitives(sub, out);
+        // Text INSIDE a block reference stays readable: the block may be turned
+        // or mirrored, but a designator or pin number printed upside down is
+        // never what is wanted (Altium keeps them upright). Only the primitives
+        // this iteration added are touched — document-level text keeps the
+        // rotation it was drawn or imported with.
+        for (size_t i = textsBefore; i < out.texts.size(); ++i)
+            out.texts[i].rotation = readableAngle(out.texts[i].rotation);
     }
 }
 

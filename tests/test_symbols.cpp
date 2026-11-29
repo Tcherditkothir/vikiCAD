@@ -353,3 +353,27 @@ TEST_CASE("symbol: pin roles round-trip through their names")
     PinRole unused = PinRole::Passive;
     CHECK_FALSE(sch::pinRoleFromName(QStringLiteral("banana"), &unused));
 }
+
+TEST_CASE("symbol: designator text stays upright on a turned or mirrored insert")
+{
+    // A symbol turned 180 degrees must not print its refdes upside down. The
+    // attribute anchor follows the insert; the glyph angle is normalised.
+    Rig rig;
+    REQUIRE(rig.run(QStringLiteral("SYMBOL R 60,20 180 X R2 4k7")).ok);
+
+    RenderContext rc;
+    rc.doc = &rig.doc;
+    PrimitiveList prims;
+    for (const EntityId id : rig.doc.drawOrder())
+        if (const Entity* e = rig.doc.entity(id))
+            e->buildPrimitives(rc, prims);
+
+    REQUIRE_FALSE(prims.texts.empty());
+    bool sawRefdes = false;
+    for (const TextPrimitive& t : prims.texts) {
+        CHECK(std::fabs(t.rotation) <= M_PI / 2.0 + 1e-9); // never upside down
+        if (t.text == QLatin1String("R2"))
+            sawRefdes = true;
+    }
+    CHECK(sawRefdes);
+}

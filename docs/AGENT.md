@@ -261,6 +261,72 @@ $CLI open colored.vkd --exec "SETCOLOR 2 notacolor"
 
 (TRANSPARENCY remains the selection-based sibling: `TRANS <pct> <ids>`.)
 
+### 2d. Schematic symbols and their library: SYMBOL, SYMBLIB, WIRE
+
+A symbol is **a block**, not a second model: a `BlockDef` stored in a `.vkd` of
+the library folder, whose pins are `PolylineEntity` entries of that block. A pin
+is drawn from its `LOCATION` (the body end) to the **electrical tip**, which is
+`location + direction × length` — the rule measured on the reference sheets
+(S1: 122 of 172 Altium pin tips land on a wire vertex, 0 on the `LOCATION`). The
+pin carries its own data in `extra()`: `sch.role="pin"`, `sch.pinnumber`,
+`sch.pinname`, `sch.elec` (`input|output|bidir|tristate|passive|power`),
+`sch.pindir` (degrees), `sch.pinlen` (mm). `DESIGNATOR`, `VALUE`, `FOOTPRINT` are
+`ATTDEF` entries of the block, filled by the insert attributes.
+
+```sh
+SYMBOL R 20,20 0 NONE R1 10k      # name, point, rotation, mirror, designator, value
+SYMBOL R 60,20 180 NONE R2 4k7   # turned 180°: the tips follow, the text stays upright
+SYMBOL LED 20,60                 # bare: rotation 0, no mirror, auto designator, library value
+SYMBLIB                          # the library: roots, symbols, warnings
+SYMBLIB R                        # one symbol: every pin with role, LOCATION, dir, len, tip
+SYMBLIB JSON R                   # the machine twin (roots/symbols/name/file/pins[])
+WIRE 27.62,20 52.38,20           # a conductor, as data: sch.role="wire"
+NETLIST                          # connectivity, recomputed on demand
+```
+
+Measured, both channels and the GUI bar:
+
+```sh
+$CLI new --exec "SYMBOL R 20,20 0 NONE R1 10k" --exec "SYMBOL R 60,20 180 NONE R2 4k7" \
+         --exec "WIRE 27.62,20 52.38,20" --exec "NETLIST"
+#   SYMBOL R at (20.000,20.000) rot=0.0 mirror=none designator=R1 value="10k" pins=2
+#     pin 1 name="" role=passive tip=(17.460,20.000)
+#     pin 2 name="" role=passive tip=(27.620,20.000)
+#   netlist: entities=3 components=2 pins=4 nets=1 named=0 orphans=2
+#   symbols: blocks=2 pins=4 (pins flattened from the block definitions, transformed by their insert)
+#   net NetC1 kind=auto pins=2: R1-2 R2-2
+```
+
+- Stage order is fixed: **name, point, rotation, mirror, designator+value**.
+  Rotation is a raw number (degrees), so it must be given before a mirror
+  keyword; mirror is `X`|`Y`|`BOTH`|`NONE` (`X` flips about the X axis, i.e.
+  negates Y); designator and value share ONE text stage (`R1 10k`, `R1`, or
+  `NONE 100n` for an auto designator). Every stage after the point is optional —
+  a bare `SYMBOL R 20,20` takes the library defaults.
+- Designators auto-number per prefix (`R1`, `R2`, …) by scanning the insert
+  attributes already in the document; an explicit designator wins. Renumbering
+  on paste and a proper annotation pass are F3's.
+- **The library** is a folder of `.vkd` (one symbol per file, block named after
+  the symbol) plus an `index.json` naming each symbol's file, description,
+  prefix and value. Search order: `$VIKICAD_SYMBOLS` (colon-separated) →
+  `<appdir>/../share/vikicad/symbols` and the build tree's `share/symbols` →
+  the compiled-in `share/symbols` of the source tree →
+  `$XDG_DATA_HOME/vikicad/symbols`. A `.vkd` dropped in the folder is usable even
+  if the index does not name it (the index is metadata, the `.vkd` is the truth).
+- The shipped library (`share/symbols`, five symbols serving the S5M0 sheets:
+  `R` `C` `LED` `REG3` `CONN2`) is **generated**, not hand-written:
+  `cmake --build build/debug --target symbolc && ./build/debug/tools/symbolc share/symbols`.
+- `NETLIST` **flattens** any block reference that carries pins: the clones are
+  transformed by the insert (position, rotation, mirror) and take
+  `designator`/`value`/`libref` from the insert attributes. A block without
+  typed pins (title block, pad flash) is not a part and is left alone.
+- `WIRE` is the **data-level** conductor: exactly the points you give, no snap,
+  no junction dot. The interactive wiring layer (click-to-click, pin/wire snaps
+  before the grid, automatic junctions) is card F2.
+- Text drawn inside a block reference is kept **upright** (angle normalised to
+  (−90°, 90°]): a designator printed upside down is never what is wanted, and
+  the anchor still follows the insert.
+
 ### 2a. Starting a blank 3D project: WORKPLANE plane → SKETCH → draw → EXTRUDE
 
 `WORKPLANE XY|XZ|YZ [OFFSET d]` sets a **world-aligned** sketch plane — the
@@ -796,7 +862,11 @@ an assembly exploded across the scene).
   Measured on the two S5M0 sheets: PCBA 172 pins / 43 designators / 36 nets /
   28 orphans / 18 BOM lines; PCBB 203 pins / 36 / 45 nets / 39 orphans / 14 BOM
   lines. A net with three or more pins is ordinary (`net GND kind=power
-  pins=42`, `net NetC8 kind=auto pins=3`).
+  pins=42`, `net NetC8 kind=auto pins=3`). Block references that carry typed
+  pins (a `SYMBOL` insert, §2d) are **flattened** into that same walk — the
+  cloned pins come out transformed by the insert and named from its attributes —
+  while a block without typed pins is not a part and is left alone; `stats`
+  reports `symbols` and `symbol_pins` when there are any.
 - **Altium Designer boards (`.PcbDoc`) open natively, and their connectivity is
   READ, not inferred (step S5).** `$CLI open S5M0PCBA1.PcbDoc --save-as out.vkd`
   — same dispatch in File>Open and the IPC `open` verb, `dispatch:"pcbdoc"`.
