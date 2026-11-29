@@ -943,7 +943,21 @@ bool Reader::run(const altium::Cfb& cfb)
     // board exactly as they work on the imported one.
     m_res->classSet = m_classes;
     m_res->ruleSet = m_rules;
-    m_doc->setPcbDesign(pcb::pcbDesignToJson(m_classes, m_rules));
+    // The same rules, filed as ONE reusable, applied rule set: from here on
+    // every rule of the board has a set it belongs to, and the flat `rules`
+    // array an S6 build reads is the union of that set.
+    pcb::RuleSet imported;
+    imported.name = QString::fromLatin1(pcb::kAltiumImportSetName);
+    imported.priority = 1;
+    imported.applied = true;
+    imported.source = QStringLiteral("Altium .PcbDoc: Rules6");
+    imported.rules = m_rules;
+    QString addError;
+    if (!m_res->ruleLibrary.add(imported, &addError)) {
+        m_res->warnings.append(
+            QStringLiteral("design rules not filed under a rule set: %1").arg(addError));
+    }
+    m_doc->setPcbDesign(pcb::pcbDesignToJson(m_classes, m_res->ruleLibrary));
     return true;
 }
 

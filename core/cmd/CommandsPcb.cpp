@@ -1,11 +1,16 @@
 #include "CommandProcessor.h"
 
+#include <algorithm>
+#include <vector>
+
+#include <QFile>
 #include <QFileInfo>
 
 #include "doc/Entity.h"
 #include "io/PcbDocIo.h"
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
+#include "pcb/RuleSets.h"
 
 // PCBINFO — raw counters of an Altium PCB (.PcbDoc), "diagnostic for a human".
 //
@@ -134,6 +139,36 @@ std::unique_ptr<Command> makePcbinfo()
     return std::make_unique<PcbinfoCommand>();
 }
 
+// ------------------------------------------------------------------- design
+//
+// The document's design model, as a rule library. A .vkd older than M5a holds
+// only the flat `rules` array; pcbDesignFromJson lifts it into one applied set
+// named "board", so every command below sees a library and never a special
+// case.
+bool loadDesign(CommandContext& ctx, pcb::NetClassSet& classes, pcb::RuleLibrary& lib)
+{
+    const QJsonObject design = ctx.doc().pcbDesign();
+    if (design.isEmpty())
+        return false;
+    pcb::pcbDesignFromJson(design, classes, lib);
+    return true;
+}
+
+void storeDesign(CommandContext& ctx, const pcb::NetClassSet& classes, const pcb::RuleLibrary& lib)
+{
+    ctx.doc().setPcbDesign(pcb::pcbDesignToJson(classes, lib));
+}
+
+// "1 applied" / "1 applied, 1 staged" — the state of the library in words.
+QString libraryState(const pcb::RuleLibrary& lib)
+{
+    const int staged = lib.size() - lib.appliedCount();
+    QString s = QStringLiteral("%1 applied").arg(lib.appliedCount());
+    if (staged > 0)
+        s += QStringLiteral(", %1 staged").arg(staged);
+    return s;
+}
+
 // ---------------------------------------------------------------- PCBRULES
 
 // The design model, resolved. This is what makes the model PROVABLE from the
@@ -186,18 +221,18 @@ public:
                 ctx.info(QStringLiteral("PCBRULES: %1").arg(imp.error));
                 return Step::cancelled();
             }
-            summary(ctx, imp.classSet, imp.ruleSet, QFileInfo(args.first()).fileName());
+            summary(ctx, imp.classSet, imp.ruleLibrary, QFileInfo(args.first()).fileName());
             return Step::done();
         }
 
         pcb::NetClassSet classes;
-        pcb::DesignRuleSet rules;
-        const QString source = loadModel(ctx, classes, rules);
+        pcb::RuleLibrary lib;
+        const QString source = loadModel(ctx, classes, lib);
         if (source.isEmpty())
             return Step::cancelled();
 
         if (mode.isEmpty()) {
-            summary(ctx, classes, rules, source);
+            summary(ctx, classes, lib, source);
             return Step::done();
         }
 
@@ -216,7 +251,7 @@ public:
                 ctx.info(QStringLiteral("PCBRULES NET: give a net name"));
                 return Step::cancelled();
             }
-            resolve(ctx, classes, rules, QStringLiteral("net"), args.join(QLatin1Char(' ')), layer,
+            resolve(ctx, classes, lib, QStringLiteral("net"), args.join(QLatin1Char(' ')), layer,
                     false, QString(), QString());
             return Step::done();
         }
@@ -254,29 +289,26 @@ public:
             ctx.info(QStringLiteral("PCBRULES: no pad %1.%2 in the open document").arg(comp, pad));
             return Step::cancelled();
         }
-        resolve(ctx, classes, rules, QStringLiteral("pad"), net,
+        resolve(ctx, classes, lib, QStringLiteral("pad"), net,
                 padLayer == 74 ? 0 : padLayer, true, comp, pad);
         return Step::done();
     }
 
 private:
     // Loads the model from the open document (persisted by the importer).
-    static QString loadModel(CommandContext& ctx, pcb::NetClassSet& classes,
-                             pcb::DesignRuleSet& rules)
+    static QString loadModel(CommandContext& ctx, pcb::NetClassSet& classes, pcb::RuleLibrary& lib)
     {
-        const QJsonObject design = ctx.doc().pcbDesign();
-        if (design.isEmpty()) {
+        if (!loadDesign(ctx, classes, lib)) {
             ctx.info(QStringLiteral("PCBRULES: the open document carries no design model — open a "
                                     ".PcbDoc (the importer attaches classes and rules), or use "
                                     "PCBRULES FILE <board.PcbDoc>"));
             return QString();
         }
-        pcb::pcbDesignFromJson(design, classes, rules);
         return QStringLiteral("open document");
     }
 
     static void summary(CommandContext& ctx, const pcb::NetClassSet& classes,
-                        const pcb::DesignRuleSet& rules, const QString& source)
+                        const pcb::RuleLibrary& lib, const QString& source)
     {
         ctx.info(QStringLiteral("Design model of %1").arg(source));
         ctx.info(QStringLiteral("  classes %1:").arg(classes.size()));
@@ -302,29 +334,61 @@ private:
                          .arg(names.size())
                          .arg(detail.join(QStringLiteral(", "))));
         }
-        ctx.info(QStringLiteral("  rules %1 in %2 kind(s):")
-                     .arg(rules.size())
-                     .arg(rules.kinds().size()));
-        ctx.info(QStringLiteral("    %1").arg(rules.kindCounts().join(QStringLiteral(" · "))));
+
+        // The sets come first: which set a rule lives in is now part of the
+        // answer, and a staged set is named as staged rather than looking
+        // applied.
+        ctx.info(QStringLiteral("  rule sets %1 (%2):").arg(lib.size()).arg(libraryState(lib)));
+        for (const pcb::RuleSet& s : lib.sets) {
+            ctx.info(QStringLiteral("    '%1' priority %2 %3 · %4 rule(s) in %5 kind(s)%6")
+                         .arg(s.name)
+                         .arg(s.priority)
+                         .arg(s.applied ? QStringLiteral("applied") : QStringLiteral("STAGED"))
+                         .arg(s.rules.size())
+                         .arg(s.rules.kinds().size())
+                         .arg(s.source.isEmpty() ? QString()
+                                                 : QStringLiteral(" · %1").arg(s.source)));
+        }
+        const pcb::DesignRuleSet applied = lib.flatten();
+        ctx.info(QStringLiteral("  rules in force %1 in %2 kind(s):")
+                     .arg(applied.size())
+                     .arg(applied.kinds().size()));
+        ctx.info(QStringLiteral("    %1").arg(applied.kindCounts().join(QStringLiteral(" · "))));
     }
 
-    static void describe(CommandContext& ctx, const pcb::DesignRuleSet& rules, const QString& kind,
+    static void describe(CommandContext& ctx, const pcb::RuleLibrary& lib, const QString& kind,
                          const pcb::ScopeSubject& a, const pcb::ScopeSubject& b)
     {
-        const pcb::RuleResolution res = rules.resolve(kind, a, b);
+        const pcb::RuleResolution res = lib.resolve(kind, a, b);
+        const QString setTag = res.ruleSet.isEmpty()
+                                   ? QString()
+                                   : QStringLiteral(" of set '%1' (priority %2)")
+                                         .arg(res.ruleSet)
+                                         .arg(res.setPriority);
         if (!res.found) {
             ctx.info(QStringLiteral("  %1: no rule applies").arg(kind));
         } else if (res.conflict) {
-            ctx.info(QStringLiteral("  %1: AMBIGUOUS at priority %2 — tied: %3")
+            ctx.info(QStringLiteral("  %1: AMBIGUOUS at priority %2 — tied: %3%4")
                          .arg(kind)
                          .arg(res.priority)
-                         .arg(res.tied.join(QStringLiteral(", "))));
+                         .arg(res.tied.isEmpty() ? QStringLiteral("(none named)")
+                                                 : res.tied.join(QStringLiteral(", ")),
+                              res.tiedSets.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral(" — sets tied: %1")
+                                        .arg(res.tiedSets.join(QStringLiteral(", ")))));
         } else {
-            ctx.info(QStringLiteral("  %1: rule '%2' priority %3")
+            ctx.info(QStringLiteral("  %1: rule '%2' priority %3%4")
                          .arg(kind, res.ruleName)
-                         .arg(res.priority));
+                         .arg(res.priority)
+                         .arg(setTag));
         }
-        if (const pcb::DesignRule* r = rules.byName(res.ruleName)) {
+        if (!res.overridden.isEmpty())
+            ctx.info(QStringLiteral("      outranked by set priority: %1")
+                         .arg(res.overridden.join(QStringLiteral(" · "))));
+        const pcb::RuleSet* set = lib.byName(res.ruleSet);
+        const pcb::DesignRule* r = set ? set->rules.byName(res.ruleName) : nullptr;
+        if (r) {
             QStringList params;
             for (const pcb::RuleParam& p : r->params) {
                 if (params.size() >= 6) {
@@ -348,7 +412,7 @@ private:
     }
 
     static void resolve(CommandContext& ctx, const pcb::NetClassSet& classes,
-                        const pcb::DesignRuleSet& rules, const QString& what, const QString& net,
+                        const pcb::RuleLibrary& lib, const QString& what, const QString& net,
                         int layer, bool isPad, const QString& comp, const QString& pad)
     {
         if (isPad)
@@ -378,12 +442,12 @@ private:
         if (isPad)
             a.isComponent = false;
 
-        describe(ctx, rules, QStringLiteral("Clearance"), a, pcb::ScopeSubject{});
-        describe(ctx, rules, QStringLiteral("Width"), a, pcb::ScopeSubject{});
+        describe(ctx, lib, QStringLiteral("Clearance"), a, pcb::ScopeSubject{});
+        describe(ctx, lib, QStringLiteral("Width"), a, pcb::ScopeSubject{});
         if (isPad)
-            describe(ctx, rules, QStringLiteral("PolygonConnect"), a, pcb::ScopeSubject{});
+            describe(ctx, lib, QStringLiteral("PolygonConnect"), a, pcb::ScopeSubject{});
         // Named, so an empty answer is never mistaken for "no rule".
-        const QStringList kinds = rules.kinds();
+        const QStringList kinds = lib.flatten().kinds();
         QStringList notAsked;
         for (const QString& k : kinds)
             if (k != QLatin1String("Clearance") && k != QLatin1String("Width")
@@ -393,6 +457,357 @@ private:
         if (!notAsked.isEmpty())
             ctx.info(QStringLiteral("  other rule kinds present, not resolved here: %1")
                          .arg(notAsked.join(QStringLiteral(" "))));
+    }
+};
+
+// ----------------------------------------------------------------- RULESET
+
+// Rule sets as reusable objects. The gap R1 left open — Altium files its rules
+// into named, exportable "Rule Sets" with a global priority between them, KiCad
+// 9 does not — is closed here on top of the S6 model:
+//
+//   RULESET LIST                     every set: priority, applied/staged, size, hash
+//   RULESET SHOW <name>              one set, rule by rule
+//   RULESET EXPORT <name> [<file>]    JSON text: to the file, or to the log
+//   RULESET IMPORT <file>            adds a STAGED set (or replaces its namesake
+//                                    in place, keeping its applied state)
+//   RULESET APPLY <name> [PRIORITY <n>]
+//                                    brings the set into force, optionally at
+//                                    a new global priority
+//
+// Nothing here measures anything: it edits the model PCBDRC and PCBRULES read,
+// so an imported set changes the DRC only once APPLY has said so.
+class RulesetCommand : public Command {
+public:
+    const char* name() const override { return "RULESET"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("RULESET [LIST | SHOW <name> | EXPORT <name> [<file>] | "
+                                         "IMPORT <file> | APPLY <name> [PRIORITY <n>]]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        QStringList args = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (args.isEmpty())
+            return list(ctx);
+
+        const QString verb = args.takeFirst().toUpper();
+        if (verb == QLatin1String("LIST"))
+            return list(ctx);
+        if (verb == QLatin1String("SHOW")) {
+            if (args.isEmpty()) {
+                ctx.info(QStringLiteral("RULESET SHOW: give a set name"));
+                return Step::cancelled();
+            }
+            return show(ctx, args.join(QLatin1Char(' ')));
+        }
+        if (verb == QLatin1String("EXPORT"))
+            return exportSet(ctx, args);
+        if (verb == QLatin1String("IMPORT")) {
+            if (args.isEmpty()) {
+                ctx.info(QStringLiteral("RULESET IMPORT: give the .json path"));
+                return Step::cancelled();
+            }
+            return importSet(ctx, args.first());
+        }
+        if (verb == QLatin1String("APPLY"))
+            return applySet(ctx, args);
+
+        ctx.info(QStringLiteral("RULESET: unknown action '%1' — LIST, SHOW, EXPORT, IMPORT, APPLY")
+                     .arg(verb));
+        return Step::cancelled();
+    }
+
+private:
+    static QString shortHash(const QString& hex) { return hex.left(16); }
+
+    // The model of the open document, or a message naming why there is none.
+    // `allowEmpty` is for IMPORT: a document with no board can still be given a
+    // rule set (that is how a rule library is authored from scratch).
+    static bool model(CommandContext& ctx, pcb::NetClassSet& classes, pcb::RuleLibrary& lib,
+                      bool allowEmpty)
+    {
+        if (loadDesign(ctx, classes, lib))
+            return true;
+        if (allowEmpty) {
+            classes = pcb::NetClassSet{};
+            lib = pcb::RuleLibrary{};
+            return true;
+        }
+        ctx.info(QStringLiteral("RULESET: the open document carries no design model — open a board "
+                                "(PCBRULES FILE <board.PcbDoc> then --save-as), or import a set "
+                                "into this one with RULESET IMPORT <file>"));
+        return false;
+    }
+
+    static Step list(CommandContext& ctx)
+    {
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        if (!model(ctx, classes, lib, false))
+            return Step::cancelled();
+        if (lib.empty()) {
+            ctx.info(QStringLiteral("RULESET LIST: the design model carries no rule set"));
+            return Step::done();
+        }
+        ctx.info(QStringLiteral("Rule sets of the open document (%1 set(s), %2)")
+                     .arg(lib.size())
+                     .arg(libraryState(lib)));
+        for (const pcb::RuleSet& s : lib.sets) {
+            ctx.info(QStringLiteral("  '%1'  priority %2  %3  %4 rule(s) in %5 kind(s)  "
+                                    "rules-sha256 %6…  %7")
+                         .arg(s.name)
+                         .arg(s.priority)
+                         .arg(s.applied ? QStringLiteral("applied") : QStringLiteral("STAGED "))
+                         .arg(s.rules.size())
+                         .arg(s.rules.kinds().size())
+                         .arg(shortHash(lib.rulesHash(s.name)),
+                              s.source.isEmpty() ? QStringLiteral("(no source)") : s.source));
+        }
+        // The order resolution actually consults, which is the set priority
+        // order and not the insertion order.
+        std::vector<const pcb::RuleSet*> order;
+        for (const pcb::RuleSet& s : lib.sets)
+            if (s.applied)
+                order.push_back(&s);
+        std::stable_sort(order.begin(), order.end(),
+                         [](const pcb::RuleSet* x, const pcb::RuleSet* y) {
+                             return x->priority < y->priority;
+                         });
+        QStringList names;
+        for (const pcb::RuleSet* s : order)
+            names.append(QStringLiteral("%1 (priority %2)").arg(s->name).arg(s->priority));
+        ctx.info(QStringLiteral("  resolution consults, in order: %1")
+                     .arg(names.join(QStringLiteral(" → "))));
+        ctx.info(QStringLiteral("  rules in force: %1").arg(lib.ruleCount(true)));
+        return Step::done();
+    }
+
+    static Step show(CommandContext& ctx, const QString& name)
+    {
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        if (!model(ctx, classes, lib, false))
+            return Step::cancelled();
+        const pcb::RuleSet* s = lib.byName(name);
+        if (!s) {
+            ctx.info(QStringLiteral("RULESET SHOW: no rule set named '%1' — present: %2")
+                         .arg(name, lib.names().isEmpty() ? QStringLiteral("(none)")
+                                                          : lib.names().join(QStringLiteral(", "))));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("Rule set '%1'").arg(s->name));
+        ctx.info(QStringLiteral("  priority %1 (1 = highest), %2, %3 rule(s) in %4 kind(s)")
+                     .arg(s->priority)
+                     .arg(s->applied ? QStringLiteral("applied") : QStringLiteral("STAGED"))
+                     .arg(s->rules.size())
+                     .arg(s->rules.kinds().size()));
+        if (!s->source.isEmpty())
+            ctx.info(QStringLiteral("  source %1").arg(s->source));
+        ctx.info(QStringLiteral("  rules sha256 %1").arg(lib.rulesHash(s->name)));
+        ctx.info(QStringLiteral("  %1").arg(s->rules.kindCounts().join(QStringLiteral(" · "))));
+        for (const pcb::DesignRule& r : s->rules.rules) {
+            QStringList params;
+            for (const pcb::RuleParam& p : r.params)
+                params.append(QStringLiteral("%1=%2").arg(p.name, p.raw));
+            ctx.info(QStringLiteral("    %1 '%2' priority %3%4  scope %5 / %6  nets %7  %8")
+                         .arg(r.kind, r.name)
+                         .arg(r.priority)
+                         .arg(r.enabled ? QString() : QStringLiteral(" DISABLED"))
+                         .arg(r.scope1.isEmpty() ? QStringLiteral("—") : r.scope1,
+                              r.scope2.isEmpty() ? QStringLiteral("—") : r.scope2,
+                              r.netScope.isEmpty() ? QStringLiteral("—") : r.netScope)
+                         .arg(params.join(QStringLiteral(" "))));
+        }
+        return Step::done();
+    }
+
+    static Step exportSet(CommandContext& ctx, const QStringList& args)
+    {
+        if (args.isEmpty()) {
+            ctx.info(QStringLiteral("RULESET EXPORT: give a set name, then optionally a file"));
+            return Step::cancelled();
+        }
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        if (!model(ctx, classes, lib, false))
+            return Step::cancelled();
+        const pcb::RuleSet* s = lib.byName(args.first());
+        if (!s) {
+            ctx.info(QStringLiteral("RULESET EXPORT: no rule set named '%1' — present: %2")
+                         .arg(args.first(), lib.names().isEmpty()
+                                                ? QStringLiteral("(none)")
+                                                : lib.names().join(QStringLiteral(", "))));
+            return Step::cancelled();
+        }
+        const QString hash = lib.rulesHash(s->name);
+        const QByteArray text = pcb::ruleSetExportText(*s);
+        if (args.size() < 2) {
+            // No file: the text itself, so a headless run can pipe it.
+            ctx.info(QStringLiteral("Rule set '%1' as JSON (%2 byte(s), %3 rule(s), rules sha256 %4)")
+                         .arg(s->name)
+                         .arg(text.size())
+                         .arg(s->rules.size())
+                         .arg(hash));
+            for (const QString& line : QString::fromUtf8(text).split(QLatin1Char('\n')))
+                if (!line.isEmpty())
+                    ctx.info(line);
+            return Step::done();
+        }
+        const QString path = args.at(1);
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            ctx.info(QStringLiteral("RULESET EXPORT: cannot write %1: %2").arg(path, f.errorString()));
+            return Step::cancelled();
+        }
+        const qint64 written = f.write(text);
+        f.close();
+        if (written != text.size()) {
+            ctx.info(QStringLiteral("RULESET EXPORT: %1 of %2 byte(s) written to %3")
+                         .arg(written)
+                         .arg(text.size())
+                         .arg(path));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("RULESET EXPORT: '%1' → %2 (%3 byte(s), %4 rule(s), rules sha256 %5)")
+                     .arg(s->name, path)
+                     .arg(text.size())
+                     .arg(s->rules.size())
+                     .arg(hash));
+        return Step::done();
+    }
+
+    static Step importSet(CommandContext& ctx, const QString& path)
+    {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            ctx.info(QStringLiteral("RULESET IMPORT: cannot read %1: %2").arg(path, f.errorString()));
+            return Step::cancelled();
+        }
+        const QByteArray text = f.readAll();
+        pcb::RuleSet incoming;
+        QString error;
+        if (!pcb::ruleSetImportText(text, incoming, &error)) {
+            ctx.info(QStringLiteral("RULESET IMPORT: %1: %2").arg(path, error));
+            return Step::cancelled();
+        }
+
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        const bool hadModel = model(ctx, classes, lib, true);
+        (void)hadModel;
+
+        if (pcb::RuleSet* existing = lib.byName(incoming.name)) {
+            // Replacing a set keeps the slot and the applied state: importing an
+            // update must not quietly take the board's rules out of force.
+            const bool wasApplied = existing->applied;
+            const int priority = existing->priority;
+            const int wasRules = existing->rules.size();
+            incoming.applied = wasApplied;
+            incoming.priority = priority;
+            *existing = incoming;
+            storeDesign(ctx, classes, lib);
+            ctx.info(QStringLiteral("RULESET IMPORT: %1 replaced set '%2' in place — %3 rule(s) "
+                                    "(was %4), priority %5, %6")
+                         .arg(path, incoming.name)
+                         .arg(incoming.rules.size())
+                         .arg(wasRules)
+                         .arg(priority)
+                         .arg(wasApplied ? QStringLiteral("still applied") : QStringLiteral("still STAGED")));
+        } else {
+            incoming.applied = false; // staged: importing changes nothing yet
+            QString addError;
+            if (!lib.add(incoming, &addError)) {
+                ctx.info(QStringLiteral("RULESET IMPORT: %1").arg(addError));
+                return Step::cancelled();
+            }
+            storeDesign(ctx, classes, lib);
+            ctx.info(QStringLiteral("RULESET IMPORT: %1 → set '%2', %3 rule(s), priority %4, STAGED")
+                         .arg(path, incoming.name)
+                         .arg(incoming.rules.size())
+                         .arg(incoming.priority));
+            ctx.info(QStringLiteral("  the set is NOT in force yet: RULESET APPLY %1 brings it in")
+                         .arg(incoming.name));
+        }
+        ctx.info(QStringLiteral("  rules sha256 %1").arg(lib.rulesHash(incoming.name)));
+        return Step::done();
+    }
+
+    static Step applySet(CommandContext& ctx, const QStringList& args)
+    {
+        if (args.isEmpty()) {
+            ctx.info(QStringLiteral("RULESET APPLY: give a set name [PRIORITY <n>]"));
+            return Step::cancelled();
+        }
+        QString name = args.first();
+        int newPriority = 0;
+        for (int i = 1; i < args.size(); ++i) {
+            if (args.at(i).compare(QLatin1String("PRIORITY"), Qt::CaseInsensitive) == 0) {
+                if (i + 1 >= args.size()) {
+                    ctx.info(QStringLiteral("RULESET APPLY: PRIORITY needs a number"));
+                    return Step::cancelled();
+                }
+                bool ok = false;
+                newPriority = args.at(i + 1).toInt(&ok);
+                if (!ok || newPriority < 1) {
+                    ctx.info(QStringLiteral("RULESET APPLY: priority '%1' is not a number >= 1 "
+                                            "(1 = highest)").arg(args.at(i + 1)));
+                    return Step::cancelled();
+                }
+                break;
+            }
+        }
+
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        if (!model(ctx, classes, lib, false))
+            return Step::cancelled();
+        pcb::RuleSet* s = lib.byName(name);
+        if (!s) {
+            ctx.info(QStringLiteral("RULESET APPLY: no rule set named '%1' — present: %2")
+                         .arg(name, lib.names().isEmpty() ? QStringLiteral("(none)")
+                                                          : lib.names().join(QStringLiteral(", "))));
+            return Step::cancelled();
+        }
+        const bool wasApplied = s->applied;
+        const QString setSource = s->source;
+        const int setRules = s->rules.size();
+        s->applied = true;
+        if (newPriority > 0)
+            s->priority = newPriority;
+        storeDesign(ctx, classes, lib);
+
+        ctx.info(QStringLiteral("RULESET APPLY: '%1' is in force — priority %2, %3 rule(s)%4")
+                     .arg(s->name)
+                     .arg(s->priority)
+                     .arg(setRules)
+                     .arg(wasApplied ? QStringLiteral(" (it already was)")
+                                     : QStringLiteral(" (was staged)")));
+        if (!setSource.isEmpty())
+            ctx.info(QStringLiteral("  source %1").arg(setSource));
+
+        // Two applied sets at the same priority is a tie the resolution will
+        // report; say it now, at the moment the state was created.
+        QStringList samePriority;
+        for (const pcb::RuleSet& other : lib.sets)
+            if (!(&other == s) && other.applied && other.priority == s->priority)
+                samePriority.append(other.name);
+        if (!samePriority.isEmpty())
+            ctx.info(QStringLiteral("  note: same priority as %1 — a rule of equal specificity in "
+                                    "both will be reported as a tie, not decided")
+                         .arg(samePriority.join(QStringLiteral(", "))));
+        return Step::done();
     }
 };
 
@@ -427,7 +842,8 @@ public:
                     ctx.info(QStringLiteral("PCBDRC: %1").arg(imp.error));
                     return Step::cancelled();
                 }
-                const pcb::DrcReport rep = pcb::runDrc(*imp.document, imp.classSet, imp.ruleSet);
+                const pcb::DrcReport rep =
+                    pcb::runDrc(*imp.document, imp.classSet, imp.ruleLibrary);
                 for (const QString& line :
                      pcb::drcToText(rep, QFileInfo(args.at(1)).fileName()).split(QLatin1Char('\n')))
                     ctx.info(line);
@@ -436,15 +852,15 @@ public:
         }
 
         pcb::NetClassSet classes;
-        pcb::DesignRuleSet rules;
+        pcb::RuleLibrary lib;
         const QJsonObject design = ctx.doc().pcbDesign();
         if (design.isEmpty()) {
             ctx.info(QStringLiteral("PCBDRC: the open document carries no design model — open a "
                                     ".PcbDoc, or use PCBDRC FILE <board.PcbDoc>"));
             return Step::cancelled();
         }
-        pcb::pcbDesignFromJson(design, classes, rules);
-        const pcb::DrcReport rep = pcb::runDrc(ctx.doc(), classes, rules);
+        pcb::pcbDesignFromJson(design, classes, lib);
+        const pcb::DrcReport rep = pcb::runDrc(ctx.doc(), classes, lib);
         for (const QString& line : pcb::drcToText(rep, QStringLiteral("the open board")).split(QLatin1Char('\n')))
             ctx.info(line);
         return Step::done();
@@ -453,6 +869,7 @@ public:
 
 std::unique_ptr<Command> makePcbrules() { return std::make_unique<PcbrulesCommand>(); }
 std::unique_ptr<Command> makePcbdrc() { return std::make_unique<PcbdrcCommand>(); }
+std::unique_ptr<Command> makeRuleset() { return std::make_unique<RulesetCommand>(); }
 
 } // namespace
 
@@ -461,6 +878,7 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makePcbinfo);
     p.registerCommand(&makePcbrules);
     p.registerCommand(&makePcbdrc);
+    p.registerCommand(&makeRuleset);
 }
 
 } // namespace viki

@@ -115,6 +115,14 @@ struct RuleResolution {
     QStringList candidates;  // every matching rule, best-first
     QStringList excluded;    // rules of this kind dropped for an unsupported scope
     int disabled = 0;        // rules of this kind that are disabled
+
+    // Filled in by RuleLibrary::resolve (pcb/RuleSets.h); empty when the answer
+    // comes from a bare DesignRuleSet, so S6 callers see exactly what they saw.
+    QString ruleSet;       // the set the winning rule belongs to
+    int setPriority = 0;   // that set's global priority (1 = highest)
+    bool setDecided = false;  // the set priority is what broke the tie
+    QStringList tiedSets;  // sets still tied at the winning set priority
+    QStringList overridden; // "rule [set]" lost to the winning set's priority
 };
 
 struct DesignRuleSet {

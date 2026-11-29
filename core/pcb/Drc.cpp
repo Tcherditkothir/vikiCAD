@@ -112,9 +112,17 @@ QString padLabel(const Entity& e)
 
 } // namespace
 
-DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRuleSet& rules)
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules)
 {
     DrcReport rep;
+
+    // The rule a resolution names, found in the set that resolved it. A library
+    // resolves by (set, rule); the S6 flat set had no set axis.
+    const auto ruleOf = [&rules](const RuleResolution& res) -> const DesignRule* {
+        if (const RuleSet* s = rules.byName(res.ruleSet))
+            return s->rules.byName(res.ruleName);
+        return nullptr;
+    };
 
     // ---------------------------------------------------------------- collect
     std::vector<Obj> objects;
@@ -216,7 +224,8 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
             rep.ambiguousRules += 1;
         rep.widthChecked += 1;
         rep.widthRule = res.ruleName;
-        const DesignRule* rule = rules.byName(res.ruleName);
+        rep.widthRuleSet = res.ruleSet;
+        const DesignRule* rule = ruleOf(res);
         if (!rule)
             continue;
         const double minWidth = rule->mm(QStringLiteral("MINLIMIT"), -1.0);
@@ -306,7 +315,8 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
                 if (res.conflict)
                     rep.ambiguousRules += 1;
                 rep.clearanceRule = res.ruleName;
-                const DesignRule* rule = rules.byName(res.ruleName);
+                rep.clearanceRuleSet = res.ruleSet;
+                const DesignRule* rule = ruleOf(res);
                 if (!rule)
                     continue;
                 double gap = rule->mm(QStringLiteral("GAP"), -1.0);
@@ -365,14 +375,36 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
     return rep;
 }
 
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRuleSet& rules)
+{
+    RuleLibrary lib;
+    RuleSet single;
+    single.name = QStringLiteral("board");
+    single.priority = 1;
+    single.applied = true;
+    single.rules = rules;
+    lib.sets.push_back(std::move(single));
+    DrcReport rep = runDrc(doc, classes, lib);
+    // This overload never reported a set name; callers that expect none still
+    // get none, so nothing they assert on moves.
+    rep.widthRuleSet.clear();
+    rep.clearanceRuleSet.clear();
+    return rep;
+}
+
 QString drcToText(const DrcReport& r, const QString& source)
 {
+    // A rule is named with the set it came from when the caller resolved
+    // through a rule library; the S6 overload leaves the set empty.
+    const auto named = [](const QString& rule, const QString& set) {
+        return set.isEmpty() ? rule : QStringLiteral("%1 [%2]").arg(rule, set);
+    };
     QStringList out;
     out << QStringLiteral("Design rule check of %1 (rules from the board)").arg(source);
     out << QStringLiteral("  width      %1 object(s) checked with rule '%2', %3 violation(s); "
                           "narrowest track %4 mm")
                .arg(r.widthChecked)
-               .arg(r.widthRule)
+               .arg(named(r.widthRule, r.widthRuleSet))
                .arg(r.widthViolations)
                .arg(r.narrowestTrack, 0, 'f', 4);
     out << QStringLiteral("  clearance  %1 object(s), %2 pair(s) of different nets, %3 violation(s); "
@@ -380,7 +412,7 @@ QString drcToText(const DrcReport& r, const QString& source)
                .arg(r.clearanceObjects)
                .arg(r.clearancePairs)
                .arg(r.clearanceViolations)
-               .arg(r.clearanceRule);
+               .arg(named(r.clearanceRule, r.clearanceRuleSet));
     out << QStringLiteral("  closest    %1 mm between %2 (layer %3)")
                .arg(r.minClearance, 0, 'f', 4)
                .arg(r.minClearanceNets.isEmpty() ? QStringLiteral("—") : r.minClearanceNets)

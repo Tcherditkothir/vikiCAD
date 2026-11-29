@@ -8,6 +8,7 @@
 #include "doc/Document.h"
 #include "pcb/DesignRules.h"
 #include "pcb/NetClass.h"
+#include "pcb/RuleSets.h"
 
 // Minimal design-rule check, wired to the rules the board itself declares.
 //
@@ -61,6 +62,7 @@ struct DrcReport {
     int widthViolations = 0;
     double narrowestTrack = 0.0; // mm, 0 when nothing was measured
     QString widthRule;
+    QString widthRuleSet; // the rule set it came from, empty on the S6 overload
 
     // clearance
     int clearanceObjects = 0;  // pads + vias + tracks + arcs + fills measured
@@ -70,6 +72,7 @@ struct DrcReport {
     QString minClearanceNets;
     int minClearanceLayer = 0;
     QString clearanceRule;
+    QString clearanceRuleSet;
     int poursSkipped = 0; // regions/polygons: outline only, not measured
 
     // rule resolution health — a rule that could not be applied is named
@@ -82,7 +85,14 @@ struct DrcReport {
     int totalViolations() const { return widthViolations + clearanceViolations; }
 };
 
-// Runs the two checks. Pure function: the document is only read.
+// Runs the two checks over a rule library: resolution is the library's
+// two-phase one (pcb/RuleSets.h), so the set a rule comes from is reported
+// alongside the rule. Pure function: the document is only read.
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules);
+
+// The S6 entry point, kept as it was: the flat set is lifted into one applied
+// rule set, and the report carries no set label (callers of this overload saw
+// none). Same numbers as before.
 DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRuleSet& rules);
 
 // Human report (counters first, then every violation by name).

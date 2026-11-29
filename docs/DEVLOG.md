@@ -4,6 +4,75 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — M5a : jeux de règles réutilisables + priorité entre jeux (reste de M5, écart 1/3)
+
+**Périmètre.** Carte `t_71134efb`, branche `bigb/pcb-rulesets`. Premier des trois écarts que R1
+(`docs/manques-altium-vs-kicad9-2026-11-29.md`, M5) nomme encore ouverts face à KiCad 9 : **rule sets
+réutilisables avec priorité globale entre jeux**. Altium sépare les règles des objets, laisse coexister N règles
+d'un même type et exporte l'ensemble comme un « Rule Set » ; KiCad 9 a les net classes multiples et la priorité
+par règle, mais pas de jeu réutilisable. Rien de CAM/Gerber, rien de l'éditeur de schéma, aucun `.PcbDoc` écrit.
+
+**Livrable.** `core/pcb/RuleSets.{h,cpp}` : `RuleSet` = nom + priorité globale (1 = plus haute) + appliqué|en
+attente + source + un `DesignRuleSet` entier (donc aucune règle n'est amputée d'un champ) ; `RuleLibrary` =
+collection ordonnée. **Résolution en deux temps**, exactement comme la carte l'exige : (1) à l'intérieur de
+chaque jeu appliqué, `DesignRuleSet::resolve` de S6 — inchangé, y compris son « une égalité dans un jeu reste une
+égalité » ; (2) seulement quand deux jeux répondent avec une règle de **même** priorité de règle, la priorité du
+jeu tranche, le perdant est nommé (`outranked by set priority: Clearance_Tight [tight]`), et si les jeux sont eux
+aussi à égalité les deux axes sont nommés (`sets tied: …`) — jamais l'ordre de fichier, jamais une moyenne. Une
+priorité de règle d'un autre jeu ne bat jamais la spécificité : la priorité de jeu n'est interrogée que quand la
+question au niveau règle n'a pas de réponse (testé : `a per-rule priority still beats the set priority of another
+set`).
+
+**Persistance, deux formats, aucun binaire maison.** `meta.pcb_design` passe en version 2 : il *ajoute*
+`ruleSets` et *garde* le tableau plat `rules` de S6 (l'union des jeux, dans l'ordre de priorité), donc un binaire
+S6 relit un document M5a — vérifié avec le binaire d'`origin/main` : `rules 37 in 32 kind(s)`. Un objet version 1
+est relevé en un seul jeu appliqué nommé `board`, sans perte. Le fichier d'échange est un jeu :
+`{"format":"vikicad.ruleset",…,"name","priority","source","rules"}`, JSON indenté, sans horodatage ;
+`rulesHash()` est le sha256 du JSON canonique des règles.
+
+**Commandes.** `RULESET LIST|SHOW|EXPORT|IMPORT|APPLY [PRIORITY <n>]` — les trois canaux passent par le même
+`CommandProcessor`, donc CLI, IPC et barre de commandes GUI l'ont d'un coup. `IMPORT` dépose le jeu **en attente**
+(il ne change aucune mesure tant qu'`APPLY` n'a pas parlé) ; un jeu de même nom est remplacé sur place en gardant
+son état appliqué et sa priorité. `PCBRULES` dit désormais à quel jeu appartient chaque règle gagnante et liste
+les jeux ; `PCBDRC` résout à travers la bibliothèque. L'import d'un `.PcbDoc` range ses règles dans le jeu
+`altium-import`.
+
+**Preuves brutes.**
+- *Deux documents distincts.* `RULESET EXPORT altium-import /tmp/m5a/rules-A.json` depuis `A.vkd` (la carte
+  S5M0PCBA1) : `61844 byte(s), 37 rule(s), rules sha256 01a48c6601eba61bd8621e501f673a1cb69d60d19146238c1c3ceb8e99fc68f4`.
+  `RULESET IMPORT` du même fichier dans `C.vkd` (document qui n'a jamais vu une carte) : même sha256, à l'octet.
+  Contrôle indépendant hors de mon code : `sha256` du tableau `.rules` du fichier par `json.dumps(sort_keys)`
+  → `01a48c6601eba61bd8621e501f673a1cb69d60d19146238c1c3ceb8e99fc68f4`. Le jeu de PCBB1 hache
+  `f140fd80453c77ac…` : le hash discrimine bien les deux cartes.
+- *Conflit construit.* `tight` (Clearance 10 mil, même spécificité, scope All/All) importé dans le même document
+  puis `APPLY tight PRIORITY 2` → `Clearance: rule 'Clearance' priority 1 of set 'altium-import' (priority 1)` +
+  `outranked by set priority: Clearance_Tight [tight]`. `APPLY tight PRIORITY 1` (égalité) →
+  `AMBIGUOUS at priority 1 — tied: Clearance, Clearance_Tight — sets tied: altium-import, tight`. Puis
+  `APPLY altium-import PRIORITY 3` → `Clearance: rule 'Clearance_Tight' priority 1 of set 'tight' (priority 1)`
+  + `outranked by set priority: Clearance [altium-import]` : **inverser la priorité inverse le gagnant**, et
+  chaque étape est un test unitaire de `tests/test_pcb_rulesets.cpp`.
+- *Non-régression.* `PCBRULES FILE` : `'altium-import' priority 1 applied · 37 rule(s) in 32 kind(s)` sur PCBA1,
+  `38` sur PCBB1, dans le même compte qu'avant. `PCBDRC` sur les deux `.vkd` **et** sur les deux `.PcbDoc` :
+  `width 400 / 361 object(s) …, 0 violation(s)` ; `clearance 709 object(s), 131075 pair(s) …, 0 violation(s)` et
+  `828 object(s), 150702 pair(s), 0 violation(s)` ; `closest 0.1016 mm` sur les deux — la paire la plus proche
+  pile sur la règle de 4 mil, comme en S6. `widthRuleSet` et `clearanceRuleSet` = `altium-import`.
+- *Suite.* Baseline BigB avant : **560 cas · 551 verts · 9 sautés · 10 610 assertions · 0 échec**. Après :
+  **566 cas · 557 verts · 9 sautés · 10 780 assertions · 0 échec** — +6 cas, +168 assertions des nouveaux tests
+  et +2 venues du test de registre `AutoCAD alias table is complete and conflict-free` (il vérifie chaque
+  commande du registre, il y en a une de plus : c'est une croissance, pas un affaiblissement ; vérifié par diff
+  des sorties `-s` contre un build d'`origin/main`). Aucune assertion existante touchée.
+
+**Piège consigné.** Le premier jet comptait 10 612 assertions après build et j'ai failli le prendre pour une
+régression silencieuse : c'était le registre de commandes qui grandissait. La leçon : quand un compteur bouge
+sans qu'un test change, **diffuser les sorties `-s` contre un build de référence** au lieu de raisonner — le
+diff a nommé le test en une passe, là où trois hypothèses successives n'avaient rien donné.
+
+**Reste.** M5b (matrice de clearance par paires d'objets) puis M5c (contraintes définies depuis le schéma) sont
+les deux cartes chaînées. Limites nommées ici : pas d'écriture `.PcbDoc`, pas de format côté KiCad (il n'en a
+pas), et le sous-ensemble de scopes évalué reste celui de S6.
+
+---
+
 ## 2026-11-29 (nuit) — R1 : manques Altium vs KiCad 9, l'inventaire qui rend « supérieur à KiCad » mesurable
 
 **Périmètre.** Carte `t_a03a169e`, recherche bornée exécutée sur le Pi (`v1k2-00-recherchiste`), consignée ici une

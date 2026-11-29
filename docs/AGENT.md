@@ -1163,6 +1163,53 @@ an assembly exploded across the scene).
   OUTWARD (a cap folded inward shrinks a 60×40 mil pad to 40 mil long, which the
   S5 fixture caught).
 
+- **Rule sets are reusable objects with a global priority between them (step
+  M5a).** `core/pcb/RuleSets.{h,cpp}` puts the Altium "Rule Set" on top of the S6
+  model: a `RuleSet` is `name + priority (1 = highest) + applied|staged + source +
+  a whole DesignRuleSet`, and a `RuleLibrary` holds them in insertion order.
+  **Resolution is two phases, in this order, and the winner is always NAMED:**
+  (1) inside each applied set, S6's `DesignRuleSet::resolve` — kind, enabled, both
+  scopes, lowest per-rule PRIORITY, a tie inside a set stays a tie; (2) only when
+  two sets answer with a rule of the SAME per-rule priority, the set priority
+  decides and the displaced rule is printed as `outranked by set priority: X [set]`.
+  Equal set priorities on top of equal specificity is reported as an ambiguity on
+  BOTH axes (`sets tied: …`) — never file order, never an average. A per-rule
+  priority of another set never beats specificity: the set priority is only asked
+  when the rule-level question has no answer.
+  `RULESET` (CLI, IPC command channel and the GUI command bar all drive the same
+  `CommandProcessor`): `LIST` (each set with priority, applied|staged, rule and
+  kind counts, rules sha256, and the order resolution actually consults),
+  `SHOW <name>` (rule by rule), `EXPORT <name> [<file>]` (JSON text, or to the log
+  when no file is given), `IMPORT <file>` (a NEW set lands STAGED so importing
+  changes no measurement; a set of the same name is replaced IN PLACE and keeps
+  its applied state and priority), `APPLY <name> [PRIORITY <n>]` (brings the set
+  into force, optionally at a new global priority; applying into a priority
+  another applied set already holds says so immediately, because resolution will
+  report the tie). `PCBRULES` gained the set axis: the summary lists the sets and
+  the "rules in force" union, and every resolved rule is printed "of set 'X'
+  (priority N)"; `PCBDRC` resolves through the library and prints `rule 'Width
+  [altium-import]'`.
+  **Persistence.** `meta.pcb_design` is version 2: it keeps the flat `rules` array
+  of S6 (the union of the sets, in set-priority order, so an S6 binary reads a
+  M5a document unchanged — verified: `rules 37 in 32 kind(s)`) and adds
+  `ruleSets`. A version-1 object (no `ruleSets`) is read into ONE applied set
+  named `board`; nothing is lost or moved. The interchange file is one set:
+  `{"format":"vikicad.ruleset","version":1,"name":…,"priority":…,"source":…,
+  "rules":[…]}` — indented JSON, no timestamp, and export → import → export is
+  byte-identical. `rulesHash(name)` is the sha256 of the canonical rules JSON and
+  is what the cross-document proof compares.
+  **Measured** on the two reference boards: the 37 / 38 rules land in one applied
+  set `altium-import`; exporting PCBA1's set (61 844 bytes) and importing it into a
+  document that never saw a board gives the same
+  `sha256 01a48c6601eba61bd8621e501f673a1cb69d60d19146238c1c3ceb8e99fc68f4`
+  (PCBB1's set hashes `f140fd80453c77ac…`, so the hash discriminates); a hand-made
+  `tight` set (Clearance 10 mil, same specificity) is outranked at priority 2 and
+  wins at priority 1 — the winner flips with the priority. `PCBDRC` stays at **0
+  violation** on both boards through the library (131 075 / 150 702 pairs, closest
+  0.1016 mm, 400 / 361 width objects). Not done, and named: no `.PcbDoc` writer, no
+  KiCad-side rule-set format (KiCad 9 has none to write to), and the scope-subset
+  limitation of S6 is unchanged.
+
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable
