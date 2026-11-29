@@ -81,9 +81,16 @@ importeurs (`GND` 46 pads, `+3V3_reg` 25, …), PCBA1 comme PCBB1.
   deux côtés. C'est une donnée du projet (les 22 autres nets concordent pad pour pad), pas un
   défaut de lecture ; si c'est involontaire, c'est une correction à faire dans Altium.
 
-**Preuve 3 — suite et build.** `495 cas · 491 verts · 4 sautés · 9 940 assertions · 0 échec`
+**Preuve 3 — suite, build, GUI.** `495 cas · 491 verts · 4 sautés · 9 940 assertions · 0 échec`
 (baseline du jour 489 / 485 / 4 / 9 808 ; +6 cas, +412 assertions, aucun test existant affaibli).
-Build `-j12` rc=0. GUI non touchée.
+Build `-j12` rc=0. `scripts/gui-smoke.sh` : **389 vérifications, 1 étape en échec** — `refdiff`
+2 couches sur 32 (`S5M0PCBB1.GTL` dhash 223, `.GBL` 205, seuil 170), qui est le défaut
+d'INSTRUMENT déjà consigné plus haut dans ce journal (chaque rendu est recadré sur sa propre bbox d'encre ; « carte à ouvrir, pas un réglage de seuil ») et que cette carte ne touche pas (aucun
+fichier Gerber/CAM modifié). Le canal GUI, lui, a été ajouté au dispatch de `MainWindow::loadFile`
+(la deuxième copie du routage) et vérifié à part : GUI lancée en unité `systemd --user` avec socket
+privé, `connect open S5M0PCBA1.PcbDoc` → document à 1 470 entités portant les tags `pcb.*`,
+`connect exec "NETLIST PCB"` → 32 nets. Un `.PcbDoc` n'est jamais écrit, ni par le CLI ni par la
+GUI ; `open … --save-as board.vkd` en produit une copie `.vkd` de 712 704 o, relisible.
 
 **Leçons.** (1) Un conteneur peut être « le même format » et pourtant se lire différemment : la
 clé n'est pas le nom du stream mais son chemin, et c'est le seul détail qui séparait « la carte se
