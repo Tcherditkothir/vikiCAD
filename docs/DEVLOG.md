@@ -4,6 +4,54 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — S3.0 : contrat de mesure de l'ergonomie du schéma + harnais (SA/SB/SC)
+
+**Périmètre.** Carte `t_396ee476`. Aucune ligne de GUI : S3.0 livre le **contrat** de S3 et
+l'instrument qui le mesure.
+
+- `docs/SPEC-ergonomie-schema.md` — définitions opposables (frappe, clic, double-clic,
+  dialogue modal, seconde), protocole des scénarios SA (feuille vierge, 20 composants +
+  30 fils + 4 labels), SB (valeur de 5 condensateurs sélectionnés), SC (10 annulations
+  vs hash d'avant), état final VÉRIFIABLE pour chacun, barres de §7.1, et les résultats
+  mesurés le jour même.
+- `scripts/sch-ergo-bench.sh` — harnais rejouable : Xvfb privé, `VIKICAD_SOCKET` privé,
+  profil KiCad persistant, journal de gestes horodaté, `report.json` (gestes par type,
+  modaux, latence médiane/p90, durées, hash avant/après, comptages d'objets) et capture
+  d'écran automatique quand une étape ne converge pas.
+- `scripts/fixtures/make-ergo-sb.py` + `scripts/fixtures/ergo-sb/{ergo-sb,vide}.kicad_sch` —
+  fixture SB/SC engendrée (blocs `lib_symbols` copiés verbatim de `Device.kicad_sym`,
+  netlist vérifiée : VCC 5 nœuds, GND 5 nœuds). La tentative legacy `.sch` (qui ne charge
+  pas dans eeschema 9) et le cache de bibliothèque sont supprimés, pas commités.
+
+**Chiffres réels sur la référence `eeschema` 9.0.8** (rapports bruts dans
+`docs/bench/2026-11-29/`) :
+
+- **SB** : 53 gestes (33 frappes / 20 clics), **5 dialogues `Symbol Properties`**, 22,1 s,
+  état vérifié 5/5 valeurs `220n`, netlist inchangée. Constat : `e` sur 5 symboles
+  sélectionnés n'ouvre **rien** — eeschema n'a pas d'édition groupée en place.
+- **SC** : 10 `ctrl+z` en 4 s → hash `f7556519…` identique à l'avant (`f07725ec…` après
+  l'édition composite), netlist identique, 0 valeur résiduelle, 5+5 valeurs rétablies.
+- **SA** : **partiel** — 20/20 composants, 4/4 labels, **8 objets `wire` pour 30
+  tentatives** ; eeschema n'achève un fil que sur double-clic (`w` + 2 clics + `Entrée`
+  → 0 fil, mesuré). SA n'est donc pas cité comme barre chiffrée.
+
+**Preuves.** Suite verte sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **489 cas · 485 verts ·
+4 sautés · 9 806 assertions · 0 échec** (ninja : rien à reconstruire, aucun fichier C++
+touché). Cartes/limites consignées : agrégat `--scenario all` = SC+SA (le journal est remis
+à zéro au début de SC), latence perçue < 50 ms non mesurable par gestes synthétiques,
+`--target vikicad` refuse de mesurer tant que S3 n'existe pas.
+
+**Leçons.** (1) Un harnais naïf mesure 0 geste et croit avoir réussi : KiCad sort trois
+dialogues d'installation avant la fenêtre principale, et un verrou `~*.lck` laissé par un
+éditeur tué fait échouer l'ouverture suivante. Il faut attendre la fenêtre *pendant* qu'on
+traite les dialogues, et purger les verrous. (2) Comparer des hash de fichiers exige une
+passe de canonicalisation préalable : notre fixture écrite à la main et le fichier réécrit
+par eeschema ne sont pas comparables au premier enregistrement. (3) Un test d'état final
+(`grep -c`) attrape la dérive des coordonnées de clic ; sans lui, un scénario « vert » peut
+n'avoir rien fait.
+
+---
+
 ## 2026-11-29 (soir) — S2 livré : netlist + BOM par coïncidence géométrique (socle A)
 
 **Périmètre.** Carte `t_1c28aaab`. La connectivité n'existait pas dans le noyau ; elle existe

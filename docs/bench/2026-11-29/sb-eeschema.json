@@ -1,0 +1,39 @@
+{
+  "target": "eeschema",
+  "scenario": "sb",
+  "new_value": "220n",
+  "actions": {
+    "frappes": 33,
+    "clics": 20,
+    "total": 53
+  },
+  "modals_observed": 5,
+  "peak_named_windows": 2,
+  "latency_between_actions": {
+    "n": 37,
+    "median_ms": 482.8,
+    "p90_ms": 1683.6,
+    "max_ms": 1683.9
+  },
+  "gestures_span_s": 22.11,
+  "measurements": {
+    "SB_WALL": "24",
+    "SB_OK": "1",
+    "BULK_NOOP": "1",
+    "SC_WALL": "0",
+    "MODALS": "5",
+    "MAXWIN": "2"
+  },
+  "harness_log": [
+    "SB: fixture -> /tmp/bench-sb4/work/sb.kicad_sch",
+    "installation: dialogue de premier lancement traité (hors mesure)",
+    "installation: dialogue de premier lancement traité (hors mesure)",
+    "SB: aucune édition groupée en place (rien ne s'ouvre sur sélection multiple)",
+    "modal: Symbol Properties",
+    "modal: Symbol Properties",
+    "modal: Symbol Properties",
+    "modal: Symbol Properties",
+    "modal: Symbol Properties",
+    "verify: 5 valeur(s) 220n, attendu 5"
+  ]
+}
