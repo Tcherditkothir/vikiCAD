@@ -79,14 +79,16 @@ int printUsage(FILE* out)
         "              [--save] [--save-as OUT.vkd]\n"
         "              (File>Open dispatch: also .dxf/.dwg/.step/.igs/.stl,\n"
         "               .brd/.sch/.lbr, and a Gerber kit dir/lone fab file —\n"
-        "               imported documents need --save-as, never --save)\n"
+        "               imported documents need --save-as, never --save;\n"
+        "               several Gerber/Excellon paths = one kit, a layer each)\n"
         "  vikicad-cli query FILE.vkd [--entities] [--layers] [--bounds]\n"
         "              [--notes] [--blocks] [--layouts] [--describe]\n"
         "  vikicad-cli import IN.dxf|IN.dwg --save-as OUT.vkd\n"
         "  vikicad-cli import IN.brd|IN.sch|IN.lbr --save-as OUT.vkd   (EAGLE 6+ "
         "XML, viewing-grade; .lbr = grid of packages/symbols)\n"
         "  vikicad-cli import KITDIR|IN.gbr|IN.txt --save-as OUT.vkd\n"
-        "              (Gerber kit: directory or single Gerber/Excellon file)\n"
+        "              (Gerber kit: directory or single Gerber/Excellon file;\n"
+        "               several Gerber/Excellon paths = one layer per file)\n"
         "  vikicad-cli export FILE.vkd OUT.dxf [--dxf-version R12|...|2018]\n"
         "  vikicad-cli export FILE.vkd OUT.dwg   (r2000, via GNU LibreDWG's "
         "dxf2dwg)\n"
@@ -164,6 +166,9 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
     // the SOURCE file with a .vkd payload — only --save-as makes sense).
     QStringList preMessages;
     bool importedDoc = false;
+    // How many source paths fed this open (a fab selection is > 1): `--save`
+    // (no path) has no single target for a multi-source open.
+    int openSources = 1;
     // Kept past the open branch so the reply can mirror the `import` verb's
     // counters (kind, solids/triangles, imported/skipped, files/entities):
     // `open f.stl` and `import f.stl` must READ ALIKE whichever channel an
@@ -174,12 +179,18 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
     if (verb == QLatin1String("open")) {
         if (args.isEmpty() || args.first().startsWith(QLatin1String("--")))
             return emitError(QStringLiteral("E_ARGS"), QStringLiteral("open needs a file"));
-        openedPath = args.takeFirst();
+        // Paths in a ROW are one open: several Gerber/Excellon files are a fab
+        // selection (File>Open multi-select parity) — one layer per file.
+        QStringList paths{args.takeFirst()};
+        while (!args.isEmpty() && !args.first().startsWith(QLatin1String("--")))
+            paths << args.takeFirst();
+        openedPath = paths.first();
+        openSources = int(paths.size());
         // Issue #11: `open` dispatches by extension exactly like the GUI's
         // File>Open (one behaviour for every channel) — .vkd loads natively,
         // any other CAD/EDA/fab file goes through its importer. Importer
         // summary lines and warnings land in the reply's `messages`.
-        loaded = openFileAny(openedPath);
+        loaded = paths.size() == 1 ? openFileAny(paths.first()) : openFileAny(paths);
         if (!loaded.ok)
             return emitError(QStringLiteral("E_OPEN"), loaded.error);
         doc = std::move(loaded.document);
@@ -246,6 +257,11 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
     if (save && openedPath.isEmpty() && saveAs.isEmpty())
         return emitError(QStringLiteral("E_ARGS"),
                          QStringLiteral("new document: use --save-as, not --save"));
+    // A multi-source open has no single target: `--save` would overwrite the
+    // FIRST source file with .vkd content.
+    if (save && saveAs.isEmpty() && openSources > 1)
+        return emitError(QStringLiteral("E_ARGS"),
+                         QStringLiteral("multi-file open: use --save-as OUT.vkd"));
     // Issue #11 guard: an imported document (`open f.stl --save`) must never
     // overwrite its SOURCE file with .vkd content — name the working verbs.
     if (savedTo == openedPath && importedDoc)
@@ -310,14 +326,60 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
     return emitOk(result);
 }
 
+// Saves an imported Gerber kit and emits the `import` reply: the source-file
+// -> layer mapping (what scripts/gerber-export-diff.sh pairs on), files /
+// entities / layers in paint order, and the skipped/warning lines. Shared by
+// the directory / single-file kit branch and the multi-file selection branch,
+// so both reply with exactly the same shape.
+int saveKitAndEmit(Document& doc, const GerberKitResult& r, const QString& outPath)
+{
+    if (!r.ok)
+        return emitError(QStringLiteral("E_GERBERKIT"), r.error);
+    QString error;
+    if (!NativeStore::save(doc, outPath, error))
+        return emitError(QStringLiteral("E_SAVE"), error);
+    QJsonObject result;
+    result[QStringLiteral("files")] = int(r.files.size());
+    result[QStringLiteral("entities")] = r.entities;
+    result[QStringLiteral("savedTo")] = outPath;
+    QJsonArray layers;
+    for (const QString& l : r.layers)
+        layers.append(l);
+    result[QStringLiteral("layers")] = layers;
+    // Source-file -> layer mapping: what the export-vs-original diff
+    // (scripts/gerber-export-diff.sh) pairs files with — the original
+    // GKO may be a keepout while OUR .GKO carries the elected Outline.
+    QJsonArray fileLayers;
+    for (const auto& f : r.files)
+        fileLayers.append(QJsonObject{{QStringLiteral("file"),
+                                       QFileInfo(f.path).fileName()},
+                                      {QStringLiteral("layer"), f.layerName},
+                                      {QStringLiteral("drill"), f.isDrill}});
+    result[QStringLiteral("fileLayers")] = fileLayers;
+    QJsonArray skipped;
+    for (const QString& s : r.skipped)
+        skipped.append(s);
+    result[QStringLiteral("skipped")] = skipped;
+    QJsonArray warnings;
+    for (const QString& w : r.warnings)
+        warnings.append(w);
+    result[QStringLiteral("warnings")] = warnings;
+    return emitOk(result);
+}
+
 int cmdImport(const QStringList& args)
 {
-    if (args.size() < 3 || args[1] != QLatin1String("--save-as"))
+    // One or more inputs. `import A.GTL B.GBL --save-as OUT.vkd` is the
+    // multi-file fab selection (File>Open multi-select parity); the other
+    // importers stay single-file.
+    const int asIdx = args.indexOf(QLatin1String("--save-as"));
+    if (asIdx < 1 || asIdx + 1 >= args.size())
         return emitError(QStringLiteral("E_ARGS"),
                          QStringLiteral("usage: import IN.dxf|IN.step|KITDIR|"
-                                        "IN.gbr --save-as OUT.vkd"));
-    const QString inPath = args[0];
-    const QString outPath = args[2];
+                                        "IN.gbr [MORE.gbr ...] --save-as OUT.vkd"));
+    const QStringList inPaths = args.mid(0, asIdx);
+    const QString outPath = args.at(asIdx + 1);
+    const QString inPath = inPaths.first();
 
     // Gerber kit: a directory, or any single file that is neither DXF/DWG,
     // STEP nor STL (the kit importer sniffs Gerber/Excellon content and reports
@@ -334,42 +396,30 @@ int cmdImport(const QStringList& args)
     const bool igesLike =
         inPath.endsWith(QLatin1String(".igs"), Qt::CaseInsensitive) ||
         inPath.endsWith(QLatin1String(".iges"), Qt::CaseInsensitive);
+    // Several inputs = a fab SELECTION: one layer per Gerber/Excellon file,
+    // paint order and outline election across the whole set, ONE transaction.
+    // The other formats have single-file importers, so a mixed selection is
+    // refused by name rather than half-imported.
+    if (inPaths.size() > 1) {
+        QStringList notFab;
+        for (const QString& p : inPaths)
+            if (!looksLikeGerberOrExcellon(p))
+                notFab << QFileInfo(p).fileName();
+        if (!notFab.isEmpty())
+            return emitError(QStringLiteral("E_ARGS"),
+                             QStringLiteral("multi-file import is for Gerber/Excellon "
+                                            "fabrication files — not fab data: %1")
+                                 .arg(notFab.join(QStringLiteral(", "))));
+        Document doc;
+        const GerberKitResult r = importGerberKit(doc, inPaths);
+        return saveKitAndEmit(doc, r, outPath);
+    }
+
     if (QFileInfo(inPath).isDir() ||
         (!dxfLike && !stepLike && !stlLike && !eagleLike && !igesLike)) {
         Document doc;
         const GerberKitResult r = importGerberKit(doc, inPath);
-        if (!r.ok)
-            return emitError(QStringLiteral("E_GERBERKIT"), r.error);
-        QString error;
-        if (!NativeStore::save(doc, outPath, error))
-            return emitError(QStringLiteral("E_SAVE"), error);
-        QJsonObject result;
-        result[QStringLiteral("files")] = int(r.files.size());
-        result[QStringLiteral("entities")] = r.entities;
-        result[QStringLiteral("savedTo")] = outPath;
-        QJsonArray layers;
-        for (const QString& l : r.layers)
-            layers.append(l);
-        result[QStringLiteral("layers")] = layers;
-        // Source-file -> layer mapping: what the export-vs-original diff
-        // (scripts/gerber-export-diff.sh) pairs files with — the original
-        // GKO may be a keepout while OUR .GKO carries the elected Outline.
-        QJsonArray fileLayers;
-        for (const auto& f : r.files)
-            fileLayers.append(QJsonObject{
-                {QStringLiteral("file"), QFileInfo(f.path).fileName()},
-                {QStringLiteral("layer"), f.layerName},
-                {QStringLiteral("drill"), f.isDrill}});
-        result[QStringLiteral("fileLayers")] = fileLayers;
-        QJsonArray skipped;
-        for (const QString& s : r.skipped)
-            skipped.append(s);
-        result[QStringLiteral("skipped")] = skipped;
-        QJsonArray warnings;
-        for (const QString& w : r.warnings)
-            warnings.append(w);
-        result[QStringLiteral("warnings")] = warnings;
-        return emitOk(result);
+        return saveKitAndEmit(doc, r, outPath);
     }
 
 #ifndef VIKICAD_HAS_DXF
@@ -771,6 +821,16 @@ int cmdConnect(const QStringList& args)
         params[QStringLiteral("line")] = QStringList(rest.mid(1)).join(QLatin1Char(' '));
     else if (method == QLatin1String("query") && rest.size() > 1)
         params[QStringLiteral("kind")] = rest[1];
+    else if (method == QLatin1String("open") && rest.size() > 2) {
+        // Several paths = a fab SELECTION: one layer per Gerber/Excellon file
+        // (File>Open multi-select parity). The reply and the command-bar
+        // messages read exactly as if the same files had been picked in the
+        // dialog.
+        QJsonArray paths;
+        for (int i = 1; i < rest.size(); ++i)
+            paths.append(rest[i]);
+        params[QStringLiteral("paths")] = paths;
+    }
     else if ((method == QLatin1String("open") || method == QLatin1String("save") ||
               method == QLatin1String("screenshot") ||
               method == QLatin1String("insertstep") ||

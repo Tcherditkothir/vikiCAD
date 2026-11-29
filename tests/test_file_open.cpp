@@ -328,6 +328,49 @@ TEST_CASE("openFileAny: a Gerber directory is a kit, a lone fab file too",
     CHECK(r.files == 1);
 }
 
+TEST_CASE("openFileAny: a multi-file selection is one kit, non-fab refused by name",
+          "[fileopen][gerberkit]")
+{
+    // File>Open's multi-select, the CLI's `open A.GTL B.GBL` and a file
+    // manager's "Open with" all land on this overload: one layer per fab
+    // file, and a member that is NOT fab data is refused by NAME instead of
+    // being silently dropped or half-opening the selection.
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString a = dir.filePath(QStringLiteral("a"));
+    const QString b = dir.filePath(QStringLiteral("b"));
+    REQUIRE(QDir().mkpath(a));
+    REQUIRE(QDir().mkpath(b));
+    const QString top = writeFileAt(a + QStringLiteral("/board.GTL"), simpleGerber());
+    const QString bot = writeFileAt(b + QStringLiteral("/board.GBL"), simpleGerber());
+
+    SECTION("two files from two directories, two layers, one document")
+    {
+        OpenFileResult r = openFileAny(QStringList{top, bot});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        REQUIRE(r.document != nullptr);
+        CHECK(r.kind == QLatin1String("gerberkit"));
+        CHECK(r.files == 2);
+        CHECK(r.layers ==
+              QStringList{QStringLiteral("Bottom-Copper"), QStringLiteral("Top-Copper")});
+        CHECK(r.document->entityCount() == 2u);
+        // The summary names the selection, not one file pretending to be it.
+        REQUIRE_FALSE(r.messages.isEmpty());
+        CHECK(r.messages.first().contains(QLatin1String("2 selected file(s)")));
+    }
+    SECTION("a non-fab member is refused by name, no document handed back")
+    {
+        const QString notes = writeFileAt(a + QStringLiteral("/notes.txt"),
+                                          QByteArray("hello, not fab data\n"));
+        OpenFileResult r = openFileAny(QStringList{top, notes});
+        CHECK_FALSE(r.ok);
+        CHECK(r.document == nullptr);
+        CHECK(r.error.contains(QLatin1String("notes.txt")));
+        CHECK(r.error.contains(QLatin1String("Gerber/Excellon")));
+    }
+}
+
 TEST_CASE("openFileAny: DXF goes through its importer (when built with DXF)",
           "[fileopen][issue11][dxf]")
 {

@@ -29,6 +29,32 @@ void tagUnnamedSolids(Document& doc, const QString& path)
                 s->component = comp;
 }
 
+// Fills the OpenFileResult kit fields + the File>Open parity lines shared by
+// every channel (GUI command bar, CLI `open`, CLI `import`). `label` names the
+// source: the directory/file path, or "N selected file(s)".
+void fillKitResult(OpenFileResult& r, const GerberKitResult& k, const QString& label)
+{
+    r.kind = QStringLiteral("gerberkit");
+    r.files = int(k.files.size());
+    r.entities = k.entities;
+    r.layers = k.layers;
+    r.skippedFiles = k.skipped;
+    r.warnings = k.warnings;
+    r.messages.append(
+        QStringLiteral("Gerber kit: %1 file(s) -> %2 layer(s), %3 entities from %4")
+            .arg(k.files.size())
+            .arg(k.layers.size())
+            .arg(k.entities)
+            .arg(label));
+    if (!k.skipped.isEmpty())
+        r.messages.append(
+            QStringLiteral("  skipped: %1").arg(k.skipped.join(QStringLiteral("; "))));
+    if (!k.warnings.isEmpty())
+        r.messages.append(QStringLiteral("  %1 warning(s), first: %2")
+                              .arg(k.warnings.size())
+                              .arg(k.warnings.first()));
+}
+
 } // namespace
 
 OpenFileResult openFileAny(const QString& path)
@@ -48,26 +74,7 @@ OpenFileResult openFileAny(const QString& path)
             r.error = k.error;
             return r;
         }
-        r.kind = QStringLiteral("gerberkit");
-        r.files = int(k.files.size());
-        r.entities = k.entities;
-        r.layers = k.layers;
-        r.skippedFiles = k.skipped;
-        r.warnings = k.warnings;
-        r.messages.append(
-            QStringLiteral("Gerber kit: %1 file(s) -> %2 layer(s), %3 entities from %4")
-                .arg(k.files.size())
-                .arg(k.layers.size())
-                .arg(k.entities)
-                .arg(path));
-        if (!k.skipped.isEmpty())
-            r.messages.append(
-                QStringLiteral("  skipped: %1").arg(k.skipped.join(QStringLiteral("; "))));
-        if (!k.warnings.isEmpty())
-            r.messages.append(
-                QStringLiteral("  %1 warning(s), first: %2")
-                    .arg(k.warnings.size())
-                    .arg(k.warnings.first()));
+        fillKitResult(r, k, path);
         r.ok = true;
         return r;
     }
@@ -235,26 +242,7 @@ OpenFileResult openFileAny(const QString& path)
             r.error = k.error;
             return r;
         }
-        r.kind = QStringLiteral("gerberkit");
-        r.files = int(k.files.size());
-        r.entities = k.entities;
-        r.layers = k.layers;
-        r.skippedFiles = k.skipped;
-        r.warnings = k.warnings;
-        r.messages.append(
-            QStringLiteral("Gerber kit: %1 file(s) -> %2 layer(s), %3 entities from %4")
-                .arg(k.files.size())
-                .arg(k.layers.size())
-                .arg(k.entities)
-                .arg(path));
-        if (!k.skipped.isEmpty())
-            r.messages.append(
-                QStringLiteral("  skipped: %1").arg(k.skipped.join(QStringLiteral("; "))));
-        if (!k.warnings.isEmpty())
-            r.messages.append(
-                QStringLiteral("  %1 warning(s), first: %2")
-                    .arg(k.warnings.size())
-                    .arg(k.warnings.first()));
+        fillKitResult(r, k, path);
         r.ok = true;
         return r;
     }
@@ -270,6 +258,38 @@ OpenFileResult openFileAny(const QString& path)
         return r;
     }
     r.kind = QStringLiteral("vkd");
+    r.ok = true;
+    return r;
+}
+
+OpenFileResult openFileAny(const QStringList& paths)
+{
+    OpenFileResult r;
+    if (paths.isEmpty()) {
+        r.error = QStringLiteral("no file to open");
+        return r;
+    }
+    // A selection is unambiguous: every member must be fabrication data (a
+    // directory is expanded and sniffed by the kit importer). Refusing the
+    // stragglers by NAME beats silently dropping what the user picked.
+    QStringList notFab;
+    for (const QString& p : paths)
+        if (!QFileInfo(p).isDir() && !looksLikeGerberOrExcellon(p))
+            notFab << QFileInfo(p).fileName();
+    if (!notFab.isEmpty()) {
+        r.error = QStringLiteral("multi-file open is for Gerber/Excellon fabrication "
+                                 "files — not fab data: %1")
+                      .arg(notFab.join(QStringLiteral(", ")));
+        return r;
+    }
+    r.document = std::make_unique<Document>();
+    const GerberKitResult k = importGerberKit(*r.document, paths);
+    if (!k.ok) {
+        r.error = k.error;
+        r.document.reset();
+        return r;
+    }
+    fillKitResult(r, k, QStringLiteral("%1 selected file(s)").arg(paths.size()));
     r.ok = true;
     return r;
 }

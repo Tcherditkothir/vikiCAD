@@ -352,27 +352,51 @@ bool looksLikeGerberOrExcellon(const QString& path)
     return sniffFile(info.absoluteFilePath()) != Sniff::Unknown;
 }
 
-GerberKitResult importGerberKit(Document& doc, const QString& path)
+namespace {
+
+// The one kit pipeline. `rawPaths` may mix regular files and directories; a
+// directory contributes its readable files (name order). `strict` = a parse
+// failure aborts the WHOLE import (explicit single file); otherwise that file
+// is skipped with a warning (directory, multi-file selection). `label` names
+// the source in the user-facing messages.
+GerberKitResult importGerberKitPaths(Document& doc, const QStringList& rawPaths,
+                                     bool strict, const QString& label)
 {
     GerberKitResult res;
 
-    const QFileInfo info(path);
-    if (!info.exists()) {
-        res.error = QStringLiteral("no such file or directory: %1").arg(path);
-        return res;
-    }
+    // Expand the selection into concrete files. Duplicates keep their FIRST
+    // position: the same file selected twice is still one layer.
     QStringList paths;
-    if (info.isDir()) {
-        const QDir dir(path);
-        const auto entries =
-            dir.entryInfoList(QDir::Files | QDir::Readable, QDir::Name);
-        for (const QFileInfo& e : entries)
-            paths << e.absoluteFilePath();
-    } else {
-        paths << info.absoluteFilePath();
+    QStringList seen;
+    for (const QString& raw : rawPaths) {
+        const QFileInfo fi(raw);
+        if (!fi.exists()) {
+            res.skipped << QStringLiteral("%1: no such file or directory").arg(raw);
+            continue;
+        }
+        if (fi.isDir()) {
+            const QDir dir(fi.absoluteFilePath());
+            const auto entries =
+                dir.entryInfoList(QDir::Files | QDir::Readable, QDir::Name);
+            for (const QFileInfo& e : entries) {
+                const QString p = e.absoluteFilePath();
+                if (seen.contains(p))
+                    continue;
+                seen << p;
+                paths << p;
+            }
+            continue;
+        }
+        const QString p = fi.absoluteFilePath();
+        if (seen.contains(p))
+            continue;
+        seen << p;
+        paths << p;
     }
     if (paths.isEmpty()) {
-        res.error = QStringLiteral("empty directory: %1").arg(path);
+        res.error = rawPaths.size() == 1 && QFileInfo(rawPaths.first()).isDir()
+                        ? QStringLiteral("empty directory: %1").arg(label)
+                        : QStringLiteral("no files to import in %1").arg(label);
         return res;
     }
 
@@ -412,7 +436,7 @@ GerberKitResult importGerberKit(Document& doc, const QString& path)
         // one with a warning instead of making the whole board unopenable.
         // An EXPLICIT single file keeps the parse failure as a hard error.
         const auto parseFailed = [&](const QString& err) {
-            if (!info.isDir()) {
+            if (strict) {
                 res.error = QStringLiteral("%1: %2").arg(base, err);
                 return true; // caller returns res
             }
@@ -548,12 +572,12 @@ GerberKitResult importGerberKit(Document& doc, const QString& path)
             res.warnings << QStringLiteral(
                 "%1 valid but empty fabrication file(s) in %2 — nothing to draw")
                                 .arg(emptyFabFiles)
-                                .arg(path);
+                                .arg(label);
             res.ok = true;
             return res;
         }
         res.error =
-            QStringLiteral("no Gerber or Excellon files recognized in %1").arg(path);
+            QStringLiteral("no Gerber or Excellon files recognized in %1").arg(label);
         return res;
     }
 
@@ -639,6 +663,32 @@ GerberKitResult importGerberKit(Document& doc, const QString& path)
     }
     res.ok = true;
     return res;
+}
+
+} // namespace
+
+GerberKitResult importGerberKit(Document& doc, const QString& path)
+{
+    const QFileInfo info(path);
+    if (!info.exists()) {
+        GerberKitResult res;
+        res.error = QStringLiteral("no such file or directory: %1").arg(path);
+        return res;
+    }
+    // A directory is a kit of files (never strict); an explicit SINGLE file
+    // keeps a parse failure fatal, as it always has.
+    return importGerberKitPaths(doc, QStringList{path}, /*strict=*/!info.isDir(),
+                                path);
+}
+
+GerberKitResult importGerberKit(Document& doc, const QStringList& paths)
+{
+    // A selection is a SET: one broken member must not make the whole board
+    // unopenable, so parse failures skip with a warning (directory rules).
+    return importGerberKitPaths(
+        doc, paths, /*strict=*/false,
+        paths.size() == 1 ? paths.first()
+                          : QStringLiteral("%1 selected file(s)").arg(paths.size()));
 }
 
 } // namespace viki

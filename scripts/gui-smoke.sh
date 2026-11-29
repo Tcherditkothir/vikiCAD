@@ -808,11 +808,14 @@ for want in Top Bottom Vias Dimension tNames bNames; do
     record FAIL "eagle: layer $want" "missing from: $eagle_layers"
   fi
 done
-# The RPC envelope hoists a handler {"error": ...} to the reply's top level.
+# The RPC envelope hoists a handler {"error": ...} to the reply's top level,
+# and since the multi-file open the reply carries the IMPORTER's reason
+# verbatim (MainWindow::m_lastOpenError) instead of a generic "could not
+# open": a refusal must name the cause.
 printf '\x10\x00legacy' > "$TMP/smoke-old.brd"
 out="$(rpc open "$TMP/smoke-old.brd")"
 assert_eq "eagle: binary v5 refused headless (no modal)" True \
-  "$(jget "$out" "'could not open' in str(d.get('error'))")"
+  "$(jget "$out" "'binary' in str(d.get('error')) and 'EAGLE' in str(d.get('error'))")"
 # .lbr opens as a grid of packages/symbols with titles on "Labels".
 cat > "$TMP/smoke-eagle.lbr" <<'EAGLE_LBR_EOF'
 <?xml version="1.0" encoding="utf-8"?>
@@ -1373,6 +1376,29 @@ print(new, old, w, silkn, hole)
 else
     record SKIP "kit: Gerber kit phase" "pcb-ref kits absent on this machine"
 fi
+
+# --- Gerber multi-file selection (synthetic golden, self-contained) ---------
+# File>Open with several files picked = ONE kit, one layer per file: the IPC
+# face is `open` with a "paths" array (`connect open A.GTL B.GBL` on the CLI).
+# One drawing, one undo — and a selection mixing fab data with anything else
+# is refused BY NAME before the current document is touched.
+mkdir -p "$TMP/multisel"
+cp "$ROOT/tests/golden/gerber/draw_round.gbr" "$TMP/multisel/board.GTL"
+cp "$ROOT/tests/golden/gerber/region.gbr" "$TMP/multisel/board.GBL"
+out="$(rpc open "$TMP/multisel/board.GTL" "$TMP/multisel/board.GBL")"
+assert_eq "gerber-multi: open 2 files (IPC paths) ok" True \
+    "$(jget "$out" "d['result'].get('ok')")"
+assert_eq "gerber-multi: one layer per file, in paint order" \
+    "Bottom-Copper,Top-Copper" \
+    "$(jget "$(rpc query layers)" "','.join(l['name'] for l in d['result']['layers'])")"
+assert_eq "gerber-multi: both files drew into ONE drawing" 4 "$(count)"
+gexec "gerber-multi: UNDO drops the whole selection" "UNDO"
+assert_eq "gerber-multi: one undo = empty drawing" 0 "$(count)"
+out="$(rpc open "$TMP/multisel/board.GTL" "$ROOT/README.md")"
+assert_eq "gerber-multi: mixed selection refused" False "$(jget "$out" "d['ok']")"
+assert_eq "gerber-multi: refusal names the non-fab file" True \
+    "$(jget "$out" "'README.md' in d['error']['message']")"
+assert_eq "gerber-multi: refused selection leaves the drawing alone" 0 "$(count)"
 
 # --- Gerber LPC paint-order phase (synthetic golden, self-contained) ----------
 # lpc_redraw.gbr alternates polarity 4 times: LPD plane region -> LPC corridor

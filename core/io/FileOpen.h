@@ -66,4 +66,12 @@ struct OpenFileResult {
 
 OpenFileResult openFileAny(const QString& path);
 
+// A MULTI-FILE selection, one layer per file: the File>Open dialog with several
+// files picked, `open A.GTL B.GBL`, a desktop "Open with" on a selection. Every
+// member must sniff as Gerber RS-274X or Excellon (a directory is expanded by
+// the kit importer); a non-fab member is refused BY NAME rather than silently
+// dropped. Paint order and the outline election are computed across the whole
+// selection, and the import is ONE transaction (a single undo).
+OpenFileResult openFileAny(const QStringList& paths);
+
 } // namespace viki

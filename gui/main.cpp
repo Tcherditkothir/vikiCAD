@@ -19,8 +19,11 @@ int main(int argc, char** argv)
 
     viki::MainWindow window;
     window.show();
+    // Every path given on the command line opens; several Gerber/Excellon
+    // files are one kit (a file manager's "Open with" on a selection lands
+    // here too), anything else is opened one file at a time.
     const QStringList args = QApplication::arguments();
     if (args.size() > 1)
-        window.openPath(args.at(1));
+        window.openPaths(args.mid(1));
     return QApplication::exec();
 }

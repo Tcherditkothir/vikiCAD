@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **File>Open takes several Gerber/Excellon files at once: one layer per file
+  on the same drawing.** The kit pipeline already did this for a directory,
+  but the Open dialog asked for a single path. `importGerberKit(doc,
+  QStringList)` now runs that same pipeline over an arbitrary selection —
+  possibly spanning directories (a directory in the selection expands, a file
+  named twice still yields one layer, same-named roles get the usual `-2`
+  suffix). A selection is a SET: a member that is not fab data or fails to
+  parse is skipped with a warning (the import only fails when nothing at all
+  could be imported), while an explicit SINGLE file keeps its hard error.
+  File>Open uses `getOpenFileNames` and refuses a mixed selection BY NAME
+  before touching the current document. Same contract on every channel:
+  `open A.GTL B.GBL`, `import A.GTL B.GBL --save-as OUT.vkd`, IPC `open` with
+  `"paths":[...]`, and a desktop "Open with" on a selection (`openPaths`);
+  IPC error replies now carry the exact reason instead of a generic "could
+  not open". Tests: `test_gerberkit.cpp` (7 sections) and
+  `test_file_open.cpp` (2 sections); gui-smoke `gerber-multi:` phase.
+
 - **Issue #12: a command that cancels itself while saying NOTHING is now an
   error in headless mode, and the tube the reporter needed is built natively
   by SWEEP.** The report was about the `manifold3d` Python wrapper taking
