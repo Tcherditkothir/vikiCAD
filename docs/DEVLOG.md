@@ -4,7 +4,7 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
-## 2026-11-29 (nuit) — S3.3 : annotation stable + propriétés en place et en groupe ✅ (fa2223b, c96ae65, d805dcd)
+## 2026-11-29 (nuit) — S3.3 : annotation stable + propriétés en place et en groupe ✅ (fa2223b, c96ae65, d805dcd, ad8284b, fusion 47e51c4)
 
 **Périmètre.** Carte `t_665ceda4`. Deux promesses opposables, chiffrées par `docs/SPEC-ergonomie-schema.md` :
 l'**annotation stable** (un désignateur ne bouge jamais tout seul) et l'**édition de propriétés en place et en
