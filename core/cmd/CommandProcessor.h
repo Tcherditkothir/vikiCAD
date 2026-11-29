@@ -117,6 +117,7 @@ void registerParamCommands(CommandProcessor& processor);
 void registerSketchCommands(CommandProcessor& processor);
 void registerInspectCommands(CommandProcessor& processor);
 void registerDescribeCommands(CommandProcessor& processor);
+void registerSchCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
 
