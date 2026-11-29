@@ -4,7 +4,7 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
-## 2026-11-29 (nuit) — S4 : passerelles schéma — netlist `.NET`/KiCad, PDF/SVG/DXF, lecture `.kicad_sch` ✅
+## 2026-11-29 (nuit) — S4 : passerelles schéma — netlist `.NET`/KiCad, PDF/SVG/DXF, lecture `.kicad_sch` ✅ (3265e46, fusion 0ecf7d3)
 
 **Périmètre.** Carte `t_25e0df01`, branche `bigb/sch-gateways`. Quatre sorties et une seule entrée, toutes
 prouvées par un outil **qui n'est pas le nôtre** : export netlist `.NET` (Tafel/Protel, celui qu'Altium écrit),
