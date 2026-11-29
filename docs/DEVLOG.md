@@ -62,6 +62,14 @@ gui-smoke `eagle: binary v5 refused headless` a été resserrée en conséquence
 (elle exige maintenant la cause « binary » + « EAGLE », pas le préfixe
 générique).
 
+**Suites (même jour).** La preuve ci-dessus portait sur `build/debug` ; le
+lanceur du bureau pointe sur `build/release` (voir LESSONS, 2026-11-29), qui
+datait du 2026-11-06. Release reconstruite à 14:01 puis revérifiée : CLI
+release identique (`3 files -> 3 layers`), `nm -D` montre
+`QFileDialog::getOpenFileNames` importé (la multi-sélection), et la suite
+complète repasse **471 cas / 4 sautés / 9 662 assertions** une fois les kits
+Altium réels liés sous `~/computer/pcb-ref` (PCBA + PCBB).
+
 ## 2026-09-24 (bis) — Issue GitHub #13 : SWEEP perdait la moitié du tube à un coude franc
 
 Constat de l'agent dessinateur : ses tubes le long d'une polyline 3D (marqueurs
