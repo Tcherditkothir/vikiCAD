@@ -4,7 +4,7 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
-## 2026-11-29 (nuit) — S3.4 : multi-feuilles résolues + cartouche ✅
+## 2026-11-29 (nuit) — S3.4 : multi-feuilles résolues + cartouche ✅ (0c23d8c, 57f494e)
 
 **Périmètre.** Carte `t_13fc26af`, dernière des quatre filles de S3 (éditeur de schéma, socle A).
 Elle paie les deux dettes que S1 avait consignées : la **hiérarchie de feuilles** (importée en
