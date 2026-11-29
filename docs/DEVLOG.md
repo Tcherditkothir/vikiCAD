@@ -4,6 +4,102 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (soir) — S5 : connectivité du `.PcbDoc` S5M0 + recoupement avec la netlist `.SchDoc` ✅
+
+**Périmètre.** Carte `t_b6193f99`. La moitié `SchDoc` de la connectivité est livrée depuis S2
+(`NETLIST`, `core/sch/Netlist`) ; cette carte livre la moitié **`PcbDoc`** et prouve que les deux
+connectivités **concordent** sur les deux cartes du projet S5M0. Aucun `.PcbDoc` n'est écrit, pas
+d'OCCT, pas de routage/DRC/CAM.
+
+**Le piège du conteneur, d'abord.** Un `.PcbDoc` est le même conteneur OLE2/MS-CFB qu'un `.SchDoc`,
+mais il range **un storage par type d'objet** (`Nets6`, `Components6`, `Pads6`, `Tracks6`…) et
+chaque storage contient un stream **`Data`**. Six streams portent donc le même nom : un lecteur
+indexé par nom nu (celui de `SchDocIo`, extrait ici vers `core/io/altium/Cfb.{h,cpp}`) ne peut pas
+distinguer `Nets6/Data` de `Pads6/Data` — le dernier lu gagne et la carte se lit comme vide. Le
+lecteur partagé marche désormais l'arbre rouge-noir du répertoire et **indexe par chemin complet**.
+Vérifié : tailles identiques à l'octet près à `olefile` sur 12 streams (Nets6 24 406 · Components6
+32 148 · Pads6 75 359 · Tracks6 42 660 · Arcs6 1 495 · Vias6 34 906 · Regions6 121 127 · Polygons6
+4 360 · Texts6 24 996 · Classes6 5 088). `SchDocIo` ne change pas de comportement (suite verte).
+
+**Ce que le format EST** (mesuré sur les deux cartes, pas récité ; référence de FORMAT relue dans
+l'importeur GPLv3+ de KiCad 9.0, aucun code copié) :
+`Nets6` / `Components6` / `Polygons6` = `u32 longueur` + enregistrement ASCII `|CLE=VALEUR|…` ;
+`Pads6` = octet de type 2 puis **six** sous-enregistrements préfixés par leur longueur (1 =
+désignateur de pad, 5 = taille et forme sur 171 octets, 6 = tailles par couche) ; `Tracks6` `Arcs6`
+`Vias6` `Fills6` `Regions6` = octet de type (4 / 1 / 3 / 6 / 11) + un sous-enregistrement. Chaque
+stream est parcouru **jusqu'à sa taille exacte** ; un stream qui ne retombe pas sur sa longueur est
+signalé, jamais lu au-delà. Coordonnées : entiers en **1/10 000 de mil** (`X`/`Y` des composants en
+texte, `5657.4803mil`), y vers le haut, pas de miroir — même convention que le `.SchDoc`. Preuve de
+l'unité par la physique, pas par un commentaire : les étendues de cuivre de PCBA1 tombent à
+90,05 × 50,05 mm, exactement la taille de carte que KiCad lit dans les Edge.Cuts.
+
+**Livré.** `core/io/altium/Cfb.{h,cpp}` (conteneur partagé) · `core/io/PcbDocIo.{h,cpp}` (nets,
+composants, pads, cuivre + document 2D « viewing-grade » avec tags `pcb.role` / `pcb.comp` /
+`pcb.pad` / `pcb.net` / `pcb.layer`) · `core/pcb/Connectivity.{h,cpp}` (nets reconstruits à la
+demande depuis les tags, et `crossCheck()` sch↔pcb par **ensembles de `designator.pad`**) ·
+commandes `PCBINFO`, `NETLIST PCB [fichier]`, `NETLIST CROSS <sch.vkd|.SchDoc>` ·
+`FileOpen` route `.pcbdoc` vers le lecteur (et n'écrit jamais un `.PcbDoc`) ·
+`tests/test_pcbdoc.cpp` (trame : conteneur MS-CFB construit dans le test, records réels) ·
+`tests/test_pcb_netlist.cpp` (règles isolées + cartes réelles).
+
+**Preuve 1 — `PCBINFO` contre le juge tiers `pcbnew` 9.0.8 (`PCB_IO_MGR.ALTIUM_DESIGNER`).** Tout
+concorde, ligne à ligne :
+
+| compteur | PCBA1 vikiCAD | PCBA1 pcbnew | PCBB1 vikiCAD | PCBB1 pcbnew |
+|---|---|---|---|---|
+| nets nommés | 32 (+1 « no net » = **33**) | 33 | 39 (+1 = **40**) | 40 |
+| composants | 49 | 49 footprints | 36 | 36 |
+| pads | 202 | 202 | 223 | 223 |
+| pads sans net | 44 | 44 | 65 | 65 |
+| pistes cuivre | 400 | `PCB_TRACK` 400 | 361 | 361 |
+| vias | 113 | `PCB_VIA` 113 | 278 | 278 |
+| pours | 2 | zones 2 | 2 | 2 |
+
+Les **790** enregistrements de `Tracks6` (PCBA1) ne sont pas 790 pistes : 400 portent un net et
+**390 sont des traits SANS net** sur Mechanical13/15 et les overlays (sérigraphie et mécanique) que
+pcbnew ignore — 790 − 390 = 400, et la même égalité tombe sur PCBB1 (766 − 405 = 361). Idem pour
+les 23 arcs et 5 régions sans net. Le membership **pad ↔ net est identique net par net** aux deux
+importeurs (`GND` 46 pads, `+3V3_reg` 25, …), PCBA1 comme PCBB1.
+
+**Preuve 2 — `NETLIST CROSS`, divergence nommée et non moyennée.**
+- **PCBB1** : 39 nets PCB → **5 identiques par nom, 34 renommés** (mêmes pads, autre nom : Altium
+  nomme le net d'après son premier pad, `NetBB1_A6` ⇐ `PIC24F_RX`), **0 net PCB orphelin**,
+  **0 pad du PCB sans contrepartie schématique**. Les 6 nets sch en trop sont **six nets à un seul
+  pin** (`U1_ESP32-V1.3/4/12/13/16/30`) que la carte laisse non connectés (ils font partie des 65
+  pads sans net) : les 40 vs 45 sont donc expliqués, net par net.
+- **PCBA1** : 5 nets de même nom (1 identique, 4 divergents), 22 renommés, 5 nets PCB seuls, 9 nets
+  sch seuls. Les **25 pads « PCB seulement »** appartiennent nommément à **C105, C106, R103, R104,
+  U-A2-ACCEL** — le bloc accéléromètre **absent du `.SchDoc`** — plus **VREG_5V**, que la carte
+  écrit avec un souligné là où la feuille écrit `VREG-5V`. Les 5 nets PCB orphelins sont exactement
+  les lignes I2C/interruption de ce bloc (`NetPIC24F_11/12/16/17/18`), dont les pendants
+  schématiques (`PIC_I2C_SCL/SDA`, `BMI055_INT1/2/3`) existent mais sans les pads de l'accéléromètre.
+- Normalisations **déclarées** et testées : numéros de pad comparés zéro de tête retiré (`01` sur
+  la carte = `1` dans le symbole), désignateurs en majuscules. Le `-` / `_` n'est **pas** masqué.
+- Observation à trancher par Lex, pas par moi : pour **VREG-3V3 / VREG_5V**, la numérotation des
+  broches du symbole et celle des pads de l'empreinte ne coïncident pas (sch pin 1/4 ↔ pcb pad 2,
+  pin 2 ↔ pad 3, pin 3 ↔ pad 1), donc `GND`, `V_batt` et `+3V3_reg` placent des pads différents des
+  deux côtés. C'est une donnée du projet (les 22 autres nets concordent pad pour pad), pas un
+  défaut de lecture ; si c'est involontaire, c'est une correction à faire dans Altium.
+
+**Preuve 3 — suite et build.** `495 cas · 491 verts · 4 sautés · 9 940 assertions · 0 échec`
+(baseline du jour 489 / 485 / 4 / 9 808 ; +6 cas, +412 assertions, aucun test existant affaibli).
+Build `-j12` rc=0. GUI non touchée.
+
+**Leçons.** (1) Un conteneur peut être « le même format » et pourtant se lire différemment : la
+clé n'est pas le nom du stream mais son chemin, et c'est le seul détail qui séparait « la carte se
+lit » de « la carte est vide ». (2) Deux compteurs qui divergent (790 vs 513) sont une information :
+les séparer par *net* et par *couche* a donné l'explication exacte (390 traits sans net) au lieu
+d'une moyenne. (3) `pcbnew` reste le juge : il a confirmé non seulement les totaux mais le
+membership net par net, ce qu'aucun de mes propres compteurs ne pouvait prouver seul. (4) Deux
+composants peuvent partager un désignateur (deux `C118` sur PCBA1) : dédupliquer les pads dans le
+modèle faisait disparaître 2 pads et casser la somme — le modèle les garde, c'est la comparaison
+ensembliste qui dédoublonne.
+
+**Limites déclarées** (dans `warnings`, pas en silence) : arcs approchés en polylignes 16 segments,
+trous de pads non dessinés, rotation appliquée à la forme de dessus seulement, textes de
+sérigraphie autres que les désignateurs non dessinés, contours de carte (`Board6`) non lus — les
+pours de `Regions6` délimitent déjà la carte.
+
 ## 2026-11-29 (nuit) — S3.0 : contrat de mesure de l'ergonomie du schéma + harnais (SA/SB/SC)
 
 **Périmètre.** Carte `t_396ee476`. Aucune ligne de GUI : S3.0 livre le **contrat** de S3 et

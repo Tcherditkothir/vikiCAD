@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Altium Designer boards (`.PcbDoc`) open natively, with their connectivity,
+  and the board is cross-checked against the schematic.** A `.PcbDoc` is the
+  same OLE2 container as a `.SchDoc`, but it keeps one STORAGE per record type
+  and every storage owns a stream called `Data` — so the MS-CFB reader moved to
+  `core/io/altium/Cfb.{h,cpp}` (shared, and now addressed by full stream PATH,
+  which is the only unambiguous name in that file) and `core/io/PcbDocIo.{h,cpp}`
+  reads nets, components, pads and copper objects (tracks, arcs, vias, fills,
+  regions), walking every stream to its exact size and reporting any stream that
+  does not land on its own length. Coordinates are int32 in 1/10 000 mil
+  (component positions are text mil), y up; the copper extents of the reference
+  board come out at 90,05 × 50,05 mm, the board size KiCad reads from the
+  Edge.Cuts. The board opens as a viewing-grade 2D document on per-layer layers
+  (`PCB_Cu_Top`, `PCB_Mech13`, …) with the electrical meaning on entity tags
+  (`pcb.role`, `pcb.comp`, `pcb.pad`, `pcb.net`). Three new commands:
+  `PCBINFO` (raw counters, or the open board), `NETLIST PCB [file]` (the board's
+  nets as `designator.pad` sets) and `NETLIST CROSS <sch>` (concordance report:
+  identical nets, RENAMED nets — same pads, other name, which is how Altium
+  names board nets after their first pad — nets present on one side only, and
+  nets whose pads differ, with the members in excess and missing). Verified
+  against KiCad 9.0.8's `ALTIUM_DESIGNER` importer: every counter identical
+  (32/33 nets, 49 components, 202 pads, 44 without net, 400 copper tracks, 113
+  vias, 2 pours on PCBA1; 39/40, 36, 223, 65, 361, 278, 2 on PCBB1) and the
+  per-net pad membership identical net for net. `.PcbDoc` is never written.
+
 - **Altium Designer schematics (`.SchDoc`) open natively as 2D drawing
   (viewing-grade).** A `.SchDoc` is an OLE2 compound document whose
   `FileHeader` stream holds text property records, so the importer is a
