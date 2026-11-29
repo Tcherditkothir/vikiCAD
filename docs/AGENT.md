@@ -790,6 +790,13 @@ Open a fabrication-output directory (or a LONE Gerber/Excellon file — the
 content sniff routes it through the same importer) and query it, offline or
 against the live GUI. Every line below RAN; outputs are real (trimmed).
 
+Several files at once are ONE kit too — File>Open multi-select,
+`open A.GTL B.GBL`, `import A.GTL B.GBL --save-as OUT.vkd`, IPC `open` with
+`"paths":[...]`, or a desktop "Open with" on a selection: one layer per file,
+paint order and outline election across the whole set, a single undo. A member
+that is not fab data is refused BY NAME (`E_ARGS` / IPC error) rather than
+silently dropped.
+
 ```bash
 # Offline batch: directory -> .vkd. One layer per recognized file, whole kit
 # in ONE transaction, reports/support files skipped by content sniff.

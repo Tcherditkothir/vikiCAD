@@ -62,6 +62,17 @@ struct GerberKitResult {
 
 GerberKitResult importGerberKit(Document& doc, const QString& path);
 
+// One or more explicit files (a multi-selection in File>Open, `open A.GTL
+// B.GBL`, a desktop "Open with" on several files): the same kit pipeline over
+// an arbitrary set of files, which may span directories. One layer per file,
+// paint order and outline election computed across the WHOLE selection, and
+// the whole import is ONE transaction (a single undo). Selected directories
+// expand to their files; the same file named twice still yields one layer.
+// A selection is a SET, not one all-or-nothing file: a member that is not fab
+// data or fails to parse is skipped with a warning, and the import only fails
+// when nothing at all could be imported.
+GerberKitResult importGerberKit(Document& doc, const QStringList& paths);
+
 // True when `path` is a regular file whose CONTENT sniffs as Gerber RS-274X
 // or Excellon (extension ignored — fab extensions lie). The GUI uses this to
 // route a lone .GTL/.TXT/... through the kit importer.

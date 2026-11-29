@@ -44,6 +44,7 @@
 #endif
 #include "io/ClipboardIo.h"
 #include "io/ExcellonWriter.h"
+#include "io/FileOpen.h"
 #include "io/GerberKit.h"
 #include "io/GerberKitWriter.h"
 #include "io/NativeStore.h"
@@ -1143,12 +1144,27 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         return result;
     }
     if (method == QLatin1String("open")) {
-        const QString path = params[QStringLiteral("path")].toString();
-        // Same dispatch as File>Open: .vkd/.dxf/.dwg/.step/.stl, and a
-        // directory opens as a Gerber kit.
-        if (!loadFile(path, /*interactive=*/false))
+        // One path, or a "paths" array — the IPC face of File>Open's
+        // multi-select: several Gerber/Excellon files open as ONE kit, one
+        // layer per file, in a single undo step.
+        QStringList paths;
+        const QJsonArray list = params.value(QStringLiteral("paths")).toArray();
+        for (const QJsonValue v : list)
+            if (const QString p = v.toString(); !p.isEmpty())
+                paths << p;
+        const QString single = params[QStringLiteral("path")].toString();
+        if (!single.isEmpty())
+            paths << single;
+        if (paths.isEmpty())
+            return {{QStringLiteral("error"), QStringLiteral("open needs a path")}};
+        // Same dispatch as File>Open: .vkd/.dxf/.dwg/.step/.stl, a directory
+        // opens as a Gerber kit, a selection of fab files as a multi-layer kit.
+        if (!openPaths(paths))
             return {{QStringLiteral("error"),
-                     QStringLiteral("could not open %1").arg(path)}};
+                     m_lastOpenError.isEmpty()
+                         ? QStringLiteral("could not open %1")
+                               .arg(paths.join(QStringLiteral(", ")))
+                         : m_lastOpenError}};
         QJsonObject reply{{QStringLiteral("ok"), true}};
         // Mirror the CLI "import" JSON: importer warnings (e.g. "valid but
         // empty" fab files) must reach the IPC caller too, not only the
@@ -1642,7 +1658,9 @@ void MainWindow::toggleUnits()
 bool MainWindow::loadFile(const QString& path, bool interactive)
 {
     m_openWarnings.clear();
+    m_lastOpenError.clear();
     const auto reportError = [&](const QString& msg) {
+        m_lastOpenError = msg;
         if (interactive)
             QMessageBox::warning(this, QStringLiteral("Open failed"), msg);
         else
@@ -1786,9 +1804,13 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
     return reportError(QStringLiteral("unsupported file type: %1").arg(path));
 }
 
-void MainWindow::openPath(const QString& path)
+bool MainWindow::openPaths(const QStringList& paths)
 {
-    loadFile(path, /*interactive=*/false);
+    if (paths.isEmpty())
+        return false;
+    if (paths.size() == 1)
+        return loadFile(paths.first(), /*interactive=*/false);
+    return loadGerberKitFiles(paths, /*interactive=*/false);
 }
 
 void MainWindow::newFile()
@@ -1802,7 +1824,11 @@ void MainWindow::openFile()
 {
     if (!maybeSaveBeforeDiscard())
         return;
-    const QString path = QFileDialog::getOpenFileName(
+    // MULTI-SELECT: several Gerber/Excellon files open as ONE kit — one layer
+    // per file, same paint order and single undo step as a directory kit. Any
+    // other mix is refused by name: files of different kinds picked together
+    // would force the app to guess which one wins.
+    const QStringList paths = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Open drawing"), {},
         QStringLiteral(
             "All supported (*.vkd *.dxf *.dwg *.step *.stp *.igs *.iges *.stl "
@@ -1818,9 +1844,13 @@ void MainWindow::openFile()
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
             "*.tap);;"
             "All files (*)"));
-    if (path.isEmpty())
+    if (paths.isEmpty())
         return;
-    loadFile(path, /*interactive=*/true);
+    if (paths.size() == 1) {
+        loadFile(paths.first(), /*interactive=*/true);
+        return;
+    }
+    loadGerberKitFiles(paths, /*interactive=*/true);
 }
 
 void MainWindow::importDxfFile()
@@ -1922,6 +1952,33 @@ bool MainWindow::loadGerberKit(const QString& path, bool interactive)
                 .arg(r.warnings.size())
                 .arg(r.warnings.first()));
     m_openWarnings = r.warnings; // surfaced by the IPC "open" reply
+    return true;
+}
+
+bool MainWindow::loadGerberKitFiles(const QStringList& paths, bool interactive)
+{
+    // One dispatch for every channel: openFileAny(list) refuses non-fab
+    // members BY NAME before touching the current document, then imports the
+    // whole selection as one kit (one layer per file, one transaction).
+    m_lastOpenError.clear();
+    OpenFileResult r = openFileAny(paths);
+    if (!r.ok || !r.document) {
+        const QString msg =
+            r.error.isEmpty()
+                ? QStringLiteral("could not open %1 file(s)").arg(paths.size())
+                : r.error;
+        m_lastOpenError = msg;
+        if (interactive)
+            QMessageBox::warning(this, QStringLiteral("Gerber kit import failed"), msg);
+        else
+            m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
+        return false;
+    }
+    adoptDocument(std::move(r.document));
+    markNeverSaved();
+    for (const QString& m : r.messages) // File>Open parity lines, one per fact
+        m_commandBar->appendHistory(m);
+    m_openWarnings = r.warnings;
     return true;
 }
 

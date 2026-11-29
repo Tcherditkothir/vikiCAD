@@ -4,6 +4,64 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 — File>Open : plusieurs Gerbers d'un coup, un calque par fichier
+
+Demande de Lex : « quand j'ouvre, pouvoir en sélectionner plusieurs et qu'ils se
+chargent tous sur le même dessin (un layer par gerber) ». Le pipeline kit
+existait déjà (répertoire → un calque par fichier, ordre de peinture, élection
+du contour, une seule transaction), mais l'entrée GUI était
+`QFileDialog::getOpenFileName` : un chemin, jamais une sélection. Le manque
+était donc dans la PLOMBERIE, pas dans l'import.
+
+**Livré (cœur).** `importGerberKit(Document&, const QStringList&)` : le même
+pipeline sur un ensemble arbitraire de fichiers, éventuellement dans des
+répertoires différents. Un répertoire de la sélection est déplié ; un même
+fichier nommé deux fois ne donne qu'un calque. Une sélection est un ENSEMBLE,
+pas un fichier tout-ou-rien : un membre non-fab ou illisible est sauté avec un
+avertissement (échec seulement si rien n'est importable), alors qu'un fichier
+unique explicite garde son erreur dure — contrat inchangé, tests existants
+inchangés. Les noms de calques identiques (même `board.GTL` dans deux dossiers)
+reçoivent le suffixe `-2` habituel, et `files[]` garde le chemin source de
+chacun : la provenance reste lisible.
+
+**Livré (GUI).** File>Open passe à `getOpenFileNames`. Un fichier → dispatch
+ordinaire inchangé ; plusieurs → kit multi-calques. Un mélange (un `.GTL` + un
+`.vkd`) est refusé **en nommant les fautifs**, avant de toucher au document
+courant. « Ouvrir avec VikiCAD » sur une sélection (arguments multiples, aussi
+`openPaths`) suit la même règle.
+
+**Livré (canaux).** `openFileAny(QStringList)` porte le contrat pour le CLI
+(`open A.GTL B.GBL`, `import A.GTL B.GBL --save-as OUT.vkd`) et pour l'IPC
+(`open` avec `"paths":[...]`) ; `connect open A B C` construit le tableau. La
+réponse d'erreur IPC cite maintenant la raison exacte (`m_lastOpenError`) au
+lieu d'un « could not open » générique. `open … --save` sur une sélection
+multi-sources est refusé (aucune cible unique) — `--save-as` comme pour tout
+import.
+
+**Preuves.** Build debug vert ; suite **475 cas · 456 verts · 19 sautés ·
+7 931 assertions · 0 échec** (les 19 sautés = kits pcb-ref / vault absents de
+BigB). CLI sur trois golden gerbers copiés en `.GTL/.GBL/.GTO` :
+`import board.GTL board.GBL board.GTO --save-as m.vkd` →
+`{"files":3,"layers":["Bottom-Copper","Top-Copper","Top-Silk"],"entities":6}`
+(ordre de peinture, pas ordre de clic), bornes
+`[-25.527, -25.527, 127.127, 51.054]` mm ; `open board.GTO board.GTL
+--save-as` → `dispatch:"gerberkit"`, 2 calques, 4 entités, message « 2
+selected file(s) » ; le MÊME fichier deux fois → 1 calque ; sélection mixte →
+`E_ARGS … not fab data: README.md` ; `open A B --save` → `E_ARGS multi-file
+open: use --save-as OUT.vkd`. Tests : `test_gerberkit` (7 sections — ordre de
+peinture + une seule annulation, doublon, répertoire dans la sélection,
+membre non-fab, membre cassé, membre manquant, rien d'importable) et
+`test_file_open` (2 sections, contrat `openFileAny(list)`). gui-smoke : bloc
+`gerber-multi:` (8 checks — ouverture IPC par `paths`, un calque par fichier,
+une seule annulation, refus nommé, dessin courant intact) ; campagne **297
+checks ALL GREEN** (3 SKIP : kits et gerbv absents).
+
+Effet de bord assumé et VÉRIFIÉ : la réponse d'erreur IPC cite désormais la
+raison de l'importeur au lieu du « could not open » générique — l'assertion
+gui-smoke `eagle: binary v5 refused headless` a été resserrée en conséquence
+(elle exige maintenant la cause « binary » + « EAGLE », pas le préfixe
+générique).
+
 ## 2026-09-24 (bis) — Issue GitHub #13 : SWEEP perdait la moitié du tube à un coude franc
 
 Constat de l'agent dessinateur : ses tubes le long d'une polyline 3D (marqueurs

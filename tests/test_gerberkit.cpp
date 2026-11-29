@@ -262,6 +262,136 @@ TEST_CASE("GerberKit: recognition, sniffing, colors, order, drill split, one und
     CHECK(doc.entityCount() == size_t(r.entities));
 }
 
+TEST_CASE("GerberKit: a multi-file selection is ONE kit, one layer per file",
+          "[gerberkit]")
+{
+    // File>Open with several files picked, `open A.GTL B.GBL`, a file
+    // manager's "Open with" on a selection: the same kit pipeline over an
+    // arbitrary set, possibly spanning directories.
+    QTemporaryDir tmpA, tmpB;
+    REQUIRE(tmpA.isValid());
+    REQUIRE(tmpB.isValid());
+    const QString a = tmpA.path();
+    const QString b = tmpB.path();
+
+    writeFile(a, QStringLiteral("board.GTL"), simpleGerber());
+    writeFile(a, QStringLiteral("board.GBL"), simpleGerber());
+    // Same base name in the other directory: layer names must be told apart.
+    writeFile(b, QStringLiteral("board.GTL"), simpleGerber());
+    writeFile(b, QStringLiteral("board.GTO"), simpleGerber());
+
+    SECTION("any click order lands on one layer per file, in paint order")
+    {
+        Document doc;
+        const GerberKitResult r = importGerberKit(
+            doc, QStringList{b + QStringLiteral("/board.GTO"),
+                             a + QStringLiteral("/board.GTL"),
+                             b + QStringLiteral("/board.GTL"),
+                             a + QStringLiteral("/board.GBL")});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        // Roles decide the paint order, not the selection order.
+        const QStringList expected{
+            QStringLiteral("Bottom-Copper"), QStringLiteral("Top-Copper"),
+            QStringLiteral("Top-Copper-2"), QStringLiteral("Top-Silk")};
+        CHECK(r.layers == expected);
+        REQUIRE(r.files.size() == 4);
+        REQUIRE(doc.entityCount() == 4u);
+        CHECK(entitiesOnLayer(doc, layerNamed(doc, "Bottom-Copper")) == 1);
+        CHECK(entitiesOnLayer(doc, layerNamed(doc, "Top-Copper")) == 1);
+        CHECK(entitiesOnLayer(doc, layerNamed(doc, "Top-Copper-2")) == 1);
+        CHECK(entitiesOnLayer(doc, layerNamed(doc, "Top-Silk")) == 1);
+        // The two same-named sources are told apart by PATH, not by name.
+        CHECK(sourceOfLayer(r, "Top-Copper") == a + QStringLiteral("/board.GTL"));
+        CHECK(sourceOfLayer(r, "Top-Copper-2") == b + QStringLiteral("/board.GTL"));
+        // ONE transaction: a single undo drops the whole selection.
+        CHECK(doc.undo() == QStringLiteral("GERBERKIT"));
+        CHECK(doc.entityCount() == 0u);
+        CHECK(doc.redo() == QStringLiteral("GERBERKIT"));
+        CHECK(doc.entityCount() == 4u);
+    }
+    SECTION("the same file named twice is still one layer")
+    {
+        Document doc;
+        const GerberKitResult r =
+            importGerberKit(doc, QStringList{a + QStringLiteral("/board.GTL"),
+                                             a + QStringLiteral("/board.GTL")});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        CHECK(r.layers == QStringList{QStringLiteral("Top-Copper")});
+        CHECK(r.files.size() == 1);
+        CHECK(doc.entityCount() == 1u);
+    }
+    SECTION("a directory can be part of the selection")
+    {
+        Document doc;
+        const GerberKitResult r =
+            importGerberKit(doc, QStringList{a, b + QStringLiteral("/board.GTO")});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        const QStringList expected{QStringLiteral("Bottom-Copper"),
+                                   QStringLiteral("Top-Copper"),
+                                   QStringLiteral("Top-Silk")};
+        CHECK(r.layers == expected);
+        CHECK(doc.entityCount() == 3u);
+    }
+    SECTION("a non-fab member is skipped with a warning, the rest imports")
+    {
+        writeFile(a, QStringLiteral("notes.txt"), "just some text, no fab data");
+        Document doc;
+        const GerberKitResult r =
+            importGerberKit(doc, QStringList{a + QStringLiteral("/board.GTL"),
+                                             a + QStringLiteral("/notes.txt")});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        CHECK(r.layers == QStringList{QStringLiteral("Top-Copper")});
+        CHECK(r.skipped.filter(QStringLiteral("notes.txt")).size() == 1);
+        CHECK(doc.entityCount() == 1u);
+    }
+    SECTION("a broken member is skipped too — a selection is a set")
+    {
+        // Sniffs as Gerber (G04 comment) but D01 arrives with no
+        // interpolation mode: a hard error for a lone file, a skip here.
+        writeFile(a, QStringLiteral("bad.GBL"),
+                  "G04 truncated by a bad transfer*\n"
+                  "%FSLAX24Y24*%\n%MOMM*%\nD01*\nM02*\n");
+        Document doc;
+        const GerberKitResult r =
+            importGerberKit(doc, QStringList{a + QStringLiteral("/board.GTL"),
+                                             a + QStringLiteral("/bad.GBL")});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        CHECK(r.layers == QStringList{QStringLiteral("Top-Copper")});
+        CHECK(r.skipped.filter(QStringLiteral("bad.GBL")).size() == 1);
+        CHECK(r.warnings.filter(QStringLiteral("bad.GBL")).size() == 1);
+        CHECK(doc.entityCount() == 1u);
+    }
+    SECTION("a missing member is named, the rest still imports")
+    {
+        Document doc;
+        const GerberKitResult r = importGerberKit(
+            doc, QStringList{a + QStringLiteral("/board.GTL"),
+                             a + QStringLiteral("/gone.GTL")});
+        INFO(r.error.toStdString());
+        REQUIRE(r.ok);
+        CHECK(r.skipped.filter(QStringLiteral("gone.GTL")).size() == 1);
+        CHECK(doc.entityCount() == 1u);
+    }
+    SECTION("nothing importable: clean error, no layers, no entities")
+    {
+        writeFile(a, QStringLiteral("notes.txt"), "just some text, no fab data");
+        writeFile(b, QStringLiteral("junk.bin"), "just some text, no fab data");
+        Document doc;
+        const GerberKitResult r =
+            importGerberKit(doc, QStringList{a + QStringLiteral("/notes.txt"),
+                                             b + QStringLiteral("/junk.bin")});
+        CHECK_FALSE(r.ok);
+        CHECK(r.error.contains(QStringLiteral("2 selected file(s)")));
+        CHECK(doc.entityCount() == 0u);
+        CHECK(doc.layers().size() == 1); // the virgin default layer, untouched
+    }
+}
+
 TEST_CASE("GerberKit: X2 TF.FileFunction prevails over the extension", "[gerberkit]")
 {
     QTemporaryDir tmp;

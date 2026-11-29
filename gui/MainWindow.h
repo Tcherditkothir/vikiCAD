@@ -37,7 +37,11 @@ public:
     ~MainWindow() override;
 
     // Opens any supported file (used for command-line / desktop launch).
-    void openPath(const QString& path);
+    // ONE entry point for every path count: several Gerber/Excellon files
+    // (a file-manager "Open with" on a selection) open as one kit, one layer
+    // per file; anything else opens one file at a time. false = refused or
+    // failed.
+    bool openPaths(const QStringList& paths);
 
 private slots:
     void onCommandEntered(const QString& line);
@@ -61,10 +65,18 @@ private:
     bool loadFile(const QString& path, bool interactive);
     // Gerber kit import (directory or single fab file) into a fresh document.
     bool loadGerberKit(const QString& path, bool interactive);
+    // The same for an explicit multi-file selection (openFileAny(list)): one
+    // layer per selected Gerber/Excellon file, single undo step.
+    bool loadGerberKitFiles(const QStringList& paths, bool interactive);
     // Importer warnings from the last loadFile() call (e.g. "valid but
     // empty" fab files) — surfaced in the IPC "open" reply, mirroring the
     // CLI "import" JSON. Cleared on every loadFile().
     QStringList m_openWarnings;
+    // Why the last open failed, verbatim (a multi-file selection refused by
+    // name, a parse error...). The IPC "open" reply carries it instead of the
+    // generic "could not open" line, so a headless caller reads the SAME
+    // reason the command bar shows. Cleared on every loadFile().
+    QString m_lastOpenError;
     // additive, shared by the menu action (multi-select loop) and IPC
     // "insertstep"; refreshView=false skips the 3D/assembly-panel refresh so
     // a multi-file batch can do it once at the end instead of per file.
