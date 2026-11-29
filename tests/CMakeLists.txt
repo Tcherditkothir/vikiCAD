@@ -68,6 +68,7 @@ add_executable(vikicad-tests
     test_netlist.cpp
     test_pcbdoc.cpp
     test_pcb_netlist.cpp
+    test_pcb_design.cpp
     test_iges_import.cpp
     test_anim_chain.cpp
     test_anim_clip.cpp

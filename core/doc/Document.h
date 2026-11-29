@@ -178,6 +178,14 @@ public:
     QString filePath() const { return m_filePath; }
     void setFilePath(const QString& p) { m_filePath = p; }
 
+    // --- PCB design model (net classes + design rules), one document-level
+    // object. Written by the .PcbDoc importer, persisted in the .vkd as the
+    // "pcb_design" meta object, read back by PCBRULES / PCBDRC. Empty for a
+    // document that is not a board. Not journaled (v1 choice, like layers).
+    const QJsonObject& pcbDesign() const { return m_pcbDesign; }
+    void setPcbDesign(const QJsonObject& d) { m_pcbDesign = d; }
+    bool hasPcbDesign() const { return !m_pcbDesign.isEmpty(); }
+
     // --- extra snap points (transient reference targets, e.g. the sketch-on-
     // face outline). Not journaled, not persisted; SnapEngine also considers
     // them so the profile can snap to real face features. Cleared when the
@@ -227,6 +235,7 @@ private:
     int64_t m_nextLayoutId = 1;
     std::vector<DimStyle> m_dimStyles{DimStyle{}};
     ParamTable m_params;
+    QJsonObject m_pcbDesign; // net classes + design rules of an imported board
     LayerId m_currentLayer = 0;
     LayerId m_nextLayerId = 1;
     DisplayUnits m_displayUnits = DisplayUnits::Millimeters;
