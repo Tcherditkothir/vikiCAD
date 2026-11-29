@@ -56,6 +56,9 @@ add_library(vikicore STATIC
     sch/SymbolLib.cpp
     cmd/CommandsSymbol.cpp
     pcb/Connectivity.cpp
+    pcb/NetClass.cpp
+    pcb/DesignRules.cpp
+    pcb/Drc.cpp
     cmd/CommandsFeatEdit.cpp
     cmd/CommandsSubShapeOps.cpp
     edit/EditOps.cpp

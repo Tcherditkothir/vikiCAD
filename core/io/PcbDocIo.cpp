@@ -113,6 +113,24 @@ QHash<QString, QString> recordProps(const QByteArray& rec)
     return kv;
 }
 
+// The same records, in FILE ORDER: a design rule's parameters are ordered by
+// the file and that order is what a report prints (the MIDLAYER1_MINWIDTH,
+// MIDLAYER2_MINWIDTH, ... table of a Width rule, for instance).
+QVector<QPair<QString, QString>> orderedProps(const QByteArray& rec)
+{
+    QVector<QPair<QString, QString>> out;
+    const int nul = int(rec.indexOf('\0'));
+    const QByteArray body = nul >= 0 ? rec.left(nul) : rec;
+    for (const QByteArray& field : body.split('|')) {
+        const int eq = int(field.indexOf('='));
+        if (eq <= 0)
+            continue;
+        out.append({QString::fromLatin1(field.left(eq)),
+                    QString::fromLatin1(field.mid(eq + 1))});
+    }
+    return out;
+}
+
 // "5657.4803mil" / "0.5mm" / "1in" -> mm. Bare numbers are taken as millimetres
 // (Altium always writes a suffix on geometry; a bare value is a ratio, e.g.
 // ROTATION, which never goes through here).
@@ -216,6 +234,8 @@ private:
     void nets(const QByteArray& data);
     void components(const QByteArray& data);
     void polygons(const QByteArray& data);
+    void classes(const QByteArray& data);
+    void rules(const QByteArray& data);
     void pads(const QByteArray& data);
     void tracks(const QByteArray& data);
     void arcs(const QByteArray& data);
@@ -242,6 +262,8 @@ private:
         int layer = 1;
     };
     QVector<Polygon> m_polygons;
+    pcb::NetClassSet m_classes;
+    pcb::DesignRuleSet m_rules;
 
     bool m_haveBounds = false;
     void noteBounds(const Vec2d& p);
@@ -315,7 +337,12 @@ EntityId Reader::addStroke(const std::vector<Vec2d>& pts, bool closed, double wi
     return id;
 }
 
-// Pad shapes as Altium numbers them: 1 circle, 2 rect, 3 octagon.
+// Pad shapes as Altium numbers them: 1 circle/oval, 2 rect, 3 octagon.
+// An "oval" pad is shape 1 with two DIFFERENT sides: drawing it as a circle of
+// radius max/2 would swell it by (max-min)/2 on the short axis — measured on
+// R102.2 of S5M0PCBA1, that is 0.15 mm of phantom copper, which is more than
+// the board's whole 4 mil clearance rule. So it is drawn as what it is: a
+// stadium (a capsule) whose core is a segment along the long axis.
 void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
                     int layer, int netIndex, int compIndex, const QString& padName)
 {
@@ -324,7 +351,8 @@ void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, 
                             : QString();
     EntityId id = kInvalidEntityId;
     const bool onNet = netIndex >= 0 && netIndex < m_netNames.size();
-    if (shape == 1 || (std::abs(size.x - size.y) < 1e-9 && shape != 2)) {
+    const bool round = std::abs(size.x - size.y) < 1e-9;
+    if ((shape == 1 && round) || (round && shape != 2)) {
         const double r = std::max(size.x, size.y) / 2.0;
         auto c = std::make_unique<CircleEntity>(center, r);
         id = add(std::move(c), layer, "pad", netIndex);
@@ -335,22 +363,47 @@ void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, 
             noteBounds(Vec2d{center.x + r, center.y + r});
         }
     } else {
-        // Rect (and the octagon, drawn as its bounding octagon): corners rotated
-        // about the pad centre by the pad's own DIRECTION.
         const double hx = size.x / 2.0;
         const double hy = size.y / 2.0;
-        std::vector<Vec2d> pts;
         const double cs = std::cos(rotationRad), sn = std::sin(rotationRad);
-        const auto push = [&](double x, double y) {
+        const auto push = [&](std::vector<Vec2d>& pts, double x, double y) {
             pts.push_back(Vec2d{center.x + x * cs - y * sn, center.y + x * sn + y * cs});
         };
-        if (shape == 3) {
+        std::vector<Vec2d> pts;
+        if (shape == 1) {
+            // Oval: a capsule around the long axis, sixteen segments per cap.
+            // Each cap bulges OUTWARD from its end of the core segment, so the
+            // outline reaches +/- the full side on both axes: a 60x40 mil pad
+            // spans 60 mil along its long axis, not 40.
+            const bool alongX = size.x >= size.y;
+            const double r = alongX ? hy : hx;             // half the SHORT side
+            const double half = (alongX ? hx : hy) - r;    // half the core segment
+            constexpr int kSegments = 16;
+            for (int i = 0; i <= kSegments; ++i) { // far cap, -90..+90 around (+half,0)
+                const double a = -M_PI / 2.0 + M_PI * double(i) / double(kSegments);
+                const double u = half + std::cos(a) * r, v = std::sin(a) * r;
+                if (alongX)
+                    push(pts, u, v);
+                else
+                    push(pts, v, u);
+            }
+            for (int i = 0; i <= kSegments; ++i) { // near cap, +90..+270 around (-half,0)
+                const double a = M_PI / 2.0 + M_PI * double(i) / double(kSegments);
+                const double u = -half + std::cos(a) * r, v = std::sin(a) * r;
+                if (alongX)
+                    push(pts, u, v);
+                else
+                    push(pts, v, u);
+            }
+        } else if (shape == 3) {
             const double k = 0.41421356237309503; // tan(22.5 deg) octagon corner cut
             const double cx = hx * k, cy = hy * k;
-            push(-hx + cx, -hy); push(hx - cx, -hy); push(hx, -hy + cy); push(hx, hy - cy);
-            push(hx - cx, hy); push(-hx + cx, hy); push(-hx, hy - cy); push(-hx, -hy + cy);
+            push(pts, -hx + cx, -hy); push(pts, hx - cx, -hy);
+            push(pts, hx, -hy + cy); push(pts, hx, hy - cy);
+            push(pts, hx - cx, hy); push(pts, -hx + cx, hy);
+            push(pts, -hx, hy - cy); push(pts, -hx, -hy + cy);
         } else {
-            push(-hx, -hy); push(hx, -hy); push(hx, hy); push(-hx, hy);
+            push(pts, -hx, -hy); push(pts, hx, -hy); push(pts, hx, hy); push(pts, -hx, hy);
         }
         id = addStroke(pts, true, 0.0, layer, "pad", netIndex);
     }
@@ -449,6 +502,148 @@ void Reader::polygons(const QByteArray& data)
         m_polygons.append(p);
     }
     m_res->stats.polygons = m_polygons.size();
+}
+
+// Classes6: the same frame as Nets6 — u32 length, then the ASCII record.
+void Reader::classes(const QByteArray& data)
+{
+    QVector<QByteArray> recs;
+    if (!asciiRecords(data, recs)) {
+        warn(QStringLiteral("Classes6: record framing does not land on the stream size — "
+                            "classes are not read"));
+        return;
+    }
+    // Keys this model does not interpret are named once, not swallowed.
+    QStringList unknownKeys;
+    const auto isMemberKey = [](const QString& k) {
+        if (k.size() < 2 || k.at(0) != QLatin1Char('M'))
+            return false;
+        for (int i = 1; i < k.size(); ++i)
+            if (!k.at(i).isDigit())
+                return false;
+        return true;
+    };
+    for (const QByteArray& r : recs) {
+        pcb::NetClass c;
+        for (const auto& kv : orderedProps(r)) {
+            const QString& key = kv.first;
+            const QString& value = kv.second;
+            if (key == QLatin1String("NAME")) {
+                c.name = value;
+            } else if (key == QLatin1String("KIND")) {
+                c.code = value.toInt();
+                c.kind = pcb::classKindFromCode(c.code);
+            } else if (key == QLatin1String("SUPERCLASS")) {
+                c.superClass = value.compare(QLatin1String("TRUE"), Qt::CaseInsensitive) == 0;
+            } else if (key == QLatin1String("AUTOGENERATEDCLASS")) {
+                c.autoGenerated = value.compare(QLatin1String("TRUE"), Qt::CaseInsensitive) == 0;
+            } else if (key == QLatin1String("AUTOGENERATEDCLASSKIND")) {
+                c.autoKind = value.toInt();
+            } else if (isMemberKey(key)) {
+                // M0, M1, ... in file order: the class membership.
+                c.members.append(value);
+            } else if (key != QLatin1String("SELECTION") && key != QLatin1String("LAYER")
+                       && key != QLatin1String("LOCKED") && key != QLatin1String("POLYGONOUTLINE")
+                       && key != QLatin1String("USERROUTED") && key != QLatin1String("KEEPOUT")
+                       && key != QLatin1String("UNIONINDEX") && key != QLatin1String("SELECTED")
+                       && key != QLatin1String("SCHAUTOGENERATEDCLUSTER")
+                       && key != QLatin1String("UNIQUEID") && !unknownKeys.contains(key)) {
+                unknownKeys.append(key);
+            }
+        }
+        m_classes.classes.push_back(std::move(c));
+    }
+    if (!unknownKeys.isEmpty())
+        warn(QStringLiteral("Classes6: key(s) this reader does not interpret, kept out of the "
+                            "model: %1")
+                 .arg(unknownKeys.join(QStringLiteral(", "))));
+
+    PcbDocStats& st = m_res->stats;
+    st.classes = m_classes.size();
+    st.netClasses = m_classes.countOf(pcb::ClassKind::Net);
+    for (const pcb::NetClass& c : m_classes.classes) {
+        if (c.superClass)
+            st.superClasses += 1;
+        if (c.autoGenerated)
+            st.autoClasses += 1;
+    }
+}
+
+// Rules6: a u16 RECORD TAG, then the u32 length, then the ASCII record. The tag
+// differs from rule to rule (0x00 Clearance, 0x02 Width, 0x0f ShortCircuit, ...)
+// and is kept, because it is the only per-record type the stream carries.
+void Reader::rules(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        if (off + 6 > data.size()) {
+            warn(QStringLiteral("Rules6: %1 trailing byte(s) after the last rule — no rule is "
+                                "read from an incomplete header")
+                     .arg(data.size() - off));
+            break;
+        }
+        const int tag = int(rd16(data, off));
+        const int len = int(rd32(data, off + 2));
+        off += 6;
+        if (len <= 0 || len > data.size() - off) {
+            warn(QStringLiteral("Rules6: rule length %1 at offset %2 overruns the stream "
+                                "(%3 bytes) — rules after it are not read")
+                     .arg(len)
+                     .arg(off - 6)
+                     .arg(data.size()));
+            return;
+        }
+        const QByteArray rec = data.mid(off, len);
+        off += len;
+
+        pcb::DesignRule r;
+        r.recordTag = tag;
+        for (const auto& kv : orderedProps(rec)) {
+            const QString& key = kv.first;
+            const QString& value = kv.second;
+            if (key == QLatin1String("RULEKIND")) {
+                r.kind = value;
+            } else if (key == QLatin1String("NAME")) {
+                r.name = value;
+            } else if (key == QLatin1String("ENABLED")) {
+                r.enabled = value.compare(QLatin1String("TRUE"), Qt::CaseInsensitive) == 0;
+            } else if (key == QLatin1String("PRIORITY")) {
+                r.priority = value.toInt();
+            } else if (key == QLatin1String("NETSCOPE")) {
+                r.netScope = value;
+            } else if (key == QLatin1String("SCOPE1EXPRESSION")) {
+                r.scope1 = value;
+            } else if (key == QLatin1String("SCOPE2EXPRESSION")) {
+                r.scope2 = value;
+            } else if (key == QLatin1String("LAYERKIND")) {
+                r.layerKind = value;
+            } else if (key == QLatin1String("LAYER")) {
+                r.layerName = value;
+            } else if (key == QLatin1String("UNIQUEID")) {
+                r.uniqueId = value;
+            } else if (key == QLatin1String("COMMENT")) {
+                r.comment = value;
+            } else if (!pcb::isDesignRuleCommonKey(key)) {
+                r.params.push_back(pcb::makeRuleParam(key, value));
+            }
+        }
+        if (r.kind.isEmpty()) {
+            warn(QStringLiteral("Rules6: record without a RULEKIND at offset %1 — not modelled")
+                     .arg(off - len - 6));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        m_rules.rules.push_back(std::move(r));
+    }
+    // Landing exactly on the stream size is the proof the framing is right.
+    if (off != data.size())
+        warn(QStringLiteral("Rules6: record framing does not land on the stream size (%1 of %2 "
+                            "bytes read)")
+                 .arg(off)
+                 .arg(data.size()));
+
+    m_res->stats.rules = m_rules.size();
+    m_res->stats.ruleKinds = m_rules.kindCounts();
 }
 
 void Reader::pads(const QByteArray& data)
@@ -725,8 +920,10 @@ bool Reader::run(const altium::Cfb& cfb)
 
     m_doc->beginTransaction(QStringLiteral("Import PcbDoc"));
 
-    // Nets first: every pad and copper record refers to a net by index.
+    // Nets first: every pad and every copper record refers to a net by index.
     nets(cfb.stream(QStringLiteral("Nets6/Data")));
+    classes(cfb.stream(QStringLiteral("Classes6/Data")));
+    rules(cfb.stream(QStringLiteral("Rules6/Data")));
     polygons(cfb.stream(QStringLiteral("Polygons6/Data")));
     components(cfb.stream(QStringLiteral("Components6/Data")));
     pads(cfb.stream(QStringLiteral("Pads6/Data")));
@@ -740,6 +937,13 @@ bool Reader::run(const altium::Cfb& cfb)
                                  + m_res->stats.viasWithNet + m_res->stats.fillsWithNet
                                  + m_res->stats.regionsWithNet;
     m_doc->commitTransaction();
+
+    // The design model rides with the drawing: the .vkd keeps it as the
+    // document's "pcb_design" meta object, so PCBRULES / PCBDRC work on a saved
+    // board exactly as they work on the imported one.
+    m_res->classSet = m_classes;
+    m_res->ruleSet = m_rules;
+    m_doc->setPcbDesign(pcb::pcbDesignToJson(m_classes, m_rules));
     return true;
 }
 

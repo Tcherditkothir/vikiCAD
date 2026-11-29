@@ -1,0 +1,411 @@
+#include "Drc.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+
+#include <QHash>
+
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
+
+namespace viki {
+namespace pcb {
+namespace {
+
+// Tolerance of ONE FILE UNIT (1/10 000 mil = 2.54e-5 mm, the quantum every
+// coordinate in the file is a multiple of). A 45-degree route cannot land
+// exactly on a nominal gap: the two boards' 4 mil clearances measure at
+// 0.1015987..0.1015998 mm, i.e. within half a unit of 0.1016 mm, and Altium's
+// own DRC passes them. One unit is therefore the resolution at which a
+// measurement can disagree with the rule at all; a real breach is orders of
+// magnitude larger (the smallest one this model can express is one unit).
+constexpr double kEps = 2.54e-5;
+
+double pointSegment(const Vec2d& p, const Vec2d& a, const Vec2d& b)
+{
+    const double vx = b.x - a.x, vy = b.y - a.y;
+    const double len2 = vx * vx + vy * vy;
+    if (len2 <= kEps)
+        return std::hypot(p.x - a.x, p.y - a.y);
+    double t = ((p.x - a.x) * vx + (p.y - a.y) * vy) / len2;
+    t = std::max(0.0, std::min(1.0, t));
+    return std::hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
+}
+
+bool segmentsCross(const Vec2d& a, const Vec2d& b, const Vec2d& c, const Vec2d& d)
+{
+    const auto cross = [](const Vec2d& o, const Vec2d& p, const Vec2d& q) {
+        return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    };
+    const double d1 = cross(c, d, a), d2 = cross(c, d, b);
+    const double d3 = cross(a, b, c), d4 = cross(a, b, d);
+    return ((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0));
+}
+
+double segmentDistance(const Vec2d& a, const Vec2d& b, const Vec2d& c, const Vec2d& d)
+{
+    if (segmentsCross(a, b, c, d))
+        return 0.0;
+    return std::min({pointSegment(a, c, d), pointSegment(b, c, d), pointSegment(c, a, b),
+                     pointSegment(d, a, b)});
+}
+
+// One copper object as the drawing holds it: a circle, or a stroked/closed
+// polyline. `radius` is what the shape adds around its core segments.
+struct Obj {
+    QString net;
+    int layer = 0;
+    QString role;
+    QString label;
+    bool circle = false;
+    double radius = 0.0;
+    std::vector<Vec2d> points; // circle: one point (the centre)
+    std::vector<std::pair<Vec2d, Vec2d>> segments;
+
+    void build()
+    {
+        segments.clear();
+        if (circle) {
+            segments.push_back({points.front(), points.front()});
+            return;
+        }
+        for (size_t i = 0; i + 1 < points.size(); ++i)
+            segments.push_back({points[i], points[i + 1]});
+    }
+};
+
+double objDistance(const Obj& a, const Obj& b)
+{
+    double best = std::numeric_limits<double>::max();
+    for (const auto& sa : a.segments) {
+        for (const auto& sb : b.segments) {
+            best = std::min(best, segmentDistance(sa.first, sa.second, sb.first, sb.second));
+            if (best <= 0.0)
+                return 0.0;
+        }
+    }
+    return std::max(0.0, best - a.radius - b.radius);
+}
+
+bool copper(int layer) { return layer >= 1 && layer <= 32; }
+
+// Pad layers: a pad sits on one copper layer, or on EVERY copper layer when the
+// file writes the multi-layer code 74.
+std::vector<int> layerSetFor(int layer, const std::vector<int>& boardLayers)
+{
+    if (layer == 74)
+        return boardLayers;
+    if (copper(layer))
+        return {layer};
+    return {};
+}
+
+QString padLabel(const Entity& e)
+{
+    const QString comp = e.extra().value(QStringLiteral("pcb.comp")).toString();
+    const QString pad = e.extra().value(QStringLiteral("pcb.pad")).toString();
+    if (comp.isEmpty() && pad.isEmpty())
+        return QStringLiteral("pad");
+    return QStringLiteral("%1.%2").arg(comp, pad);
+}
+
+} // namespace
+
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRuleSet& rules)
+{
+    DrcReport rep;
+
+    // ---------------------------------------------------------------- collect
+    std::vector<Obj> objects;
+    std::vector<int> boardLayers;
+    int multiPads = 0;
+
+    for (EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& x = e->extra();
+        const QString role = x.value(QStringLiteral("pcb.role")).toString();
+        if (role.isEmpty())
+            continue;
+        const QString net = x.value(QStringLiteral("pcb.net")).toString();
+        const int layer = x.value(QStringLiteral("pcb.layer")).toInt(0);
+
+        if (role == QLatin1String("region") || role == QLatin1String("region_hole")) {
+            rep.poursSkipped += 1;
+            continue;
+        }
+        if (role == QLatin1String("designator"))
+            continue;
+        if (net.isEmpty())
+            continue;
+
+        Obj o;
+        o.net = net;
+        o.layer = layer;
+        o.role = role;
+
+        if (const auto* c = dynamic_cast<const CircleEntity*>(e)) {
+            o.circle = true;
+            o.radius = c->radius();
+            o.points.push_back(c->center());
+            o.label = role == QLatin1String("via")
+                          ? QStringLiteral("via@%1").arg(net)
+                          : padLabel(*e);
+        } else if (const auto* p = dynamic_cast<const PolylineEntity*>(e)) {
+            o.radius = p->width() / 2.0;
+            for (const PolyVertex& v : p->vertices())
+                o.points.push_back(v.pos);
+            if (p->isClosed() && !o.points.empty())
+                o.points.push_back(o.points.front());
+            if (o.points.size() < 2)
+                continue;
+            o.label = padLabel(*e);
+            if (o.label == QLatin1String("pad") && role != QLatin1String("pad"))
+                o.label = role;
+        } else {
+            continue;
+        }
+        o.build();
+        objects.push_back(std::move(o));
+
+        if (layer == 74)
+            multiPads += 1;
+    }
+
+    // The copper layers a pad on the multi-layer code lives on: the ones the
+    // board actually uses.
+    for (const Obj& o : objects) {
+        if (copper(o.layer) && std::find(boardLayers.begin(), boardLayers.end(), o.layer)
+                                   == boardLayers.end())
+            boardLayers.push_back(o.layer);
+    }
+    std::sort(boardLayers.begin(), boardLayers.end());
+    if (boardLayers.empty())
+        boardLayers = {1};
+
+    // Per-object layer list, multi-layer pads expanded.
+    std::vector<std::vector<int>> layersOf(objects.size());
+    for (size_t i = 0; i < objects.size(); ++i)
+        layersOf[i] = layerSetFor(objects[i].layer, boardLayers);
+
+    // ------------------------------------------------------------------ width
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const Obj& o = objects[i];
+        if (o.role != QLatin1String("track") && o.role != QLatin1String("arc"))
+            continue;
+        if (layersOf[i].empty())
+            continue;
+        rep.widthObjects += 1;
+        const double width = o.radius * 2.0;
+        if (rep.narrowestTrack == 0.0 || (width > 0.0 && width < rep.narrowestTrack))
+            rep.narrowestTrack = width;
+
+        ScopeSubject s;
+        s.net = o.net;
+        s.netClass = classes.resolveNet(o.net).className;
+        s.isTrack = true;
+        s.layer = o.layer;
+        const RuleResolution res = rules.resolve(QStringLiteral("Width"), s);
+        if (!res.found) {
+            rep.excludedRules = std::max(rep.excludedRules, int(res.excluded.size()));
+            continue;
+        }
+        if (res.conflict)
+            rep.ambiguousRules += 1;
+        rep.widthChecked += 1;
+        rep.widthRule = res.ruleName;
+        const DesignRule* rule = rules.byName(res.ruleName);
+        if (!rule)
+            continue;
+        const double minWidth = rule->mm(QStringLiteral("MINLIMIT"), -1.0);
+        const double maxWidth = rule->mm(QStringLiteral("MAXLIMIT"), -1.0);
+        if (minWidth > 0.0 && width < minWidth - kEps) {
+            rep.widthViolations += 1;
+            if (int(rep.violations.size()) < 20) {
+                DrcViolation v;
+                v.check = QStringLiteral("width");
+                v.rule = res.ruleName;
+                v.netA = o.net;
+                v.layer = o.layer;
+                v.measured = width;
+                v.required = minWidth;
+                v.detail = QStringLiteral("%1 on layer %2").arg(o.label).arg(o.layer);
+                rep.violations.push_back(v);
+            } else {
+                rep.violationsNotListed += 1;
+            }
+        } else if (maxWidth > 0.0 && width > maxWidth + kEps) {
+            rep.widthViolations += 1;
+            if (int(rep.violations.size()) < 20) {
+                DrcViolation v;
+                v.check = QStringLiteral("width");
+                v.rule = res.ruleName;
+                v.netA = o.net;
+                v.layer = o.layer;
+                v.measured = width;
+                v.limit = maxWidth;
+                v.upper = true;
+                v.detail = QStringLiteral("%1 on layer %2").arg(o.label).arg(o.layer);
+                rep.violations.push_back(v);
+            } else {
+                rep.violationsNotListed += 1;
+            }
+        }
+    }
+
+    // -------------------------------------------------------------- clearance
+    // Bucket by layer, then compare every pair inside a bucket. Two objects of
+    // the same net are not a clearance question (NETSCOPE=DifferentNets).
+    QHash<int, std::vector<int>> perLayer;
+    for (size_t i = 0; i < objects.size(); ++i) {
+        const Obj& o = objects[i];
+        if (o.role != QLatin1String("track") && o.role != QLatin1String("arc")
+            && o.role != QLatin1String("via") && o.role != QLatin1String("pad")
+            && o.role != QLatin1String("fill"))
+            continue;
+        for (int l : layersOf[i]) {
+            perLayer[l].push_back(int(i));
+            rep.clearanceObjects += 1;
+        }
+    }
+
+    double bestClearance = std::numeric_limits<double>::max();
+    for (auto it = perLayer.constBegin(); it != perLayer.constEnd(); ++it) {
+        const std::vector<int>& ids = it.value();
+        for (size_t a = 0; a + 1 < ids.size(); ++a) {
+            for (size_t b = a + 1; b < ids.size(); ++b) {
+                const Obj& oa = objects[size_t(ids[a])];
+                const Obj& ob = objects[size_t(ids[b])];
+                if (oa.net == ob.net)
+                    continue;
+                rep.clearancePairs += 1;
+
+                ScopeSubject sa;
+                sa.net = oa.net;
+                sa.netClass = classes.resolveNet(oa.net).className;
+                sa.isPad = oa.role == QLatin1String("pad");
+                sa.isVia = oa.role == QLatin1String("via");
+                sa.isTrack = oa.role == QLatin1String("track") || oa.role == QLatin1String("arc");
+                sa.isFill = oa.role == QLatin1String("fill");
+                sa.layer = it.key();
+                ScopeSubject sb = sa;
+                sb.net = ob.net;
+                sb.netClass = classes.resolveNet(ob.net).className;
+                sb.isPad = ob.role == QLatin1String("pad");
+                sb.isVia = ob.role == QLatin1String("via");
+                sb.isTrack = ob.role == QLatin1String("track") || ob.role == QLatin1String("arc");
+                sb.isFill = ob.role == QLatin1String("fill");
+
+                const RuleResolution res = rules.resolve(QStringLiteral("Clearance"), sa, sb);
+                if (!res.found) {
+                    rep.excludedRules = std::max(rep.excludedRules, int(res.excluded.size()));
+                    continue;
+                }
+                if (res.conflict)
+                    rep.ambiguousRules += 1;
+                rep.clearanceRule = res.ruleName;
+                const DesignRule* rule = rules.byName(res.ruleName);
+                if (!rule)
+                    continue;
+                double gap = rule->mm(QStringLiteral("GAP"), -1.0);
+                if (gap < 0.0)
+                    gap = rule->mm(QStringLiteral("GENERICCLEARANCE"), 0.0);
+                if (gap <= 0.0)
+                    continue;
+
+                const double d = objDistance(oa, ob);
+                if (d < bestClearance) {
+                    bestClearance = d;
+                    rep.minClearance = d;
+                    rep.minClearanceNets = QStringLiteral("%1 / %2").arg(oa.net, ob.net);
+                    rep.minClearanceLayer = it.key();
+                }
+                if (d < gap - kEps) {
+                    rep.clearanceViolations += 1;
+                    if (int(rep.violations.size()) < 20) {
+                        DrcViolation v;
+                        v.check = QStringLiteral("clearance");
+                        v.rule = res.ruleName;
+                        v.netA = oa.net;
+                        v.netB = ob.net;
+                        v.layer = it.key();
+                        v.measured = d;
+                        v.required = gap;
+                        v.detail = QStringLiteral("%1 vs %2 on layer %3")
+                                       .arg(oa.label, ob.label)
+                                       .arg(it.key());
+                        rep.violations.push_back(v);
+                    } else {
+                        rep.violationsNotListed += 1;
+                    }
+                }
+            }
+        }
+    }
+    if (bestClearance == std::numeric_limits<double>::max())
+        rep.minClearance = 0.0;
+
+    if (multiPads > 0)
+        rep.warnings.append(
+            QStringLiteral("%1 through-hole pad(s) measured on every copper layer").arg(multiPads));
+    if (rep.poursSkipped > 0)
+        rep.warnings.append(QStringLiteral("%1 pour object(s) skipped: regions are read as outlines "
+                                           "and cannot be measured")
+                                .arg(rep.poursSkipped));
+    if (rep.excludedRules > 0)
+        rep.warnings.append(
+            QStringLiteral("%1 rule(s) not a candidate: scope function not evaluated by this model")
+                .arg(rep.excludedRules));
+    if (rep.ambiguousRules > 0)
+        rep.warnings.append(QStringLiteral("%1 resolution(s) tied on priority — the winning rule is "
+                                           "not decided")
+                                .arg(rep.ambiguousRules));
+    return rep;
+}
+
+QString drcToText(const DrcReport& r, const QString& source)
+{
+    QStringList out;
+    out << QStringLiteral("Design rule check of %1 (rules from the board)").arg(source);
+    out << QStringLiteral("  width      %1 object(s) checked with rule '%2', %3 violation(s); "
+                          "narrowest track %4 mm")
+               .arg(r.widthChecked)
+               .arg(r.widthRule)
+               .arg(r.widthViolations)
+               .arg(r.narrowestTrack, 0, 'f', 4);
+    out << QStringLiteral("  clearance  %1 object(s), %2 pair(s) of different nets, %3 violation(s); "
+                          "rule '%4'")
+               .arg(r.clearanceObjects)
+               .arg(r.clearancePairs)
+               .arg(r.clearanceViolations)
+               .arg(r.clearanceRule);
+    out << QStringLiteral("  closest    %1 mm between %2 (layer %3)")
+               .arg(r.minClearance, 0, 'f', 4)
+               .arg(r.minClearanceNets.isEmpty() ? QStringLiteral("—") : r.minClearanceNets)
+               .arg(r.minClearanceLayer);
+    for (const DrcViolation& v : r.violations) {
+        if (v.check == QLatin1String("width")) {
+            out << QStringLiteral("  %1  width %2 mm %3 rule '%4' (%5) on net %6")
+                       .arg(v.upper ? QStringLiteral("too wide ") : QStringLiteral("too narrow"))
+                       .arg(v.measured, 0, 'f', 6)
+                       .arg(v.upper ? QStringLiteral(">") : QStringLiteral("<"))
+                       .arg(v.upper ? v.limit : v.required, 0, 'f', 4)
+                       .arg(v.detail, v.netA);
+        } else {
+            out << QStringLiteral("  clearance %1 mm < %2 mm required by '%3': %4")
+                       .arg(v.measured, 0, 'f', 6)
+                       .arg(v.required, 0, 'f', 6)
+                       .arg(v.rule, v.detail);
+        }
+    }
+    if (r.violationsNotListed > 0)
+        out << QStringLiteral("  ... %1 more violation(s) not listed").arg(r.violationsNotListed);
+    for (const QString& w : r.warnings)
+        out << QStringLiteral("  note: %1").arg(w);
+    return out.join(QLatin1Char('\n'));
+}
+
+} // namespace pcb
+} // namespace viki

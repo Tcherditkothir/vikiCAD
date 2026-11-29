@@ -927,6 +927,63 @@ an assembly exploded across the scene).
   VREG_5V, which the board spells with an underscore where the sheet writes a
   hyphen.
 
+- **Net classes and design rules are first-class objects (step S6).** An imported
+  board carries its `Classes6` and `Rules6` into `core/pcb/NetClass.{h,cpp}` and
+  `core/pcb/DesignRules.{h,cpp}`, and they are PERSISTED: the whole model rides
+  on the document as the `pcb_design` JSON object, which the `.vkd` keeps in its
+  `meta` table (`Document::pcbDesign()`). `$CLI open S5M0PCBB1.PcbDoc
+  --save-as board.vkd` then `$CLI open board.vkd --exec PCBRULES` gives the same
+  numbers as the import itself (38 rules, 15 classes, 26 761 bytes of JSON).
+  **Frames, and the trap:** `Classes6` has the `Nets6` frame (`u32 length` + ASCII
+  record), but `Rules6` is a **`u16` record TAG** (`0x00` Clearance, `0x02` Width,
+  `0x0f` ShortCircuit, `0x14` PolygonConnect…) **then** a `u32` length. Reading
+  `Rules6` as a `u32` length takes `0x0000014AE` = 84 654 798 bytes on the first
+  record: the stream looks corrupt and the board reads as having no rules at all,
+  with no visible error. Both streams are walked to their exact size (20 577 /
+  20 832 bytes on PCBA1 / PCBB1) and a stream that does not land on its own length
+  is named.
+  The model: a class is `name + KIND` (0 net, 1 component, 2 from-to, 3 pad,
+  4 layer, 6 differential pair, 7 polygon; any other code stays `Unknown` with
+  its number) plus `SUPERCLASS` / auto-generated flags and its `M0…Mn` members in
+  file order. `resolveNet()` returns the single user class that LISTS the net,
+  falls back to the built-in `All Nets`, and reports an AMBIGUITY (with the
+  candidates) when two user classes claim it — it never takes the first. A rule is
+  `(RULEKIND, name, ENABLED, PRIORITY, NETSCOPE, SCOPE1/SCOPE2, layer, parameters)`
+  and a parameter is a LENGTH only when the file said so (a `mil`/`mm`/`in`
+  suffix); a bare number stays text, so no millimetre is ever invented.
+  `resolve(kind, subjectA, subjectB)` ranks by PRIORITY (1 = highest, as in the
+  Altium rule editor), returns the lowest number, and reports a TIE as a named
+  conflict (`tied`) instead of averaging. Scope functions evaluated: `All`,
+  `IsPad/IsVia/IsTrack/IsFill/IsRegion`, `InNet(…)`, `InNetClass(…)`,
+  `InComponent(…)`, `InComponentClass(…)`. Everything else (`IsBGA`, `IsSOIC`,
+  `IsLCC`, `(CompPinCount < 5)`, `OnLayer(…)`) makes the rule NOT a candidate and
+  is listed in `RuleResolution::excluded` with its expression — so "no rule
+  applies" can never hide an unread scope. On PCBA1 that is why `FanoutControl`
+  resolves to `Fanout_Default` (priority 5) while naming the four unread scopes.
+  `PCBRULES` prints the model — blank = summary of the open board, `FILE <board>`
+  = summary of a file, `NET <net> [LAYER <n>]` = the class and the winning rules
+  for that net, `PAD <designator>.<pad>` = same for a pad, whose net and layer are
+  read from the drawing. `PCBINFO` also prints the class and rule counters.
+- **A minimal DRC proves the chain net → class → scope → rule → measurement
+  (step S6).** `PCBDRC [FILE <board>]` (`core/pcb/Drc.{h,cpp}`) runs two checks:
+  WIDTH — every track and arc on copper must sit inside `[MINLIMIT, MAXLIMIT]` of
+  the Width rule resolved for its net; CLEARANCE — every pair of copper objects of
+  DIFFERENT nets on a common copper layer must respect the `GAP` of the resolved
+  Clearance rule. Distances are exact segment-segment / segment-circle, through-
+  hole pads are measured on every copper layer, and the tolerance is ONE FILE UNIT
+  (`2.54e-5 mm`): a 45-degree route cannot land exactly on a nominal gap. Measured:
+  **0 violations on both reference boards**, closest pair exactly `0.1016 mm` =
+  4 mil = the rule; 131 075 pairs on PCBA1, 150 702 on PCBB1, 0.5 s. What the check
+  does NOT cover is named in the report: the 293 / 270 pour objects (regions) are
+  drawn as outlines only and are excluded, and pad holes are not modelled.
+  This is also where a real reader bug surfaced: an Altium pad of shape 1 with two
+  DIFFERENT sides is an OVAL, and drawing it as a circle of radius max/2 swells it
+  by `(max-min)/2` on the short axis — 0.15 mm on R102.2 of PCBA1, six times that
+  board's 4 mil rule, and 16 phantom clearance breaches. The importer now draws the
+  stadium (capsule) it is, sixteen segments per cap, with both caps bulging
+  OUTWARD (a cap folded inward shrinks a 60×40 mil pad to 40 mil long, which the
+  S5 fixture caught).
+
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable

@@ -196,6 +196,12 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
     putMeta("workplane", planeToString(documentWorkplane(doc)));
     // The currently-open sketch survives save/load (0 = none).
     putMeta("active_sketch", QString::number(doc.activeSketch()));
+    // The PCB design model (net classes + design rules) of an imported board:
+    // one compact JSON object, so a saved .vkd carries the rules with the
+    // drawing and PCBRULES / PCBDRC work on it without the .PcbDoc.
+    if (doc.hasPcbDesign())
+        putMeta("pcb_design",
+                QString::fromUtf8(QJsonDocument(doc.pcbDesign()).toJson(QJsonDocument::Compact)));
     sqlite3_finalize(stmt);
 
     sqlite3_prepare_v2(db.get(),
@@ -425,6 +431,11 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
                     documentWorkplane(*doc) = *wp;
             } else if (key == QLatin1String("active_sketch"))
                 activeSketch = value.toLongLong();
+            else if (key == QLatin1String("pcb_design")) {
+                const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
+                if (jd.isObject())
+                    doc->setPcbDesign(jd.object());
+            }
         }
         sqlite3_finalize(stmt);
     }

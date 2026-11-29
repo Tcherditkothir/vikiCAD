@@ -278,7 +278,7 @@ QVector<StreamSpec> fixtureSpecs()
                           "ROTATION=90|LAYER=TOP|")});
     s.append({QStringLiteral("Pads6"), QStringLiteral("Data"),
               padRecord("1", 1, 0, 0, mil(500), mil(700), mil(60), mil(40), 2)
-                  + padRecord("2", 1, 1, 0, mil(520), mil(700), mil(60), mil(40), 1)
+                  + padRecord("2", 1, 1, 0, mil(520), mil(700), mil(60), mil(60), 1)
                   + padRecord("3", 74, 0xFFFF, 0, mil(540), mil(700), mil(50), mil(50), 1)});
     s.append({QStringLiteral("Tracks6"), QStringLiteral("Data"),
               trackRecord(1, 0, mil(500), mil(700), mil(520), mil(700), mil(10))
