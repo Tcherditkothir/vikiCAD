@@ -11,8 +11,8 @@ maintenant, recalculée à la demande : `core/sch/Netlist.{h,cpp}` (noyau pur, a
 document) + commande `NETLIST [TEXT|JSON|BOM] [path]` (`core/cmd/CommandsSch.cpp`).
 
 **Mesures.** PCBA : 172 broches, **172/172 rattachées à leur composant**, 43 désignateurs,
-36 nets (28 nommés), 28 broches orphelines. PCBB : 203 broches, 36 composants, 39 nets, 45
-orphelines. Suite complète sous Xvfb : **489 cas · 485 verts · 4 sautés · 9 806 assertions ·
+36 nets (28 nommés), 28 broches orphelines, 18 lignes de BOM. PCBB : 203 broches, 36
+composants, 45 nets (26 nommés), 39 orphelines, 14 lignes de BOM. Suite complète sous Xvfb : **489 cas · 485 verts · 4 sautés · 9 806 assertions ·
 0 échec** (avant : 480/476/4/9 738 — les 9 cas et 68 assertions en plus sont les miens ; les 4
 sautés sont les fixtures absentes de BigB, inchangés). Sans Xvfb, 5 cas `[render]` sautent en
 plus (pas de contexte GL) : 480 verts / 9 sautés.

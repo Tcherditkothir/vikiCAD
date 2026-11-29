@@ -794,7 +794,9 @@ an assembly exploded across the scene).
   document is NOT modified: no transaction, nothing to undo, no stale cache —
   an edited wire changes the next netlist immediately.
   Measured on the two S5M0 sheets: PCBA 172 pins / 43 designators / 36 nets /
-  28 orphans; PCBB 203 pins / 36 / 39 nets / 45 orphans.
+  28 orphans / 18 BOM lines; PCBB 203 pins / 36 / 45 nets / 39 orphans / 14 BOM
+  lines. A net with three or more pins is ordinary (`net GND kind=power
+  pins=42`, `net NetC8 kind=auto pins=3`).
 
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
