@@ -640,6 +640,9 @@ MainWindow::MainWindow()
     });
     connect(m_propsPanel, &PropertiesPanel::feedback, this,
             [this](const QString& msg) { m_commandBar->appendHistory(msg); });
+    // S3.3 — an in-place edit hands the keyboard back to the drawing area.
+    connect(m_propsPanel, &PropertiesPanel::focusCanvasRequested, this,
+            [this] { m_canvas->setFocus(Qt::OtherFocusReason); });
 
     adoptDocument(std::make_unique<Document>());
 
@@ -1129,6 +1132,17 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             result[QStringLiteral("layouts")] = queryjson::layoutsJson(*m_doc);
         if (kind == QLatin1String("describe"))
             result[QStringLiteral("describe")] = queryjson::describeJson(*m_doc);
+        if (kind == QLatin1String("view")) {
+            // World->screen mapping: a headless driver that measures real
+            // gestures (scripts/sch-ergo-bench.sh --target vikicad) clicks by
+            // world point, not by guessing pixels.
+            result[QStringLiteral("view")] = m_canvas->viewMapJson();
+        }
+        if (kind == QLatin1String("digest")) {
+            // The document's identity (see io/QueryJson.h): what "the same state"
+            // means across a save, which the SQLite container cannot say.
+            result[QStringLiteral("digest")] = queryjson::documentDigest(*m_doc);
+        }
         if (kind == QLatin1String("ui")) {
             // Layout self-description for the gui-smoke harness: the tool tab
             // strip and the tabified right-side docks.

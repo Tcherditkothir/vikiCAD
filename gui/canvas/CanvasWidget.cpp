@@ -6,6 +6,7 @@
 
 #include <QFontMetrics>
 #include <QImage>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QMenu>
 #include <QMouseEvent>
@@ -147,6 +148,28 @@ void CanvasWidget::rebuildStaticLayer()
 
     paintDocument(painter);
     m_staticDirty = false;
+}
+
+QJsonObject CanvasWidget::viewMapJson() const
+{
+    // The camera holds center/scale; the widget holds the rect, and the widget's
+    // place on the screen is the toplevel's. Under Xvfb (no window manager) that
+    // is the root position, which is exactly what an X11 driver addresses.
+    const QPoint origin = mapToGlobal(QPoint(0, 0));
+    QJsonObject canvas;
+    canvas.insert(QStringLiteral("x"), origin.x());
+    canvas.insert(QStringLiteral("y"), origin.y());
+    canvas.insert(QStringLiteral("w"), width());
+    canvas.insert(QStringLiteral("h"), height());
+    QJsonObject center;
+    center.insert(QStringLiteral("x"), m_camera.center().x);
+    center.insert(QStringLiteral("y"), m_camera.center().y);
+    QJsonObject out;
+    out.insert(QStringLiteral("canvas"), canvas);
+    out.insert(QStringLiteral("center"), center);
+    out.insert(QStringLiteral("pixels_per_mm"), m_camera.scale());
+    out.insert(QStringLiteral("mirror_x"), m_camera.mirroredX());
+    return out;
 }
 
 QImage CanvasWidget::contentImage()

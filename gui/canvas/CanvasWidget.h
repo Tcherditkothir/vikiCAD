@@ -45,6 +45,14 @@ public:
     // the interactive render is untouched.
     QImage contentImage();
 
+    // The world->screen mapping, for a HEADLESS DRIVER (the ergonomics harness of
+    // docs/SPEC-ergonomie-schema.md): an agent that measures real gestures has to
+    // know where a world point lands in screen pixels, and the answer depends on
+    // the canvas rect (docks eat width) and the zoom. Read-only; no side effect.
+    //   {"canvas":{"x","y","w","h"},"center":{"x","y"},"pixels_per_mm","mirror_x"}
+    // x/y are GLOBAL pixels (root window), so an X11 driver can click them.
+    QJsonObject viewMapJson() const;
+
     // Input-mode toggles (status bar buttons).
     SnapSettings& snapSettings() { return m_snapSettings; }
     void setOrtho(bool on) { m_ortho = on; }

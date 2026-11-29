@@ -19,6 +19,14 @@ QJsonArray notesJson(const Document& doc);
 QJsonArray blocksJson(const Document& doc);
 QJsonArray layoutsJson(const Document& doc);
 
+// The document's IDENTITY, as a string: sha256 over every entity in draw order,
+// typeName + its full JSON. Two documents with the same digest are the same
+// state — which the .vkd CONTAINER cannot say (SQLite rewrites pages, a save
+// after an undo can differ byte-wise without the document differing at all).
+// This is what "one ctrl+z restores the document exactly" is measured with
+// (docs/SPEC-ergonomie-schema.md, scénario SC).
+QString documentDigest(const Document& doc);
+
 // The machine half of "understand the model": a COMPUTED summary of the
 // whole document with numbers as numbers and NO brep blobs anywhere.
 //   units/entityCount/layerCount,
