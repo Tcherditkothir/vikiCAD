@@ -196,6 +196,7 @@ void registerSchCommands(CommandProcessor& p)
     registerSchPropsCommands(p);
     // S3.4 — SHEET, SHEETENTRY, SHEETINFO (CommandsHierarchy.cpp).
     registerHierarchyCommands(p);
+    registerSchGatewayCommands(p);
 }
 
 } // namespace viki

@@ -4,6 +4,61 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — S4 : passerelles schéma — netlist `.NET`/KiCad, PDF/SVG/DXF, lecture `.kicad_sch` ✅
+
+**Périmètre.** Carte `t_25e0df01`, branche `bigb/sch-gateways`. Quatre sorties et une seule entrée, toutes
+prouvées par un outil **qui n'est pas le nôtre** : export netlist `.NET` (Tafel/Protel, celui qu'Altium écrit),
+export netlist KiCad (`(export (version "E"))`), export PDF / SVG / DXF de la feuille, et **lecture** d'un
+`.kicad_sch` en consultation. Aucun `.SchDoc` écrit (décision S1 tenue), aucun KiCad écrit non plus : lire le
+format d'autrui est utile, l'écrire est un piège. Rien de CAM/Gerber, DRC, 3D/OCCT ; aucun test affaibli.
+
+**Fichiers.** `core/sch/NetlistExport.{h,cpp}` (deux rendus du **même** `Netlist` que `NETLIST` imprime),
+`core/sch/SchPlot.{h,cpp}` (PDF/SVG/DXF depuis le **même** flux de primitives que le canevas —
+`Entity::buildPrimitives` : il n'y a pas de second moteur de rendu à garder en phase), `core/io/KicadSchIo.{h,cpp}`
+(lecteur s-expression maison, `lib_symbols` inclus), `core/cmd/CommandsSchGateways.cpp` (`EXPORTNET`,
+`SCHPLOT`), `scripts/netlist-diff.py` (l'arbitre, qui ne partage aucun code avec vikiCAD), dispatch
+`.kicad_sch` dans `io/FileOpen`, `tests/test_sch_gateways.cpp`.
+
+**Preuve 1 — chaque export ouvert par un tiers.**
+`pdftoppm -r 150 -png` (poppler) sur notre PDF : `(192, 242)` px, **357 pixels d'encre**, 2 textes dessinés.
+`ezdxf 1.4.5` sur notre DXF : `{'LWPOLYLINE': 8, 'TEXT': 2}`, textes lus `['VIN', 'GND']`. `xml.etree` sur notre
+SVG : 14 nœuds, `<path>` + `<text>` présents. Page **32,4 × 41,0 mm** pour une feuille de 2 résistances : 1:1 en
+millimètres, aucune mise à l'échelle cachée.
+
+**Preuve 2 — diff de netlist contre un tiers.** Fixture `.kicad_sch` réelle (2 résistances en série, un label
+`VIN`, un port global `GND`) écrite à la main **et acceptée par `kicad-cli 9.0.8`**, qui en tire
+`VIN→R1-1`, `GND→R2-2`, net sans nom `→{R1-2,R2-1}`. Notre export `.NET` :
+`python3 scripts/netlist-diff.py ours.NET kicad_ref.net` → `2 composants, 3 nets, 4 pins` de chaque côté,
+**écart unique et nommé** : le net sans nom s'appelle `NetC1` chez nous et `Net-(R1-Pad2)` chez KiCad (mêmes
+membres). Notre export **KiCad** contre le même fichier : `RESULT: identical net-for-net` (noms compris).
+
+**Écart nommé, pas contourné** : `altium2kicad` (perl, cloné ce soir) convertit bien `S5M0PCBA1.SchDoc` en `.sch`
+legacy, mais `kicad-cli sch export netlist` en tire **0 net** (787 octets d'en-tête) — même constat que S1. Ce
+`.sch` ne peut donc pas servir de juge sémantique pour la carte réelle ; le juge utilisé est la fixture
+`.kicad_sch` ci-dessus, que `kicad-cli` parse réellement. Sur la vraie carte, notre `.NET` sort
+**43 composants, 36 nets, 144 pins** — chiffres identiques au JSON de S2 (`components 43`, `nets 36`,
+`pins_in_nets 144`) et les **28** broches restantes sont les orphelines que `NETLIST` nomme déjà.
+
+**Deux pièges payés (à ne pas repayer).**
+1. **Décalage d'un argument.** Les primitives s-expression rangent le mot-clé en tête : `kids[0]` est le
+   **premier argument**. Mes appels étaient écrits 1-based (`at->num(1)` pour x) → toutes les broches tombaient
+   au même point et les quatre pins d'une feuille se retrouvaient dans **un seul net**, sans erreur ni
+   avertissement. Symptôme mesuré : `net GND pins=4` au lieu de 3 nets.
+2. **L'espace de symbole KiCad est Y VERS LE HAUT** alors que la feuille est Y vers le bas. Sans le
+   double retournement (`p.y = -p.y` puis translation, puis flip de feuille), le lecteur joint `R1-1` avec
+   `R1-2` : la netlist est **fausse mais plausible**. C'est le test qui le dit, pas l'œil — d'où l'assertion
+   écrite avec les deux désignateurs à la fois.
+
+**Une décision sans Lex, consignée ici** : les exports ne portent **ni date ni heure**. Altium estampille ses
+netlists, ce qui fait différer deux exports du même design à la quatrième ligne — et la carte demande un diff.
+Corollaire : les composants sont triés par désignateur, les nets par nom, les broches par (désignateur, pin).
+
+**Tests.** `560 cas · 551 verts · 9 sautés · 10 610 assertions · 0 échec` (avant : 553 · 544 · 9 · 10 524 ; les
+7 nouveaux cas ajoutent 86 assertions). Le PDF en test ne dessine pas les textes faute de `QGuiApplication`
+(pas de base de polices) : c'est **averti** dans `warnings`, pas contourné en silence ; le binaire GUI/CLI, lui,
+les dessine — c'est le PDF passé à `pdftoppm` ci-dessus.
+
+---
 ## 2026-11-29 (nuit) — S3.3 : annotation stable + propriétés en place et en groupe ✅ (fa2223b, c96ae65, d805dcd, ad8284b, fusion 47e51c4)
 
 **Périmètre.** Carte `t_665ceda4`. Deux promesses opposables, chiffrées par `docs/SPEC-ergonomie-schema.md` :
