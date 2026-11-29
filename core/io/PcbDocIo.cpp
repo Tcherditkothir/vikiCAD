@@ -323,9 +323,17 @@ void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, 
                             ? m_comps.at(compIndex).designator
                             : QString();
     EntityId id = kInvalidEntityId;
+    const bool onNet = netIndex >= 0 && netIndex < m_netNames.size();
     if (shape == 1 || (std::abs(size.x - size.y) < 1e-9 && shape != 2)) {
-        auto c = std::make_unique<CircleEntity>(center, std::max(size.x, size.y) / 2.0);
+        const double r = std::max(size.x, size.y) / 2.0;
+        auto c = std::make_unique<CircleEntity>(center, r);
         id = add(std::move(c), layer, "pad", netIndex);
+        if (onNet) {
+            // A circle's ring is not walked by addStroke, so its extent has to
+            // be taken here or the copper bounds would stop at the centre.
+            noteBounds(Vec2d{center.x - r, center.y - r});
+            noteBounds(Vec2d{center.x + r, center.y + r});
+        }
     } else {
         // Rect (and the octagon, drawn as its bounding octagon): corners rotated
         // about the pad centre by the pad's own DIRECTION.
@@ -350,7 +358,6 @@ void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, 
         e->setExtraValue(QStringLiteral("pcb.comp"), ref);
         e->setExtraValue(QStringLiteral("pcb.pad"), padName);
     }
-    noteBounds(center);
 }
 
 void Reader::addArc(const QByteArray& sub, int layer, int netIndex)

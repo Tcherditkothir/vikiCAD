@@ -110,8 +110,11 @@ Connectivity buildConnectivity(const Document& doc)
 
     for (auto& kv : byName) {
         NetNode& n = kv.second;
+        // Sorted, NOT de-duplicated: a board that carries the same designator
+        // twice (S5M0PCBA1 has two C118) really has two pads there, and the pad
+        // totals have to add up. The set-based comparison below collapses them
+        // on its own.
         std::sort(n.pads.begin(), n.pads.end());
-        n.pads.erase(std::unique(n.pads.begin(), n.pads.end()), n.pads.end());
         c.nets.push_back(n);
     }
     std::sort(c.nets.begin(), c.nets.end(),
@@ -237,9 +240,11 @@ CrossReport crossCheck(const sch::Netlist& sch, const Connectivity& pcb)
     // 2. Pair what is left by content: identical pad set under another name is
     //    a rename, not a divergence (Altium names board nets after their first
     //    pad). A pad set shared by several nets pairs once, deterministically.
+    // Only a NAMED net can be renamed: an unnamed net carries no name to be
+    // different from, so it is left to the "one side only" buckets below.
     std::multimap<std::set<QString>, QString> schByContent;
     for (const auto& kv : schByName)
-        if (!pairedSch.count(kv.first))
+        if (!kv.first.isEmpty() && !pairedSch.count(kv.first))
             schByContent.emplace(kv.second, kv.first);
     for (const auto& kv : pcbByName) {
         if (pairedPcb.count(kv.first))

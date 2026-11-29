@@ -1,0 +1,422 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include <cstring>
+
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
+#include <QVector>
+
+#include "doc/Annotations.h"
+#include "doc/Document.h"
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
+#include "io/PcbDocIo.h"
+#include "io/altium/Cfb.h"
+
+// S5 — the Altium .PcbDoc container and record framing, on BYTES BUILT HERE.
+//
+// The fixture below is a real MS-CFB document (header, FAT, directory with a
+// storage per record type, mini stream) whose streams are real PcbDoc record
+// runs: u32 length + ASCII property records for Nets6 / Components6 /
+// Polygons6, and type byte + length-prefixed sub-records for Pads6 / Tracks6.
+// Nothing about the format is faked: the offsets asserted here are the ones
+// KiCad 9.0.8's importer reads, and the real S5M0 boards
+// (tests/test_pcb_netlist.cpp) land on the same numbers.
+//
+// Two properties are worth more than the counts themselves and are asserted
+// explicitly:
+//   * a stream addressed by BARE name is ambiguous in a .PcbDoc (several
+//     storages own a stream called "Data"), so the reader must key by full
+//     path — the fixture gives two storages a "Data" stream with different
+//     content;
+//   * every stream must be walked to its exact size, so the fixture's records
+//     are written flush against the end of their stream.
+
+using namespace viki;
+
+namespace {
+
+void put16(QByteArray& d, int o, quint16 v)
+{
+    d[o] = char(v & 0xFF);
+    d[o + 1] = char((v >> 8) & 0xFF);
+}
+
+void put32(QByteArray& d, int o, quint32 v)
+{
+    for (int i = 0; i < 4; ++i)
+        d[o + i] = char((v >> (8 * i)) & 0xFF);
+}
+
+void put64(QByteArray& d, int o, quint64 v)
+{
+    for (int i = 0; i < 8; ++i)
+        d[o + i] = char((v >> (8 * i)) & 0xFF);
+}
+
+void putDouble(QByteArray& d, int o, double v)
+{
+    quint64 bits = 0;
+    static_assert(sizeof(double) == sizeof(quint64), "IEEE-754 double expected");
+    std::memcpy(&bits, &v, 8);
+    put64(d, o, bits);
+}
+
+// One stream of the fixture: a storage name (empty = a stream at the root, the
+// way "FileHeaderSix" and "FileHeader" live in a real .PcbDoc) and its bytes.
+struct StreamSpec {
+    QString storage;
+    QString name;
+    QByteArray data;
+};
+
+// A minimal but valid MS-CFB document. Directory shape: the root's child link
+// starts a sibling chain of top-level entries; a storage in that chain points at
+// its own stream through its child link, and a stream at the root is a member of
+// the chain itself. The links do not have to form a balanced red-black tree for
+// a reader that only walks them, but they ARE linked — the storage/stream
+// association is exercised, not bypassed.
+QByteArray buildCfb(const QVector<StreamSpec>& specs)
+{
+    struct Entry {
+        QString name;
+        int type = 2; // 1 storage, 2 stream, 5 root
+        quint32 right = 0xFFFFFFFF;
+        quint32 child = 0xFFFFFFFF;
+        quint32 start = 0xFFFFFFFF;
+        quint64 size = 0;
+    };
+    QVector<Entry> entries;
+    entries.append(Entry{QStringLiteral("Root Entry"), 5});
+    QVector<int> top; // root's children, chained by `right`
+
+    for (const StreamSpec& s : specs) {
+        if (s.storage.isEmpty()) {
+            entries.append(Entry{s.name, 2, 0xFFFFFFFF, 0xFFFFFFFF, 0, quint64(s.data.size())});
+            top.append(entries.size() - 1);
+            continue;
+        }
+        const int storage = entries.size();
+        entries.append(Entry{s.storage, 1});
+        entries.append(Entry{s.name, 2, 0xFFFFFFFF, 0xFFFFFFFF, 0, quint64(s.data.size())});
+        entries[storage].child = quint32(entries.size() - 1);
+        top.append(storage);
+    }
+    for (int k = 0; k + 1 < top.size(); ++k)
+        entries[top.at(k)].right = quint32(top.at(k + 1));
+    entries[0].child = quint32(top.first());
+
+    // Mini stream: every stream here is under the 4096-byte cutoff, so all of
+    // them live in 64-byte mini sectors, exactly like the real boards' small
+    // streams.
+    QByteArray mini;
+    int specIndex = 0;
+    for (int i = 0; i < entries.size(); ++i) {
+        if (entries.at(i).type != 2)
+            continue;
+        Entry& e = entries[i];
+        e.start = quint32(mini.size() / 64);
+        mini += specs.at(specIndex++).data;
+        while (mini.size() % 64)
+            mini.append('\0');
+    }
+    const int miniSectors = int(mini.size() / 64);
+    const int miniStreamSectors = std::max(1, int((mini.size() + 511) / 512));
+
+    const int dirSectors = int((entries.size() + 3) / 4);
+    const int total = 1 + dirSectors + 1 + miniStreamSectors;
+    QByteArray doc(512 * (1 + total), '\0'); // + the 512-byte header
+
+    const uchar magic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
+    for (int i = 0; i < 8; ++i)
+        doc[i] = char(magic[i]);
+    put16(doc, 0x18, 0x003E);
+    put16(doc, 0x1A, 3);
+    put16(doc, 0x1C, 0xFFFE);
+    put16(doc, 0x1E, 9); // 512-byte sectors
+    put16(doc, 0x20, 6); // 64-byte mini sectors
+    put32(doc, 0x2C, 1);              // FAT sectors
+    put32(doc, 0x30, 1);             // directory starts at sector 1
+    put32(doc, 0x38, 4096);          // mini stream cutoff
+    put32(doc, 0x3C, quint32(1 + dirSectors)); // mini FAT
+    put32(doc, 0x40, 1);
+    put32(doc, 0x44, 0xFFFFFFFE);    // no DIFAT chain
+    put32(doc, 0x48, 0);
+    put32(doc, 0x4C, 0);            // FAT lives in sector 0
+    for (int i = 1; i < 109; ++i)
+        put32(doc, 0x4C + 4 * i, 0xFFFFFFFF);
+
+    // FAT (sector 0).
+    const int fat = 512;
+    for (int i = 0; i < 128; ++i)
+        put32(doc, fat + 4 * i, 0xFFFFFFFF);
+    put32(doc, fat, 0xFFFFFFFD); // the FAT itself
+    for (int i = 0; i < dirSectors; ++i)
+        put32(doc, fat + 4 * (1 + i), i + 1 < dirSectors ? quint32(2 + i) : 0xFFFFFFFE);
+    put32(doc, fat + 4 * (1 + dirSectors), 0xFFFFFFFE); // mini FAT: one sector
+    for (int i = 0; i < miniStreamSectors; ++i)
+        put32(doc, fat + 4 * (2 + dirSectors + i),
+              i + 1 < miniStreamSectors ? quint32(3 + dirSectors + i) : 0xFFFFFFFE);
+
+    // Directory.
+    const int dir = 1024;
+    for (int i = 0; i < entries.size(); ++i) {
+        const int off = dir + 128 * i;
+        const Entry& e = entries.at(i);
+        const int chars = int(e.name.size());
+        for (int k = 0; k < chars && k < 31; ++k)
+            put16(doc, off + 2 * k, quint16(e.name.at(k).unicode()));
+        put16(doc, off + 64, quint16(2 * (chars + 1)));
+        doc[off + 66] = char(e.type);
+        doc[off + 67] = char(1); // black
+        put32(doc, off + 68, 0xFFFFFFFF); // left
+        put32(doc, off + 72, e.right);
+        put32(doc, off + 76, e.child);
+        put32(doc, off + 116, e.start);
+        put64(doc, off + 120, e.size);
+    }
+
+    // Mini FAT (one sector).
+    const int miniFat = 512 * (2 + dirSectors); // sector index 1 + dirSectors
+    for (int i = 0; i < 128; ++i)
+        put32(doc, miniFat + 4 * i, 0xFFFFFFFF);
+    for (int i = 0; i < miniSectors; ++i)
+        put32(doc, miniFat + 4 * i, i + 1 < miniSectors ? quint32(i + 1) : 0xFFFFFFFE);
+
+    // The root entry's Start/Size ARE the mini stream (MS-CFB §2.6): a reader
+    // that does not set them here reads every small stream as empty.
+    put32(doc, dir + 116, quint32(2 + dirSectors));
+    put64(doc, dir + 120, quint64(mini.size()));
+
+    // Mini stream content.
+    const int miniStart = 512 * (3 + dirSectors); // sector index 2 + dirSectors
+    for (int i = 0; i < mini.size(); ++i)
+        doc[miniStart + i] = mini.at(i);
+    return doc;
+}
+
+QByteArray asciiRecord(const QByteArray& body)
+{
+    QByteArray rec;
+    QByteArray len(4, '\0');
+    rec.append(len);
+    rec.append(body);
+    rec.append('\0');
+    put32(rec, 0, quint32(rec.size() - 4));
+    return rec;
+}
+
+QByteArray withLength(const QByteArray& payload)
+{
+    QByteArray out(4, '\0');
+    put32(out, 0, quint32(payload.size()));
+    out.append(payload);
+    return out;
+}
+
+// Pads6: type 2, sub-record 1 = designator, 5 = size & shape (171 bytes in the
+// reference files), 6 = per-layer sizes (absent in these records).
+QByteArray padRecord(const QByteArray& designator, int layer, int net, int component,
+                     int x, int y, int w, int h, int shape)
+{
+    QByteArray sub1;
+    sub1.append(char(designator.size()));
+    sub1.append(designator);
+    QByteArray sub5(171, '\0');
+    sub5[0] = char(layer);
+    put16(sub5, 3, quint16(net));
+    put16(sub5, 7, quint16(component));
+    put32(sub5, 13, quint32(x));
+    put32(sub5, 17, quint32(y));
+    put32(sub5, 21, quint32(w));
+    put32(sub5, 25, quint32(h));
+    put32(sub5, 45, 0); // hole size
+    sub5[49] = char(shape);
+    putDouble(sub5, 52, 0.0);
+
+    QByteArray rec(1, char(2));
+    rec.append(withLength(sub1));
+    rec.append(withLength(QByteArray(1, '\0')));
+    rec.append(withLength(QByteArray(5, '\0')));
+    rec.append(withLength(QByteArray(1, '\0')));
+    rec.append(withLength(sub5));
+    rec.append(withLength(QByteArray()));
+    return rec;
+}
+
+// Tracks6: type 4, one 49-byte sub-record (the length the reference files use).
+QByteArray trackRecord(int layer, int net, int x1, int y1, int x2, int y2, int width)
+{
+    QByteArray sub(49, '\0');
+    sub[0] = char(layer);
+    put16(sub, 3, quint16(net));
+    put32(sub, 13, quint32(x1));
+    put32(sub, 17, quint32(y1));
+    put32(sub, 21, quint32(x2));
+    put32(sub, 25, quint32(y2));
+    put32(sub, 29, quint32(width));
+    return QByteArray(1, char(4)) + withLength(sub);
+}
+
+QByteArray pcbHeader() { return QByteArray("\x13\x00\x00\x00\x13PCB 6.0 Binary File", 27); }
+
+// 1 mil = 10 000 internal units.
+constexpr int mil(int v) { return v * 10000; }
+
+// The fixture board: two nets, one component, three pads (one without net) and
+// two tracks (one net-less, i.e. artwork rather than copper).
+QVector<StreamSpec> fixtureSpecs()
+{
+    QVector<StreamSpec> s;
+    s.append({QString(), QStringLiteral("FileHeaderSix"), pcbHeader()});
+    s.append({QStringLiteral("Nets6"), QStringLiteral("Data"),
+              asciiRecord("|NAME=GND|") + asciiRecord("|NAME=+3V3|")});
+    s.append({QStringLiteral("Components6"), QStringLiteral("Data"),
+              asciiRecord("|SOURCEDESIGNATOR=U1|PATTERN=SOP8|X=500mil|Y=700mil|"
+                          "ROTATION=90|LAYER=TOP|")});
+    s.append({QStringLiteral("Pads6"), QStringLiteral("Data"),
+              padRecord("1", 1, 0, 0, mil(500), mil(700), mil(60), mil(40), 2)
+                  + padRecord("2", 1, 1, 0, mil(520), mil(700), mil(60), mil(40), 1)
+                  + padRecord("3", 74, 0xFFFF, 0, mil(540), mil(700), mil(50), mil(50), 1)});
+    s.append({QStringLiteral("Tracks6"), QStringLiteral("Data"),
+              trackRecord(1, 0, mil(500), mil(700), mil(520), mil(700), mil(10))
+                  + trackRecord(1, 0xFFFF, mil(560), mil(700), mil(580), mil(700), mil(10))});
+    s.append({QStringLiteral("Polygons6"), QStringLiteral("Data"),
+              asciiRecord("|NAME=71,78,68|NET=0|LAYER=TOP|")});
+    // Two storages whose stream is called "Data" but whose content differs: the
+    // bare name cannot tell them apart, the full path can.
+    s.append({QStringLiteral("Texts6"), QStringLiteral("Data"), QByteArray("text", 4)});
+    return s;
+}
+
+QString writeTemp(const QTemporaryDir& dir, const char* name, const QByteArray& data)
+{
+    const QString path = dir.path() + QLatin1Char('/') + QLatin1String(name);
+    QFile f(path);
+    REQUIRE(f.open(QIODevice::WriteOnly));
+    f.write(data);
+    f.close();
+    return path;
+}
+
+} // namespace
+
+TEST_CASE("PcbDoc: the container is keyed by stream path, not by stream name", "[pcbdoc]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = writeTemp(dir, "fixture.PcbDoc", buildCfb(fixtureSpecs()));
+
+    QFile f(path);
+    REQUIRE(f.open(QIODevice::ReadOnly));
+    altium::Cfb cfb;
+    QString error;
+    REQUIRE(cfb.open(f.readAll(), error));
+    REQUIRE(error.isEmpty());
+
+    // "Data" is not a stream: it is six different streams.
+    REQUIRE_FALSE(cfb.contains(QStringLiteral("Data")));
+    REQUIRE(cfb.contains(QStringLiteral("Nets6/Data")));
+    REQUIRE(cfb.contains(QStringLiteral("Pads6/Data")));
+    REQUIRE(cfb.contains(QStringLiteral("Texts6/Data")));
+    REQUIRE(cfb.contains(QStringLiteral("FileHeaderSix")));
+    REQUIRE(cfb.stream(QStringLiteral("Texts6/Data")) == QByteArray("text", 4));
+    REQUIRE(cfb.stream(QStringLiteral("FileHeaderSix")) == pcbHeader());
+    REQUIRE(cfb.paths().size() == 7);
+}
+
+TEST_CASE("PcbDoc: a board reads back net for net, pad for pad", "[pcbdoc]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = writeTemp(dir, "fixture.PcbDoc", buildCfb(fixtureSpecs()));
+
+    REQUIRE(looksLikePcbDoc(path));
+    const PcbDocImportResult r = importPcbDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.error.isEmpty());
+
+    REQUIRE(r.stats.nets == 2);
+    REQUIRE(r.stats.components == 1);
+    REQUIRE(r.stats.pads == 3);
+    REQUIRE(r.stats.padsWithoutNet == 1);
+    REQUIRE(r.stats.tracks == 2);
+    REQUIRE(r.stats.tracksWithNet == 1);
+    REQUIRE(r.stats.vias == 0);
+    REQUIRE(r.stats.regions == 0);
+    REQUIRE(r.stats.polygons == 1);
+    REQUIRE(r.stats.copperObjects == 1); // the net-less track is artwork, not copper
+    REQUIRE(r.stats.drawings == 1);
+    REQUIRE(r.stats.skipped == 0);
+    REQUIRE(r.stats.texts == 1);
+    REQUIRE(r.document != nullptr);
+
+    // Units: 1/10 000 mil -> mm, and the extents are the COPPER, edges
+    // included, net-less pads excluded. Pad 1 is a 60x40 mil rect at
+    // (500,700) mil and pad 2 a 60 mil circle at (520,700): x runs 470..550 mil
+    // and y starts at 670 mil. Pad 3 (540 mil, 50 mil circle) carries no net,
+    // so it must NOT widen the copper extents.
+    REQUIRE(r.stats.minX == Catch::Approx(470 * 0.0254).margin(1e-9));
+    REQUIRE(r.stats.maxX == Catch::Approx(550 * 0.0254).margin(1e-9));
+    REQUIRE(r.stats.minY == Catch::Approx(670 * 0.0254).margin(1e-9));
+
+    // The tags the connectivity model reads.
+    int pads = 0, netted = 0;
+    for (const EntityId id : r.document->drawOrder()) {
+        const Entity* e = r.document->entity(id);
+        REQUIRE(e != nullptr);
+        const QJsonObject& x = e->extra();
+        if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("pad"))
+            continue;
+        ++pads;
+        if (!x.value(QStringLiteral("pcb.net")).toString().isEmpty())
+            ++netted;
+        if (x.value(QStringLiteral("pcb.pad")).toString() == QLatin1String("1")) {
+            REQUIRE(x.value(QStringLiteral("pcb.net")).toString() == QLatin1String("GND"));
+            REQUIRE(x.value(QStringLiteral("pcb.comp")).toString() == QLatin1String("U1"));
+        }
+    }
+    REQUIRE(pads == 3);
+    REQUIRE(netted == 2);
+}
+
+TEST_CASE("PcbDoc: refusals name what the file actually is", "[pcbdoc]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+
+    SECTION("not a compound document at all")
+    {
+        const QString path = writeTemp(dir, "plain.PcbDoc", QByteArray(4096, 'x'));
+        REQUIRE_FALSE(looksLikePcbDoc(path));
+        const PcbDocImportResult r = importPcbDoc(path);
+        REQUIRE_FALSE(r.ok);
+        REQUIRE(r.error.contains(QStringLiteral("OLE2")));
+    }
+
+    SECTION("a compound document that is a schematic, not a board")
+    {
+        QVector<StreamSpec> specs;
+        specs.append({QString(), QStringLiteral("FileHeader"),
+                      QByteArray("|HEADER=Schematic Capture Binary File|")});
+        const QString path = writeTemp(dir, "sheet.PcbDoc", buildCfb(specs));
+        REQUIRE_FALSE(looksLikePcbDoc(path));
+        const PcbDocImportResult r = importPcbDoc(path);
+        REQUIRE_FALSE(r.ok);
+        REQUIRE(r.error.contains(QStringLiteral("not an Altium PCB")));
+    }
+
+    SECTION("a board whose Nets6 framing is broken is reported, not read past")
+    {
+        QVector<StreamSpec> specs = fixtureSpecs();
+        specs[1].data = QByteArray("\xFF\xFF\x00\x00|NAME=GND|"); // length past the end
+        const QString path = writeTemp(dir, "broken.PcbDoc", buildCfb(specs));
+        const PcbDocImportResult r = importPcbDoc(path);
+        REQUIRE(r.ok); // the pads and the artwork are still readable
+        REQUIRE(r.stats.nets == 0);
+        REQUIRE_FALSE(r.warnings.isEmpty());
+        REQUIRE(r.warnings.first().contains(QStringLiteral("Nets6")));
+    }
+}
