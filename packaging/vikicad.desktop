@@ -9,4 +9,4 @@ Icon=vikicad
 Terminal=false
 Categories=Graphics;Engineering;
 MimeType=application/x-vikicad;image/vnd.dxf;image/vnd.dwg;
-StartupWMClass=vikicad
+StartupWMClass=VikiCAD
