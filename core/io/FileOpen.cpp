@@ -10,6 +10,7 @@
 #include "io/EagleImporter.h"
 #include "io/GerberKit.h"
 #include "io/NativeStore.h"
+#include "io/SchDocIo.h"
 #include "io/StepIo.h"
 #include "io/StlIo.h"
 
@@ -228,6 +229,48 @@ OpenFileResult openFileAny(const QString& path)
                        .arg(imp.skipped)
                        .arg(imp.skippedTypes.join(QStringLiteral(", ")));
         r.messages.append(msg);
+        r.ok = true;
+        return r;
+    }
+
+    // Altium Designer schematic. Extension first, then the OLE2 + FileHeader
+    // sniff so a renamed file still opens and a .SchLib is refused instead of
+    // drawing an empty page.
+    if (ends(".schdoc") || looksLikeSchDoc(path)) {
+        SchDocImportResult imp = importSchDoc(path);
+        if (!imp.ok) {
+            r.error = imp.error;
+            return r;
+        }
+        r.document = std::move(imp.document);
+        r.kind = QStringLiteral("schdoc");
+        r.imported = imp.entities;
+        r.skipped = imp.skipped;
+        r.skippedTypes = imp.skippedTypes;
+        r.components = imp.components;
+        r.pins = imp.pins;
+        r.sheetSymbols = imp.sheetSymbols;
+        r.sheetSize = imp.sheetSize;
+        r.warnings = imp.warnings;
+        r.layers = imp.layers;
+        QString msg = QStringLiteral("Imported Altium schematic %1: %2 entities, "
+                                     "%3 component(s), %4 pin(s)")
+                          .arg(path)
+                          .arg(imp.entities)
+                          .arg(imp.components)
+                          .arg(imp.pins);
+        if (imp.sheetSymbols > 0)
+            msg += QStringLiteral(", %1 child sheet box(es)").arg(imp.sheetSymbols);
+        if (!imp.sheetSize.isEmpty())
+            msg += QStringLiteral(" — page %1").arg(imp.sheetSize);
+        if (imp.skipped > 0)
+            msg += QStringLiteral(" (%1 record(s) not drawn: %2)")
+                       .arg(imp.skipped)
+                       .arg(imp.skippedTypes.join(QStringLiteral(", ")));
+        r.messages.append(msg);
+        r.messages.append(QStringLiteral("  geometry is viewing-grade: no nets are built"));
+        for (const QString& w : imp.warnings)
+            r.messages.append(QStringLiteral("  %1").arg(w));
         r.ok = true;
         return r;
     }

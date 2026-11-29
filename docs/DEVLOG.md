@@ -4,6 +4,69 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 — Altium .SchDoc : lecture du binaire, import CAD 2D (étape S1)
+
+Mandat de Lex : « ajouter un outil de dessin de schémas électroniques, et pouvoir
+convertir ses schémas `.SchDoc` en CAD 2D ». Le chantier est découpé en S0→S4
+(lecture, import, sémantique/netlist, éditeur, passerelles) ; cette entrée couvre
+**S0+S1**. Le socle de données retenu est le « natif léger » : le schéma reste un
+document vikiCAD ordinaire (calques, entités 2D, blocs), et la sémantique
+électrique voyage dans le sac JSON libre de chaque entité (`Entity::extra`) au
+lieu d'un second modèle d'entités à maintenir.
+
+**Ce que le fichier est vraiment.** Un `.SchDoc` est un conteneur OLE2 (CFB) dont
+le stream `FileHeader` contient des records **texte** `|RECORD=27|X1=180|Y1=650|…`.
+Le format est documenté publiquement (python-altium `format.md`), donc le travail
+n'est pas du reverse-engineering : c'est un parseur et un mapping. Trois mesures
+ont fixé le mapping, toutes recoupées sur les fichiers réels de Lex :
+
+- **les symboles sont DANS le `.SchDoc`** (132 lignes, 54 rects, 6 polygones, 1 arc
+  rattachés aux composants de S5M0PCBA) → aucun `.SchLib` à consulter ;
+- **1 unité = 1/100" = 0,254 mm**, origine en bas-gauche, y vers le haut (un pas de
+  10 unités entre les broches d'un `Header 6` = 2,54 mm ; `SHEETSTYLE=6` donne
+  1500×950 unités = 381×241,3 mm, ce que le fichier déclare aussi en `CUSTOMX/Y`) ;
+- **l'extrémité électrique d'une broche n'est pas `LOCATION`** mais
+  `LOCATION + direction(PINCONGLOMERATE & 3) × PINLENGTH`. Mesuré : 122 des 172
+  broches de PCBA tombent pile sur un sommet de fil ou une ancre d'étiquette, et
+  **zéro** sur `LOCATION` (PCBB : 132 sur 203, zéro). C'est cette règle, et non la
+  position affichée, qu'un constructeur de nets devra utiliser — elle est déjà
+  encodée dans l'import (`sch.tipx`/`sch.tipy`).
+
+**Livré.** `core/io/SchDocIo.{h,cpp}` : lecteur CFB autonome (header, DIFAT, FAT,
+mini-FAT, mini-stream ; aucun ajout dans `third_party`), parseur de records
+acceptant les deux trames rencontrées (longueur u32 comme l'écrit AD, et la trame
+documentée u16 + octet de type), décodage Windows-1252 sans dépendre d'ICU (table
+C1 de 32 entrées), puis mapping de 20 types de records vers les entités du noyau.
+Les couleurs Delphi BGR sont préservées par entité ; cinq calques nommés
+(`Feuille`, `Composants`, `Fils`, `Ports`, `Etiquettes`), la couche « 0 » résiduelle
+est retirée, les remplissages (`ISSOLID`/`AREACOLOR`) passent en `HatchEntity`
+SOLID. Câblé sur les trois canaux (CLI `open`, IPC `open`, File>Open) avec le même
+dispatch, plus `.SchDoc` dans le filtre du dialogue.
+
+**Refus explicites plutôt que demi-lecture** : un `.SchLib` (même conteneur, mais
+« Schematic Library Editor » et un stream par composant) est refusé en le nommant ;
+un fichier non-CFB aussi. Les approximations sont nommées dans `warnings` : arcs
+elliptiques et Béziers échantillonnés, texte du cartouche non dessiné (le cadre
+l'est), images (`RECORD=30`, zlib dans le stream `Storage`) sautées.
+
+**Vérification.** 5 cas Catch2, 76 assertions. Les deux goldens sont **générés en
+mémoire** (un CFB complet construit par le test) pour ne pas committer de binaire
+et pour couvrir les deux trames ; ils verrouillent aussi la règle de l'extrémité de
+broche sur un cas où `LOCATION` et le tip diffèrent. Les tests réels (PCBA, PCBB,
+une feuille DDR3 de 132 composants) SKIP si `~/computer/sch-ref` est absent.
+Suite complète : **480 cas · 476 verts · 4 sautés · 9 738 assertions · 0 échec**
+(avant : 475/471/4/9 662). Round-trip `.vkd` vérifié : les rôles et compteurs
+survivent à save-as + reopen. Rendu contrôlé à l'œil sous Xvfb : cadre de page,
+composants remplis avec broches numérotées, fils, ports d'alimentation, textes
+verticaux des composants pivotés — rien de cassé.
+
+**Piège consigné.** `Cfb::looksLike()` validait `size() >= 512` ; appelée sur les
+8 octets du magic par `looksLikeSchDoc()`, elle répondait toujours faux — le CLI
+fonctionnait quand même (l'extension `.schdoc` court-circuitait le sniff), donc le
+bug ne se voyait qu'en test. Séparer le test du magic de la validation de taille.
+
+---
+
 ## 2026-11-29 — File>Open : plusieurs Gerbers d'un coup, un calque par fichier
 
 Demande de Lex : « quand j'ouvre, pouvoir en sélectionner plusieurs et qu'ils se

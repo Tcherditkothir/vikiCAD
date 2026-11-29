@@ -78,6 +78,7 @@ add_library(vikicore STATIC
     io/ObjIo.cpp
     io/GerberIo.cpp
     io/EagleImporter.cpp
+    io/SchDocIo.cpp
     io/GerberWriter.cpp
     io/ExcellonIo.cpp
     io/ExcellonWriter.cpp

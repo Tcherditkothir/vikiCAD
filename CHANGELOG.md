@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Altium Designer schematics (`.SchDoc`) open natively as 2D drawing
+  (viewing-grade).** A `.SchDoc` is an OLE2 compound document whose
+  `FileHeader` stream holds text property records, so the importer is a
+  parser, not a reverse-engineering job: `core/io/SchDocIo.{h,cpp}` carries a
+  self-contained CFB reader (header/DIFAT/FAT/mini-FAT/mini-stream, no new
+  dependency), accepts both record framings found in the wild, and maps 20
+  record kinds to core entities. Symbol primitives live IN the file, so no
+  `.SchLib` is consulted. Coordinates are 1/100 inch (0.254 mm), origin
+  bottom-left, y up; Delphi BGR colours are preserved per entity; fills
+  become SOLID hatches; the drawing lands on five named layers (`Feuille`,
+  `Composants`, `Fils`, `Ports`, `Etiquettes`). Wired into all three channels
+  (CLI `open`, IPC `open`, File>Open, `dispatch:"schdoc"`). Electrical meaning
+  rides in each entity's open JSON bag (`sch.role`, and for pins
+  `sch.tipx`/`sch.tipy` — the electrical end is `LOCATION + direction ×
+  PINLENGTH`, measured on the real sheets: 122/172 and 132/203 pin tips land
+  on a connection point, zero land on `LOCATION`). No nets are built yet.
+  Refusals by name: `.SchLib` libraries and non-CFB files. Approximations are
+  reported: elliptical arcs and Béziers sampled, title-block text not drawn,
+  images skipped. Tests: `test_schdoc.cpp` (5 cases, 76 assertions, goldens
+  generated in memory covering both framings); real-sheet sections SKIP
+  without `~/computer/sch-ref`.
+
 - **File>Open takes several Gerber/Excellon files at once: one layer per file
   on the same drawing.** The kit pipeline already did this for a directory,
   but the Open dialog asked for a single path. `importGerberKit(doc,

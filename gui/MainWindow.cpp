@@ -48,6 +48,7 @@
 #include "io/GerberKit.h"
 #include "io/GerberKitWriter.h"
 #include "io/NativeStore.h"
+#include "io/SchDocIo.h"
 #include "io/ObjIo.h"
 #include "io/StepIo.h"
 #include "io/StlIo.h"
@@ -1802,6 +1803,32 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         m_commandBar->appendHistory(msg);
         return true;
     }
+    // Altium Designer schematic (OLE2 container, text property records).
+    // Same import as the CLI `open` verb; the geometry comes in on named
+    // layers and no nets are built (viewing-grade, see docs/AGENT.md).
+    if (ends(".schdoc") || looksLikeSchDoc(path)) {
+        SchDocImportResult r = importSchDoc(path);
+        if (!r.ok)
+            return reportError(r.error);
+        adoptDocument(std::move(r.document));
+        markNeverSaved();
+        QString msg = QStringLiteral("Imported Altium schematic %1: %2 entities, "
+                                     "%3 component(s), %4 pin(s)")
+                          .arg(path)
+                          .arg(r.entities)
+                          .arg(r.components)
+                          .arg(r.pins);
+        if (!r.sheetSize.isEmpty())
+            msg += QStringLiteral(" — page %1").arg(r.sheetSize);
+        if (r.skipped > 0)
+            msg += QStringLiteral(" (%1 record(s) not drawn: %2)")
+                       .arg(r.skipped)
+                       .arg(r.skippedTypes.join(QStringLiteral(", ")));
+        m_commandBar->appendHistory(msg);
+        for (const QString& w : r.warnings)
+            m_commandBar->appendHistory(QStringLiteral("  %1").arg(w));
+        return true;
+    }
     // A lone Gerber/Excellon file (any extension — .GTL, .TXT drills, .pho…)
     // opens as a one-file kit, exactly like the CLI import path. Content
     // sniff, so it never hijacks the known extensions handled above.
@@ -1838,7 +1865,7 @@ void MainWindow::openFile()
         this, QStringLiteral("Open drawing"), {},
         QStringLiteral(
             "All supported (*.vkd *.dxf *.dwg *.step *.stp *.igs *.iges *.stl "
-            "*.brd *.sch *.lbr *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
+            "*.brd *.sch *.lbr *.schdoc *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
             "*.tap);;"
             "VikiCAD drawings (*.vkd);;"
@@ -1846,6 +1873,7 @@ void MainWindow::openFile()
             "STEP/IGES (*.step *.stp *.igs *.iges);;"
             "STL mesh (*.stl);;"
             "EAGLE (*.brd *.sch *.lbr);;"
+            "Altium schematic (*.SchDoc);;"
             "Gerber/Excellon (*.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
             "*.tap);;"
