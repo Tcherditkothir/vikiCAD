@@ -25,7 +25,8 @@ Exit code is 0 on ok, 1 on error. Geometry is **millimetres everywhere**.
 | Verb | One-line example |
 |---|---|
 | `new` | `$CLI new --exec "RECT 0,0 40,30" --exec "EXTRUDE 10 1" --save-as part.vkd` |
-| `open` | `$CLI open part.vkd --exec "INSPECT 2 All"` — add `--save` / `--save-as out.vkd` to persist. **`open` dispatches by extension exactly like the GUI's File>Open** (`.vkd` natively; `.dxf` `.dwg` `.step` `.igs` `.stl`; EAGLE `.brd`/`.sch`/`.lbr`; a Gerber kit directory or a lone fab file), so `open file.stl` works wherever `import file.stl` did — it is the same import behind the same routing. The reply carries a `dispatch` field naming the arm taken (`vkd` `dxf` `dwg` `step` `iges` `stl` `eagle` `gerberkit`) plus the `import` verb's counters (`solids` `triangles` `imported` `skipped` `files` `entities` `layers`…). An imported document needs `--save-as` — a bare `--save` is refused, because it would overwrite the SOURCE file with a `.vkd` payload |
+| `open` | `$CLI open part.vkd --exec "INSPECT 2 All"` — add `--save` / `--save-as out.vkd` to persist. **`open` dispatches by extension exactly like the GUI's File>Open** (`.vkd` natively; `.dxf` `.dwg` `.step` `.igs` `.stl`; EAGLE `.brd`/`.sch`/`.lbr`; Altium `.SchDoc`; a Gerber kit directory or a lone fab
+file), so `open file.stl` works wherever `import file.stl` did — it is the same import behind the same routing. The reply carries a `dispatch` field naming the arm taken (`vkd` `dxf` `dwg` `step` `iges` `stl` `eagle` `schdoc` `gerberkit`) plus the `import` verb's counters (`solids` `triangles` `imported` `skipped` `files` `entities` `layers`…). An imported document needs `--save-as` — a bare `--save` is refused, because it would overwrite the SOURCE file with a `.vkd` payload |
 | `query` | `$CLI query part.vkd --entities --bounds` (also `--layers --notes --blocks --layouts --describe`) |
 | `export` | `$CLI export part.vkd part.step` (extension picks the format: `.dxf` `.pdf` `.step` `.stl` `.obj`, fab extensions `.gtl`...`.gko`/`.gbr`/`.txt` for one layer — §7d; a DIRECTORY target exports the whole Gerber kit) |
 | `import` | `$CLI import drawing.dxf --save-as drawing.vkd` (also `.dwg`, `.step` and `.stl`) |
@@ -71,7 +72,7 @@ to listen and says so in the command bar.
 | `ping` | `$CLI connect ping` | `{"pong":true}` — poll this after starting the unit |
 | `exec` | `$CLI connect exec "CIRCLE 50,50 10"` | run any command; result carries `messages` |
 | `query` | `$CLI connect query bounds` | kinds: `entities` (default), `layers`, `bounds`, `notes`, `blocks`, `layouts`, `describe` (§4), `ui` |
-| `open` | `$CLI connect open part.vkd` | File>Open dispatch by extension: `.vkd` `.dxf` `.dwg` `.step` `.igs` `.stl`, EAGLE `.brd`/`.sch`/`.lbr`; Gerber kit dir or lone fab file too. **Several Gerber/Excellon paths in a row = ONE kit** (`connect open A.GTL B.GBL`, or `"paths":[...]` directly): one layer per file, one undo — the same entry point as File>Open's multi-selection and the CLI `open A B`. Importer warnings (e.g. valid-but-empty fab file) come back in the reply's `warnings` array, and a refusal comes back with the importer's own reason. **The reply only travels once the whole file finished loading** — on heavy documents raise the wait window first (see §1c below). The offline `open` verb takes the SAME routing (issue #11), so both channels accept the same files |
+| `open` | `$CLI connect open part.vkd` | File>Open dispatch by extension: `.vkd` `.dxf` `.dwg` `.step` `.igs` `.stl`, EAGLE `.brd`/`.sch`/`.lbr`, Altium `.SchDoc`; Gerber kit dir or lone fab file too. **Several Gerber/Excellon paths in a row = ONE kit** (`connect open A.GTL B.GBL`, or `"paths":[...]` directly): one layer per file, one undo — the same entry point as File>Open's multi-selection and the CLI `open A B`. Importer warnings (e.g. valid-but-empty fab file) come back in the reply's `warnings` array, and a refusal comes back with the importer's own reason. **The reply only travels once the whole file finished loading** — on heavy documents raise the wait window first (see §1c below). The offline `open` verb takes the SAME routing (issue #11), so both channels accept the same files |
 | `save` | `$CLI connect save out.vkd` | save the live document |
 | `export` | `$CLI connect export out.step` | File>Export by extension: `.step` `.dxf` `.stl` `.obj`, fab extensions (one layer, optional layer-name arg), directory = Gerber kit (§7d) |
 | `screenshot` | `$CLI connect screenshot shot.png` | 2D canvas grab, or the OCCT framebuffer when in 3D. Add `clean` (`… screenshot shot.png clean`) for the 2D document WITHOUT overlays (grid/UCS/crosshair) — image-diff friendly, works even while the 3D view is up |
@@ -743,6 +744,36 @@ an assembly exploded across the scene).
   Two refusals by design, each naming the cure in its message: EAGLE ≤5
   binaries (first byte 0x10 — resave as XML in EAGLE 6+) and `.sch` files
   from other EDA tools (content-sniffed, not extension).
+- **Altium Designer schematics (`.SchDoc`) open natively, viewing-grade.**
+  `$CLI open S5M0PCBA1.SchDoc --save-as out.vkd` — same dispatch in File>Open
+  and the IPC `open` verb. The file is an OLE2 compound document whose
+  FileHeader stream holds TEXT property records (`|RECORD=27|X1=180|Y1=650|…`),
+  so this is a parse, not a reverse-engineering exercise; both record framings
+  seen in the wild are accepted (4-byte length as AD writes it, and the
+  documented 2-byte length + type byte). Everything the sheet needs is IN the
+  file — symbol primitives included — so no `.SchLib` is consulted.
+  Coordinates are integers of 1/100 inch (0.254 mm), origin bottom-left, y up;
+  colours are Delphi BGR and are preserved per entity, so a component keeps its
+  Altium maroon and a wire its navy whatever the layer colour is.
+  The drawing lands on five layers — `Feuille` (page frame), `Composants`
+  (symbol strokes, pins, designators, visible parameters), `Fils` (wires, buses,
+  junctions, bus entries), `Ports` (ports, power ports, no-ERC, warning signs),
+  `Etiquettes` (net labels, text frames) — and the default layer `0` is dropped.
+  Filled rectangles/polygons keep their fill; hidden parameters are not drawn.
+  Three approximations, all named in the warning list: elliptical arcs and
+  Béziers are sampled into polylines, and the title-block text is not drawn
+  (the frame is). Images (RECORD=30, zlib payload in the Storage stream) are
+  skipped with a warning; libraries (`.SchLib`) are refused BY NAME.
+  **Connectivity is carried, not built.** Every record's electrical meaning
+  rides in the entity's open JSON bag: `sch.role` (`pin`, `wire`, `junction`,
+  `netlabel`, `powerport`, `port`, `designator`, `parameter`, …), and for
+  labels/ports the anchor they hang off (`sch.connx`/`sch.conny`). A pin stores
+  `sch.tipx`/`sch.tipy` — its ELECTRICAL end, which is `LOCATION + direction ×
+  PINLENGTH`, not `LOCATION`. That rule is measured on the sheets themselves:
+  122 of PCBA's 172 pin tips land exactly on a wire vertex or a label anchor and
+  **zero** land on `LOCATION` (PCBB: 132 of 203, zero). `query entities` / the
+  saved `.vkd` carry those keys, so a net builder starts from facts. No net
+  objects are created yet — that is step S2.
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable
