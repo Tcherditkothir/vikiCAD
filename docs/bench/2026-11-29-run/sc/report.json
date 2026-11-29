@@ -1,0 +1,95 @@
+{
+  "target": "vikicad",
+  "scenario": "sc",
+  "new_value": "220n",
+  "actions": {
+    "frappes": 17,
+    "clics": 1,
+    "total": 18
+  },
+  "modals_observed": 0,
+  "peak_named_windows": 1,
+  "latency_between_actions": {
+    "n": 14,
+    "median_ms": 345.9,
+    "p90_ms": 1456.2,
+    "max_ms": 1550.9
+  },
+  "gestures_span_s": 7.16,
+  "measurements": {
+    "SB_WALL": "0",
+    "SB_OK": "0",
+    "SC_WALL": "3",
+    "SC_H0": "c6efa6838db41fa1c297b2f40a600cc51de5db80770c189312ad3552babb997c",
+    "SC_H1": "46afb1a6670fd893b209b64eb868baacda3c6008b4fbda02b6235ab4a7aae9ff",
+    "SC_H2": "c6efa6838db41fa1c297b2f40a600cc51de5db80770c189312ad3552babb997c",
+    "SC_EXACT": "1",
+    "SC_EDIT_TOOK": "1",
+    "SC_NO_RESIDUE": "1",
+    "SC_NET_SAME": "1",
+    "SC_VALUES_BACK": "1",
+    "SA_COMP": "0",
+    "SA_WIRE": "0",
+    "SA_LABEL": "0",
+    "SA_WALL": "0",
+    "MODALS": "0",
+    "MAXWIN": "1",
+    "SC_F0": "37f0a25ca7b0a0a978364dc4c968ce75a3fc98ae4cbc2c01510e01393572df13",
+    "SC_F2": "c3533b61b0b03e7ece0341d884a8ed76757524090a3d3b5383ba6f398d2efe9c",
+    "SC_UNDO_GESTURES": "10"
+  },
+  "harness_log": [
+    "SC: identité du document (référence) c6efa6838db41fa1c297b2f40a600cc51de5db80770c189312ad3552babb997c",
+    "SC: sha256 du conteneur .vkd (référence) 37f0a25ca7b0a0a978364dc4c968ce75a3fc98ae4cbc2c01510e01393572df13",
+    "SB: glisser-sélection 1073,490 -> 141,669 (monde 95,38 -> 12,22)",
+    "SC: hash après modification 46afb1a6670fd893b209b64eb868baacda3c6008b4fbda02b6235ab4a7aae9ff",
+    "panneau: Type=C | Désignateur=5 composants | Valeur=220n | Empreinte=— | Net=— | Classe de net=— | Règle=—",
+    "SC: identité après 10 ctrl+z c6efa6838db41fa1c297b2f40a600cc51de5db80770c189312ad3552babb997c (conteneur c3533b61b0b03e7ece0341d884a8ed76757524090a3d3b5383ba6f398d2efe9c)",
+    "SC: le CONTENEUR .vkd diffère (37f0a25ca7b0a0a978364dc4c968ce75a3fc98ae4cbc2c01510e01393572df13 -> c3533b61b0b03e7ece0341d884a8ed76757524090a3d3b5383ba6f398d2efe9c) alors que le document est identique — le hash de fichier ne dit pas l'état, le digest si",
+    "SC: exact=1 residu=0 valeurs_retablies=1 netlist_identique=1"
+  ],
+  "comparison": [
+    {
+      "metric": "SC annulations exactes (identité avant = après)",
+      "eeschema": "10/10",
+      "vikicad": "10/10",
+      "verdict": "barre atteinte"
+    },
+    {
+      "metric": "SC gestes pour les 10 ctrl+z",
+      "eeschema": 10,
+      "vikicad": "10",
+      "verdict": "un geste par annulation"
+    },
+    {
+      "metric": "SC résidu de la valeur éditée",
+      "eeschema": "aucun",
+      "vikicad": "aucun",
+      "verdict": "—"
+    },
+    {
+      "metric": "SC valeurs d'origine rétablies",
+      "eeschema": "5+5",
+      "vikicad": "5+5",
+      "verdict": "—"
+    },
+    {
+      "metric": "SC netlist identique à l'avant",
+      "eeschema": "oui",
+      "vikicad": "oui",
+      "verdict": "—"
+    },
+    {
+      "metric": "SC identité du document avant / après",
+      "eeschema": "f755651931fd",
+      "vikicad": "c6efa6838db4 / c6efa6838db4",
+      "verdict": "identique"
+    },
+    {
+      "metric": "SC sha256 du conteneur avant / après (indicatif)",
+      "eeschema": "f755651931fd",
+      "vikicad": "37f0a25ca7b0 / c3533b61b0b0",
+      "verdict": "SQLite réécrit ses pages — le document, lui, est identique"
+    }
+  ]
+}

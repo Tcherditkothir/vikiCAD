@@ -1,0 +1,82 @@
+{
+  "target": "vikicad",
+  "scenario": "sb",
+  "new_value": "220n",
+  "actions": {
+    "frappes": 6,
+    "clics": 1,
+    "total": 7
+  },
+  "modals_observed": 0,
+  "peak_named_windows": 1,
+  "latency_between_actions": {
+    "n": 3,
+    "median_ms": 630.0,
+    "p90_ms": 1461.5,
+    "max_ms": 1461.5
+  },
+  "gestures_span_s": 2.16,
+  "measurements": {
+    "SB_WALL": "3",
+    "SB_OK": "1",
+    "BULK_NOOP": "0",
+    "SC_WALL": "0",
+    "SA_COMP": "0",
+    "SA_WIRE": "0",
+    "SA_LABEL": "0",
+    "SA_WALL": "0",
+    "MODALS": "0",
+    "MAXWIN": "1"
+  },
+  "harness_log": [
+    "SB: fixture vikicad -> /home/lex/projects/vikiCAD-s33/docs/bench/2026-11-29-run/sb/work/sb.vkd (5 condensateurs à 100n)",
+    "SB: glisser-sélection 1073,490 -> 141,669 (monde 95,38 -> 12,22)",
+    "panneau: Type=C | Désignateur=5 composants | Valeur=220n | Empreinte=— | Net=— | Classe de net=— | Règle=—",
+    "SB: vérification -> 5 valeur(s) 220n (attendu 5)",
+    "SB: netlist identique à l'avant (les valeurs n'y figurent pas)"
+  ],
+  "comparison": [
+    {
+      "metric": "SB gestes (total)",
+      "eeschema": 53,
+      "vikicad": 7,
+      "verdict": "bat la barre"
+    },
+    {
+      "metric": "SB dont clics",
+      "eeschema": 20,
+      "vikicad": 1,
+      "verdict": "—"
+    },
+    {
+      "metric": "SB dont frappes",
+      "eeschema": 33,
+      "vikicad": 6,
+      "verdict": "—"
+    },
+    {
+      "metric": "SB dialogues modaux",
+      "eeschema": 5,
+      "vikicad": 0,
+      "verdict": "objectif 0 atteint"
+    },
+    {
+      "metric": "SB durée (s, 1er→dernier geste)",
+      "eeschema": 22.11,
+      "vikicad": 2.16,
+      "verdict": "bat la barre"
+    },
+    {
+      "metric": "SB valeurs finales vérifiées",
+      "eeschema": "5/5",
+      "vikicad": "5/5",
+      "verdict": "—"
+    },
+    {
+      "metric": "SB édition groupée en place",
+      "eeschema": "non (5 dialogues)",
+      "vikicad": "oui (0 modal)",
+      "verdict": "—"
+    }
+  ]
+}

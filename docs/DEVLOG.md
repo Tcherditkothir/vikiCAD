@@ -4,6 +4,72 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — S3.3 : annotation stable + propriétés en place et en groupe ✅ (fa2223b, c96ae65, d805dcd)
+
+**Périmètre.** Carte `t_665ceda4`. Deux promesses opposables, chiffrées par `docs/SPEC-ergonomie-schema.md` :
+l'**annotation stable** (un désignateur ne bouge jamais tout seul) et l'**édition de propriétés en place et en
+groupe** (N objets, une valeur, 0 dialogue modal, un seul `ctrl+z`). Rien de CAM/Gerber, de DRC ni d'OCCT ;
+aucun `.SchDoc` écrit ; aucun test affaibli.
+
+**Annotation : la stabilité est la règle, pas l'exception.** `core/sch/Annotate` (nouveau) ne renumérote que ce
+qui n'a pas de numéro : un `R5` unique et bien formé reste `R5` quand on ajoute un composant, quand on en
+supprime un, et quand on annote deux fois. Un symbole sans numéro (`?`) prend le **plus petit numéro libre de son
+préfixe** (le préfixe vient du désignateur s'il en a un, sinon de l'index de bibliothèque) — un `R3` supprimé est
+donc réutilisé par le prochain, au lieu de pousser toute la série. Un désignateur **en double** (les deux `C118`
+de S5M0) est résolu en gardant la **première occurrence dans l'ordre de dessin** (l'ordre d'insertion, celui que
+le `.vkd` persiste) et en réattribuant les suivantes ; le rapport nomme le conflit et ses porteurs. Une passe =
+une transaction : `ANNOTATE` puis un seul `ctrl+z` rend les `?` d'origine.
+
+**Édition groupée : une valeur, un geste, une transaction.** `core/sch/Props` (nouveau) lit les propriétés
+électriques d'une sélection (type, désignateur, valeur, empreinte, **net, classe de net et règle applicable lus
+sur le modèle S6** `pcb_design`) et écrit un champ sur tous les composants sélectionnés **dans une seule
+transaction**. Une édition qui ne change rien n'ouvre **aucune** transaction (un pas d'annulation vide est une
+mauvaise réponse à `ctrl+z`), et un désignateur qui en doublerait un autre est refusé en le nommant.
+
+**Le panneau est la cible clavier, pas un formulaire.** Le dock Propriétés porte les lignes électriques de la
+sélection et **un** champ valeur lié à la sélection. Quand la sélection devient un groupe homogène de
+composants, ce champ **prend le clavier** : sélectionner 5 condensateurs d'un glisser et taper `220n` **est**
+l'édition. Une fois l'édition appliquée, le clavier **retourne au canevas** — sinon un `ctrl+z` suivant est avalé
+par l'undo interne du `QLineEdit` (piège mesuré, pas théorique).
+
+**Deux surfaces de lecture pour qu'un pilote puisse mesurer honnêtement** : `query kind=view` publie la
+cartographie **monde→pixels** (rect du canevas en pixels globaux, centre, pixels/mm) — un pilote clique par
+point du monde au lieu de deviner des coordonnées ; `query kind=digest` (et `vikicad-cli query --digest`) publie
+l'**identité du document** (sha256 de chaque entité dans l'ordre de dessin). Un `.vkd` est du SQLite : son sha256
+n'est pas une identité de document, un enregistrement après annulation réécrit des pages sans que le document
+change d'un octet — c'est le digest qui juge l'aller-retour, et le rapport dit les deux.
+
+**Le harnais mesure enfin vikicad** (`scripts/sch-ergo-bench.sh --target vikicad`). Le fixture est engendré dans
+notre format par `scripts/fixtures/make-ergo-vkd.sh` — **même circuit, même netlist** (VCC 5 broches, GND 5
+broches, 10 broches libres, vérifié par `NETLIST` à la génération) ; le fixture eeschema n'est pas touché. Les
+gestes sont de **vrais gestes X11** sur la vraie fenêtre ; l'IPC ne sert qu'à **lire**. `--scenario all` fait
+**trois mesures séparées** au lieu de partager un journal de gestes (la limite §7 de la SPEC, traitée ici).
+
+Rapports bruts : `docs/bench/2026-11-29-run/{sb,sc,sa}/report.json` (+ agrégat). Comparaison ligne à ligne avec
+la référence eeschema 9.0.8 re-mesurée le même soir pour vérifier que le harnais n'a pas bougé (**53 gestes,
+5 modaux, 22,07 s**) :
+
+| Métrique | eeschema 9.0.8 | vikicad | Verdict |
+|---|---|---|---|
+| SB gestes (5 valeurs) | **53** (33 frappes / 20 clics) | **7** (6 / 1) | barre ≤ 7 atteinte |
+| SB dialogues modaux | **5** (`Symbol Properties`) | **0** | objectif 0 atteint |
+| SB durée (1er→dernier geste) | 22,11 s | **2,16 s** | — |
+| SB état final | 5/5 `220n` | **5/5** vérifié sur le fichier, netlist identique | — |
+| SC annulations exactes | 10/10 | **10/10** (identité du document identique) | barre atteinte |
+| SC gestes pour les 10 `ctrl+z` | 10 | **10** | un geste par annulation |
+| SC résidu / valeurs / netlist | aucun / 5+5 / identique | **aucun / 5+5 / identique** | — |
+| SA (feuille vierge au clavier) | partiel (8/30 fils) | **non mesuré, et dit** | la pose au clavier n'existe pas encore |
+
+Deux chiffres qui ne sont pas des victoires et sont dits : la latence médiane mesurée entre deux gestes
+(630 ms sur SB, 346 ms sur SC) est le **tempo du harnais** (attentes de stabilisation entre gestes), pas la
+réponse de l'éditeur — la barre « < 50 ms perçue » de la SPEC §7 demande une sonde interne, hors de cette carte ;
+et SA reste non mesurable tant que la pose de symbole au clavier (sans dialogue) n'est pas livrée.
+
+**Suite complète : 553 cas · 544 verts · 9 sautés · 10 524 assertions · 0 échec** (base 533/524/9/10 257 + 11 cas
+S3.3 et 9 cas S3.4), sur l'arbre fusionné S3.4 + S3.3.
+
+---
+
 ## 2026-11-29 (nuit) — S3.4 : multi-feuilles résolues + cartouche ✅ (0c23d8c, 57f494e)
 
 **Périmètre.** Carte `t_13fc26af`, dernière des quatre filles de S3 (éditeur de schéma, socle A).

@@ -39,6 +39,7 @@ add_executable(vikicad-tests
     test_silent_cancel.cpp
     test_symbols.cpp
     test_wiring.cpp
+    test_sch_props.cpp
     test_stl_export.cpp
     test_stl_import.cpp
     test_step_color.cpp

@@ -60,8 +60,11 @@ add_library(vikicore STATIC
     sch/TitleBlock.cpp
     sch/SymbolLib.cpp
     sch/Wiring.cpp
+    sch/Annotate.cpp
+    sch/Props.cpp
     cmd/CommandsWiring.cpp
     cmd/CommandsSymbol.cpp
+    cmd/CommandsSchProps.cpp
     pcb/Connectivity.cpp
     pcb/NetClass.cpp
     pcb/DesignRules.cpp

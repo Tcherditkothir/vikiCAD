@@ -82,7 +82,9 @@ int printUsage(FILE* out)
         "               imported documents need --save-as, never --save;\n"
         "               several Gerber/Excellon paths = one kit, a layer each)\n"
         "  vikicad-cli query FILE.vkd [--entities] [--layers] [--bounds]\n"
-        "              [--notes] [--blocks] [--layouts] [--describe]\n"
+        "              [--notes] [--blocks] [--layouts] [--describe] [--digest]\n"
+        "              (--digest = sha256 of the document's canonical state, the\n"
+        "               identity a save/undo round-trip is judged on)\n"
         "  vikicad-cli import IN.dxf|IN.dwg --save-as OUT.vkd\n"
         "  vikicad-cli import IN.brd|IN.sch|IN.lbr --save-as OUT.vkd   (EAGLE 6+ "
         "XML, viewing-grade; .lbr = grid of packages/symbols)\n"
@@ -133,8 +135,9 @@ int cmdQuery(const QStringList& args)
     const bool wantBlocks = args.contains(QLatin1String("--blocks"));
     const bool wantLayouts = args.contains(QLatin1String("--layouts"));
     const bool wantDescribe = args.contains(QLatin1String("--describe"));
+    const bool wantDigest = args.contains(QLatin1String("--digest"));
     const bool anyFlag = wantEntities || wantLayers || wantBounds || wantNotes ||
-                         wantBlocks || wantLayouts || wantDescribe;
+                         wantBlocks || wantLayouts || wantDescribe || wantDigest;
 
     QJsonObject result;
     result[QStringLiteral("file")] = path;
@@ -142,6 +145,8 @@ int cmdQuery(const QStringList& args)
 
     if (wantEntities || !anyFlag)
         result[QStringLiteral("entities")] = queryjson::entitiesJson(*doc);
+    if (wantDigest)
+        result[QStringLiteral("digest")] = queryjson::documentDigest(*doc);
     if (wantLayers)
         result[QStringLiteral("layers")] = queryjson::layersJson(*doc);
     if (wantBounds)

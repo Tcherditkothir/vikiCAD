@@ -2,6 +2,9 @@
 
 #include <map>
 
+#include <QCryptographicHash>
+#include <QJsonDocument>
+
 #include <gp_Pnt.hxx>
 
 #include "doc/StickyNote.h"
@@ -228,6 +231,26 @@ QJsonObject describeJson(const Document& doc)
     }
     out[QStringLiteral("layers")] = layers;
     return out;
+}
+
+// The document's identity (see QueryJson.h): draw order + typeName + full JSON of
+// every entity, hashed. Nothing volatile goes in — no file path, no ids of the
+// journal — so the same document always hashes the same.
+QString documentDigest(const Document& doc)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        hash.addData(QByteArray::number(qlonglong(id)));
+        hash.addData(":");
+        hash.addData(e->typeName());
+        hash.addData(":");
+        hash.addData(QJsonDocument(e->toJson()).toJson(QJsonDocument::Compact));
+        hash.addData("\n");
+    }
+    return QString::fromLatin1(hash.result().toHex());
 }
 
 } // namespace queryjson

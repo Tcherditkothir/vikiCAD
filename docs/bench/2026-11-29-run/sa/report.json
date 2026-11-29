@@ -1,0 +1,37 @@
+{
+  "target": "vikicad",
+  "scenario": "sa",
+  "new_value": "220n",
+  "actions": {
+    "frappes": 0,
+    "clics": 0,
+    "total": 0
+  },
+  "modals_observed": 0,
+  "peak_named_windows": 1,
+  "latency_between_actions": {},
+  "gestures_span_s": 0.0,
+  "measurements": {
+    "SB_WALL": "0",
+    "SB_OK": "0",
+    "SC_WALL": "0",
+    "SA_STATUS": "not_measured",
+    "SA_COMP": "0",
+    "SA_WIRE": "0",
+    "SA_LABEL": "0",
+    "SA_WALL": "0",
+    "MODALS": "0",
+    "MAXWIN": "1"
+  },
+  "harness_log": [
+    "SA: NON MESURÉ sur vikicad — la pose au clavier (symbole attaché à la frappe) n'existe pas encore ; S3.0 §7 interdit de mesurer du vide."
+  ],
+  "comparison": [
+    {
+      "metric": "SA",
+      "eeschema": "partial (8/30 fils)",
+      "vikicad": "not_measured",
+      "verdict": "non mesuré sur vikicad (voir le journal)"
+    }
+  ]
+}

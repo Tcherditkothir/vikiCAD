@@ -6,11 +6,14 @@
 #include <QWidget>
 
 #include "cmd/CommandProcessor.h"
+#include "sch/Props.h"
 #include "solid/FeatureParams.h"
 
 class QComboBox;
+class QFormLayout;
 class QJsonArray;
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QTableWidget;
 
@@ -32,6 +35,10 @@ public:
 
 signals:
     void propertiesApplied();
+    // The keyboard goes back to the drawing area once an in-place edit landed:
+    // the value field never keeps the focus, so `ctrl+z`, `Escape` and the
+    // "just start typing" workflow stay with the canvas (S3.3).
+    void focusCanvasRequested();
     // One-line user feedback (e.g. why a feature edit was refused); routed to
     // the command bar history by MainWindow.
     void feedback(const QString& message);
@@ -43,6 +50,9 @@ private:
     void applyToSelection(const std::function<void(Entity&)>& fn, const QString& txName);
     void rebuildGeometryTable();
     void geometryCellChanged(int row, int column);
+    // S3.3 — the value field of the selection: populated here, applied there.
+    void syncValueEditor();
+    void applyValueEdit();
     void applyFeatureEdit(int paramIndex);
     void applyOriginEdit(int axis); // 0=x 1=y 2=z — translates the solid
     void applyRectEdit(int which);  // 0=length 1=height — resizes the rectangle
@@ -62,6 +72,14 @@ private:
     QPushButton* m_byLayerBtn = nullptr;
     QTableWidget* m_geomTable = nullptr;
     bool m_refreshing = false;
+    // S3.3 — the in-place value editor and the electrical rows it drives. The
+    // last selection is kept so that the keyboard is handed to the field once
+    // per selection change (never on every document notification).
+    QLineEdit* m_valueEdit = nullptr;
+    QFormLayout* m_form = nullptr;
+    sch::SchPropSet m_schProps;
+    std::vector<EntityId> m_lastSelection;
+    int m_schRowStart = -1;
     // Feature-parameter rows appended after the geometry rows when the single
     // selected entity is a solid with a parametric history. m_featureRowStart
     // is the table row of m_featureParams[0] (-1 = no feature rows).

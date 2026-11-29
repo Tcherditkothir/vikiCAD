@@ -8,6 +8,7 @@
 #include <QHeaderView>
 #include <QJsonArray>
 #include <QLabel>
+#include <QLineEdit>
 #include <QPushButton>
 #include <QTableWidget>
 
@@ -17,6 +18,7 @@
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/RectProfile.h"
+#include "sch/Props.h"
 #include "solid/SolidEntity.h"
 
 namespace viki {
@@ -42,15 +44,30 @@ PropertiesPanel::PropertiesPanel(QWidget* parent)
     m_geomTable->verticalHeader()->setVisible(false);
     m_geomTable->setMinimumHeight(160);
 
+    // S3.3 — the IN-PLACE value editor. A schematic edit is bound to the
+    // selection, never to a modal dialog: this field is the keyboard target,
+    // Enter applies the typed value to every selected component in ONE
+    // transaction (see sch::setSchProp). Hidden for a selection that holds no
+    // component.
+    m_valueEdit = new QLineEdit(this);
+    m_valueEdit->setPlaceholderText(QStringLiteral("valeur de la sélection"));
+    m_valueEdit->setToolTip(QStringLiteral(
+        "Valeur appliquée à TOUS les composants sélectionnés (une transaction, "
+        "un seul ctrl+z la défait). Entrée applique."));
+
     auto* form = new QFormLayout(this);
     form->setContentsMargins(6, 6, 6, 6);
     form->addRow(m_countLabel);
     form->addRow(QStringLiteral("Layer:"), m_layerCombo);
     form->addRow(QStringLiteral("Color:"), colorRow);
+    form->addRow(QStringLiteral("Value:"), m_valueEdit);
     form->addRow(m_geomTable);
+    m_form = form;
 
     connect(m_geomTable, &QTableWidget::cellChanged, this,
             &PropertiesPanel::geometryCellChanged);
+    connect(m_valueEdit, &QLineEdit::editingFinished, this,
+            &PropertiesPanel::applyValueEdit);
     connect(m_layerCombo, &QComboBox::activated, this, &PropertiesPanel::layerPicked);
     connect(m_colorBtn, &QPushButton::clicked, this, &PropertiesPanel::colorClicked);
     connect(m_byLayerBtn, &QPushButton::clicked, this, &PropertiesPanel::byLayerClicked);
@@ -101,6 +118,84 @@ void PropertiesPanel::refresh()
     }
     rebuildGeometryTable();
     m_refreshing = false;
+    syncValueEditor();
+}
+
+// The value field follows the selection. It shows the group's common value, and
+// when the selection IS a group of components that agree on their value it takes
+// the keyboard: select 5 capacitors with one rubber band, type the value, Enter.
+// That is the whole point of S3.3 — no click on the field, no dialog, and the
+// edit is one transaction (sch::setSchProp), so one ctrl+z takes it back.
+void PropertiesPanel::syncValueEditor()
+{
+    if (!m_valueEdit)
+        return;
+    const std::vector<EntityId> ids = m_selection ? m_selection->ids()
+                                                  : std::vector<EntityId>{};
+    const bool hasComps = !m_schProps.items.empty();
+    if (m_form)
+        m_form->setRowVisible(m_valueEdit, hasComps);
+    m_valueEdit->setEnabled(hasComps);
+
+    if (!hasComps) {
+        if (!m_valueEdit->hasFocus())
+            m_valueEdit->clear();
+        m_lastSelection = ids;
+        return;
+    }
+
+    QString common;
+    const bool homog = m_schProps.homogeneous(sch::SchField::Value, &common);
+    if (!m_valueEdit->hasFocus()) // never overwrite what is being typed
+        m_valueEdit->setText(homog ? common : QString());
+    m_valueEdit->setPlaceholderText(
+        homog ? QStringLiteral("valeur des %1 composant(s) sélectionné(s)")
+                    .arg(m_schProps.items.size())
+              : QStringLiteral("valeurs mixtes (%1) — la valeur tapée les remplace "
+                               "toutes")
+                    .arg(m_schProps.items.size()));
+
+    const bool selectionChanged = ids != m_lastSelection;
+    m_lastSelection = ids;
+    if (!selectionChanged || m_schProps.items.size() < 2 || !homog)
+        return;
+    if (!m_valueEdit->isVisible())
+        return;
+    m_valueEdit->setFocus(Qt::OtherFocusReason);
+    m_valueEdit->selectAll();
+}
+
+void PropertiesPanel::applyValueEdit()
+{
+    if (m_refreshing || !m_doc || !m_selection || m_schProps.items.empty())
+        return;
+    const QString text = m_valueEdit->text().trimmed();
+    QString common;
+    if (m_schProps.homogeneous(sch::SchField::Value, &common) && text == common)
+        return; // focus left the field without a new value: nothing to do
+    if (text.isEmpty()) {
+        emit feedback(QStringLiteral("Value: an empty value is not an edit — "
+                                     "nothing changed"));
+        syncValueEditor();
+        return;
+    }
+    const sch::SchPropEdit r =
+        sch::setSchProp(*m_doc, m_selection->ids(), sch::SchField::Value, text);
+    if (!r.ok) {
+        emit feedback(QStringLiteral("Value: %1").arg(r.error));
+        syncValueEditor();
+        return;
+    }
+    for (const QString& note : r.notes)
+        emit feedback(note);
+    if (r.changed > 0) {
+        emit propertiesApplied();
+        // The edit landed: the keyboard goes back to the canvas, so the next
+        // `ctrl+z` is the DOCUMENT's undo (a focused QLineEdit would swallow it
+        // as its own text undo — measured pitfall).
+        emit focusCanvasRequested();
+    }
+    refresh(); // repaint the rows with the new value(s)
 }
 
 namespace {
@@ -120,23 +215,66 @@ void PropertiesPanel::rebuildGeometryTable()
     m_featureRowStart = -1;
     m_originRowStart = -1;
     m_rectRowStart = -1;
+    m_schRowStart = -1;
+    int row = 0;
+    const auto addRow = [&](const QString& key, const QString& value, bool editable) {
+        m_geomTable->insertRow(row);
+        auto* k = new QTableWidgetItem(key);
+        k->setFlags(Qt::ItemIsEnabled);
+        m_geomTable->setItem(row, 0, k);
+        auto* val = new QTableWidgetItem(value);
+        if (!editable)
+            val->setFlags(Qt::ItemIsEnabled);
+        m_geomTable->setItem(row, 1, val);
+        ++row;
+    };
+
+    // ---- S3.3 — the ELECTRICAL properties of the selection (any size: a group
+    // edit shows ONE value when the group agrees, and says so when it does not).
+    m_schProps = sch::SchPropSet{};
+    if (m_doc && m_selection && !m_selection->isEmpty()) {
+        m_schProps = sch::readSchProps(*m_doc, m_selection->ids());
+    }
+    if (!m_schProps.items.empty()) {
+        m_schRowStart = row;
+        const int n = int(m_schProps.items.size());
+        const auto shown = [&](sch::SchField f) -> QString {
+            QString common;
+            if (m_schProps.homogeneous(f, &common))
+                return common.isEmpty() ? QStringLiteral("—") : common;
+            return QStringLiteral("<%1 valeurs différentes>").arg(n);
+        };
+        addRow(sch::schFieldLabel(sch::SchField::Symbol), shown(sch::SchField::Symbol),
+               false);
+        addRow(sch::schFieldLabel(sch::SchField::Designator),
+               n == 1 ? shown(sch::SchField::Designator)
+                      : QStringLiteral("%1 composants").arg(n),
+               false);
+        addRow(sch::schFieldLabel(sch::SchField::Value), shown(sch::SchField::Value), false);
+        addRow(sch::schFieldLabel(sch::SchField::Footprint),
+               shown(sch::SchField::Footprint), false);
+        // Connectivity (S2) and the board's design model (S6) — READ-ONLY: a net
+        // class belongs to the class table, not to one component.
+        QString net, cls, rule;
+        if (n == 1) {
+            net = m_schProps.items.front().net;
+            cls = m_schProps.items.front().netClass;
+            const sch::ComponentProps& c = m_schProps.items.front();
+            if (!c.ruleName.isEmpty())
+                rule = QStringLiteral("%1 — %2").arg(c.ruleKind, c.ruleName);
+        }
+        addRow(QStringLiteral("Net"), net.isEmpty() ? QStringLiteral("—") : net, false);
+        addRow(QStringLiteral("Classe de net"), cls.isEmpty() ? QStringLiteral("—") : cls,
+               false);
+        addRow(QStringLiteral("Règle"), rule.isEmpty() ? QStringLiteral("—") : rule, false);
+        if (n == 1 && !m_schProps.items.front().ruleNote.isEmpty())
+            addRow(QStringLiteral("Note règle"), m_schProps.items.front().ruleNote, false);
+    }
+
     if (m_selection && m_selection->size() == 1 && m_doc) {
         const Entity* e = m_doc->entity(m_selection->ids().front());
         if (e) {
             const QJsonObject geom = e->toJson()[QStringLiteral("geom")].toObject();
-            int row = 0;
-            const auto addRow = [&](const QString& key, const QString& value,
-                                    bool editable) {
-                m_geomTable->insertRow(row);
-                auto* k = new QTableWidgetItem(key);
-                k->setFlags(Qt::ItemIsEnabled);
-                m_geomTable->setItem(row, 0, k);
-                auto* val = new QTableWidgetItem(value);
-                if (!editable)
-                    val->setFlags(Qt::ItemIsEnabled);
-                m_geomTable->setItem(row, 1, val);
-                ++row;
-            };
             addRow(QStringLiteral("type"), QLatin1String(e->typeName()), false);
             addRow(QStringLiteral("id"), QString::number(e->id()), false);
             // --- Gerber/Excellon inspector (G2): a fab-file entity tells
