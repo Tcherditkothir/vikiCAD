@@ -1,5 +1,9 @@
 build/
 compile_commands.json
+
+# SQLite side files of an open .vkd — never part of a document
+*.vkd-shm
+*.vkd-wal
 .cache/
 *.user
 

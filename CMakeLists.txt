@@ -45,6 +45,7 @@ endif()
 
 add_subdirectory(core)
 add_subdirectory(offscreen)
+add_subdirectory(tools)
 
 if(VIKICAD_BUILD_GUI)
     find_package(Qt6 REQUIRED COMPONENTS Widgets)

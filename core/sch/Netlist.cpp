@@ -10,6 +10,7 @@
 #include <QJsonObject>
 
 #include "doc/Annotations.h"
+#include "doc/Block.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 
@@ -49,6 +50,11 @@ struct Cond {
     EntityId id = kInvalidEntityId;
     bool pin = false;
     std::vector<Vec2d> pts;
+    // Pin identity, captured when the conductor is built: a pin flattened out
+    // of a block reference has no document entity of its own to read later.
+    QString designator;
+    QString pinnumber;
+    QString pinname;
 };
 
 // Union-find over conductor indices; `size` is grown lazily.
@@ -104,6 +110,55 @@ QString coord(const Vec2d& p)
         .arg(p.y, 0, 'f', 3);
 }
 
+// A block reference whose definition carries `sch.role="pin"` entities is a
+// SYMBOL (S3.1): its pins are the part's electrical interface, so they are
+// flattened here through the insert transform (position · rotation · mirror),
+// exactly as the renderer expands the block. The clones live only for this
+// call — nothing is written to the document, the netlist stays a pure function.
+void flattenSymbol(const Document& doc, const InsertEntity& ins,
+                   std::vector<std::unique_ptr<Entity>>& out, Netlist& nl)
+{
+    const BlockDef* def = doc.blockByName(ins.blockName);
+    if (!def)
+        return;
+    const bool hasPin =
+        std::any_of(def->entities.begin(), def->entities.end(), [](const auto& e) {
+            return dynamic_cast<const PolylineEntity*>(e.get())
+                   && e->extra().value(QStringLiteral("sch.role")).toString()
+                          == QLatin1String("pin");
+        });
+    if (!hasPin)
+        return; // an ordinary block (title block, pad flash): not a part
+
+    const Xform2d xf = ins.insertXform(def->basePoint);
+    const QString designator = ins.attributes.value(QStringLiteral("DESIGNATOR")).toString();
+    ++nl.stats.symbols;
+    for (const auto& e : def->entities) {
+        if (e->extra().value(QStringLiteral("sch.role")).toString() != QLatin1String("pin"))
+            continue;
+        auto ghost = e->clone();
+        ghost->transform(xf);
+        QJsonObject x = ghost->extra();
+        x[QStringLiteral("sch.comp")] =
+            designator.isEmpty() ? QStringLiteral("%1?").arg(ins.blockName) : designator;
+        x[QStringLiteral("sch.compvalue")] =
+            ins.attributes.value(QStringLiteral("VALUE")).toString();
+        x[QStringLiteral("sch.compref")] = ins.blockName;
+        x[QStringLiteral("sch.compfp")] =
+            ins.attributes.value(QStringLiteral("FOOTPRINT")).toString();
+        // The block's own tip tags describe the UNROTATED pin: the tip must be
+        // recomputed after the transform or a rotated symbol would connect at
+        // the wrong point. The drawn segment already ends on the electrical tip.
+        if (const auto* poly = dynamic_cast<const PolylineEntity*>(ghost.get())) {
+            x[QStringLiteral("sch.tipx")] = poly->vertices().back().pos.x;
+            x[QStringLiteral("sch.tipy")] = poly->vertices().back().pos.y;
+        }
+        ghost->setExtra(x);
+        ++nl.stats.symbolPins;
+        out.push_back(std::move(ghost));
+    }
+}
+
 } // namespace
 
 Netlist buildNetlist(const Document& doc)
@@ -117,11 +172,28 @@ Netlist buildNetlist(const Document& doc)
 
     std::vector<EntityId> pinEntities;
 
+    // Symbol pins are flattened before the walk: `work` holds the entity views
+    // to interpret, `synthesized` keeps the block clones alive for the call.
+    std::vector<std::unique_ptr<Entity>> synthesized;
+    std::vector<const Entity*> work;
+    work.reserve(doc.drawOrder().size());
     for (const EntityId id : doc.drawOrder()) {
         const Entity* e = doc.entity(id);
         if (!e)
             continue;
         ++nl.stats.entities;
+        if (const auto* ins = dynamic_cast<const InsertEntity*>(e)) {
+            flattenSymbol(doc, *ins, synthesized, nl);
+            continue;
+        }
+        work.push_back(e);
+    }
+    // Flattened symbol pins join the walk after the document entities, so a pin
+    // and a wire drawn at the same point meet in the geometry below.
+    for (const auto& ghost : synthesized)
+        work.push_back(ghost.get());
+
+    for (const Entity* e : work) {
         const QJsonObject& x = e->extra();
         const QString role = x.value(QStringLiteral("sch.role")).toString();
         if (role.isEmpty())
@@ -132,9 +204,9 @@ Netlist buildNetlist(const Document& doc)
             if (!poly || poly->vertices().size() < 2)
                 continue;
             ++nl.stats.pins;
-            pinEntities.push_back(id);
+            pinEntities.push_back(e->id());
             Cond c;
-            c.id = id;
+            c.id = e->id();
             c.pin = true;
             c.pts.push_back(poly->vertices().front().pos);
             // The electrical end is the tagged tip, not the last drawn vertex,
@@ -145,6 +217,9 @@ Netlist buildNetlist(const Document& doc)
             else
                 c.pts.push_back(poly->vertices().back().pos);
             const QString comp = x.value(QStringLiteral("sch.comp")).toString();
+            c.designator = comp;
+            c.pinnumber = x.value(QStringLiteral("sch.pinnumber")).toString();
+            c.pinname = x.value(QStringLiteral("sch.pinname")).toString();
             if (!comp.isEmpty()) {
                 ++nl.stats.pinsWithComponent;
                 CompAcc& acc = comps[comp];
@@ -171,7 +246,7 @@ Netlist buildNetlist(const Document& doc)
             if (role == QLatin1String("bus"))
                 continue;
             Cond c;
-            c.id = id;
+            c.id = e->id();
             for (const PolyVertex& v : poly->vertices())
                 c.pts.push_back(v.pos);
             conds.push_back(std::move(c));
@@ -402,14 +477,12 @@ Netlist buildNetlist(const Document& doc)
         net.labels = labelsByRoot[root];
 
         for (const size_t i : pinIdx) {
-            const Entity* e = doc.entity(conds[i].id);
-            if (!e)
-                continue;
-            const QJsonObject& x = e->extra();
+            // Identity was captured on the conductor itself: a pin flattened out
+            // of a symbol has no document entity to read here.
             NetPin p;
-            p.designator = x.value(QStringLiteral("sch.comp")).toString();
-            p.pin = x.value(QStringLiteral("sch.pinnumber")).toString();
-            p.name = x.value(QStringLiteral("sch.pinname")).toString();
+            p.designator = conds[i].designator;
+            p.pin = conds[i].pinnumber;
+            p.name = conds[i].pinname;
             p.entity = conds[i].id;
             net.pins.push_back(std::move(p));
         }
@@ -423,13 +496,7 @@ Netlist buildNetlist(const Document& doc)
             // netlist. A pin on a dangling stub (one wire, no name) IS a
             // one-pin net — the wire is there, the pin is not floating.
             const NetPin& p = net.pins.front();
-            nl.orphans.push_back({p.designator, p.pin, p.name, Vec2d{0.0, 0.0}});
-            // Keep the tip for the report.
-            if (const Entity* e = doc.entity(p.entity)) {
-                nl.orphans.back().tip =
-                    Vec2d{e->extra().value(QStringLiteral("sch.tipx")).toDouble(),
-                          e->extra().value(QStringLiteral("sch.tipy")).toDouble()};
-            }
+            nl.orphans.push_back({p.designator, p.pin, p.name, conds[pinIdx.front()].pts.back()});
             continue;
         }
         if (net.name.isEmpty())
@@ -531,6 +598,8 @@ QJsonObject netlistToJson(const Netlist& nl)
     stats.insert(QStringLiteral("entities"), nl.stats.entities);
     stats.insert(QStringLiteral("components"), nl.stats.components);
     stats.insert(QStringLiteral("pins"), nl.stats.pins);
+    stats.insert(QStringLiteral("symbols"), nl.stats.symbols);
+    stats.insert(QStringLiteral("symbol_pins"), nl.stats.symbolPins);
     stats.insert(QStringLiteral("pins_with_component"), nl.stats.pinsWithComponent);
     stats.insert(QStringLiteral("wires"), nl.stats.wires);
     stats.insert(QStringLiteral("buses"), nl.stats.buses);
@@ -634,6 +703,11 @@ QString netlistToText(const Netlist& nl)
                .arg(nl.stats.ports)
                .arg(nl.stats.noErc)
                .arg(nl.stats.pinsWithComponent);
+    if (nl.stats.symbols > 0)
+        out << QStringLiteral("symbols: blocks=%1 pins=%2 (pins flattened from the block "
+                              "definitions, transformed by their insert)")
+                   .arg(nl.stats.symbols)
+                   .arg(nl.stats.symbolPins);
 
     for (const NetEntry& n : nl.nets) {
         QStringList refs;

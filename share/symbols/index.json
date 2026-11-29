@@ -1,0 +1,61 @@
+{
+    "generator": "tools/symbols-gen.cpp (symbolc) — do not edit by hand",
+    "symbols": [
+        {
+            "description": "Resistor, IEC rectangle (5.08 x 2.54 mm)",
+            "file": "R.vkd",
+            "name": "R",
+            "prefix": "R",
+            "tags": [
+                "resistor",
+                "passive"
+            ],
+            "value": "10k"
+        },
+        {
+            "description": "Capacitor, two plates",
+            "file": "C.vkd",
+            "name": "C",
+            "prefix": "C",
+            "tags": [
+                "capacitor",
+                "passive"
+            ],
+            "value": "100n"
+        },
+        {
+            "description": "LED, diode triangle with cathode bar",
+            "file": "LED.vkd",
+            "name": "LED",
+            "prefix": "D",
+            "tags": [
+                "led",
+                "diode"
+            ],
+            "value": "LED"
+        },
+        {
+            "description": "Three-pin regulator, VIN / GND / VOUT",
+            "file": "REG3.vkd",
+            "name": "REG3",
+            "prefix": "U",
+            "tags": [
+                "regulator",
+                "ic"
+            ],
+            "value": "LM317"
+        },
+        {
+            "description": "Two-pin header (1x02)",
+            "file": "CONN2.vkd",
+            "name": "CONN2",
+            "prefix": "J",
+            "tags": [
+                "connector"
+            ],
+            "value": "Conn_01x02"
+        }
+    ],
+    "units": "mm",
+    "version": 1
+}
