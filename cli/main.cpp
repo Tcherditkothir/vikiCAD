@@ -872,10 +872,15 @@ int cmdConnect(const QStringList& args)
     }
 
     QLocalSocket socket;
-    socket.connectToServer(QStringLiteral("vikicad"));
+    // Same name the GUI listens on: VIKICAD_SOCKET lets a harness (or a second
+    // instance) address ITS OWN window instead of whatever owns "vikicad".
+    socket.connectToServer(
+        qEnvironmentVariable("VIKICAD_SOCKET", QStringLiteral("vikicad")));
     if (!socket.waitForConnected(2000))
         return emitError(QStringLiteral("E_CONNECT"),
-                         QStringLiteral("no running VikiCAD GUI (socket 'vikicad')"));
+                         QStringLiteral("no running VikiCAD GUI (socket '%1')")
+                             .arg(qEnvironmentVariable("VIKICAD_SOCKET",
+                                                       QStringLiteral("vikicad"))));
     const QJsonObject req{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
                           {QStringLiteral("id"), 1},
                           {QStringLiteral("method"), method},

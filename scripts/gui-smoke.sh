@@ -53,6 +53,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
 UNIT=vikicad-gui
+# Instance-scoped IPC. The GUI and this client both honour VIKICAD_SOCKET, so
+# the run talks to ITS OWN window: a user's open VikiCAD (which is not this
+# systemd unit and owns the default "vikicad" socket) is never attached to.
+# Without this, every rpc below drove the USER's document — imports replaced
+# it under their eyes (2026-11-29).
+export VIKICAD_SOCKET="vikicad-smoke-$$"
 TMP="$(mktemp -d /tmp/vikicad-smoke.XXXXXX)"
 
 # Image comparison thresholds. "Same" renders are checked with a 32x32
@@ -220,6 +226,7 @@ systemctl --user stop "$UNIT" 2>/dev/null
 systemctl --user reset-failed "$UNIT" 2>/dev/null
 systemd-run --user --unit="$UNIT" --collect \
     --setenv=QT_QPA_PLATFORM=xcb \
+    --setenv=VIKICAD_SOCKET="$VIKICAD_SOCKET" \
     ${DISPLAY:+--setenv=DISPLAY="$DISPLAY"} \
     "$GUI" >/dev/null 2>&1 || die gui-start "systemd-run failed"
 
@@ -233,7 +240,18 @@ for _ in $(seq 1 50); do # ~10 s
     sleep 0.2
 done
 [[ -n "$up" ]] || die gui-ping "GUI did not answer ping within 10 s"
-record PASS gui-ping "IPC socket answering"
+# A ping alone proves SOMEONE listens: if the unit died on startup (bad
+# DISPLAY, missing library), an older window could still answer on this name
+# and every rpc below would drive a document that is not ours. Demand the
+# socket's owner to be this unit's MainPID.
+MAINPID="$(systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)"
+SOCK_OWNER="$(ss -xlp 2>/dev/null | grep -- "/tmp/$VIKICAD_SOCKET" \
+              | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+if [[ -z "$MAINPID" || "$MAINPID" == "0" || "$MAINPID" != "$SOCK_OWNER" ]]; then
+    die gui-ping "socket '$VIKICAD_SOCKET' is owned by PID '${SOCK_OWNER:-none}' \
+but the unit's MainPID is '$MAINPID' — refusing to drive a foreign window"
+fi
+record PASS gui-ping "IPC socket answering (PID $MAINPID)"
 
 # ---- (4) scenario ----------------------------------------------------------
 
@@ -1522,12 +1540,16 @@ fi
 # ---- (5c) cross-process clipboard: two REAL instances -----------------------
 # Same-process COPYCLIP/PASTECLIP can be served by Qt without the bytes ever
 # leaving the process; only a SECOND process proves the payload crosses the
-# compositor's clipboard. LAST because instance B steals the single 'vikicad'
-# IPC socket name (so the systemd unit is stopped first, and the smoke can no
-# longer talk to it afterwards). Tolerant: IPC silence or a compositor that
-# denies an unfocused window the clipboard records SKIP, not FAIL.
+# compositor's clipboard. Each instance gets its OWN socket name (VIKICAD_SOCKET
+# is instance-scoped — a second GUI never displaces a live one), so the smoke
+# can address A and B separately without either stealing the other's name.
+# Tolerant: IPC silence or a compositor that denies an unfocused window the
+# clipboard records SKIP, not FAIL.
 systemctl --user stop "$UNIT" 2>/dev/null
-"$GUI" >/dev/null 2>&1 & XPROC_A=$!
+VIKICAD_SOCKET_B="${VIKICAD_SOCKET}-b"
+rpcb() { VIKICAD_SOCKET="$VIKICAD_SOCKET_B" "$CLI" connect "$@" 2>/dev/null; }
+countb() { jget "$(rpcb query entities)" "d['result']['count']"; }
+VIKICAD_SOCKET="$VIKICAD_SOCKET" "$GUI" >/dev/null 2>&1 & XPROC_A=$!
 xproc_up=""
 for _ in $(seq 20); do
     sleep 0.5
@@ -1536,21 +1558,21 @@ done
 if [[ -n "$xproc_up" ]]; then
     rpc exec "RECT 0,0 10,10" >/dev/null 2>&1
     rpc exec "COPYCLIP 1" >/dev/null 2>&1
-    "$GUI" >/dev/null 2>&1 & XPROC_B=$!
+    VIKICAD_SOCKET="$VIKICAD_SOCKET_B" "$GUI" >/dev/null 2>&1 & XPROC_B=$!
     xproc_b=""
     for _ in $(seq 20); do
         sleep 0.5
-        # We are talking to B (not A) once the count reads 0: B's document
-        # is empty while A holds the source rect.
-        [[ "$(count)" == "0" ]] && { xproc_b=1; break; }
+        [[ "$(jget "$(rpcb ping 2>/dev/null)" "d.get('ok')")" == "True" ]] && { xproc_b=1; break; }
     done
     if [[ -n "$xproc_b" ]]; then
-        rpc exec "PASTECLIP 0,0" >/dev/null 2>&1
-        assert_eq "xproc: paste in the SECOND process" 1 "$(count)"
-        assert_eq "xproc: geometry crossed intact" True "$(jget "$(rpc query bounds)" \
+        assert_eq "xproc: instance B starts empty" 0 "$(countb)"
+        rpcb exec "PASTECLIP 0,0" >/dev/null 2>&1
+        assert_eq "xproc: paste in the SECOND process" 1 "$(countb)"
+        assert_eq "xproc: geometry crossed intact" True "$(jget "$(rpcb query bounds)" \
             "all(abs(a-b) < 1e-6 for a,b in zip(d['result']['bounds'], [0,0,10,10]))")"
+        assert_eq "xproc: instance A keeps its own document" 1 "$(count)"
     else
-        record SKIP "xproc: paste in the SECOND process" "instance B never took the socket"
+        record SKIP "xproc: paste in the SECOND process" "instance B never answered on its socket"
     fi
 else
     record SKIP "xproc: paste in the SECOND process" "instance A unreachable over IPC"

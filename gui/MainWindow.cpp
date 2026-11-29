@@ -649,7 +649,13 @@ MainWindow::MainWindow()
         this);
     if (m_rpc->start())
         m_commandBar->appendHistory(
-            QStringLiteral("IPC: listening on local socket 'vikicad'"));
+            QStringLiteral("IPC: listening on local socket '%1'")
+                .arg(RpcServer::socketName()));
+    else // never silent: an agent must know this window is not reachable
+        m_commandBar->appendHistory(
+            QStringLiteral("! IPC: cannot listen on socket '%1' (%2) — this "
+                           "window is not remotely drivable")
+                .arg(RpcServer::socketName(), m_rpc->lastError()));
 
     // Issue #6: deferred, coalesced 3D sync for IPC exec bursts (single-shot
     // zero-delay timer = the next event-loop pass, not a busy loop).
@@ -1804,13 +1810,13 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
     return reportError(QStringLiteral("unsupported file type: %1").arg(path));
 }
 
-bool MainWindow::openPaths(const QStringList& paths)
+bool MainWindow::openPaths(const QStringList& paths, bool interactive)
 {
     if (paths.isEmpty())
         return false;
     if (paths.size() == 1)
-        return loadFile(paths.first(), /*interactive=*/false);
-    return loadGerberKitFiles(paths, /*interactive=*/false);
+        return loadFile(paths.first(), interactive);
+    return loadGerberKitFiles(paths, interactive);
 }
 
 void MainWindow::newFile()
@@ -1824,10 +1830,10 @@ void MainWindow::openFile()
 {
     if (!maybeSaveBeforeDiscard())
         return;
-    // MULTI-SELECT: several Gerber/Excellon files open as ONE kit — one layer
-    // per file, same paint order and single undo step as a directory kit. Any
-    // other mix is refused by name: files of different kinds picked together
-    // would force the app to guess which one wins.
+    // A dialog is a SHELL: it only picks paths. Which importer runs, whether
+    // one file or a whole fab selection, and every refusal decision live in
+    // openPaths() — the SAME entry point the CLI (`open A B`) and the IPC
+    // (`open` with "paths") use, so the three channels cannot drift apart.
     const QStringList paths = QFileDialog::getOpenFileNames(
         this, QStringLiteral("Open drawing"), {},
         QStringLiteral(
@@ -1846,11 +1852,7 @@ void MainWindow::openFile()
             "All files (*)"));
     if (paths.isEmpty())
         return;
-    if (paths.size() == 1) {
-        loadFile(paths.first(), /*interactive=*/true);
-        return;
-    }
-    loadGerberKitFiles(paths, /*interactive=*/true);
+    openPaths(paths, /*interactive=*/true);
 }
 
 void MainWindow::importDxfFile()

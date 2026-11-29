@@ -13,7 +13,23 @@ RpcServer::RpcServer(Handler handler, QObject* parent)
 
 bool RpcServer::start()
 {
-    // A stale socket from a crashed instance would block listen().
+    if (m_server.listen(serverName()))
+        return true;
+    // The name is taken. A LIVE server must never be displaced: removing the
+    // socket file would strand the running window (its fd stays open, its
+    // path is gone) and hand every client to whichever instance started last —
+    // that is how a test harness ends up driving a user's document. Only a
+    // STALE file (nobody answering) is cleared.
+    QLocalSocket probe;
+    probe.connectToServer(serverName());
+    if (probe.waitForConnected(300)) {
+        probe.disconnectFromServer();
+        m_error = QStringLiteral("socket '%1' is already served by a running "
+                                 "instance")
+                      .arg(serverName());
+        return false;
+    }
+    m_server.close();
     QLocalServer::removeServer(serverName());
     if (!m_server.listen(serverName())) {
         m_error = m_server.errorString();
