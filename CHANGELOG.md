@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Net classes and design rules are first-class objects, persisted in the
+  `.vkd`, and a minimal DRC measures the board against them.** `Classes6` and
+  `Rules6` are read by the `.PcbDoc` importer into `core/pcb/NetClass.{h,cpp}`
+  (name, KIND family, built-in / auto-generated flags, members) and
+  `core/pcb/DesignRules.{h,cpp}` (RULEKIND, ENABLED, PRIORITY, NETSCOPE, the two
+  scope expressions, parameters typed as lengths only where the file wrote a
+  unit). `Rules6` is NOT the `Nets6` frame: each record is a `u16` TAG then a `u32`
+  length, so a `u32` read takes 84 654 798 bytes on the first record and the board
+  reads as having no rules at all. Net-to-class resolution names an ambiguity
+  instead of taking the first claimant; rule resolution ranks by PRIORITY
+  (1 = highest) and reports a tie as a named conflict instead of averaging, and
+  a scope function this model does not evaluate (`IsBGA`, `(CompPinCount < 5)`,
+  `OnLayer(…)`) makes the rule a non-candidate that is NAMED. The model is
+  attached to the document as `pcb_design` and survives a save/load of the
+  `.vkd`. New commands: `PCBRULES` (summary, `FILE <board>`, `NET <net>`,
+  `PAD <designator>.<pad>`) and `PCBDRC` (width and clearance, resolved through
+  the rules). Measured on the reference boards: 37 / 38 rules in 32 kinds, 15
+  classes each — the four minimums agree with Altium's own `.RUL` export — and
+  ZERO DRC violations, the closest pair exactly on the 4 mil rule. The DRC also
+  found a reader bug it exposed: an Altium oval pad (shape 1 with two different
+  sides) was drawn as a circle of radius max/2, adding up to 0.15 mm of copper
+  that is not there; it is now drawn as the stadium it is.
+
 - **Altium Designer boards (`.PcbDoc`) open natively, with their connectivity,
   and the board is cross-checked against the schematic.** A `.PcbDoc` is the
   same OLE2 container as a `.SchDoc`, but it keeps one STORAGE per record type
