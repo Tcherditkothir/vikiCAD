@@ -261,7 +261,9 @@ $CLI open colored.vkd --exec "SETCOLOR 2 notacolor"
 
 (TRANSPARENCY remains the selection-based sibling: `TRANS <pct> <ids>`.)
 
-### 2d. Schematic symbols and their library: SYMBOL, SYMBLIB, WIRE
+### 2d. Schematic symbols and their library: SYMBOL, SYMBLIB
+
+(Wiring — `WIRE`, `JUNCTION`, `NLABEL`, `POWER`, `PORT`, `BUS` — is §2e.)
 
 A symbol is **a block**, not a second model: a `BlockDef` stored in a `.vkd` of
 the library folder, whose pins are `PolylineEntity` entries of that block. A pin
@@ -320,12 +322,92 @@ $CLI new --exec "SYMBOL R 20,20 0 NONE R1 10k" --exec "SYMBOL R 60,20 180 NONE R
   transformed by the insert (position, rotation, mirror) and take
   `designator`/`value`/`libref` from the insert attributes. A block without
   typed pins (title block, pad flash) is not a part and is left alone.
-- `WIRE` is the **data-level** conductor: exactly the points you give, no snap,
-  no junction dot. The interactive wiring layer (click-to-click, pin/wire snaps
-  before the grid, automatic junctions) is card F2.
 - Text drawn inside a block reference is kept **upright** (angle normalised to
   (−90°, 90°]): a designator printed upside down is never what is wanted, and
   the anchor still follows the insert.
+
+### 2e. Wiring a schematic: WIRE, JUNCTION, NLABEL, POWER, PORT, BUS
+
+Six verbs, one `CommandProcessor`, so the CLI `--exec`, the IPC `connect exec`
+and the GUI command bar build **the same document** (proved by hash, §below).
+
+```sh
+WIRE x,y x,y [x,y ...]        # a conductor; electrical snaps + automatic junctions
+JUNCTION x,y                  # a junction dot at the snapped point (idempotent)
+NLABEL NAME x,y [height]      # net label naming the node at its anchor
+POWER NAME x,y [height]       # power port — a global net name
+PORT NAME x,y [width]         # hierarchical port (chevron body)
+BUS NAME x,y x,y [x,y ...]    # a bus, drawn thicker and named
+```
+
+The NAME may come before or after the point: the point is the only token that
+carries a comma, so `NLABEL SIG 10,0` and `NLABEL 10,0 SIG` are one gesture. The
+trailing number is the text height (labels, power ports) or the body width
+(ports); it is optional everywhere.
+
+**Snaps are electrical, not geometric.** Every point goes through
+`sch::snapPoint`, whose target order is
+
+```
+junction  >  pin tip  >  wire vertex  >  wire interior  >  grid
+```
+
+and the stored vertex is an **exact** copy of the target. The tolerance is
+**0.1 mm**, inclusive (a point 0.1 mm from a pin tip snaps; 0.15 mm does not).
+A pin's connection point is its **electrical tip**, never its `LOCATION` (the
+body end) and never the symbol's insertion centre: a wire that stops at the
+centre of a symbol connects nothing, and `NETLIST` reports the pin as an
+orphan. The netlist's own coincidence test is 1e-6 mm — snapping leaves an exact
+coincidence behind, so it is never the tighter number that decides.
+
+**The grid is the canvas's**, not the command channel's: the 2D canvas
+magnetises the *mouse* to its 10 mm step and gives the electrical target
+priority, while typed coordinates are taken as typed (then snapped
+electrically). That keeps a headless build exact and reproducible.
+`sch::SnapOptions::grid` lets any caller opt into grid magnetisation; the tests
+use it to prove that a pin tip beats a grid node even when the grid node is
+closer.
+
+**Junctions.** A dot is added automatically when
+
+- a wire's end lands strictly **inside** another wire (T), or
+- **three or more wires** meet at one point (pins are not counted: a wire
+  between two pins sprouts nothing).
+
+Two wires **crossing** (both segment interiors) get **no** dot and are **not
+connected** — the command says so in its reply, naming the point and the
+`JUNCTION x,y` that would join them. A junction joins every conductor passing
+through it, interiors included; `JUNCTION` is idempotent (a second dot at the
+same point is reported, not duplicated) and says how many conductors it joins.
+Every gesture is **one transaction**: one `UNDO` takes back the wire and the
+dots it created.
+
+**A bus** is drawn (0.6 mm stroke) and named (`sch.busname` on the polyline, plus
+a `buslabel` text), and it is counted by `NETLIST` — but it carries **no net**:
+member expansion (`D[0..7]` → `D0`…`D7`) is S4's, by decision.
+
+Measured, three channels, one hash (`query FILE --entities --blocks | sha256sum`):
+
+```sh
+# same twelve commands through the CLI, then IPC, then the GUI command bar
+$CLI new --exec "SYMBOL R 20,20 0 NONE R1 10k" --exec "SYMBOL R 60,20 180 NONE R2 4k7" \
+     --exec "WIRE 27.62,20 40,20" --exec "WIRE 40,20 52.38,20" --exec "WIRE 40,20 40,32" \
+     --exec "JUNCTION 40,20" --exec "NLABEL SENSE 33,20" \
+     --exec "WIRE 0,-10 6,-10" --exec "POWER GND 0,-10" \
+     --exec "WIRE 20,-10 26,-10" --exec "PORT VOUT 26,-10" \
+     --exec "BUS D 0,-30 40,-30" --save-as out.vkd
+$CLI query out.vkd --entities --blocks | sha256sum
+#   459968f0...aad2   (identical for the CLI, the IPC `connect save` and the GUI
+#                      command bar driven by xdotool — 12/12 commands each)
+#   netlist: net SENSE kind=label pins=2: R1-2 R2-2 ; orphan-pin R1-1, R2-1
+```
+
+Data written by these commands (all in `extra()`, read back by `NETLIST`):
+`sch.role` = `wire` | `junction` | `netlabel` | `powerport` | `port` | `bus` |
+`buslabel` | `powerglyph` | `portglyph`; anchors carry `sch.connx/conny` (and
+`sch.connx2/conny2` for a port's far end), a bus carries `sch.busname`, and an
+automatic dot carries `sch.note="automatic (wiring)"`.
+
 
 ### 2a. Starting a blank 3D project: WORKPLANE plane → SKETCH → draw → EXTRUDE
 

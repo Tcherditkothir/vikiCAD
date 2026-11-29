@@ -55,6 +55,8 @@ add_library(vikicore STATIC
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/SymbolLib.cpp
+    sch/Wiring.cpp
+    cmd/CommandsWiring.cpp
     cmd/CommandsSymbol.cpp
     pcb/Connectivity.cpp
     pcb/NetClass.cpp
