@@ -4,7 +4,7 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
-## 2026-11-29 (nuit) — M5a : jeux de règles réutilisables + priorité entre jeux (reste de M5, écart 1/3)
+## 2026-11-29 (nuit) — M5a : jeux de règles réutilisables + priorité entre jeux (reste de M5, écart 1/3) ✅ (43740f4, fusion 485fb6f)
 
 **Périmètre.** Carte `t_71134efb`, branche `bigb/pcb-rulesets`. Premier des trois écarts que R1
 (`docs/manques-altium-vs-kicad9-2026-11-29.md`, M5) nomme encore ouverts face à KiCad 9 : **rule sets
