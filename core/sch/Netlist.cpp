@@ -9,53 +9,15 @@
 #include <QJsonArray>
 #include <QJsonObject>
 
-#include "doc/Annotations.h"
-#include "doc/Block.h"
-#include "doc/Entities.h"
-#include "doc/EntitiesEx.h"
+#include "sch/Geometry.h"
 
 namespace viki {
 namespace sch {
 namespace {
 
-constexpr double kEps = 1e-6;
-
-bool samePoint(const Vec2d& a, const Vec2d& b)
-{
-    return std::abs(a.x - b.x) < kEps && std::abs(a.y - b.y) < kEps;
-}
-
-// Parameter of the projection of p on segment [a,b], clamped to [0,1];
-// `dist` receives the distance from p to the segment.
-double projectOnSegment(const Vec2d& p, const Vec2d& a, const Vec2d& b, double* dist,
-                        double* segLen)
-{
-    const double dx = b.x - a.x, dy = b.y - a.y;
-    const double len2 = dx * dx + dy * dy;
-    if (len2 <= 0.0) {
-        *segLen = 0.0;
-        *dist = std::hypot(p.x - a.x, p.y - a.y);
-        return 0.0;
-    }
-    double t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / len2;
-    t = std::clamp(t, 0.0, 1.0);
-    const double qx = a.x + t * dx, qy = a.y + t * dy;
-    *segLen = std::sqrt(len2);
-    *dist = std::hypot(p.x - qx, p.y - qy);
-    return t;
-}
-
-// One conductor: a wire polyline (its vertices) or a pin (body end, tip).
-struct Cond {
-    EntityId id = kInvalidEntityId;
-    bool pin = false;
-    std::vector<Vec2d> pts;
-    // Pin identity, captured when the conductor is built: a pin flattened out
-    // of a block reference has no document entity of its own to read later.
-    QString designator;
-    QString pinnumber;
-    QString pinname;
-};
+// The conductors, junctions, anchors and components come from sch/Geometry —
+// the ONE place the connection rule lives, shared with the wiring editor. What
+// follows is only the union-find and the naming/reporting on top of it.
 
 // Union-find over conductor indices; `size` is grown lazily.
 struct Dsu {
@@ -82,21 +44,6 @@ struct Dsu {
     }
 };
 
-struct Anchor {
-    std::vector<Vec2d> cands; // anchor candidates, best first (ports: both ends)
-    QString name;
-    int kind = 0; // 0 = net label, 1 = power port, 2 = hierarchical port
-    QString spelled; // "label"/"power"/"port" for messages
-};
-
-struct CompAcc {
-    QString value;
-    QString footprint;
-    QString libref;
-    int pinCount = 0;
-    bool seen = false;
-};
-
 QString pinRef(const NetPin& p)
 {
     const QString d = p.designator.isEmpty() ? QStringLiteral("?") : p.designator;
@@ -110,247 +57,41 @@ QString coord(const Vec2d& p)
         .arg(p.y, 0, 'f', 3);
 }
 
-// A block reference whose definition carries `sch.role="pin"` entities is a
-// SYMBOL (S3.1): its pins are the part's electrical interface, so they are
-// flattened here through the insert transform (position · rotation · mirror),
-// exactly as the renderer expands the block. The clones live only for this
-// call — nothing is written to the document, the netlist stays a pure function.
-void flattenSymbol(const Document& doc, const InsertEntity& ins,
-                   std::vector<std::unique_ptr<Entity>>& out, Netlist& nl)
-{
-    const BlockDef* def = doc.blockByName(ins.blockName);
-    if (!def)
-        return;
-    const bool hasPin =
-        std::any_of(def->entities.begin(), def->entities.end(), [](const auto& e) {
-            return dynamic_cast<const PolylineEntity*>(e.get())
-                   && e->extra().value(QStringLiteral("sch.role")).toString()
-                          == QLatin1String("pin");
-        });
-    if (!hasPin)
-        return; // an ordinary block (title block, pad flash): not a part
-
-    const Xform2d xf = ins.insertXform(def->basePoint);
-    const QString designator = ins.attributes.value(QStringLiteral("DESIGNATOR")).toString();
-    ++nl.stats.symbols;
-    for (const auto& e : def->entities) {
-        if (e->extra().value(QStringLiteral("sch.role")).toString() != QLatin1String("pin"))
-            continue;
-        auto ghost = e->clone();
-        ghost->transform(xf);
-        QJsonObject x = ghost->extra();
-        x[QStringLiteral("sch.comp")] =
-            designator.isEmpty() ? QStringLiteral("%1?").arg(ins.blockName) : designator;
-        x[QStringLiteral("sch.compvalue")] =
-            ins.attributes.value(QStringLiteral("VALUE")).toString();
-        x[QStringLiteral("sch.compref")] = ins.blockName;
-        x[QStringLiteral("sch.compfp")] =
-            ins.attributes.value(QStringLiteral("FOOTPRINT")).toString();
-        // The block's own tip tags describe the UNROTATED pin: the tip must be
-        // recomputed after the transform or a rotated symbol would connect at
-        // the wrong point. The drawn segment already ends on the electrical tip.
-        if (const auto* poly = dynamic_cast<const PolylineEntity*>(ghost.get())) {
-            x[QStringLiteral("sch.tipx")] = poly->vertices().back().pos.x;
-            x[QStringLiteral("sch.tipy")] = poly->vertices().back().pos.y;
-        }
-        ghost->setExtra(x);
-        ++nl.stats.symbolPins;
-        out.push_back(std::move(ghost));
-    }
-}
-
 } // namespace
 
 Netlist buildNetlist(const Document& doc)
 {
     Netlist nl;
 
-    std::vector<Cond> conds;
-    std::vector<Vec2d> junctions;
-    std::vector<Anchor> anchors;
-    std::map<QString, CompAcc> comps;
+    // One reading of the document, shared with the wiring editor (S3.2): the
+    // rule that decides what touches what lives in sch/Geometry, not here.
+    const ConductorSet set = gatherConductors(doc);
+    const std::vector<Conductor>& conds = set.conductors;
+    const std::vector<Vec2d>& junctions = set.junctions;
+    const std::vector<Anchor>& anchors = set.anchors;
 
-    std::vector<EntityId> pinEntities;
-
-    // Symbol pins are flattened before the walk: `work` holds the entity views
-    // to interpret, `synthesized` keeps the block clones alive for the call.
-    std::vector<std::unique_ptr<Entity>> synthesized;
-    std::vector<const Entity*> work;
-    work.reserve(doc.drawOrder().size());
-    for (const EntityId id : doc.drawOrder()) {
-        const Entity* e = doc.entity(id);
-        if (!e)
-            continue;
-        ++nl.stats.entities;
-        if (const auto* ins = dynamic_cast<const InsertEntity*>(e)) {
-            flattenSymbol(doc, *ins, synthesized, nl);
-            continue;
-        }
-        work.push_back(e);
-    }
-    // Flattened symbol pins join the walk after the document entities, so a pin
-    // and a wire drawn at the same point meet in the geometry below.
-    for (const auto& ghost : synthesized)
-        work.push_back(ghost.get());
-
-    for (const Entity* e : work) {
-        const QJsonObject& x = e->extra();
-        const QString role = x.value(QStringLiteral("sch.role")).toString();
-        if (role.isEmpty())
-            continue;
-
-        if (role == QLatin1String("pin")) {
-            const auto* poly = dynamic_cast<const PolylineEntity*>(e);
-            if (!poly || poly->vertices().size() < 2)
-                continue;
-            ++nl.stats.pins;
-            pinEntities.push_back(e->id());
-            Cond c;
-            c.id = e->id();
-            c.pin = true;
-            c.pts.push_back(poly->vertices().front().pos);
-            // The electrical end is the tagged tip, not the last drawn vertex,
-            // in case a future importer ever draws the line the other way.
-            if (x.contains(QStringLiteral("sch.tipx")))
-                c.pts.push_back(Vec2d{x.value(QStringLiteral("sch.tipx")).toDouble(),
-                                      x.value(QStringLiteral("sch.tipy")).toDouble()});
-            else
-                c.pts.push_back(poly->vertices().back().pos);
-            const QString comp = x.value(QStringLiteral("sch.comp")).toString();
-            c.designator = comp;
-            c.pinnumber = x.value(QStringLiteral("sch.pinnumber")).toString();
-            c.pinname = x.value(QStringLiteral("sch.pinname")).toString();
-            if (!comp.isEmpty()) {
-                ++nl.stats.pinsWithComponent;
-                CompAcc& acc = comps[comp];
-                acc.seen = true;
-                ++acc.pinCount;
-                if (acc.value.isEmpty())
-                    acc.value = x.value(QStringLiteral("sch.compvalue")).toString();
-                if (acc.footprint.isEmpty())
-                    acc.footprint = x.value(QStringLiteral("sch.compfp")).toString();
-                if (acc.libref.isEmpty())
-                    acc.libref = x.value(QStringLiteral("sch.compref")).toString();
-            }
-            conds.push_back(std::move(c));
-        } else if (role == QLatin1String("wire") || role == QLatin1String("bus")) {
-            const auto* poly = dynamic_cast<const PolylineEntity*>(e);
-            if (!poly || poly->vertices().size() < 2)
-                continue;
-            if (role == QLatin1String("wire"))
-                ++nl.stats.wires;
-            else
-                ++nl.stats.buses;
-            // A bus is drawn like a wire but carries members, not a net: it is
-            // counted and shown, never used as a conductor.
-            if (role == QLatin1String("bus"))
-                continue;
-            Cond c;
-            c.id = e->id();
-            for (const PolyVertex& v : poly->vertices())
-                c.pts.push_back(v.pos);
-            conds.push_back(std::move(c));
-        } else if (role == QLatin1String("junction")) {
-            const auto* circle = dynamic_cast<const CircleEntity*>(e);
-            if (!circle)
-                continue;
-            ++nl.stats.junctions;
-            junctions.push_back(circle->center());
-        } else if (role == QLatin1String("busentry")) {
-            ++nl.stats.busEntries;
-        } else if (role == QLatin1String("netlabel") || role == QLatin1String("powerport")
-                   || role == QLatin1String("port")) {
-            const auto* text = dynamic_cast<const TextEntity*>(e);
-            if (!text)
-                continue;
-            Anchor a;
-            if (x.contains(QStringLiteral("sch.connx")))
-                a.cands.push_back(Vec2d{x.value(QStringLiteral("sch.connx")).toDouble(),
-                                        x.value(QStringLiteral("sch.conny")).toDouble()});
-            else
-                a.cands.push_back(Vec2d{0.0, 0.0});
-            if (x.contains(QStringLiteral("sch.connx2")))
-                a.cands.push_back(Vec2d{x.value(QStringLiteral("sch.connx2")).toDouble(),
-                                        x.value(QStringLiteral("sch.conny2")).toDouble()});
-            a.name = text->text().trimmed();
-            if (role == QLatin1String("netlabel")) {
-                ++nl.stats.labels;
-                a.kind = 0;
-                a.spelled = QStringLiteral("net label");
-            } else if (role == QLatin1String("powerport")) {
-                ++nl.stats.powerPorts;
-                a.kind = 1;
-                a.spelled = QStringLiteral("power port");
-            } else {
-                ++nl.stats.ports;
-                a.kind = 2;
-                a.spelled = QStringLiteral("port");
-            }
-            if (!a.name.isEmpty())
-                anchors.push_back(std::move(a));
-        } else if (role == QLatin1String("designator")) {
-            const auto* text = dynamic_cast<const TextEntity*>(e);
-            if (!text)
-                continue;
-            const QString ref = text->text().trimmed();
-            if (ref.isEmpty())
-                continue;
-            CompAcc& acc = comps[ref];
-            acc.seen = true;
-            if (acc.value.isEmpty())
-                acc.value = x.value(QStringLiteral("sch.compvalue")).toString();
-            if (acc.footprint.isEmpty())
-                acc.footprint = x.value(QStringLiteral("sch.compfp")).toString();
-            if (acc.libref.isEmpty())
-                acc.libref = x.value(QStringLiteral("sch.compref")).toString();
-        }
-    }
-    (void)pinEntities;
+    nl.stats.entities = set.counts.entities;
+    nl.stats.wires = set.counts.wires;
+    nl.stats.buses = set.counts.buses;
+    nl.stats.busEntries = set.counts.busEntries;
+    nl.stats.junctions = set.counts.junctions;
+    nl.stats.labels = set.counts.labels;
+    nl.stats.powerPorts = set.counts.powerPorts;
+    nl.stats.ports = set.counts.ports;
+    nl.stats.symbols = set.counts.symbols;
+    nl.stats.symbolPins = set.counts.symbolPins;
+    nl.stats.pins = set.counts.pins;
+    nl.stats.pinsWithComponent = set.counts.pinsWithComponent;
 
     // ------------------------------------------------------------ geometry
     Dsu dsu;
     for (size_t i = 0; i < conds.size(); ++i)
         dsu.add();
 
-    // Indices of conductors with a connection point exactly at p.
-    const auto touching = [&conds](const Vec2d& p) {
-        std::vector<int> out;
-        for (size_t i = 0; i < conds.size(); ++i) {
-            const Cond& c = conds[i];
-            const size_t last = c.pin ? 1 : c.pts.size() - 1; // pins: tip only
-            for (size_t k = 0; k <= last && k < c.pts.size(); ++k) {
-                if (c.pin && k == 0)
-                    continue; // pin body end is not a connection point
-                if (samePoint(c.pts[k], p)) {
-                    out.push_back(int(i));
-                    break;
-                }
-            }
-        }
-        return out;
-    };
-
-    // Indices of wires whose segment contains p strictly between its ends.
-    const auto passingThrough = [&conds](const Vec2d& p) {
-        std::vector<int> out;
-        for (size_t i = 0; i < conds.size(); ++i) {
-            const Cond& c = conds[i];
-            if (c.pin)
-                continue;
-            for (size_t k = 0; k + 1 < c.pts.size(); ++k) {
-                double dist = 0.0, len = 0.0;
-                const double t = projectOnSegment(p, c.pts[k], c.pts[k + 1], &dist, &len);
-                if (dist > kEps || len <= 0.0)
-                    continue;
-                // Strictly interior: an endpoint hit is handled by `touching`.
-                if (t * len > kEps && (1.0 - t) * len > kEps) {
-                    out.push_back(int(i));
-                    break;
-                }
-            }
-        }
-        return out;
-    };
+    // Both queries are the editor's snap targets too: `touching` = connection
+    // points (wire vertices, pin tips), `passingThrough` = a segment's interior.
+    const auto touching = [&set](const Vec2d& p) { return conductorsAt(set, p); };
+    const auto passingThrough = [&set](const Vec2d& p) { return wiresThrough(set, p); };
 
     const auto joinAll = [&dsu](const std::vector<int>& a, const std::vector<int>& b) {
         int first = -1;
@@ -372,7 +113,7 @@ Netlist buildNetlist(const Document& doc)
     // Every wire vertex and every pin tip: a conductor that reaches a point
     // with an END there joins whatever passes through that point (T rule). A
     // pure crossing (two interiors) joins nothing without a junction.
-    for (const Cond& c : conds) {
+    for (const Conductor& c : conds) {
         const size_t last = c.pin ? 1 : c.pts.size() - 1;
         for (size_t k = 0; k <= last && k < c.pts.size(); ++k) {
             if (c.pin && k == 0)
@@ -538,7 +279,7 @@ Netlist buildNetlist(const Document& doc)
     });
 
     // ----------------------------------------------------------- components
-    for (const auto& [ref, acc] : comps) {
+    for (const auto& [ref, acc] : set.components) {
         ComponentRec c;
         c.designator = ref;
         c.value = acc.value;

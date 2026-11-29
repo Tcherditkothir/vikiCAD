@@ -52,6 +52,7 @@ add_library(vikicore STATIC
     cmd/CommandsDescribe.cpp
     cmd/CommandsSch.cpp
     cmd/CommandsPcb.cpp
+    sch/Geometry.cpp
     sch/Netlist.cpp
     sch/SymbolLib.cpp
     cmd/CommandsSymbol.cpp
