@@ -1,5 +1,7 @@
 #include "SchDocIo.h"
 
+#include "io/altium/Cfb.h"
+
 #include <algorithm>
 #include <cmath>
 
@@ -43,245 +45,18 @@ constexpr double kUnitMm = 0.254;  // 1/100 inch
 constexpr double kEmRatio = 0.875; // em size / line spacing
 constexpr double kPinLineMm = 0.2; // pins carry no width in the file
 
-// ---------------------------------------------------------------- byte helpers
+// --------------------------------------------------------- byte helpers / CFB
+//
+// The MS-CFB container and the byte helpers now live in io/altium/Cfb.{h,cpp}:
+// a .PcbDoc repeats the stream name "Data" inside every storage, so the reader
+// had to key streams by full path ("Nets6/Data") — a job worth sharing instead
+// of copying. Nothing about the .SchDoc semantics moved.
 
-quint16 rd16(const QByteArray& d, int o)
-{
-    if (o < 0 || o + 2 > d.size())
-        return 0;
-    return qFromLittleEndian<quint16>(reinterpret_cast<const uchar*>(d.constData()) + o);
-}
-
-quint32 rd32(const QByteArray& d, int o)
-{
-    if (o < 0 || o + 4 > d.size())
-        return 0;
-    return qFromLittleEndian<quint32>(reinterpret_cast<const uchar*>(d.constData()) + o);
-}
-
-quint64 rd64(const QByteArray& d, int o)
-{
-    if (o < 0 || o + 8 > d.size())
-        return 0;
-    return qFromLittleEndian<quint64>(reinterpret_cast<const uchar*>(d.constData()) + o);
-}
-
-// Windows-1252 → QString. The C1 range is remapped to its printable Unicode
-// points; everything else is Latin-1. No QTextCodec, no ICU: this file must
-// read the same on every build.
-QString cp1252(const QByteArray& b)
-{
-    static const ushort c1[32] = {
-        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
-        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
-        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
-        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
-    };
-    QString out;
-    out.reserve(b.size());
-    for (const char ch : b) {
-        const uchar u = uchar(ch);
-        if (u == 0)
-            continue; // record terminator
-        out.append(QChar(u >= 0x80 && u <= 0x9F ? c1[u - 0x80] : u));
-    }
-    return out;
-}
-
-// ------------------------------------------------------- OLE2 compound file
-
-struct DirEntry {
-    QString name;
-    int type = 0; // 0 unused, 1 storage, 2 stream, 5 root
-    quint32 start = 0xFFFFFFFE;
-    quint64 size = 0;
-};
-
-class Cfb {
-public:
-    static bool looksLike(const QByteArray& d)
-    {
-        static const uchar magic[8] = {0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1};
-        if (d.size() < 8)
-            return false;
-        for (int i = 0; i < 8; ++i)
-            if (uchar(d[i]) != magic[i])
-                return false;
-        return true;
-    }
-
-    bool open(const QByteArray& data, QString& error);
-    bool contains(const QString& n) const { return m_streams.contains(n); }
-    QByteArray stream(const QString& n) const { return m_streams.value(n); }
-
-private:
-    QByteArray sector(quint32 i) const
-    {
-        const qint64 off = 512 + qint64(i) * m_secSize;
-        if (off < 0 || off >= m_data.size())
-            return {};
-        return m_data.mid(int(off), m_secSize);
-    }
-    QVector<quint32> chain(quint32 start) const
-    {
-        QVector<quint32> out;
-        quint32 cur = start;
-        while (cur < 0xFFFFFFFA && out.size() < 1 << 22) {
-            out.append(cur);
-            if (int(cur) >= m_fat.size())
-                break;
-            cur = m_fat[int(cur)];
-        }
-        return out;
-    }
-    QByteArray readStream(const DirEntry& e) const;
-
-    QByteArray m_data;
-    int m_secSize = 512;
-    int m_miniSize = 64;
-    quint32 m_cutoff = 4096;
-    QVector<quint32> m_fat;
-    QVector<quint32> m_miniFat;
-    QByteArray m_miniStream;
-    QHash<QString, QByteArray> m_streams;
-};
-
-bool Cfb::open(const QByteArray& data, QString& error)
-{
-    m_data = data;
-    if (!looksLike(data) || data.size() < 512) {
-        error = QStringLiteral("not an OLE2 compound document");
-        return false;
-    }
-    const int shift = rd16(data, 0x1E);
-    if (shift < 7 || shift > 12) {
-        error = QStringLiteral("bad OLE sector size (2^%1)").arg(shift);
-        return false;
-    }
-    m_secSize = 1 << shift;
-    const int mshift = rd16(data, 0x20);
-    m_miniSize = (mshift >= 2 && mshift <= 12) ? (1 << mshift) : 64;
-    m_cutoff = rd32(data, 0x38);
-    if (m_cutoff == 0)
-        m_cutoff = 4096;
-
-    const quint32 nFat = rd32(data, 0x2C);
-    const quint32 dirStart = rd32(data, 0x30);
-    const quint32 miniFatStart = rd32(data, 0x3C);
-    const quint32 difatStart = rd32(data, 0x44);
-    const quint32 nDifat = rd32(data, 0x48);
-
-    // DIFAT: 109 header slots, then a chain of sectors.
-    QVector<quint32> difat;
-    difat.reserve(109 + int(nDifat) * (m_secSize / 4));
-    for (int i = 0; i < 109; ++i)
-        difat.append(rd32(data, 0x4C + 4 * i));
-    quint32 d = difatStart;
-    for (quint32 n = 0; n < nDifat && d < 0xFFFFFFFA; ++n) {
-        const QByteArray s = sector(d);
-        if (s.size() < m_secSize)
-            break;
-        for (int i = 0; i < m_secSize / 4 - 1; ++i)
-            difat.append(rd32(s, 4 * i));
-        d = rd32(s, m_secSize - 4);
-    }
-
-    int fatSectors = 0;
-    for (const quint32 fs : difat) {
-        if (nFat && fatSectors >= int(nFat))
-            break;
-        if (fs >= 0xFFFFFFFA)
-            continue;
-        const QByteArray s = sector(fs);
-        if (s.size() < m_secSize)
-            continue;
-        ++fatSectors;
-        for (int i = 0; i < m_secSize / 4; ++i)
-            m_fat.append(rd32(s, 4 * i));
-    }
-    if (m_fat.isEmpty()) {
-        error = QStringLiteral("empty OLE allocation table");
-        return false;
-    }
-
-    QByteArray dir;
-    for (const quint32 s : chain(dirStart))
-        dir += sector(s);
-    if (dir.isEmpty()) {
-        error = QStringLiteral("empty OLE directory");
-        return false;
-    }
-
-    QVector<DirEntry> entries;
-    for (int o = 0; o + 128 <= dir.size(); o += 128) {
-        DirEntry e;
-        const int nameLen = rd16(dir, o + 64);
-        e.type = uchar(dir[o + 66]);
-        e.start = rd32(dir, o + 116);
-        e.size = rd64(dir, o + 120);
-        if (nameLen >= 2 && nameLen <= 64) {
-            const QByteArray raw = dir.mid(o, nameLen - 2);
-            e.name = QString::fromUtf16(reinterpret_cast<const char16_t*>(raw.constData()),
-                                        (nameLen - 2) / 2);
-        }
-        // Altium prefixes directory names with a control byte (0x01/0x02/0x05)
-        // in some writers; the name people see is the rest.
-        while (!e.name.isEmpty() && e.name.at(0).unicode() < 0x20)
-            e.name.remove(0, 1);
-        entries.append(e);
-    }
-
-    const DirEntry* root = nullptr;
-    for (const DirEntry& e : entries)
-        if (e.type == 5) {
-            root = &e;
-            break;
-        }
-    if (!root) {
-        error = QStringLiteral("OLE document has no root entry");
-        return false;
-    }
-    if (root->start < 0xFFFFFFFA)
-        for (const quint32 s : chain(root->start))
-            m_miniStream += sector(s);
-
-    if (miniFatStart < 0xFFFFFFFA) {
-        QByteArray mf;
-        for (const quint32 s : chain(miniFatStart))
-            mf += sector(s);
-        m_miniFat.reserve(mf.size() / 4);
-        for (int o = 0; o + 4 <= mf.size(); o += 4)
-            m_miniFat.append(rd32(mf, o));
-    }
-
-    for (const DirEntry& e : entries) {
-        if (e.type != 2 || e.name.isEmpty())
-            continue;
-        m_streams.insert(e.name, readStream(e));
-    }
-    return true;
-}
-
-QByteArray Cfb::readStream(const DirEntry& e) const
-{
-    QByteArray out;
-    if (e.size < m_cutoff) {
-        quint32 cur = e.start;
-        int guard = 0;
-        while (cur < 0xFFFFFFFA && guard++ < (1 << 22)) {
-            out += m_miniStream.mid(int(cur) * m_miniSize, m_miniSize);
-            if (int(cur) >= m_miniFat.size())
-                break;
-            cur = m_miniFat[int(cur)];
-        }
-    } else {
-        for (const quint32 s : chain(e.start))
-            out += sector(s);
-    }
-    if (e.size < quint64(out.size()))
-        out.truncate(int(e.size));
-    return out;
-}
+using altium::Cfb;
+using altium::cp1252;
+using altium::rd16;
+using altium::rd32;
+using altium::rd64;
 
 // --------------------------------------------------------------- records
 

@@ -10,6 +10,7 @@
 #include "io/EagleImporter.h"
 #include "io/GerberKit.h"
 #include "io/NativeStore.h"
+#include "io/PcbDocIo.h"
 #include "io/SchDocIo.h"
 #include "io/StepIo.h"
 #include "io/StlIo.h"
@@ -229,6 +230,43 @@ OpenFileResult openFileAny(const QString& path)
                        .arg(imp.skipped)
                        .arg(imp.skippedTypes.join(QStringLiteral(", ")));
         r.messages.append(msg);
+        r.ok = true;
+        return r;
+    }
+
+    // Altium Designer board. Before the schematic branch: both are OLE2, and
+    // the .PcbDoc header is the narrower sniff ("PCB 6.0 Binary File").
+    if (ends(".pcbdoc") || looksLikePcbDoc(path)) {
+        PcbDocImportResult imp = importPcbDoc(path);
+        if (!imp.ok) {
+            r.error = imp.error;
+            return r;
+        }
+        r.document = std::move(imp.document);
+        r.kind = QStringLiteral("pcbdoc");
+        r.components = imp.stats.components;
+        r.pads = imp.stats.pads;
+        r.imported = imp.stats.entities;
+        r.skipped = imp.stats.skipped;
+        r.warnings = imp.warnings;
+        r.layers = imp.stats.layers;
+        QString msg = QStringLiteral("Imported Altium board %1: %2 net(s), %3 component(s), "
+                                     "%4 pad(s)")
+                          .arg(path)
+                          .arg(imp.stats.nets)
+                          .arg(imp.stats.components)
+                          .arg(imp.stats.pads);
+        if (imp.stats.padsWithoutNet > 0)
+            msg += QStringLiteral(", %1 pad(s) without net").arg(imp.stats.padsWithoutNet);
+        msg += QStringLiteral(" — %1 copper object(s), %2 net-less drawing(s)")
+                   .arg(imp.stats.copperObjects)
+                   .arg(imp.stats.drawings);
+        r.messages.append(msg);
+        r.messages.append(QStringLiteral("  connectivity is read from the file: run "
+                                         "NETLIST PCB, and NETLIST CROSS <sch> against "
+                                         "the schematic"));
+        for (const QString& w : imp.warnings)
+            r.messages.append(QStringLiteral("  %1").arg(w));
         r.ok = true;
         return r;
     }

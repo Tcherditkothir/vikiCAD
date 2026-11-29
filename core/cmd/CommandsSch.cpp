@@ -1,21 +1,35 @@
 #include "CommandProcessor.h"
 
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QStringList>
 
+#include "io/FileOpen.h"
+#include "io/PcbDocIo.h"
+#include "pcb/Connectivity.h"
 #include "sch/Netlist.h"
 
-// NETLIST — electrical connectivity of a schematic document, recomputed on
-// demand from the geometry and the `sch.*` tags the importer leaves in each
-// entity's extra() bag (socle A: the document stays a plain 2D drawing).
+// NETLIST — electrical connectivity, recomputed on demand.
+//
+// Schematic side (S2): from the geometry and the `sch.*` tags the importer
+// leaves in each entity's extra() bag (the document stays a plain 2D drawing).
 //
 //   NETLIST                 text report: counts, one line per net, orphan pins
 //   NETLIST BOM             bill of materials only
 //   NETLIST JSON [path]     machine twin; written to `path` when given,
 //                           printed line by line otherwise
 //
-// Connectivity never mutates the document: no transaction, nothing to undo.
+// Board side (S5): the .PcbDoc already names every net, so the board netlist is
+// READ, not inferred — but it is rebuilt on demand from the `pcb.*` tags, so
+// nothing can go stale after an edit.
+//
+//   NETLIST PCB [<file.PcbDoc>]   the board's nets (open board by default)
+//   NETLIST CROSS <sch.vkd|.SchDoc>
+//                                concordance report: the open BOARD against
+//                                that schematic file, net by net
+//
+// Connectivity never mutates any document: no transaction, nothing to undo.
 
 namespace viki {
 namespace {
@@ -27,7 +41,8 @@ public:
     Step start(CommandContext&) override
     {
         return Step::cont(InputKind::Text,
-                          QStringLiteral("Options (TEXT|JSON|BOM) [path] <TEXT>:"));
+                          QStringLiteral("Options (TEXT|JSON|BOM|PCB|CROSS) [path|sch file] "
+                                         "<TEXT>:"));
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
@@ -43,13 +58,21 @@ public:
         QString mode = QStringLiteral("TEXT");
         QString path;
         for (const QString& a : args) {
-            const QString u = a.toUpper();
+            QString u = a.toUpper();
+            while (u.startsWith(QLatin1String("--")))
+                u.remove(0, 2);
             if (u == QLatin1String("TEXT") || u == QLatin1String("JSON")
-                || u == QLatin1String("BOM"))
+                || u == QLatin1String("BOM") || u == QLatin1String("PCB")
+                || u == QLatin1String("CROSS"))
                 mode = u;
             else
                 path = a;
         }
+
+        if (mode == QLatin1String("PCB"))
+            return boardReport(ctx, path);
+        if (mode == QLatin1String("CROSS"))
+            return crossReport(ctx, path);
 
         const sch::Netlist nl = sch::buildNetlist(ctx.doc());
 
@@ -76,6 +99,66 @@ public:
                                                           : sch::netlistToText(nl);
         const QStringList lines = text.split(QLatin1Char('\n'));
         for (const QString& line : lines)
+            ctx.info(line);
+        return Step::done();
+    }
+
+private:
+    // NETLIST PCB [<file.PcbDoc>] — the board's nets, read from the file's own
+    // net assignment (see io/PcbDocIo.h). No document is opened, no board is
+    // drawn: this is the connectivity, not the artwork.
+    static Step boardReport(CommandContext& ctx, const QString& path)
+    {
+        pcb::Connectivity c;
+        QString label;
+        if (!path.isEmpty()) {
+            const PcbDocImportResult imp = importPcbDoc(path);
+            if (!imp.ok) {
+                ctx.info(QStringLiteral("NETLIST PCB: %1").arg(imp.error));
+                return Step::cancelled();
+            }
+            c = pcb::buildConnectivity(*imp.document);
+            label = QFileInfo(path).fileName();
+        } else {
+            c = pcb::buildConnectivity(ctx.doc());
+            label = QStringLiteral("open document");
+            if (c.entities == 0) {
+                ctx.info(QStringLiteral("NETLIST PCB: no board is open (no pcb.* tags) — "
+                                        "open a .PcbDoc or give a path"));
+                return Step::cancelled();
+            }
+        }
+        for (const QString& line : pcb::connectivityToText(c, label).split(QLatin1Char('\n')))
+            ctx.info(line);
+        return Step::done();
+    }
+
+    // NETLIST CROSS <sch.vkd|.SchDoc> — the OPEN BOARD against a schematic file.
+    // The schematic side is loaded through the same openFileAny() dispatch the
+    // GUI and the CLI `open` verb use, so a .vkd and a .SchDoc read identically.
+    static Step crossReport(CommandContext& ctx, const QString& schPath)
+    {
+        if (schPath.isEmpty()) {
+            ctx.info(QStringLiteral("NETLIST CROSS: name a schematic file (.vkd or .SchDoc)"));
+            return Step::cancelled();
+        }
+        const pcb::Connectivity board = pcb::buildConnectivity(ctx.doc());
+        if (board.entities == 0) {
+            ctx.info(QStringLiteral("NETLIST CROSS: the open document carries no pcb.* tags — "
+                                    "open the .PcbDoc first, then cross-check it against "
+                                    "the schematic"));
+            return Step::cancelled();
+        }
+        OpenFileResult opened = openFileAny(schPath);
+        if (!opened.ok || !opened.document) {
+            ctx.info(QStringLiteral("NETLIST CROSS: %1").arg(opened.error));
+            return Step::cancelled();
+        }
+        const sch::Netlist nl = sch::buildNetlist(*opened.document);
+        const pcb::CrossReport rep = pcb::crossCheck(nl, board);
+        const QString text = pcb::crossToText(rep, QFileInfo(schPath).fileName(),
+                                              QStringLiteral("open board"));
+        for (const QString& line : text.split(QLatin1Char('\n')))
             ctx.info(line);
         return Step::done();
     }

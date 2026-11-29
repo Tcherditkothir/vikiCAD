@@ -1,0 +1,107 @@
+#pragma once
+
+#include <memory>
+
+#include <QString>
+#include <QStringList>
+
+#include "doc/Document.h"
+
+// Altium Designer PCB (.PcbDoc) reader — "S5, connectivity-bearing".
+//
+// Container: MS-CFB (see io/altium/Cfb.h — the streams are addressed by full
+// path, "Nets6/Data", because a .PcbDoc repeats the name "Data" in every
+// storage).
+//
+// Frame (measured on the two reference S5M0 boards, and cross-read against
+// KiCad 9.0.8's independent ALTIUM_DESIGNER importer, which is the third-party
+// judge for this file):
+//
+//   Nets6, Components6, Polygons6   u32 length + ASCII "|KEY=VALUE|..." record
+//   Pads6                           u8 record type 2, then six length-prefixed
+//                                   sub-records (1 = pad designator,
+//                                   5 = size & shape, 6 = per-layer sizes)
+//   Tracks6 Arcs6 Vias6 Fills6      u8 record type, then one length-prefixed
+//   Regions6                        sub-record (11 = region)
+//   Header / Data                   "Header" of every storage is the record
+//                                   count, "Data" the records themselves.
+//
+// Every stream is walked to its exact end; a stream that does not land on its
+// own size is a framing bug and is reported as such, never read past.
+//
+// Units: coordinates are int32 in 1/10 000 mil (region outlines are the same
+// unit in doubles). Proof: the track extents of S5M0PCBA1 are
+// x [3346.46, 6891.73] mil = 90.05 mm wide, y [393.70, 2362.20] mil = 50.05 mm
+// tall — exactly the board size KiCad reports from the Edge.Cuts outline.
+// Component X/Y are text ("5657.4803mil") and are parsed as lengths.
+// Altium's y axis grows upwards, and so does vikiCAD's document space, so no
+// flip is applied (same choice as the .SchDoc importer).
+//
+// Connectivity model: the file already KNOWS which net every pad and every
+// copper object belongs to (net index in Nets6), so nothing is inferred from
+// geometry. `pcb::Connectivity` (core/pcb/Connectivity.h) rebuilds the nets on
+// demand from the `pcb.*` tags written here, the same way the schematic netlist
+// is rebuilt from the `sch.*` tags — no cached state in the document.
+//
+// Entity tags written by this importer:
+//   pad     pcb.role="pad"      pcb.comp=<designator> pcb.pad=<pad designator>
+//   copper  pcb.role="track" | "arc" | "via" | "fill" | "region"
+//   text    pcb.role="designator" pcb.comp=<designator>
+// Every one of them carries pcb.net=<net name> (empty = the file's "no net"
+// code 0xFFFF) and pcb.layer=<Altium layer number>.
+//
+// Limitations, each declared in warnings rather than silently dropped: arcs are
+// drawn as polylines (16 segments), pad holes are not drawn, pad rotation is
+// applied to the top-layer shape only, silkscreen texts are not drawn (only the
+// component designators), and the board OUTLINE stream (Board6) is not read —
+// the copper pours in Regions6 already delimit the board.
+namespace viki {
+
+struct PcbDocStats {
+    int nets = 0;           // named nets in Nets6 (the "no net" code 0xFFFF is not one)
+    int components = 0;     // Components6 records
+    int pads = 0;
+    int padsWithoutNet = 0; // net code 0xFFFF
+    int tracks = 0;
+    int arcs = 0;
+    int vias = 0;
+    int fills = 0;
+    int regions = 0;
+    int polygons = 0;
+    int copperObjects = 0;  // tracks+arcs+vias+fills+regions that carry a net
+    int tracksWithNet = 0;
+    int arcsWithNet = 0;
+    int viasWithNet = 0;
+    int fillsWithNet = 0;
+    int regionsWithNet = 0;
+    int drawings = 0;      // net-less tracks+arcs: mechanical/overlay artwork
+    int texts = 0;         // designators drawn
+    int entities = 0;      // entities added to the document
+    int skipped = 0;       // records of a kind this reader does not draw
+    QStringList layers;
+    // Copper extents in mm (netted copper objects and pads only).
+    double minX = 0.0, minY = 0.0, maxX = 0.0, maxY = 0.0;
+};
+
+struct PcbDocImportResult {
+    bool ok = false;
+    QString error;
+    PcbDocStats stats;
+    QStringList warnings;
+    std::unique_ptr<Document> document;
+
+    // Path this board was read from — the cross-check report names it.
+    QString path;
+};
+
+// True when the file is an OLE2 compound document carrying the Altium PCB
+// header ("PCB 6.0 Binary File" / UTF-16 "PCB 5.0 ...") and the PcbDoc streams.
+// A .SchDoc (also OLE2) is refused here, and so is a .PcbLib.
+bool looksLikePcbDoc(const QString& path);
+
+// Reads the board: nets, components, pads, copper objects, plus a viewing-grade
+// 2D document (pads, tracks, arcs, vias, fills, region outlines and holes) with
+// the connectivity tags described above. Never writes anything.
+PcbDocImportResult importPcbDoc(const QString& path);
+
+} // namespace viki
