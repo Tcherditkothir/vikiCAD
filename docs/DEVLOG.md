@@ -4,6 +4,96 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — S3.2 : câblage et snaps électriques (`WIRE`, `JUNCTION`, `NLABEL`, `POWER`, `PORT`, `BUS`) ✅
+
+**Périmètre.** Carte `t_91c28fcd`, deuxième des quatre filles de S3 (éditeur de schéma, socle A
+ratifié par Lex). Elle met les broches typées de S3.1 en relation : le câblage, avec des snaps
+**électriques** et non géométriques. Rien de CAM/Gerber, de DRC ni d'OCCT ; aucun `.SchDoc` écrit.
+
+**Une seule règle, un seul endroit.** Le bloc de géométrie de `core/sch/Netlist.cpp` (rassemblement
+des conducteurs, aplatissement des broches de bloc, `touching`/`passingThrough`, ancres, compteurs)
+est extrait dans `core/sch/Geometry` — `ConductorSet`, `gatherConductors()`, `conductorsAt()`,
+`wiresThrough()`, `kCoincidentTol`, `kSnapTol`, `kJunctionRadius`. `Netlist` le consomme, et
+`core/sch/Wiring` (nouveau) construit avec **le même** code. Preuve que l'extraction ne change rien :
+suite **520 cas · 511 verts · 9 sautés · 10 118 assertions** avant **et** après, à l'identique.
+
+**Le snap est électrique.** `sch::snapPoint` applique la priorité Altium — **jonction > extrémité de
+broche > sommet de fil > intérieur de fil > grille** — avec une tolérance de **0,1 mm inclusive**
+(0,1000000000000000142 en binaire doit accrocher : c'est la tolérance documentée, pas un quasi-échec).
+Le sommet stocké est une copie **exacte** de la cible : le test de coïncidence du netlist (1e-6 mm)
+n'est donc jamais ce qui décide qu'un fil se connecte. L'extrémité électrique est `LOCATION +
+direction × longueur` — la règle mesurée en S1 — jamais `LOCATION`, jamais le centre du symbole.
+
+**La grille reste celle du canevas.** Le canevas aimante la **souris** à son pas de 10 mm et donne la
+priorité à la cible électrique ; les coordonnées tapées sont prises telles quelles puis accrochées
+électriquement. Un build headless reste ainsi exact et reproductible. `SnapOptions::grid` permet à
+un appelant d'exiger l'aimantation grille (les tests s'en servent pour prouver que la broche gagne
+même quand le nœud de grille est plus proche).
+
+**Jonctions reproduites à la construction.** Un point est ajouté automatiquement quand une extrémité
+de fil tombe **strictement à l'intérieur** d'un autre fil (T) ou quand **trois fils ou plus** se
+rejoignent en un point (les broches ne comptent pas : un fil entre deux broches n'en fait apparaître
+aucun). Deux fils qui se **croisent** (deux intérieurs) n'ont **aucun** point et **ne sont pas
+connectés** — la commande le dit, nomme le point et le `JUNCTION x,y` qui les joindrait. `JUNCTION`
+est idempotent et annonce combien de conducteurs il joint. Un geste = **une** transaction : un seul
+`UNDO` reprend le fil et ses points.
+
+**Bibliothèque de commandes.** Les six verbes vivent dans `core/cmd/CommandsWiring.cpp` (donc sur le
+`CommandProcessor` unique) et toute la construction est dans `core/sch/Wiring` : la parité des trois
+canaux est une propriété du code, pas une intention. `BUS` dessine (trait de 0,6 mm) et nomme
+(`sch.busname` + texte `buslabel`) mais ne porte **aucun net** — l'extension en membres reste la
+dette assumée de S2/S4.
+
+**Preuves (sorties brutes).**
+
+1. **CLI, scénario de la carte** — 2 symboles, 3 fils, 1 jonction, 1 label (plus POWER/PORT/BUS dans
+   le même document) :
+   ```
+   netlist: entities=15 components=2 pins=4 nets=3 named=3 orphans=2
+   objects: wire=5 bus=1 busentry=0 junction=1 netlabel=1 powerport=1 port=1 noerc=0 pins_with_component=4
+   symbols: blocks=2 pins=4 (pins flattened from the block definitions, transformed by their insert)
+   net SENSE kind=label pins=2: R1-2 R2-2
+   net VOUT  kind=port  pins=0:
+   net GND   kind=power pins=0:
+   orphan-pin R1-1() at=(17.460,20.000)
+   orphan-pin R2-1() at=(62.540,20.000)
+   ```
+   Le fil (40,20)→(40,32) crée le point du T ; `JUNCTION 40,20` répond « a junction is already there —
+   not duplicated (3 conductors at that point) ».
+2. **Test unitaire des deux moitiés du contrat** : une extrémité à **0,1 mm** de la broche s'accroche
+   (sommet stocké = 17,46 exactement, `R1-1` sur un net) ; à **0,15 mm** elle ne s'accroche pas ; un
+   fil qui s'arrête au **centre du symbole** (20,20) ne s'accroche pas et ses deux broches sortent en
+   orphelines. Plus : T → point ; croisement → pas de point et **deux nets** ; `JUNCTION` sur le
+   croisement → **un** net de deux broches ; broche > grille ; un `UNDO` reprend fil + point.
+3. **Parité des trois canaux, même hash.** Les **douze mêmes commandes** rejouées par le CLI
+   (`new --exec … --save-as`), par IPC (`connect exec` ×12 puis `connect save`) et par la **barre de
+   commandes de la GUI** (xdotool tape les 12 lignes, Return après chacune) donnent le même document :
+   ```
+   sha256(query out.vkd --entities --blocks) = 459968f09777374a243afa98d7fd5258dbba66914c5a79a857bb215e6286aad2
+   ```
+   Contrôle visuel du même document (capture `connect screenshot … clean`) : R1/R2 câblés, point de
+   jonction visible au T, label `SENSE` au-dessus du fil, anneau du port `GND`, chevron du port
+   `VOUT`, bus `D` plus épais et nommé.
+4. **Suite complète verte** : **533 cas · 524 verts · 9 sautés · 10 257 assertions · 0 échec** (1,9 s).
+   Avant : 520 · 511 · 9 · 10 118. Les 13 nouveaux cas sont `tests/test_wiring.cpp` ; aucune assertion
+   existante n'a été affaiblie.
+
+**Pièges du jour.**
+- **La tolérance de 0,1 mm doit être inclusive avec un cheveu de marge** : `20.1 - 20.0` vaut
+  0,10000000000000142 en binaire, et le test exigé par la carte (« un fil à 0,1 mm s'accroche »)
+  échouait pour un ulp. D'où `reach = tol + kCoincidentTol`.
+- **Un point au centre d'un symbole n'est pas une connexion** : la tentation naturelle est de
+  snapper sur l'insert. C'est exactement ce qui rend une netlist fausse — S1 l'avait mesuré
+  (0 des 172 extrémités Altium tombent sur `LOCATION`).
+- **Une jonction automatique peut en cacher une autre** : dessiner (0,0)→(20,0), puis
+  (10,1)→(10,10), puis (10,0)→(10,10) crée **deux** points — à (10,0) sur le premier fil et à (10,1)
+  parce que le second fil s'y termine maintenant à l'intérieur du troisième. C'est correct, mais un
+  test qui compte les entités doit choisir une séquence sans second T.
+- **`--exec` par `printf`** : `printf -- '--exec %s ' a b` produit **une** chaîne, pas N arguments ;
+  la preuve de parité a besoin d'un tableau bash (`ARGS+=(--exec "$c")`).
+
+---
+
 ## 2026-11-29 (soir) — S3.1 : symboles à broches typées + bibliothèque (`SYMBOL`, `SYMBLIB`) ✅
 
 **Périmètre.** Carte `t_9f36cd9d`, première des quatre filles de S3 (éditeur de schéma, socle A

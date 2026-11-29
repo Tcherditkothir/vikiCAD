@@ -171,78 +171,19 @@ std::unique_ptr<Command> makeNetlist()
     return std::make_unique<NetlistCommand>();
 }
 
-// WIRE x,y x,y [x,y ...] — a conductor, as DATA (S3.1).
-//
-// One polyline tagged `sch.role="wire"`: the netlist reads it like any imported
-// wire. This is the data-level primitive the symbol proof needs; the INTERACTIVE
-// wiring layer (click-to-click, pin/fil snapping before the grid, automatic
-// junction dots) is card F2 and is not pre-empted here — no snap is applied, the
-// coordinates are taken as given.
-class WireCommand : public Command {
-public:
-    const char* name() const override { return "WIRE"; }
-
-    Step start(CommandContext&) override
-    {
-        return Step::cont(InputKind::Text, QStringLiteral("Wire points (x,y x,y ...):"));
-    }
-
-    Step onInput(CommandContext& ctx, const InputValue& v) override
-    {
-        if (v.kind == InputValue::Kind::Cancel)
-            return Step::cancelled();
-        if (v.kind != InputValue::Kind::Text && v.kind != InputValue::Kind::Finish)
-            return Step::cancelled();
-
-        std::vector<PolyVertex> verts;
-        Vec2d last = ctx.lastPoint();
-        if (v.kind == InputValue::Kind::Text) {
-            const QStringList tokens = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
-            for (const QString& token : tokens) {
-                const auto p = parsePointToken(token, last, ctx.unitFactor());
-                if (!p) {
-                    ctx.info(QStringLiteral("WIRE: cannot read point '%1'").arg(token));
-                    return Step::cancelled();
-                }
-                verts.push_back(PolyVertex{*p, 0.0});
-                last = *p;
-            }
-        }
-        if (verts.size() < 2) {
-            ctx.info(QStringLiteral("WIRE: give at least two points (x,y x,y ...)"));
-            return Step::cancelled();
-        }
-
-        double length = 0.0;
-        for (size_t i = 1; i < verts.size(); ++i)
-            length += verts[i - 1].pos.distanceTo(verts[i].pos);
-        const size_t count = verts.size();
-        auto wire = std::make_unique<PolylineEntity>(std::move(verts), false);
-        wire->setExtraValue(QStringLiteral("sch.role"), QStringLiteral("wire"));
-        ctx.doc().beginTransaction(QStringLiteral("WIRE"));
-        ctx.doc().addEntity(std::move(wire));
-        ctx.doc().commitTransaction();
-        ctx.setLastPoint(last);
-        ctx.info(QStringLiteral("wire: %1 vertices, %2 mm")
-                     .arg(count)
-                     .arg(length, 0, 'f', 3));
-        return Step::done();
-    }
-};
-
-std::unique_ptr<Command> makeWire()
-{
-    return std::make_unique<WireCommand>();
-}
+// WIRE and the rest of the wiring layer (JUNCTION, NLABEL, POWER, PORT, BUS)
+// live in CommandsWiring.cpp (S3.2): they need the electrical snaps, which are
+// core-side (sch/Wiring) so that all three channels behave identically.
 
 } // namespace
 
 void registerSchCommands(CommandProcessor& p)
 {
     p.registerCommand(&makeNetlist);
-    p.registerCommand(&makeWire);
     // S3.1 — symbols and their library (CommandsSymbol.cpp).
     registerSymbolCommands(p);
+    // S3.2 — wiring: WIRE, JUNCTION, NLABEL, POWER, PORT, BUS (CommandsWiring.cpp).
+    registerWiringCommands(p);
 }
 
 } // namespace viki

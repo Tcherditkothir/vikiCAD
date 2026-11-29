@@ -120,6 +120,8 @@ void registerDescribeCommands(CommandProcessor& processor);
 void registerSchCommands(CommandProcessor& processor);
 // S3.1 — schematic symbols (SYMBOL, SYMBLIB).
 void registerSymbolCommands(CommandProcessor& processor);
+// S3.2 — schematic wiring (WIRE, JUNCTION, NLABEL, POWER, PORT, BUS).
+void registerWiringCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
