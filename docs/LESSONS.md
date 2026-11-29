@@ -4,6 +4,26 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-29 — « ça ne marche toujours pas » : le binaire lancé n'était pas celui testé
+
+- **Leçon (canal de lancement)** : `~/.local/bin/vikicad` — et donc l'entrée de
+  menu du bureau — est un LIEN vers `build/release/gui/vikicad`, pas vers
+  `build/debug/...`. Une fonctionnalité vérifiée uniquement en debug ne change
+  RIEN pour Lex : il relance la release, datée ici du 2026-11-06, et retrouve le
+  comportement d'avant. Pire : un processus déjà lancé garde en mémoire l'image
+  supprimée par la reconstruction (`/proc/PID/exe` → « … (deleted) ») — il faut
+  FERMER puis RELANCER l'application, pas seulement recompiler. Règle : toute
+  livraison qui touche le GUI se termine par `cmake --build build/release -j12`
+  et la preuve cite l'heure de `build/release/gui/vikicad` ; pour une session
+  déjà ouverte, `readlink /proc/$(pgrep -x vikicad)/exe` doit répondre sans
+  « (deleted) ».
+- **Leçon (fixtures)** : les kits Altium de référence ne sont pas à
+  `/home/lex/computer/pcb-ref` sur BigB mais dans
+  `/mnt/ssd120/LSB/_1_Projets/S5M0/S5M0/Hardware/ALTIUM/Project Outputs for
+  S5M0PBCA` et `…PBCB`. Deux liens symboliques sous `~/computer/pcb-ref` font
+  passer la suite de 456 à 471 cas verts (9 662 assertions) : les tests de kit
+  réels tournent alors au lieu de se sauter.
+
 ## 2026-07-07
 
 - **Leçon (recherche préalable) :** OCCT n'a AUCUNE voie supportée pour exporter des notes texte AP242 (`XCAFDoc_NotesTool` ne traduit pas vers STEP). Décidé d'avance : sidecar JSON d'abord, injection d'UDA AP242 time-boxée plus tard. Ne pas redécouvrir ça en M7.
