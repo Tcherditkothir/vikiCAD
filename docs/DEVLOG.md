@@ -4,6 +4,79 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — S3.4 : multi-feuilles résolues + cartouche ✅
+
+**Périmètre.** Carte `t_13fc26af`, dernière des quatre filles de S3 (éditeur de schéma, socle A).
+Elle paie les deux dettes que S1 avait consignées : la **hiérarchie de feuilles** (importée en
+boîtes, non résolue) et le **texte du cartouche** (le cadre était dessiné, pas les champs). Rien de
+CAM/Gerber, de DRC ni d'OCCT ; aucun `.SchDoc` écrit.
+
+**Une seule règle, un seul assembleur.** `buildNetlist` est scindé : `gatherConductors` +
+`netlistFromSet(ConductorSet&)`. Le netlist de projet (`core/sch/Hierarchy`, nouveau) assemble **un
+seul** `ConductorSet` à partir de toutes les instances de feuilles — chacune **translatée de 1e6 mm**
+pour que deux feuilles ne puissent pas se toucher par accident — puis appelle **le même** union-find
+et les **mêmes** règles de nommage. Une feuille plate et un projet se lisent donc par le même code.
+
+**La jointure hiérarchique est portée par une clé, pas par un nom.** Une entrée de feuille (sur le
+symbole du parent) et le port hiérarchique de l'enfant reçoivent la **même clé qualifiée par
+l'instance** (`entry|<chemin>|<k>|<nom>`, via `Anchor::key`). Conséquence prouvée par test : deux
+instances du **même** fichier enfant ne se rejoignent **jamais** par un nom de port partagé. Les
+étiquettes de net restent globales au projet (demande de la carte) mais une étiquette qui atterrit
+sur deux feuilles est **signalée**, jamais fusionnée en silence ; les ports d'alimentation restent
+globaux par nom.
+
+**Rien n'est ignoré en silence.** Sont nommés, avec la feuille : un port sans entrée parente
+(`hierarchical port 'ORPHAN' on sheet 'child.vkd' has no sheet entry on its parent symbol 'PSU'
+(sheet 'root')`), une entrée sans port dans l'enfant, un port ou une entrée qui ne touche aucun fil,
+un fichier enfant illisible, et une hiérarchie qui se contient elle-même (coupée, avec le nom du
+cycle). Le texte du netlist porte la feuille de chaque broche (`R1-2@root`, `R2-2@root/PSU`) et un
+compte `hierarchy: sheets=… symbols=… entries=…`.
+
+**Le cartouche est de l'état du document, pas du dessin.** `doc/SheetInfo` (titre, révision, date,
+auteur, société, note, feuille n/N, taille de page) est persisté dans le méta `sheet_info`, sur le
+modèle de `pcb_design`. `core/sch/TitleBlock` en **projette** le cadre et le bloc : chaque trait
+porte `sch.role=sheetframe`, chaque champ `sch.role=titlefield` + `sch.field`, et un nouvel appel
+**remplace** la projection au lieu d'empiler un second cadre. La taille de page vient de `page=`,
+sinon du cadre déjà dessiné (c'est ce que fournit un import `.SchDoc`), sinon la commande refuse —
+elle n'invente pas un format. L'import `.SchDoc` tague désormais le cadre, le symbole de feuille et
+ses entrées (mêmes tags que les verbes) : une feuille Altium réimportée garde sa hiérarchie.
+
+**Preuves brutes.**
+
+```
+suite        542 cas · 533 verts · 9 sautés · 10 369 assertions · 0 échec
+             (avant : 533 · 524 · 9 · 10 257 — +9 cas, +112 assertions, rien d'affaibli)
+hierarchy    net CLK kind=port pins=2 sheets=2: R1-2@root R2-2@root/PSU
+             hierarchy: sheets=2 symbols=1 entries=1
+port orphelin warning: hierarchical port 'ORPHAN' on sheet 'child.vkd' has no sheet entry on its
+             parent symbol 'PSU' (sheet 'root')
+             warning: port 'ORPHAN' on sheet 'root/PSU' at (60.000,60.000) attaches to no wire
+cartouche    pdftotext -layout root.pdf → "Title: S5M0 controller" / "Rev: B  Sheet: 1/2" /
+             "Date: 2026-11-29  Author: Lex" / "Org: Elemental"
+non-régression  S5M0PCBA1.SchDoc réimporté : 1062 entités · 44 composants · 172 broches · page
+             381.0 x 241.3 mm — identique à S1 ; NETLIST JSON = 36 nets · 43 composants · 18
+             lignes de BOM · 28 broches orphelines, **égal à la netlist S2 stockée** (hors clés
+             ajoutées : sheets/sheet_symbols/sheet_entries et le champ `sheet` par broche)
+```
+
+**Pièges vécus.**
+1. L'entrée de feuille était d'abord rognée à 0,5 mm **à l'intérieur** de la boîte (clamp appliqué
+   aussi à la coordonnée qui définit le bord) : elle ne touchait plus le fil et le net ne traversait
+   pas. Seule la coordonnée **le long** du bord doit être rognée ; celle du bord reste exacte.
+2. `NetPin`/`OrphanPin` sont initialisés par agrégat dans les tests existants : un champ inséré au
+   milieu décale l'initialisation (`kInvalidEntityId` → `const char*`). Les nouveaux champs vont
+   **après** ceux que les agrégats remplissaient déjà.
+3. Deux workers du même profil tournaient sur le **même** clone (S3.3 + S3.4). Le travail a été
+   déplacé dans un `git worktree` séparé (`/tmp/wt-s34`, branche `bigb/sch-hierarchy`) et le clone
+   partagé rendu intact pour S3.3 — aucun fichier de l'autre carte commité.
+
+**Fichiers.** `core/sch/Hierarchy.{h,cpp}`, `core/sch/TitleBlock.{h,cpp}`, `core/doc/SheetInfo.{h,cpp}`,
+`core/cmd/CommandsHierarchy.cpp`, plus `sch/Geometry`, `sch/Netlist`, `doc/Document`,
+`io/NativeStore`, `io/SchDocIo`, `cmd/CommandsSch`, `cmd/CommandProcessor.h`, `core/CMakeLists.txt`,
+`tests/test_sch_hierarchy.cpp` (9 cas), `tests/CMakeLists.txt`, `docs/AGENT.md` §2f.
+
+---
+
 ## 2026-11-29 (nuit) — S3.2 : câblage et snaps électriques (`WIRE`, `JUNCTION`, `NLABEL`, `POWER`, `PORT`, `BUS`) ✅
 
 **Périmètre.** Carte `t_91c28fcd`, deuxième des quatre filles de S3 (éditeur de schéma, socle A

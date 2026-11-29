@@ -8,6 +8,7 @@
 #include "io/FileOpen.h"
 #include "io/PcbDocIo.h"
 #include "pcb/Connectivity.h"
+#include "sch/Hierarchy.h"
 #include "sch/Netlist.h"
 
 #include "doc/EntitiesEx.h"
@@ -76,8 +77,15 @@ public:
         if (mode == QLatin1String("CROSS"))
             return crossReport(ctx, path);
 
-        const sch::Netlist nl = sch::buildNetlist(ctx.doc());
-
+        // A document that carries sheet symbols is a PROJECT: the netlist walks
+        // the hierarchy (sch/Hierarchy) instead of reading one sheet alone. A
+        // flat sheet goes through the same builder, unchanged.
+        const sch::ProjectSheets project = sch::buildProjectNetlist(ctx.doc());
+        if (!project.ok) {
+            ctx.info(QStringLiteral("NETLIST: %1").arg(project.error));
+            return Step::cancelled();
+        }
+        const sch::Netlist& nl = project.netlist;
         if (mode == QLatin1String("JSON")) {
             const QByteArray bytes = QJsonDocument(sch::netlistToJson(nl)).toJson();
             if (path.isEmpty()) {
@@ -184,6 +192,8 @@ void registerSchCommands(CommandProcessor& p)
     registerSymbolCommands(p);
     // S3.2 — wiring: WIRE, JUNCTION, NLABEL, POWER, PORT, BUS (CommandsWiring.cpp).
     registerWiringCommands(p);
+    // S3.4 — SHEET, SHEETENTRY, SHEETINFO (CommandsHierarchy.cpp).
+    registerHierarchyCommands(p);
 }
 
 } // namespace viki

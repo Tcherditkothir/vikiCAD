@@ -61,11 +61,15 @@ QString coord(const Vec2d& p)
 
 Netlist buildNetlist(const Document& doc)
 {
-    Netlist nl;
-
     // One reading of the document, shared with the wiring editor (S3.2): the
     // rule that decides what touches what lives in sch/Geometry, not here.
-    const ConductorSet set = gatherConductors(doc);
+    ConductorSet set = gatherConductors(doc);
+    return netlistFromSet(set);
+}
+
+Netlist netlistFromSet(ConductorSet& set)
+{
+    Netlist nl;
     const std::vector<Conductor>& conds = set.conductors;
     const std::vector<Vec2d>& junctions = set.junctions;
     const std::vector<Anchor>& anchors = set.anchors;
@@ -139,6 +143,8 @@ Netlist buildNetlist(const Document& doc)
     struct NamedNode {
         int cond = -1;
         QString name;
+        QString key;
+        QString sheet;
         int kind = 0;
     };
     std::vector<NamedNode> named;
@@ -152,21 +158,30 @@ Netlist buildNetlist(const Document& doc)
                 break; // first candidate that lands on a conductor wins
         }
         if (s.empty()) {
-            nl.warnings.append(QStringLiteral("%1 '%2' at %3 attaches to no wire")
-                                   .arg(a.spelled, a.name, coord(a.cands.front())));
+            // Named at a point that touches nothing: reported WITH its sheet, so
+            // a dangling hierarchical port is never silent (S3.4).
+            if (a.sheet.isEmpty())
+                nl.warnings.append(QStringLiteral("%1 '%2' at %3 attaches to no wire")
+                                       .arg(a.spelled, a.name, coord(a.cands.front())));
+            else
+                nl.warnings.append(
+                    QStringLiteral("%1 '%2' on sheet '%3' at %4 attaches to no wire")
+                        .arg(a.spelled, a.name, a.sheet,
+                             coord(Vec2d{a.cands.front().x - a.dx, a.cands.front().y})));
             continue;
         }
         const int first = joinAll(s, {});
-        named.push_back({dsu.find(first), a.name, a.kind});
+        named.push_back({dsu.find(first), a.name, a.key, a.sheet, a.kind});
     }
 
     // Names join nodes: net labels and ports by name on this sheet, power
-    // ports globally by name.
+    // ports globally by name. A `key` (hierarchical entry ↔ child port) is a
+    // scoped name: it joins exactly the two ends of one hierarchical link.
     {
-        std::map<std::pair<int, QString>, int> byName;
+        std::map<std::tuple<int, QString>, int> byName;
         for (const NamedNode& n : named) {
             const int root = dsu.find(n.cond);
-            const auto key = std::make_pair(n.kind, n.name);
+            const auto key = std::make_tuple(n.kind, n.key.isEmpty() ? n.name : n.key);
             const auto it = byName.find(key);
             if (it == byName.end())
                 byName.emplace(key, root);
@@ -224,7 +239,10 @@ Netlist buildNetlist(const Document& doc)
             p.designator = conds[i].designator;
             p.pin = conds[i].pinnumber;
             p.name = conds[i].pinname;
+            p.sheet = conds[i].sheet;
             p.entity = conds[i].id;
+            if (!p.sheet.isEmpty() && !net.sheets.contains(p.sheet))
+                net.sheets.append(p.sheet);
             net.pins.push_back(std::move(p));
         }
         std::sort(net.pins.begin(), net.pins.end(), [](const NetPin& a, const NetPin& b) {
@@ -237,7 +255,9 @@ Netlist buildNetlist(const Document& doc)
             // netlist. A pin on a dangling stub (one wire, no name) IS a
             // one-pin net — the wire is there, the pin is not floating.
             const NetPin& p = net.pins.front();
-            nl.orphans.push_back({p.designator, p.pin, p.name, conds[pinIdx.front()].pts.back()});
+            const Vec2d tip = conds[pinIdx.front()].pts.back();
+            nl.orphans.push_back({p.designator, p.pin, p.name,
+                                  Vec2d{tip.x - conds[pinIdx.front()].dx, tip.y}, p.sheet});
             continue;
         }
         if (net.name.isEmpty())
@@ -321,6 +341,9 @@ Netlist buildNetlist(const Document& doc)
 
     nl.stats.components = int(nl.components.size());
     nl.stats.nets = int(nl.nets.size());
+    nl.stats.sheetSymbols = set.counts.sheetSymbols;
+    nl.stats.sheetEntries = set.counts.sheetEntries;
+    nl.stats.sheets = std::max(1, set.counts.sheetInstances);
     nl.stats.namedNets = 0;
     for (const NetEntry& n : nl.nets)
         if (n.kind != QLatin1String("auto"))
@@ -351,8 +374,16 @@ QJsonObject netlistToJson(const Netlist& nl)
     stats.insert(QStringLiteral("ports"), nl.stats.ports);
     stats.insert(QStringLiteral("nets"), nl.stats.nets);
     stats.insert(QStringLiteral("named_nets"), nl.stats.namedNets);
+    stats.insert(QStringLiteral("sheets"), nl.stats.sheets);
+    stats.insert(QStringLiteral("sheet_symbols"), nl.stats.sheetSymbols);
+    stats.insert(QStringLiteral("sheet_entries"), nl.stats.sheetEntries);
     stats.insert(QStringLiteral("orphan_pins"), int(nl.orphans.size()));
     root.insert(QStringLiteral("stats"), stats);
+
+    QJsonArray sheets;
+    for (const QString& s : nl.sheets)
+        sheets.append(s);
+    root.insert(QStringLiteral("sheets"), sheets);
 
     QJsonArray comps;
     for (const ComponentRec& c : nl.components) {
@@ -376,12 +407,18 @@ QJsonObject netlistToJson(const Netlist& nl)
         for (const QString& l : n.labels)
             labels.append(l);
         o.insert(QStringLiteral("labels"), labels);
+        QJsonArray netSheets;
+        for (const QString& sh : n.sheets)
+            netSheets.append(sh);
+        o.insert(QStringLiteral("sheets"), netSheets);
         QJsonArray pins;
         for (const NetPin& p : n.pins) {
             QJsonObject po;
             po.insert(QStringLiteral("designator"), p.designator);
             po.insert(QStringLiteral("pin"), p.pin);
             po.insert(QStringLiteral("name"), p.name);
+            if (!p.sheet.isEmpty())
+                po.insert(QStringLiteral("sheet"), p.sheet);
             pins.append(po);
         }
         o.insert(QStringLiteral("pins"), pins);
@@ -395,6 +432,8 @@ QJsonObject netlistToJson(const Netlist& nl)
         o.insert(QStringLiteral("designator"), p.designator);
         o.insert(QStringLiteral("pin"), p.pin);
         o.insert(QStringLiteral("name"), p.name);
+        if (!p.sheet.isEmpty())
+            o.insert(QStringLiteral("sheet"), p.sheet);
         o.insert(QStringLiteral("tip"), QJsonArray{p.tip.x, p.tip.y});
         orphans.append(o);
     }
@@ -449,21 +488,37 @@ QString netlistToText(const Netlist& nl)
                               "definitions, transformed by their insert)")
                    .arg(nl.stats.symbols)
                    .arg(nl.stats.symbolPins);
+    if (nl.stats.sheets > 1 || nl.stats.sheetSymbols > 0)
+        out << QStringLiteral("hierarchy: sheets=%1 symbols=%2 entries=%3")
+                   .arg(nl.stats.sheets)
+                   .arg(nl.stats.sheetSymbols)
+                   .arg(nl.stats.sheetEntries);
+    for (const QString& s : nl.sheets)
+        out << QStringLiteral("sheet %1").arg(s);
 
     for (const NetEntry& n : nl.nets) {
         QStringList refs;
-        for (const NetPin& p : n.pins)
-            refs << (p.name.isEmpty() ? pinRef(p)
-                                      : QStringLiteral("%1(%2)").arg(pinRef(p), p.name));
-        out << QStringLiteral("net %1 kind=%2 pins=%3: %4")
+        for (const NetPin& p : n.pins) {
+            const QString ref = p.name.isEmpty() ? pinRef(p)
+                                                 : QStringLiteral("%1(%2)").arg(pinRef(p),
+                                                                               p.name);
+            refs << (p.sheet.isEmpty() ? ref : ref + QLatin1Char('@') + p.sheet);
+        }
+        const QString span = n.sheets.size() > 1
+                                 ? QStringLiteral(" sheets=%1").arg(n.sheets.size())
+                                 : QString();
+        out << QStringLiteral("net %1 kind=%2 pins=%3%4: %5")
                    .arg(n.name, n.kind)
                    .arg(n.pins.size())
+                   .arg(span)
                    .arg(refs.join(QLatin1Char(' ')));
     }
     for (const OrphanPin& p : nl.orphans)
-        out << QStringLiteral("orphan-pin %1-%2(%3) at=%4")
+        out << QStringLiteral("orphan-pin %1-%2(%3)%4 at=%5")
                    .arg(p.designator.isEmpty() ? QStringLiteral("?") : p.designator,
-                        p.pin, p.name, coord(p.tip));
+                        p.pin, p.name,
+                        p.sheet.isEmpty() ? QString() : QLatin1Char('@') + p.sheet,
+                        coord(p.tip));
     for (const QString& w : nl.warnings)
         out << QStringLiteral("warning: %1").arg(w);
     out << bomToText(nl);

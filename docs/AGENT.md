@@ -409,6 +409,83 @@ Data written by these commands (all in `extra()`, read back by `NETLIST`):
 automatic dot carries `sch.note="automatic (wiring)"`.
 
 
+### 2f. A multi-sheet project and its title block: SHEET, SHEETENTRY, SHEETINFO
+
+A project is a root sheet plus the sheets its **sheet symbols** point to. On
+the drawing that is three ordinary objects, and three verbs place them:
+
+```sh
+SHEET file x1,y1 x2,y2 [name]   # sheet symbol: the box standing for that sheet file
+SHEETENTRY NAME x,y             # a named entry, snapped onto the border of the
+                                # sheet symbol that holds the point
+SHEETINFO [key=value ...]       # the title block; no argument = read it back
+```
+
+`SHEET` takes two opposite corners (like `RECT`); `SHEETENTRY` snaps to the
+**nearest border point** and then to an **electrical target** within the 0.1 mm
+magnet, so an entry dropped next to a wire really connects to it. A value of
+`SHEETINFO` may contain spaces — every `key=` token starts a new field. Keys:
+`title`, `rev`, `date`, `author`, `org`, `note`, `sheet=3/7`, `page=420x297`.
+
+```sh
+# child sheet: R2 -> wire -> hierarchical port CLK
+$CLI new --exec "SYMBOL R 0,0 0 NONE R2 10k" --exec "WIRE 7.62,0 20,0" \
+     --exec "PORT CLK 20,0" --save-as child.vkd
+# root sheet: R1 -> wire -> entry CLK on the symbol PSU -> child.vkd
+$CLI new --exec "SYMBOL R 0,0 0 NONE R1 10k" --exec "WIRE 7.62,0 30,20" \
+     --exec "SHEET child.vkd 30,10 70,40 PSU" --exec "SHEETENTRY CLK 30.05,20.05" \
+     --exec "SHEETINFO title=S5M0 controller rev=B date=2026-11-29 author=Lex sheet=1/2 page=420x297" \
+     --save-as root.vkd
+$CLI open root.vkd --exec "NETLIST"
+#   hierarchy: sheets=2 symbols=1 entries=1
+#   sheet root
+#   sheet root/PSU
+#   net CLK kind=port pins=2 sheets=2: R1-2@root R2-2@root/PSU
+```
+
+**`NETLIST` walks the hierarchy** whenever the document carries a sheet symbol
+(a flat sheet reads exactly as before). Child files resolve against the root
+document's directory and go through the same dispatch as `File>Open`, so a
+child may be a `.vkd` **or** an imported `.SchDoc`. The linking rule is the one
+that matters:
+
+- a **hierarchical port** joins **only its own parent's sheet entry** — the join
+  key is scoped to the sheet instance, so two instances of the same child file
+  never meet through a shared port name;
+- **net labels** join by name across the whole project, and a label that lands
+  on more than one sheet is **reported** (joined, never merged silently);
+- **power ports** stay global by name;
+- a port with no entry, an entry with no port, a port or entry that touches no
+  wire, a child file that cannot be opened and a hierarchy that contains itself
+  are each reported **by name and by sheet** — nothing is dropped in silence.
+
+Data written (all in `extra()`): a sheet symbol is a polyline with
+`sch.role=sheetsymbol`, `sch.sheetfile`, `sch.sheetname` and `sch.boxx/y/w/h`; an
+entry is a text with `sch.role=sheetentry`, `sch.name` and
+`sch.connx/conny` (+ `connx2/conny2` for the inward end of its glyph). The
+Altium importer writes the same tags, so a re-imported `.SchDoc` keeps its
+hierarchy instead of a box that only looks like one.
+
+**The title block** is document state, not drawing: `Document::sheetInfo()`
+holds the fields, `SHEETINFO` writes them, and the frame + box are a
+*projection* redrawn from them (every stroke carries `sch.role=sheetframe`,
+every field text `sch.role=titlefield` + `sch.field`). Re-running `SHEETINFO`
+replaces the frame instead of stacking a second one, and the values survive
+save/reopen (meta `sheet_info`). The page size comes from `page=`, else from the
+frame already drawn (that is what a `.SchDoc` import supplies); with neither,
+the command refuses rather than invent a paper size. Because the fields are real
+text entities, they land in the exports:
+
+```sh
+$CLI open root.vkd --exec "LAYOUT sheet 420 297 FIT" --exec "PLOT sheet root.pdf"
+$ pdftotext -layout root.pdf - | grep -E "Title|Rev|Date|Author|Org"
+                          Title: S5M0 controller
+               Rev: B                   Sheet: 1/2
+              child.vkd   Date: 2026-11-29         Author: Lex
+                          Org: Elemental
+```
+
+
 ### 2a. Starting a blank 3D project: WORKPLANE plane → SKETCH → draw → EXTRUDE
 
 `WORKPLANE XY|XZ|YZ [OFFSET d]` sets a **world-aligned** sketch plane — the

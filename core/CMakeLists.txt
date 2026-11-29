@@ -23,6 +23,7 @@ add_library(vikicore STATIC
     doc/ArrayEntity.cpp
     doc/StickyNote.cpp
     doc/ParamTable.cpp
+    doc/SheetInfo.cpp
     render/HitTest.cpp
     render/StandardViews.cpp
     render/DrawingProjection.cpp
@@ -51,9 +52,12 @@ add_library(vikicore STATIC
     cmd/CommandsInspect.cpp
     cmd/CommandsDescribe.cpp
     cmd/CommandsSch.cpp
+    cmd/CommandsHierarchy.cpp
     cmd/CommandsPcb.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
+    sch/Hierarchy.cpp
+    sch/TitleBlock.cpp
     sch/SymbolLib.cpp
     sch/Wiring.cpp
     cmd/CommandsWiring.cpp

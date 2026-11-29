@@ -206,6 +206,10 @@ ConductorSet gatherConductors(const Document& doc)
             }
             if (!a.name.isEmpty())
                 set.anchors.push_back(std::move(a));
+        } else if (role == QLatin1String("sheetsymbol")) {
+            ++set.counts.sheetSymbols;
+        } else if (role == QLatin1String("sheetentry")) {
+            ++set.counts.sheetEntries;
         } else if (role == QLatin1String("designator")) {
             const auto* text = dynamic_cast<const TextEntity*>(e);
             if (!text)

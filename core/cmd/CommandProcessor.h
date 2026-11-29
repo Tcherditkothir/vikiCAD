@@ -122,6 +122,9 @@ void registerSchCommands(CommandProcessor& processor);
 void registerSymbolCommands(CommandProcessor& processor);
 // S3.2 — schematic wiring (WIRE, JUNCTION, NLABEL, POWER, PORT, BUS).
 void registerWiringCommands(CommandProcessor& processor);
+
+// S3.4 — SHEET, SHEETENTRY, SHEETINFO (multi-sheet + title block).
+void registerHierarchyCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);

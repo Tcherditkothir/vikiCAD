@@ -64,14 +64,24 @@ struct Conductor {
     QString designator;
     QString pinnumber;
     QString pinname;
+    QString sheet; // instance label, filled in by the project netlist (S3.4)
+    double dx = 0.0; // instance translation applied to pts; messages subtract it
 };
 
 // A named connection point: net label (kind 0), power port (1), hierarchical
 // port (2). `cands` lists the anchor candidates, best first (a port's body has
 // two ends and Altium anchors at either).
+//
+// `key` is the JOIN KEY, when it differs from the name: the project netlist
+// (S3.4) gives a hierarchical entry and the child port it names the same key,
+// scoped to the sheet instance, so two instances of one child sheet never join
+// through a shared port name. Empty key = join by name, which is the flat rule.
 struct Anchor {
     std::vector<Vec2d> cands;
     QString name;
+    QString key;
+    QString sheet; // instance label, for messages
+    double dx = 0.0; // instance translation applied to cands; messages subtract it
     int kind = 0;
     QString spelled; // "net label" / "power port" / "port" for messages
 };
@@ -99,6 +109,12 @@ struct ConnectivityCounts {
     int symbolPins = 0;  // pins flattened out of those blocks
     int pins = 0;
     int pinsWithComponent = 0;
+    // Hierarchy (S3.4): sheet symbols and their entries seen on this document,
+    // and — filled by the project netlist — how many sheet instances the whole
+    // project resolved to.
+    int sheetSymbols = 0;
+    int sheetEntries = 0;
+    int sheetInstances = 0;
 };
 
 struct ConductorSet {

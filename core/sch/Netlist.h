@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "doc/Document.h"
+#include "sch/Geometry.h"
 
 // Electrical connectivity for schematic documents (socle A, S2).
 //
@@ -38,12 +39,14 @@ struct NetPin {
     QString pin;   // pin number as drawn in the sheet ("1", "A3", "GND")
     QString name;  // pin name ("VCC", "RESET")
     EntityId entity = kInvalidEntityId;
+    QString sheet; // sheet label of the pin's instance; empty on a single sheet
 };
 
 struct NetEntry {
     QString name;
     QString kind;  // "power" | "port" | "label" | "auto"
     QStringList labels;
+    QStringList sheets; // sheets the net is drawn on (project netlist only)
     std::vector<NetPin> pins;
 };
 
@@ -52,6 +55,7 @@ struct OrphanPin {
     QString pin;
     QString name;
     Vec2d tip;
+    QString sheet;
 };
 
 struct ComponentRec {
@@ -87,6 +91,11 @@ struct NetlistStats {
     int components = 0;
     int nets = 0;
     int namedNets = 0;
+    // Hierarchy (S3.4): how many sheet instances were resolved, how many sheet
+    // symbols / hierarchical entries were on them. 1 and 0 on a flat drawing.
+    int sheets = 1;
+    int sheetSymbols = 0;
+    int sheetEntries = 0;
 };
 
 struct Netlist {
@@ -95,11 +104,21 @@ struct Netlist {
     std::vector<NetEntry> nets;
     std::vector<OrphanPin> orphans;
     std::vector<BomLine> bom;
+    QStringList sheets;   // sheet labels, root first (project netlist only)
     QStringList warnings;
 };
 
 // Builds the netlist of `doc`. Pure function: the document is not modified.
 Netlist buildNetlist(const Document& doc);
+
+// The same builder over an already-gathered set. This is the seam the project
+// netlist (sch/Hierarchy) uses: it assembles ONE ConductorSet out of every
+// sheet instance — each translated so two sheets cannot meet by accident — and
+// hands it here, so a hierarchical project and a flat sheet are read by exactly
+// the same union-find and the same naming rules. `Anchor::key`, when set,
+// replaces the name in the "names join nodes" pass, which is how a hierarchical
+// entry joins only its own child port and not every port of that name.
+Netlist netlistFromSet(ConductorSet& set);
 
 // Machine twin: {"units":"mm","stats":{...},"components":[...],"nets":[...],
 // "orphan_pins":[...],"bom":[...],"warnings":[...]}.
