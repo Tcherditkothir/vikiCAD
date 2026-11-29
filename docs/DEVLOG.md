@@ -4,6 +4,30 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (suite) — Chantier schémas : fiche de reprise, cartes S2/S3/S4 bloquées, arbitrage A/B/C en attente
+
+**Fiche de reprise du chantier** : `LSB/_1_Projets/vikicad/docs/REPRISE-schemas-electroniques.md`
+(vault Obsidian, miroir BigB `/mnt/ssd120/LSB/_1_Projets/vikicad/docs/`). Elle condense la session
+`d8ee01` (342 messages, 178 appels d'outils) : mandat verbatim, ce qui est livré, le plan S0→S4,
+l'arbitrage A/B/C resté ouvert, les dettes de S1, et les deux outils que cette session n'utilisait
+pas — le board Kanban et le bus MQTT vers les agents du Pi. Le même texte est aussi en tête de
+`docs/REPRISE.md` (fichier local, non versionné : voir `.gitignore`).
+
+**Pilotage** : trois cartes créées **bloquées** sur le board `default` du Pi, assignées
+`bigb-programmer-vikicad-02` — `t_c22ad7e4` (S2 netlist + BOM), `t_2a788694` (S3 éditeur de schéma,
+épic à découper en 3-4), `t_acfdceb8` (S4 passerelles). Elles ne partent qu'au GO de Lex
+(arbitrage A/B/C) ; débloquées, elles arrivent sur cette machine par le bus `fleetd`.
+
+**Leçon de routage (corrigée le 2026-11-29)** : une carte inter-machine dont le `workspace` pointe
+un chemin privé (`/home/lex/projects/vikiCAD`) est refusée **localement** par `fleetd`
+(`workspace_not_shared`, aucun `req` publié). Les racines partagées sont celles de
+`workspace_partages` (`/tmp` aujourd'hui) : `--workspace dir:/tmp`, et le corps de la carte dit où
+vit le dépôt sur la machine cible. Et les profils du Pi sont maintenant routables depuis BigB
+(`fleet_bus.py` v1.5 : `remote_routes()` parcourt `aliases_pi`, `local_profile()` accepte le nom de
+profil exact) — preuve : `t_60efb687` (BigB) → `t_353aac00` (Pi), `ack` 600 ms.
+
+---
+
 ## 2026-11-29 — Altium .SchDoc : lecture du binaire, import CAD 2D (étape S1)
 
 Mandat de Lex : « ajouter un outil de dessin de schémas électroniques, et pouvoir
