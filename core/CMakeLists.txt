@@ -53,6 +53,8 @@ add_library(vikicore STATIC
     cmd/CommandsSch.cpp
     cmd/CommandsPcb.cpp
     sch/Netlist.cpp
+    sch/SymbolLib.cpp
+    cmd/CommandsSymbol.cpp
     pcb/Connectivity.cpp
     pcb/NetClass.cpp
     pcb/DesignRules.cpp
@@ -102,6 +104,12 @@ if(VIKICAD_HAS_DXF)
 endif()
 
 target_include_directories(vikicore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+
+# The symbol library shipped with the repository (share/symbols: .vkd files plus
+# index.json). Compiled in so a build-tree binary finds it without an install
+# step; $VIKICAD_SYMBOLS overrides the search list at run time.
+target_compile_definitions(vikicore PRIVATE
+    VIKICAD_SYMBOL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../share/symbols")
 
 # Qt6::Gui is for font metrics / QPainterPath only — QtWidgets is forbidden here.
 target_link_libraries(vikicore

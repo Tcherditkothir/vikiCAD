@@ -4,6 +4,90 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (soir) — S3.1 : symboles à broches typées + bibliothèque (`SYMBOL`, `SYMBLIB`) ✅
+
+**Périmètre.** Carte `t_9f36cd9d`, première des quatre filles de S3 (éditeur de schéma, socle A
+ratifié par Lex). Livre le **modèle de symbole** et la **bibliothèque**, pas l'interaction de
+câblage (F2), ni l'annotation complète (F3), ni les feuilles multiples (F4). Rien de CAM/Gerber, de
+DRC ni d'OCCT n'est touché ; aucun `.SchDoc` n'est écrit.
+
+**Le modèle : un symbole est un bloc, pas un second modèle.** Un symbole est un `BlockDef` dans un
+`.vkd` de la bibliothèque ; une broche est une `PolylineEntity` **de ce bloc**, dessinée de son
+`LOCATION` (le corps) vers son **extrémité électrique**, et porteuse de ses données dans `extra()` :
+`sch.role="pin"`, `sch.pinnumber`, `sch.pinname`, `sch.elec`
+(`input|output|bidir|tristate|passive|power`), `sch.pindir` (degrés), `sch.pinlen` (mm). L'extrémité
+est donc `LOCATION + direction × longueur` — la règle **mesurée** en S1 (122 des 172 extrémités
+Altium tombent sur un sommet de fil, **0** sur `LOCATION`), pas une convention de dessin. Les
+attributs `DESIGNATOR` / `VALUE` / `FOOTPRINT` sont des `ATTDEF` du bloc, remplis par le mécanisme
+`INSERT` qui existait déjà : zéro nouveau modèle d'entité, zéro sérialisation nouvelle.
+
+**Bibliothèque.** `share/symbols/` = cinq `.vkd` (`R`, `C`, `LED`, `REG3`, `CONN2` — de vrais
+composants des schémas S5M0 : résistance, condensateur, LED, régulateur 3 broches, connecteur
+2 broches) + un `index.json` (nom → fichier, description, préfixe, valeur par défaut). L'index est
+un accélérateur, **pas une serrure** : un `.vkd` déposé à la main dans le dossier est résolu quand
+même (scanné après l'index). Ordre de recherche : `$VIKICAD_SYMBOLS` → `<appdir>/../share/vikicad/
+symbols` et le `share/symbols` de l'arbre de build → le dossier compilé (`VIKICAD_SYMBOL_DIR`) →
+`$XDG_DATA_HOME/vikicad/symbols`. Les fichiers livrés sont **générés** par un outil du dépôt,
+`tools/symbolc` (`tools/symbols-gen.cpp`), qui les construit par l'API `Document` — pas de SQLite
+écrit à la main, donc reproductible et diffable.
+
+**Commandes.** `SYMBOL <nom> <point> [rotation] [miroir] [désignateur+ valeur]` (étapes après le
+point toutes optionnelles : `SYMBOL R 20,20` suffit), `SYMBLIB [nom]` / `SYMBLIB JSON [nom]`,
+`WIRE <p1> <p2>…` (conducteur **au niveau des données**, `sch.role="wire"` : les snaps et les
+jonctions automatiques restent F2). Les trois canaux héritent du `CommandProcessor` unique.
+
+**`NETLIST` déplie les symboles.** Toute référence de bloc dont la définition porte des broches est
+aplatie : clones transformés par la matrice d'insertion (position · rotation · miroir) et nommés
+depuis les attributs de l'insert (`sch.comp`, `compvalue`, `compref`, `compfp`), l'extrémité étant
+**recalculée après** la transformation (les tags du bloc décrivent la broche non tournée). Un bloc
+sans broche typée (cartouche, flash de pad) n'est pas un composant et n'est pas touché. Le
+document n'est jamais modifié : aucune transaction, aucun cache. `stats` gagne `symbols` et
+`symbol_pins`. Au passage, l'identité de broche (désignateur, numéro, nom) est capturée **sur le
+conducteur** et non relue par identifiant d'entité — une broche aplatie n'a pas d'entité dans le
+document.
+
+**Preuves (sorties brutes).**
+
+```
+# CLI
+SYMBOL R at (20.000,20.000) rot=0.0 mirror=none designator=R1 value="10k" pins=2 id=1
+  pin 1 name="" role=passive tip=(17.460,20.000)
+  pin 2 name="" role=passive tip=(27.620,20.000)
+SYMBOL REG3 at (100.000,60.000) rot=90.0 mirror=BOTH designator=U2
+  pin 1 name="VIN" role=input  tip=(103.810,62.540)
+netlist: entities=3 components=2 pins=4 nets=1 named=0 orphans=2
+symbols: blocks=2 pins=4 (pins flattened from the block definitions, transformed by their insert)
+net NetC1 kind=auto pins=2: R1-2 R2-2
+```
+Rotation et miroir recoupés à la main : local (−2.54, 3.81) → S(−1,−1) → R90 → (103.81, 62.54) ✔.
+Le même scénario a été rejoué **par IPC** (`connect exec`, GUI vivante sur socket privé
+`vikicad-schproof`) et **par la barre de commandes de la GUI** (`xdotool` tape
+`SYMBOL LED 20,60 0 NONE D1 red`, la netlist ressort `D1-1(A)` et `D1-2(K)`), puis contrôlé au
+rendu : `D1`, `R2` et `U1` sortent à l'endroit, broches numérotées, fil entre `R1-2` et `R2-2`.
+
+**Compteurs.** Suite complète : **508 cas · 504 verts · 4 sautés · 10 089 assertions · 0 échec**
+(1,9 s). Avant : 495 · 486 · 9 · 9 660. Les 12 nouveaux cas sont `tests/test_symbols.cpp` (13 avec
+le texte à l'endroit) ; aucune assertion existante n'a été affaiblie.
+
+**Pièges du jour.**
+- `QLatin1String("symbol R —")` face à un `QStringLiteral` : le tiret cadratin UTF-8 lu en Latin-1
+  ne correspond jamais — un test qui échoue pour une raison de **codec**, pas de comportement.
+- `SYMBOL` a dû fusionner « désignateur » et « valeur » en **une** étape de texte : le processeur
+  n'accorde que **trois** Enters implicites, donc quatre étapes optionnelles rendent la forme la
+  plus courte (`SYMBOL R 20,20`) invalide en mode strict.
+- `SYMBOL NOSUCHPART` nomme les symboles disponibles au lieu d'insérer du vide ; le message garde
+  l'orthographe de l'utilisateur, la résolution est insensible à la casse.
+- Texte d'un insert tourné à 180° : il sortait **à l'envers**. `readableAngle()` normalise l'angle
+  des textes dessinés **dans** une référence de bloc à (−90°, 90°], sans toucher aux textes du
+  document (un DXF importé garde sa rotation).
+- `NativeStore` laisse des `*.vkd-shm` / `*.vkd-wal` à côté des fichiers générés : ajoutés au
+  `.gitignore` (ce ne sont pas des documents).
+
+**Dettes / suite.** Annotation réellement automatique et renumérotation au collage → F3 ;
+câblage interactif + snaps électriques (broche/fil avant la grille) + jonctions → F2 ; feuilles
+multiples et cartouche → F4. La bibliothèque n'a pas d'éditeur de symbole : `symbolc` est la source
+de vérité, étendre la bibliothèque = un bloc de plus dans `tools/symbols-gen.cpp`.
+
 ## 2026-11-29 (nuit) — S6 : NetClass et Design Rules comme objets de premier ordre, + DRC minimal ✅
 
 **Périmètre.** Carte `t_ebb73d63`, suite de la décision de Lex (17:45, verbatim) : « bien sûr que

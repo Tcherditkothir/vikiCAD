@@ -80,6 +80,8 @@ struct NetlistStats {
     int powerPorts = 0;
     int ports = 0;
     int noErc = 0;
+    int symbols = 0;     // block references carrying typed pins (SYMBOL inserts)
+    int symbolPins = 0;  // pins flattened out of those blocks
     int pins = 0;
     int pinsWithComponent = 0;
     int components = 0;
