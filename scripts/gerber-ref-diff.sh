@@ -37,6 +37,11 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
 UNIT=vikicad-gui
+# Instance-scoped IPC (see AGENT.md §1b): this script starts its own unit, so
+# it must give it a socket name of its own. With the shared default name, the
+# unit could not bind while the user's window owned "vikicad" — and a second
+# instance never displaces a live one by design.
+export VIKICAD_SOCKET="vikicad-refdiff-$$"
 TMP="$(mktemp -d /tmp/vikicad-refdiff.XXXXXX)"
 KITS=(/home/lex/computer/pcb-ref/S5M0PCBA /home/lex/computer/pcb-ref/S5M0PCBB)
 DPI=400
@@ -160,6 +165,7 @@ systemctl --user stop "$UNIT" 2>/dev/null
 systemctl --user reset-failed "$UNIT" 2>/dev/null
 systemd-run --user --unit="$UNIT" --collect \
     --setenv=QT_QPA_PLATFORM=xcb \
+    --setenv=VIKICAD_SOCKET="$VIKICAD_SOCKET" \
     ${DISPLAY:+--setenv=DISPLAY="$DISPLAY"} \
     "$GUI" >/dev/null 2>&1 || { echo "systemd-run failed"; exit 1; }
 up=""

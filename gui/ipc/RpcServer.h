@@ -10,6 +10,11 @@ namespace viki {
 // Newline-delimited JSON-RPC 2.0 over a local socket ("vikicad").
 // One request per line, one response per line. Consumable from any language
 // in a few lines — designed for AI agents driving the running GUI.
+//
+// The socket name is INSTANCE-SCOPED: `VIKICAD_SOCKET` overrides it (default
+// "vikicad"). The test harness gives every run its own name so it can never
+// attach to — and drive — a user's open window, which is exactly what happens
+// when two instances share one global name.
 class RpcServer : public QObject {
     Q_OBJECT
 public:
@@ -20,7 +25,11 @@ public:
     explicit RpcServer(Handler handler, QObject* parent = nullptr);
 
     bool start();
-    QString serverName() const { return QStringLiteral("vikicad"); }
+    static QString socketName()
+    {
+        return qEnvironmentVariable("VIKICAD_SOCKET", QStringLiteral("vikicad"));
+    }
+    QString serverName() const { return socketName(); }
     QString lastError() const { return m_error; }
 
 private:

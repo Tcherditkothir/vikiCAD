@@ -23,6 +23,20 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
   S5M0PBCA` et `…PBCB`. Deux liens symboliques sous `~/computer/pcb-ref` font
   passer la suite de 456 à 471 cas verts (9 662 assertions) : les tests de kit
   réels tournent alors au lieu de se sauter.
+- **Leçon (IPC non instance-scopé)** : le socket s'appelait « vikicad » pour
+  TOUT LE MONDE, et `RpcServer::start()` supprimait le fichier avant d'écouter.
+  Conséquence vécue le même jour : un harnais lancé alors qu'une fenêtre
+  utilisateur était ouverte a piloté CETTE fenêtre — ses imports ont remplacé
+  le document de Lex sous ses yeux (2390 entités lues au premier `query`,
+  fenêtre « untitled * » à la fin). Corrigé sur trois plans : (1)
+  `VIKICAD_SOCKET` nomme le socket, GUI et CLI le respectent, et gui-smoke s'en
+  donne un par exécution ; (2) `RpcServer::start()` ne déplace plus un socket
+  VIVANT — il sonde, refuse, et nomme l'instance qui détient le nom ; seul un
+  fichier orphelin est nettoyé ; (3) un bind raté n'est plus silencieux (ligne
+  « ! IPC: … » dans la barre) et le harnais exige que le socket appartienne au
+  MainPID de SON unité avant de dérouler le scénario. Règle : un canal de
+  pilotage partagé doit être instance-scopé, sinon « tester » devient
+  « modifier le travail de quelqu'un d'autre ».
 
 ## 2026-07-07
 

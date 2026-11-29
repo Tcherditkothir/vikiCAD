@@ -58,12 +58,20 @@ systemd-run --user --unit=vikicad-gui --collect \
 # when done:  systemctl --user stop vikicad-gui
 ```
 
+The socket is named `vikicad` by default and **`VIKICAD_SOCKET` overrides it on
+both sides** (GUI and `connect`). Give a run its own name whenever a human may
+have VikiCAD open — otherwise your `connect` calls drive THEIR window and their
+document (measured accident, LESSONS 2026-11-29). `scripts/gui-smoke.sh` does
+this per run and additionally refuses to start unless the socket belongs to its
+own unit's MainPID. A second instance never displaces a live one: it declines
+to listen and says so in the command bar.
+
 | Method | One-line example | Effect |
 |---|---|---|
 | `ping` | `$CLI connect ping` | `{"pong":true}` — poll this after starting the unit |
 | `exec` | `$CLI connect exec "CIRCLE 50,50 10"` | run any command; result carries `messages` |
 | `query` | `$CLI connect query bounds` | kinds: `entities` (default), `layers`, `bounds`, `notes`, `blocks`, `layouts`, `describe` (§4), `ui` |
-| `open` | `$CLI connect open part.vkd` | File>Open dispatch by extension: `.vkd` `.dxf` `.dwg` `.step` `.igs` `.stl`, EAGLE `.brd`/`.sch`/`.lbr`; Gerber kit dir or lone fab file too. Importer warnings (e.g. valid-but-empty fab file) come back in the reply's `warnings` array. **The reply only travels once the whole file finished loading** — on heavy documents raise the wait window first (see §1c below). The offline `open` verb takes the SAME routing (issue #11), so both channels accept the same files |
+| `open` | `$CLI connect open part.vkd` | File>Open dispatch by extension: `.vkd` `.dxf` `.dwg` `.step` `.igs` `.stl`, EAGLE `.brd`/`.sch`/`.lbr`; Gerber kit dir or lone fab file too. **Several Gerber/Excellon paths in a row = ONE kit** (`connect open A.GTL B.GBL`, or `"paths":[...]` directly): one layer per file, one undo — the same entry point as File>Open's multi-selection and the CLI `open A B`. Importer warnings (e.g. valid-but-empty fab file) come back in the reply's `warnings` array, and a refusal comes back with the importer's own reason. **The reply only travels once the whole file finished loading** — on heavy documents raise the wait window first (see §1c below). The offline `open` verb takes the SAME routing (issue #11), so both channels accept the same files |
 | `save` | `$CLI connect save out.vkd` | save the live document |
 | `export` | `$CLI connect export out.step` | File>Export by extension: `.step` `.dxf` `.stl` `.obj`, fab extensions (one layer, optional layer-name arg), directory = Gerber kit (§7d) |
 | `screenshot` | `$CLI connect screenshot shot.png` | 2D canvas grab, or the OCCT framebuffer when in 3D. Add `clean` (`… screenshot shot.png clean`) for the 2D document WITHOUT overlays (grid/UCS/crosshair) — image-diff friendly, works even while the 3D view is up |
@@ -77,6 +85,31 @@ systemd-run --user --unit=vikicad-gui --collect \
 Everything registered in the single CommandProcessor is available through
 BOTH channels — a command that works in `--exec` works in `connect exec`
 and in the GUI command line, unchanged.
+
+**A dialog is a SHELL, never a capability.** Every menu entry is a thin
+wrapper over a routine the two channels already reach; the dialog picks paths
+and nothing else. "Open several Gerbers at once" is therefore not a
+GUI-automation problem: it is `open A.GTL B.GBL`, `import A.GTL B.GBL
+--save-as OUT.vkd`, or IPC `open` with `"paths":[...]` — one layer per file,
+one transaction. When a capability is added, its headless twin is expected in
+the same commit (issue #11 made that a rule for file routing).
+
+The WIDGETS are deliberately not drivable: no verb clicks a button or fills a
+dialog, and `scripts/gui-smoke.sh` drives state through
+`exec`/`open`/`query`/`screenshot`. What that leaves untested is only the
+wiring — that File>Open still asks for a multi-selection and hands it to
+`MainWindow::openPaths()`. Dialogs and their twins:
+
+| Dialog | Headless twin |
+|---|---|
+| File > Open (one file, or a fab multi-selection) | `open PATH...` / `connect open PATH...` |
+| File > Open Gerber kit… | `open DIR` / `connect open DIR` |
+| File > Import DXF/DWG…, Import EAGLE… | `open FILE.ext` (dispatch by extension) |
+| File > Insert STEP/STL as component… | `connect insertstep FILE` |
+| File > Export…, Export > Gerber kit (directory)… | `export FILE.vkd OUT.ext` / `connect export OUT.ext [layer]` / a directory target exports the whole kit |
+| File > Save / Save As… | `connect save OUT.vkd` / `--save-as` |
+| View > Board view, Zoom… | `connect exec "BOARDVIEW TOP"`, `ZOOM …` |
+| File > Preferences… | **no command**: the dialog writes `~/.config/VikiCAD/prefs.json` and `shortcuts.json`, which an agent edits directly (applied at the next start) |
 
 ### 1c. The reply wait window: `--timeout` / `VIKICAD_CONNECT_TIMEOUT`
 
