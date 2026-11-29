@@ -71,6 +71,11 @@ dette assumée de S2/S4.
    ```
    sha256(query out.vkd --entities --blocks) = 459968f09777374a243afa98d7fd5258dbba66914c5a79a857bb215e6286aad2
    ```
+   Les trois voies enregistrent sous **le même** chemin (`out.vkd`), parce que le `query` d'un
+   fichier réécho la question dans son résultat (champ `file` = le chemin interrogé, absent du
+   document) : trois fichiers gardés sous trois noms (`/tmp/parity/{cli,ipc,gui}.vkd`, copies du
+   même `out.vkd`) donnent le même hash une fois ce champ retiré —
+   `7f5671c19f8785ccde0be51aacbd81a64b47c711f2ca128d3bf4646381e65dc6` pour les trois.
    Contrôle visuel du même document (capture `connect screenshot … clean`) : R1/R2 câblés, point de
    jonction visible au T, label `SENSE` au-dessus du fil, anneau du port `GND`, chevron du port
    `VOUT`, bus `D` plus épais et nommé.
