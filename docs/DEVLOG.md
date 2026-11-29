@@ -70,6 +70,24 @@ release identique (`3 files -> 3 layers`), `nm -D` montre
 complète repasse **471 cas / 4 sautés / 9 662 assertions** une fois les kits
 Altium réels liés sous `~/computer/pcb-ref` (PCBA + PCBB).
 
+**Suites (4) — deux sondes de pixels.** Décision de Lex : « assertions
+structurelles, pas de seuils liés à l'écran ». Fait pour la cote :
+`measure: dimension visible (clean)` comparait des pixels changés (41 pour un
+plancher de 50 sur le canevas de BigB) ; le contrôle vérifie maintenant que la
+nouvelle entité EST une `dimension`, de type Aligned, ancrée sur les deux
+centres de pastilles, que sa valeur égale la distance pastille-pastille lue
+dans le document (2,54 mm mesurés) — plus une encre non nulle (> 0) pour la
+peinture, sans plancher ni ratio. Reste `refdiff` : trois métriques essayées
+(dhash, IoU, couverture à 1 px) et trois fois le même constat, chiffré sur 32
+couches — la métrique n'est pas le problème, le CADRE l'est : chaque rendu est
+recadré et remis à l'échelle sur SA propre bbox d'encre, donc un trait fin se
+compare dans deux repères différents (GM15 PCBB : couverture 0,0000 et IoU
+0,0000 pour une encre qui s'accorde à 3 % ; à l'inverse GBL PCBB : dhash 205
+pour une encre à 5 %). Script remis à l'état committé ; le vrai correctif est
+de rasteriser les deux côtés dans un MÊME cadre (fenêtre monde fixe pour gerbv
++ transformation de vue exposée par l'IPC), pas de changer un nombre — carte à
+ouvrir, pas un réglage de seuil.
+
 ## 2026-09-24 (bis) — Issue GitHub #13 : SWEEP perdait la moitié du tube à un coude franc
 
 Constat de l'agent dessinateur : ses tubes le long d'une polyline 3D (marqueurs

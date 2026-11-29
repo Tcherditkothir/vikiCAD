@@ -23,6 +23,16 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
   S5M0PBCA` et `…PBCB`. Deux liens symboliques sous `~/computer/pcb-ref` font
   passer la suite de 456 à 471 cas verts (9 662 assertions) : les tests de kit
   réels tournent alors au lieu de se sauter.
+- **Leçon (seuil de pixels ≠ mesure)** : trois métriques de similarité d'image
+  (dhash, IoU, couverture à 1 px de tolérance) ont été essayées le même jour
+  pour comparer nos rendus à ceux de gerbv ; toutes dépendent du CADRE — chaque
+  côté est recadré et remis à l'échelle sur sa PROPRE bbox d'encre. Chiffres
+  mesurés sur les 32 couches des kits : deux couches dont l'encre s'accorde à
+  2-3 % donnent IoU 0,47 et couverture 0,04 (traits fins comparés dans deux
+  repères). Règle : avant de régler un seuil, vérifier que la grandeur comparée
+  vit dans le même repère ; sinon on calibre du bruit de recadrage. Un contrôle
+  de pixels sans repère commun se remplace par une assertion structurelle
+  (l'entité existe, son type, sa valeur) — fait pour la cote DIMALIGNED.
 - **Leçon (IPC non instance-scopé)** : le socket s'appelait « vikicad » pour
   TOUT LE MONDE, et `RpcServer::start()` supprimait le fichier avant d'écouter.
   Conséquence vécue le même jour : un harnais lancé alors qu'une fenêtre

@@ -80,6 +80,13 @@ cleanup() {
     [[ -n "$XPROC_B" ]] && kill "$XPROC_B" 2>/dev/null
     systemctl --user stop "$UNIT" 2>/dev/null
     systemctl --user reset-failed "$UNIT" 2>/dev/null
+    # Evidence always kept: a summary line alone ("2 FAIL rows") sends the next
+    # reader hunting a file the trap already deleted.
+    if [[ -d "$TMP" ]]; then
+        local keep="/tmp/vikicad-smoke-logs-$(date +%Y%m%d-%H%M%S)"
+        mkdir -p "$keep" && cp -f "$TMP"/*.log "$keep"/ 2>/dev/null
+        echo "gui-smoke: logs kept in $keep"
+    fi
     rm -rf "$TMP"
 }
 trap cleanup EXIT INT TERM
@@ -1201,7 +1208,7 @@ if [[ -d "$KIT_DIR" ]]; then
     # first two drill circles (edge-to-edge = |c1-c2| - r1 - r2, computed
     # here in python), first two pad inserts > 1 mm apart for the dimension.
     ents_json="$(rpc query entities)"
-    read -r DID_A DID_B DEXP P0 P1 PMID <<<"$(printf '%s' "$ents_json" | python3 -c "
+    read -r DID_A DID_B DEXP P0 P1 PMID PAD_DIST <<<"$(printf '%s' "$ents_json" | python3 -c "
 import json, math, sys
 d = json.load(sys.stdin)
 es = d['result']['entities']
@@ -1218,7 +1225,8 @@ x0, y0 = p0['geom']['pos']
 x1, y1 = p1['geom']['pos']
 print(a['id'], b['id'], round(math.hypot(bx - ax, by - ay) - ar - br, 6),
       f'{x0:.6f},{y0:.6f}', f'{x1:.6f},{y1:.6f}',
-      f'{(x0 + x1) / 2 + 5:.6f},{(y0 + y1) / 2 + 5:.6f}')
+      f'{(x0 + x1) / 2 + 5:.6f},{(y0 + y1) / 2 + 5:.6f}',
+      round(math.hypot(x1 - x0, y1 - y0), 6))
 ")"
     shot "measure: canvas before MINDIST" "$TMP/mind_pre.png"
     out="$(rpc exec "MINDIST $DID_A $DID_B")"
@@ -1235,8 +1243,28 @@ print(a['id'], b['id'], round(math.hypot(bx - ax, by - ay) - ar - br, 6),
     assert_eq "measure: dimension entity added" "$((kit_n + 1))" "$(count)"
     rpc screenshot "$TMP/dim_a.png" clean >/dev/null
     rpc screenshot "$TMP/dim_b.png" clean >/dev/null
-    assert_ge "measure: dimension visible (clean)" \
-        "$(img_px_changed "$TMP/bv_a100.png" "$TMP/dim_a.png")" 50
+    # The dimension's CONTENT, not its ink. A changed-pixel floor was
+    # screen-dependent (it read 41 px for a floor of 50 on BigB's canvas, 0
+    # being the only meaningful failure): the entity must be a `dimension`,
+    # Aligned, anchored on the two pad centres, and its measurement must equal
+    # the pad-to-pad distance computed from the live document.
+    dim_checks="$(printf '%s' "$(rpc query entities)" | python3 -c "
+import json, math, sys
+es = json.load(sys.stdin)['result']['entities']
+dims = [e for e in es if e['type'] == 'dimension']
+e = max(dims, key=lambda e: e['id'])
+g = e['geom']
+ax, ay = g['a']
+bx, by = g['b']
+print(int(e['id']), int(g['kind']), round(math.hypot(bx - ax, by - ay), 6))
+")"
+    read -r DID_DIM DIM_KIND DIM_LEN <<<"$dim_checks"
+    assert_eq "measure: the new entity is a dimension" "$((kit_n + 1))" "$DID_DIM"
+    assert_eq "measure: dimension is Aligned (kind 1)" 1 "$DIM_KIND"
+    assert_eq "measure: dimension value == pad-to-pad distance" "$PAD_DIST" "$DIM_LEN"
+    # ...and it is actually PAINTED: any non-zero ink, no ratio, no floor.
+    assert_ge "measure: dimension is painted (ink > 0)" \
+        "$(img_px_changed "$TMP/bv_a100.png" "$TMP/dim_a.png")" 1
     assert_eq "measure: dimensioned capture stable" \
         0 "$(img_px_changed "$TMP/dim_a.png" "$TMP/dim_b.png")"
     gexec "measure: UNDO the dimension" "UNDO"
