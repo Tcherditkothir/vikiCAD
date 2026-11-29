@@ -8,6 +8,7 @@
 #include "doc/Document.h"
 #include "pcb/DesignRules.h"
 #include "pcb/NetClass.h"
+#include "pcb/RuleSets.h"
 
 // Altium Designer PCB (.PcbDoc) reader — "S5, connectivity-bearing".
 //
@@ -118,6 +119,10 @@ struct PcbDocImportResult {
     // document (meta key "pcb_design", so a saved .vkd keeps it).
     pcb::NetClassSet classSet;
     pcb::DesignRuleSet ruleSet;
+    // The same rules as ONE named, applied rule set — `altium-import`
+    // (pcb/RuleSets.h). This is what RULESET lists, exports and re-imports, and
+    // what PCBDRC resolves through; `ruleSet` above stays for the S6 callers.
+    pcb::RuleLibrary ruleLibrary;
     std::unique_ptr<Document> document;
 
     // Path this board was read from — the cross-check report names it.

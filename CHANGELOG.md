@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Rule sets are reusable, exportable objects, with a global priority between
+  them (step M5a, the first of the three gaps R1 named against KiCad 9).**
+  `core/pcb/RuleSets.{h,cpp}` adds `RuleSet` (name, global priority, applied /
+  staged, source, and a whole `DesignRuleSet`) and `RuleLibrary`. Resolution is
+  in two explicit phases: per-rule priority inside each set (S6's
+  `DesignRuleSet::resolve`, untouched), then — only when two sets answer with a
+  rule of the SAME priority — the set priority. The winner is always named with
+  its set, and the rule it displaced is listed as `overridden`; when the sets are
+  tied too, both axes are named and nothing is decided by file order. Sets are
+  persisted in the `.vkd`: `meta.pcb_design` becomes version 2 and gains
+  `ruleSets` while KEEPING the flat `rules` array an S6 build reads (an S6 binary
+  reads a M5a document: 37 rules in 32 kinds), and a version-1 `.vkd` is lifted
+  into one set named `board`. The interchange file is one set as readable JSON
+  (`{"format":"vikicad.ruleset",…}`), and export → import → export is
+  byte-identical with the same sha256 of the rules. An imported `.PcbDoc` now
+  files its rules under the set `altium-import`; `PCBRULES` prints the sets and
+  says which one a winning rule belongs to; `PCBDRC` resolves through the library
+  and still reports ZERO violations on both reference boards, closest pair
+  exactly 0.1016 mm. New command `RULESET LIST|SHOW|EXPORT|IMPORT|APPLY
+  [PRIORITY <n>]` on all three channels; a set brought in by `IMPORT` is STAGED
+  until `APPLY`, so importing a file changes no measurement by itself.
+
 - **Net classes and design rules are first-class objects, persisted in the
   `.vkd`, and a minimal DRC measures the board against them.** `Classes6` and
   `Rules6` are read by the `.PcbDoc` importer into `core/pcb/NetClass.{h,cpp}`
