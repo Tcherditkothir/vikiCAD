@@ -88,6 +88,10 @@ câblage interactif + snaps électriques (broche/fil avant la grille) + jonction
 multiples et cartouche → F4. La bibliothèque n'a pas d'éditeur de symbole : `symbolc` est la source
 de vérité, étendre la bibliothèque = un bloc de plus dans `tools/symbols-gen.cpp`.
 
+**Fusion.** `bigb/sch-symbols` (`c04362f` code, `88cd49a` rendu + doc, `22cf779` merge de `origin/main`)
+→ `main` = **`f8479a8`** (`--no-ff`), `git log --oneline -1 origin/main` vérifié. Suite rejouée **sur
+`main`** après fusion : 520 cas · 511 verts · 9 sautés · 10 118 assertions · 0 échec.
+
 ## 2026-11-29 (nuit) — S6 : NetClass et Design Rules comme objets de premier ordre, + DRC minimal ✅
 
 **Périmètre.** Carte `t_ebb73d63`, suite de la décision de Lex (17:45, verbatim) : « bien sûr que
