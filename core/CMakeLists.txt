@@ -53,10 +53,13 @@ add_library(vikicore STATIC
     cmd/CommandsDescribe.cpp
     cmd/CommandsSch.cpp
     cmd/CommandsHierarchy.cpp
+    cmd/CommandsSchGateways.cpp
     cmd/CommandsPcb.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
+    sch/NetlistExport.cpp
+    sch/SchPlot.cpp
     sch/TitleBlock.cpp
     sch/SymbolLib.cpp
     sch/Wiring.cpp
@@ -98,6 +101,7 @@ add_library(vikicore STATIC
     io/GerberIo.cpp
     io/EagleImporter.cpp
     io/SchDocIo.cpp
+    io/KicadSchIo.cpp
     io/PcbDocIo.cpp
     io/altium/Cfb.cpp
     io/GerberWriter.cpp

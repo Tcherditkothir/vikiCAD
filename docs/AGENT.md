@@ -548,6 +548,26 @@ ghost — Enter commits New. The headless parity line is plain
 
 ---
 
+
+### S4 — passerelles schéma : `EXPORTNET` et `SCHPLOT`
+
+```
+EXPORTNET [protel|kicad] <fichier>     netlist pour un autre outil
+SCHPLOT <fichier.svg|.pdf|.dxf>        la feuille à l'échelle 1:1 en mm
+```
+
+`EXPORTNET` écrit la netlist du **projet** (la hiérarchie de feuilles est résolue quand la feuille porte des
+symboles de feuille ; sinon la feuille seule, et elle le dit). Sans format explicite, l'extension décide :
+`.NET` → Protel/Altium, `.kicad_net` → s-expression KiCad. Les deux fichiers sont **déterministes** : composants
+triés par désignateur, nets par nom, broches par (désignateur, pin), aucune date — deux exports du même design
+sont identiques octet pour octet, ce qui est la condition pour qu'un tiers puisse en faire un diff.
+
+`SCHPLOT` dessine la feuille avec **le même flux de primitives que le canevas** ; la page est l'étendue du dessin
+plus 10 mm de marge, en millimètres, sans mise à l'échelle. Une extension inconnue est refusée en la nommant.
+
+`open X.kicad_sch` lit un schéma KiCad 6+ **en consultation** (géométrie, `lib_symbols`, broches transformées) :
+vikiCAD ne réécrit jamais un `.kicad_sch`. Pour partager vers Altium : `EXPORTNET protel` + `SCHPLOT .pdf`.
+
 ## 3. Sub-shape addressing: INSPECT indices + the parity commands
 
 Headless agents reference faces and edges by **deterministic index**: the

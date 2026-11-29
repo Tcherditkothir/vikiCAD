@@ -11,6 +11,7 @@
 #include "io/GerberKit.h"
 #include "io/NativeStore.h"
 #include "io/PcbDocIo.h"
+#include "io/KicadSchIo.h"
 #include "io/SchDocIo.h"
 #include "io/StepIo.h"
 #include "io/StlIo.h"
@@ -267,6 +268,43 @@ OpenFileResult openFileAny(const QString& path)
                                          "the schematic"));
         for (const QString& w : imp.warnings)
             r.messages.append(QStringLiteral("  %1").arg(w));
+        r.ok = true;
+        return r;
+    }
+
+    // KiCad 6+ schematic (s-expression), consulted only: vikiCAD draws it,
+    // netlists it and plots it, and never writes it back.
+    if (ends(".kicad_sch") || looksLikeKicadSch(path)) {
+        KicadSchImportResult imp = importKicadSch(path);
+        if (!imp.ok) {
+            r.error = imp.error;
+            return r;
+        }
+        r.document = std::move(imp.document);
+        r.kind = QStringLiteral("kicadsch");
+        r.imported = imp.entities;
+        r.skipped = imp.skipped;
+        r.skippedTypes = imp.skippedTypes;
+        r.components = imp.symbols;
+        r.pins = imp.pins;
+        r.sheetSymbols = imp.sheets;
+        r.warnings = imp.warnings;
+        r.messages.append(QStringLiteral("Imported KiCad schematic %1: %2 entities, "
+                                         "%3 symbol(s), %4 pin(s), %5 wire(s), "
+                                         "%6 label(s), %7 junction(s)")
+                              .arg(QFileInfo(path).fileName())
+                              .arg(imp.entities)
+                              .arg(imp.symbols)
+                              .arg(imp.pins)
+                              .arg(imp.wires)
+                              .arg(imp.labels)
+                              .arg(imp.junctions));
+        if (!imp.title.isEmpty())
+            r.messages.append(QStringLiteral("  sheet title: %1").arg(imp.title));
+        for (const QString& w : imp.warnings)
+            r.messages.append(QStringLiteral("  %1").arg(w));
+        r.messages.append(QStringLiteral("  reading is one-way: no .kicad_sch is ever "
+                                         "written back"));
         r.ok = true;
         return r;
     }

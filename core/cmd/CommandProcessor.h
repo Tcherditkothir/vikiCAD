@@ -127,6 +127,8 @@ void registerWiringCommands(CommandProcessor& processor);
 void registerSchPropsCommands(CommandProcessor& processor);
 // S3.4 — SHEET, SHEETENTRY, SHEETINFO (multi-sheet + title block).
 void registerHierarchyCommands(CommandProcessor& processor);
+// S4 — schematic gateways (EXPORTNET, SCHPLOT).
+void registerSchGatewayCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
