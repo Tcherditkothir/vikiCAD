@@ -609,6 +609,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerInspectCommands(p);
     registerDescribeCommands(p);
     registerSchCommands(p);
+    registerPcbCommands(p);
     registerFeatEditCommands(p);
     registerSubShapeOpCommands(p);
 }

@@ -51,7 +51,9 @@ add_library(vikicore STATIC
     cmd/CommandsInspect.cpp
     cmd/CommandsDescribe.cpp
     cmd/CommandsSch.cpp
+    cmd/CommandsPcb.cpp
     sch/Netlist.cpp
+    pcb/Connectivity.cpp
     cmd/CommandsFeatEdit.cpp
     cmd/CommandsSubShapeOps.cpp
     edit/EditOps.cpp
@@ -81,6 +83,8 @@ add_library(vikicore STATIC
     io/GerberIo.cpp
     io/EagleImporter.cpp
     io/SchDocIo.cpp
+    io/PcbDocIo.cpp
+    io/altium/Cfb.cpp
     io/GerberWriter.cpp
     io/ExcellonIo.cpp
     io/ExcellonWriter.cpp

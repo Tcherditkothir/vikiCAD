@@ -48,6 +48,7 @@
 #include "io/GerberKit.h"
 #include "io/GerberKitWriter.h"
 #include "io/NativeStore.h"
+#include "io/PcbDocIo.h"
 #include "io/SchDocIo.h"
 #include "io/ObjIo.h"
 #include "io/StepIo.h"
@@ -1803,6 +1804,34 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         m_commandBar->appendHistory(msg);
         return true;
     }
+    // Altium Designer board (OLE2 container, one storage per record type).
+    // Same import as the CLI `open` verb: the board's pads, tracks, vias and
+    // pours come in on per-layer layers, and the connectivity rides on each
+    // entity's pcb.* tags (NETLIST PCB / NETLIST CROSS <sch> read it back).
+    // A .PcbDoc is never written.
+    if (ends(".pcbdoc") || looksLikePcbDoc(path)) {
+        PcbDocImportResult r = importPcbDoc(path);
+        if (!r.ok)
+            return reportError(r.error);
+        adoptDocument(std::move(r.document));
+        markNeverSaved();
+        QString msg = QStringLiteral("Imported Altium board %1: %2 net(s), %3 component(s), "
+                                     "%4 pad(s)")
+                          .arg(path)
+                          .arg(r.stats.nets)
+                          .arg(r.stats.components)
+                          .arg(r.stats.pads);
+        if (r.stats.padsWithoutNet > 0)
+            msg += QStringLiteral(", %1 pad(s) without net").arg(r.stats.padsWithoutNet);
+        msg += QStringLiteral(" — %1 copper object(s)").arg(r.stats.copperObjects);
+        m_commandBar->appendHistory(msg);
+        m_commandBar->appendHistory(
+            QStringLiteral("  connectivity is read from the file: NETLIST PCB, and "
+                           "NETLIST CROSS <sch> against the schematic"));
+        for (const QString& w : r.warnings)
+            m_commandBar->appendHistory(QStringLiteral("  %1").arg(w));
+        return true;
+    }
     // Altium Designer schematic (OLE2 container, text property records).
     // Same import as the CLI `open` verb; the geometry comes in on named
     // layers and no nets are built (viewing-grade, see docs/AGENT.md).
@@ -1865,7 +1894,7 @@ void MainWindow::openFile()
         this, QStringLiteral("Open drawing"), {},
         QStringLiteral(
             "All supported (*.vkd *.dxf *.dwg *.step *.stp *.igs *.iges *.stl "
-            "*.brd *.sch *.lbr *.schdoc *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
+            "*.brd *.sch *.lbr *.schdoc *.pcbdoc *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
             "*.tap);;"
             "VikiCAD drawings (*.vkd);;"
@@ -1874,6 +1903,7 @@ void MainWindow::openFile()
             "STL mesh (*.stl);;"
             "EAGLE (*.brd *.sch *.lbr);;"
             "Altium schematic (*.SchDoc);;"
+            "Altium board (*.PcbDoc);;"
             "Gerber/Excellon (*.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
             "*.tap);;"

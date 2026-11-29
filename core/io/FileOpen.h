@@ -23,6 +23,7 @@ namespace viki {
 //   .igs / .iges           -> IGES via the same XCAF pipeline (surfaces)
 //   .stl                   -> mesh import (one mesh-backed solid)
 //   .brd / .sch / .lbr     -> EAGLE 6+ XML (content-sniffed for older files)
+//   .pcbdoc                -> Altium Designer board (OLE2, per-type storages)
 //   .schdoc                -> Altium Designer schematic (OLE2, text records)
 //   lone fab file          -> Gerber/Excellon CONTENT sniff, one-file kit
 //   anything else          -> native-store fallback: the historical CLI open
@@ -36,7 +37,8 @@ namespace viki {
 struct OpenFileResult {
     bool ok = false;
     QString error;      // set only when ok is false
-    QString kind;       // "vkd" "dxf" "dwg" "step" "iges" "stl" "eagle" "schdoc" "gerberkit"
+    QString kind;       // "vkd" "dxf" "dwg" "step" "iges" "stl" "eagle" "schdoc"
+                        // "pcbdoc" "gerberkit"
     QStringList messages; // File>Open parity lines (import summary, warnings)
 
     std::unique_ptr<Document> document; // null on failure
@@ -51,6 +53,7 @@ struct OpenFileResult {
     int components = 0;   // schdoc: components, pins, child-sheet symbols
     int pins = 0;         // schdoc
     int sheetSymbols = 0; // schdoc
+    int pads = 0;         // pcbdoc: pads read (their nets are NETLIST PCB's job)
     QString sheetSize;    // schdoc: page frame size in mm
     int notes = 0;        // step sidecar notes
     int colored = 0;      // step: what the FILE carried (0 = no colour in file)

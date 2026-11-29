@@ -797,6 +797,65 @@ an assembly exploded across the scene).
   28 orphans / 18 BOM lines; PCBB 203 pins / 36 / 45 nets / 39 orphans / 14 BOM
   lines. A net with three or more pins is ordinary (`net GND kind=power
   pins=42`, `net NetC8 kind=auto pins=3`).
+- **Altium Designer boards (`.PcbDoc`) open natively, and their connectivity is
+  READ, not inferred (step S5).** `$CLI open S5M0PCBA1.PcbDoc --save-as out.vkd`
+  — same dispatch in File>Open and the IPC `open` verb, `dispatch:"pcbdoc"`.
+  The container is the same OLE2/MS-CFB as a `.SchDoc`, but a `.PcbDoc` keeps one
+  STORAGE per record type (`Nets6`, `Components6`, `Pads6`, `Tracks6`, …) and
+  every storage holds a stream called `Data`: the reader therefore keys streams
+  by full path (`io/altium/Cfb.{h,cpp}`, `Nets6/Data`), because a reader keyed by
+  bare name cannot tell them apart.
+  Frames: `Nets6` / `Components6` / `Polygons6` are `u32 length` + ASCII
+  `|KEY=VALUE|…` records; `Pads6` is a type byte 2 followed by six
+  length-prefixed sub-records (1 = pad designator, 5 = size and shape, 6 =
+  per-layer sizes); `Tracks6` / `Arcs6` / `Vias6` / `Fills6` / `Regions6` are a
+  type byte (4 / 1 / 3 / 6 / 11) plus one length-prefixed sub-record. Every
+  stream is walked to its exact size; a stream that does not land on its own
+  length is REPORTED (`Nets6: record framing does not land on the stream
+  size`), never read past.
+  Units: coordinates are int32 in **1/10 000 mil** (region outlines the same unit
+  in doubles; component `X`/`Y` are text, `5657.4803mil`, parsed as lengths), y
+  up, no flip — the same convention as the `.SchDoc` importer. Proof of the
+  unit is physical, not documentary: the copper extents of S5M0PCBA1 come out at
+  90,05 × 50,05 mm, exactly the board size KiCad reads from the Edge.Cuts.
+  The drawing lands on per-layer layers named `PCB_<kind>_<n>` (`PCB_Cu_Top`,
+  `PCB_Cu_Bottom`, `PCB_Cu_Mid<n>`, `PCB_Overlay_Top`, `PCB_Mech13`, …): pads in
+  their size and shape, tracks and arcs at their width, vias as discs, region
+  outlines AND their holes as closed strokes, component designators as text.
+  Approximations are named in the warnings: arcs are 16-segment polylines, pad
+  holes and pad rotation beyond the top shape are not drawn, silkscreen texts
+  other than designators are not drawn, fills with a non-zero rotation are drawn
+  axis-aligned.
+  **Connectivity rides on tags, like the schematic's.** Every entity carries
+  `pcb.role` (`pad`, `track`, `arc`, `via`, `fill`, `region`, `region_hole`,
+  `designator`), `pcb.net` (empty = the file's "no net" code 0xFFFF) and
+  `pcb.layer` (Altium layer number); pads also carry `pcb.comp` / `pcb.pad`.
+  `PCBINFO` prints the raw counters of the open board (or of a path given as an
+  argument) — named nets, components, pads, pads without net, tracks/arcs/vias/
+  fills/regions with the count that carry a net, copper objects, net-less
+  artwork, copper extents, layers. `NETLIST PCB [file.PcbDoc]` prints the board's
+  nets with their `designator.pad` members and a copper count per net.
+  `NETLIST CROSS <sch.vkd|.SchDoc>` loads a schematic through the same
+  `openFileAny()` dispatch and compares it with the open board as **sets of
+  pads**, in five named buckets: identical, renamed (same pads, other name),
+  board-only, schematic-only, and differing (with the members in excess and
+  missing). Two normalisations are part of the contract and are visible in the
+  output: pad numbers compare with leading zeros stripped (the board writes
+  `01` where the symbol writes `1`) and designators compare upper-cased — but a
+  `-`/`_` difference is NOT hidden, it shows up as a divergence.
+  Measured on the reference project (KiCad 9.0.8's `ALTIUM_DESIGNER` importer as
+  the third-party judge, identical on every counter and on the pad-to-net
+  membership, net for net): PCBA1 32 named nets (+1 no-net = 33), 49 components,
+  202 pads, 44 without net, 400 copper tracks, 113 vias, 2 pours; PCBB1 39 (+1 =
+  40), 36, 223, 65, 361, 278, 2. The 790 `Tracks6` records of PCBA1 are 400
+  copper tracks plus 390 net-less lines on mechanical/overlay layers, which is
+  why pcbnew reports 400. Cross-check: PCBB1 pairs all 39 board nets with the
+  sheet (5 by name, 34 renamed) and leaves ZERO board pad unexplained; the 6
+  schematic nets in excess are six single-pin nets the board leaves
+  unconnected. PCBA1's 25 unexplained board pads are exactly the accelerometer
+  block the sheet does not carry (C105, C106, R103, R104, U-A2-ACCEL) plus
+  VREG_5V, which the board spells with an underscore where the sheet writes a
+  hyphen.
 
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in

@@ -1,0 +1,808 @@
+#include "PcbDocIo.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <vector>
+
+#include <QFile>
+#include <QFileInfo>
+#include <QHash>
+#include <QVector>
+
+#include "doc/Annotations.h"
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
+#include "io/altium/Cfb.h"
+
+// Format reference (read, not guessed — no code copied): KiCad 9.0's GPLv3+
+// Altium importer, which is also this reader's independent judge.
+//   pcbnew/pcb_io/altium/altium_parser.ksy        (Kaitai spec: pad, track,
+//                                                  via, arc, fill, region)
+//   pcbnew/pcb_io/altium/altium_parser_pcb.cpp    (APAD6, ATRACK6, AVIA6,
+//                                                  AARC6, AREGION6 ctors)
+//   pcbnew/pcb_io/altium/altium_parser_pcb.h      (ALTIUM_LAYER numbering)
+// The offsets below are the ones that code reads, and every one of them was
+// re-measured on the two S5M0 boards before being used here.
+
+namespace viki {
+namespace {
+
+using altium::rd16;
+using altium::rd32;
+
+constexpr double kMilMm = 0.0254;
+// Altium's PCB internal unit: 1/10 000 mil. Proven by the board extents, not
+// by a comment in a header (see the .h).
+constexpr double kUnitMm = kMilMm * 1e-4;
+constexpr int kNoNet = 0xFFFF; // net code written for "not on a net"
+constexpr int kNoIndex = 0xFFFF;
+
+// ------------------------------------------------------------------ layers
+
+struct LayerInfo {
+    QString name;
+    quint32 rgb = 0x808080;
+    int rank = 10;
+};
+
+// Altium layer numbers, per KiCad's ALTIUM_LAYER enum (which matches the file).
+LayerInfo layerInfo(int layer)
+{
+    const QString prefix = QStringLiteral("PCB_");
+    if (layer == 1)
+        return {prefix + QStringLiteral("Cu_Top"), 0xC00000, 30};
+    if (layer == 32)
+        return {prefix + QStringLiteral("Cu_Bottom"), 0x0000C0, 10};
+    if (layer >= 2 && layer <= 31)
+        return {prefix + QStringLiteral("Cu_Mid%1").arg(layer - 1), 0x00A000, 20};
+    switch (layer) {
+    case 33: return {prefix + QStringLiteral("Overlay_Top"), 0xC0C000, 40};
+    case 34: return {prefix + QStringLiteral("Overlay_Bottom"), 0xC0C000, 40};
+    case 35: return {prefix + QStringLiteral("Paste_Top"), 0xA0A0A0, 12};
+    case 36: return {prefix + QStringLiteral("Paste_Bottom"), 0xA0A0A0, 12};
+    case 37: return {prefix + QStringLiteral("Solder_Top"), 0xA0A0A0, 12};
+    case 38: return {prefix + QStringLiteral("Solder_Bottom"), 0xA0A0A0, 12};
+    case 55: return {prefix + QStringLiteral("DrillGuide"), 0x808080, 5};
+    case 56: return {prefix + QStringLiteral("KeepOut"), 0xE000E0, 8};
+    case 73: return {prefix + QStringLiteral("DrillDrawing"), 0x808080, 5};
+    case 74: return {prefix + QStringLiteral("Multi"), 0xB0B0B0, 25};
+    case 75: return {prefix + QStringLiteral("Connections"), 0x606060, 3};
+    case 0: break;
+    default: break;
+    }
+    if (layer >= 39 && layer <= 54)
+        return {prefix + QStringLiteral("Plane%1").arg(layer - 38), 0x00A000, 20};
+    if (layer >= 57 && layer <= 72)
+        return {prefix + QStringLiteral("Mech%1").arg(layer - 56), 0x808080, 6};
+    return {prefix + QStringLiteral("Layer%1").arg(layer), 0x808080, 6};
+}
+
+bool isCopper(int layer) { return layer >= 1 && layer <= 32; }
+
+// --------------------------------------------------------- ASCII property records
+
+// Nets6 / Components6 / Polygons6: u32 length, then "|KEY=VALUE|...\0".
+// Returns false when the run does not land exactly on the stream size.
+bool asciiRecords(const QByteArray& data, QVector<QByteArray>& out)
+{
+    out.clear();
+    int off = 0;
+    while (off + 4 <= data.size()) {
+        const int len = int(rd32(data, off));
+        if (len <= 0 || len > data.size() - off - 4)
+            return false;
+        out.append(data.mid(off + 4, len));
+        off += 4 + len;
+    }
+    return off == data.size();
+}
+
+QHash<QString, QString> recordProps(const QByteArray& rec)
+{
+    QHash<QString, QString> kv;
+    const int nul = int(rec.indexOf('\0'));
+    const QByteArray body = nul >= 0 ? rec.left(nul) : rec;
+    for (const QByteArray& field : body.split('|')) {
+        const int eq = int(field.indexOf('='));
+        if (eq <= 0)
+            continue;
+        kv.insert(QString::fromLatin1(field.left(eq)),
+                  QString::fromLatin1(field.mid(eq + 1)));
+    }
+    return kv;
+}
+
+// "5657.4803mil" / "0.5mm" / "1in" -> mm. Bare numbers are taken as millimetres
+// (Altium always writes a suffix on geometry; a bare value is a ratio, e.g.
+// ROTATION, which never goes through here).
+double lengthMm(QString s)
+{
+    s = s.trimmed();
+    double scale = 1.0;
+    if (s.endsWith(QLatin1String("mil"), Qt::CaseInsensitive)) {
+        scale = kMilMm;
+        s.chop(3);
+    } else if (s.endsWith(QLatin1String("mm"), Qt::CaseInsensitive)) {
+        s.chop(2);
+    } else if (s.endsWith(QLatin1String("in"), Qt::CaseInsensitive)) {
+        scale = 25.4;
+        s.chop(2);
+    }
+    bool ok = false;
+    const double v = s.trimmed().toDouble(&ok);
+    return ok ? v * scale : 0.0;
+}
+
+// Polygons6 stores a name as a comma-separated byte list: "71,78,68,...".
+QString polygonName(const QString& raw)
+{
+    const QStringList parts = raw.split(QLatin1Char(','), Qt::SkipEmptyParts);
+    QByteArray bytes;
+    bytes.reserve(parts.size());
+    for (const QString& p : parts) {
+        bool ok = false;
+        const int v = p.trimmed().toInt(&ok);
+        if (ok && v > 0 && v < 256)
+            bytes.append(char(v));
+    }
+    if (bytes.isEmpty())
+        return raw;
+    return QString::fromLatin1(bytes);
+}
+
+// ------------------------------------------------------------- binary records
+
+// One length-prefixed sub-record starting at `off`; advances `off` past it.
+// Returns false when the length runs past the buffer.
+bool takeSub(const QByteArray& data, int& off, QByteArray& out)
+{
+    if (off + 4 > data.size())
+        return false;
+    const int len = int(rd32(data, off));
+    off += 4;
+    if (len < 0 || len > data.size() - off)
+        return false;
+    out = data.mid(off, len);
+    off += len;
+    return true;
+}
+
+double f64(const QByteArray& d, int o)
+{
+    if (o < 0 || o + 8 > d.size())
+        return 0.0;
+    double v = 0.0;
+    std::memcpy(&v, d.constData() + o, 8);
+    return v;
+}
+
+qint32 s32(const QByteArray& d, int o)
+{
+    return qint32(rd32(d, o));
+}
+
+Vec2d pointMm(const QByteArray& d, int o)
+{
+    return Vec2d{s32(d, o) * kUnitMm, s32(d, o + 4) * kUnitMm};
+}
+
+// ------------------------------------------------------------------ reader
+
+class Reader {
+public:
+    explicit Reader(PcbDocImportResult& res) : m_res(&res)
+    {
+        res.document = std::make_unique<Document>();
+        m_doc = res.document.get();
+    }
+
+    bool run(const altium::Cfb& cfb);
+    bool read(const QString& path);
+
+private:
+    void warn(const QString& w) { m_res->warnings.append(w); }
+    LayerId layerFor(int layer);
+    EntityId add(std::unique_ptr<Entity> e, int layer, const char* role, int netIndex);
+    void tagNet(EntityId id, int netIndex);
+
+    // geometry helpers
+    EntityId addStroke(const std::vector<Vec2d>& pts, bool closed, double width, int layer,
+                       const char* role, int netIndex);
+    void addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
+                int layer, int netIndex, int compIndex, const QString& padName);
+    void addArc(const QByteArray& sub, int layer, int netIndex);
+
+    void nets(const QByteArray& data);
+    void components(const QByteArray& data);
+    void polygons(const QByteArray& data);
+    void pads(const QByteArray& data);
+    void tracks(const QByteArray& data);
+    void arcs(const QByteArray& data);
+    void vias(const QByteArray& data);
+    void fills(const QByteArray& data);
+    void regions(const QByteArray& data);
+
+    Document* m_doc = nullptr;
+    PcbDocImportResult* m_res = nullptr;
+    QHash<int, LayerId> m_layers;
+
+    QStringList m_netNames;
+    struct Comp {
+        QString designator;
+        QString pattern;
+        Vec2d pos;
+        double rotation = 0.0;
+        int layer = 1;
+    };
+    QVector<Comp> m_comps;
+    struct Polygon {
+        QString name;
+        int net = kNoNet;
+        int layer = 1;
+    };
+    QVector<Polygon> m_polygons;
+
+    bool m_haveBounds = false;
+    void noteBounds(const Vec2d& p);
+};
+
+LayerId Reader::layerFor(int layer)
+{
+    const auto it = m_layers.constFind(layer);
+    if (it != m_layers.constEnd())
+        return *it;
+    const LayerInfo info = layerInfo(layer);
+    const LayerId id = m_doc->ensureLayer(info.name, info.rgb);
+    m_doc->setLayerRank(id, info.rank);
+    m_layers.insert(layer, id);
+    m_res->stats.layers.append(info.name);
+    return id;
+}
+
+void Reader::noteBounds(const Vec2d& p)
+{
+    PcbDocStats& st = m_res->stats;
+    if (!m_haveBounds) {
+        st.minX = st.maxX = p.x;
+        st.minY = st.maxY = p.y;
+        m_haveBounds = true;
+        return;
+    }
+    st.minX = std::min(st.minX, p.x);
+    st.maxX = std::max(st.maxX, p.x);
+    st.minY = std::min(st.minY, p.y);
+    st.maxY = std::max(st.maxY, p.y);
+}
+
+void Reader::tagNet(EntityId id, int netIndex)
+{
+    Entity* e = m_doc->entity(id);
+    if (!e)
+        return;
+    const bool onNet = netIndex >= 0 && netIndex < m_netNames.size();
+    e->setExtraValue(QStringLiteral("pcb.net"), onNet ? m_netNames.at(netIndex) : QString());
+}
+
+EntityId Reader::add(std::unique_ptr<Entity> e, int layer, const char* role, int netIndex)
+{
+    const LayerId id = layerFor(layer);
+    e->setLayerId(id);
+    e->setExtraValue(QStringLiteral("pcb.role"), QString::fromLatin1(role));
+    e->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    const EntityId eid = m_doc->addEntity(std::move(e));
+    tagNet(eid, netIndex);
+    m_res->stats.entities += 1;
+    return eid;
+}
+
+EntityId Reader::addStroke(const std::vector<Vec2d>& pts, bool closed, double width, int layer,
+                           const char* role, int netIndex)
+{
+    if (pts.size() < 2)
+        return kInvalidEntityId;
+    std::vector<PolyVertex> verts;
+    verts.reserve(pts.size());
+    for (const Vec2d& p : pts)
+        verts.push_back(PolyVertex{p, 0.0});
+    auto poly = std::make_unique<PolylineEntity>(std::move(verts), closed);
+    if (width > 0.0)
+        poly->setWidth(width);
+    const EntityId id = add(std::move(poly), layer, role, netIndex);
+    if (netIndex >= 0 && netIndex < m_netNames.size())
+        for (const Vec2d& p : pts)
+            noteBounds(p);
+    return id;
+}
+
+// Pad shapes as Altium numbers them: 1 circle, 2 rect, 3 octagon.
+void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
+                    int layer, int netIndex, int compIndex, const QString& padName)
+{
+    const QString ref = compIndex >= 0 && compIndex < m_comps.size()
+                            ? m_comps.at(compIndex).designator
+                            : QString();
+    EntityId id = kInvalidEntityId;
+    const bool onNet = netIndex >= 0 && netIndex < m_netNames.size();
+    if (shape == 1 || (std::abs(size.x - size.y) < 1e-9 && shape != 2)) {
+        const double r = std::max(size.x, size.y) / 2.0;
+        auto c = std::make_unique<CircleEntity>(center, r);
+        id = add(std::move(c), layer, "pad", netIndex);
+        if (onNet) {
+            // A circle's ring is not walked by addStroke, so its extent has to
+            // be taken here or the copper bounds would stop at the centre.
+            noteBounds(Vec2d{center.x - r, center.y - r});
+            noteBounds(Vec2d{center.x + r, center.y + r});
+        }
+    } else {
+        // Rect (and the octagon, drawn as its bounding octagon): corners rotated
+        // about the pad centre by the pad's own DIRECTION.
+        const double hx = size.x / 2.0;
+        const double hy = size.y / 2.0;
+        std::vector<Vec2d> pts;
+        const double cs = std::cos(rotationRad), sn = std::sin(rotationRad);
+        const auto push = [&](double x, double y) {
+            pts.push_back(Vec2d{center.x + x * cs - y * sn, center.y + x * sn + y * cs});
+        };
+        if (shape == 3) {
+            const double k = 0.41421356237309503; // tan(22.5 deg) octagon corner cut
+            const double cx = hx * k, cy = hy * k;
+            push(-hx + cx, -hy); push(hx - cx, -hy); push(hx, -hy + cy); push(hx, hy - cy);
+            push(hx - cx, hy); push(-hx + cx, hy); push(-hx, hy - cy); push(-hx, -hy + cy);
+        } else {
+            push(-hx, -hy); push(hx, -hy); push(hx, hy); push(-hx, hy);
+        }
+        id = addStroke(pts, true, 0.0, layer, "pad", netIndex);
+    }
+    if (Entity* e = m_doc->entity(id)) {
+        e->setExtraValue(QStringLiteral("pcb.comp"), ref);
+        e->setExtraValue(QStringLiteral("pcb.pad"), padName);
+    }
+}
+
+void Reader::addArc(const QByteArray& sub, int layer, int netIndex)
+{
+    const Vec2d center = pointMm(sub, 13);
+    const double radius = rd32(sub, 21) * kUnitMm;
+    const double a0 = f64(sub, 25);
+    const double a1 = f64(sub, 33);
+    const double width = rd32(sub, 41) * kUnitMm;
+    if (radius <= 0.0)
+        return;
+    // Declared approximation: an arc becomes a 16-segment polyline.
+    double sweep = a1 - a0;
+    while (sweep < 0.0)
+        sweep += 2.0 * M_PI;
+    if (sweep < 1e-9)
+        sweep = 2.0 * M_PI;
+    constexpr int kSegments = 16;
+    std::vector<Vec2d> pts;
+    pts.reserve(kSegments + 1);
+    for (int i = 0; i <= kSegments; ++i) {
+        const double a = a0 + sweep * double(i) / double(kSegments);
+        pts.push_back(Vec2d{center.x + radius * std::cos(a), center.y + radius * std::sin(a)});
+    }
+    addStroke(pts, false, width, layer, "arc", netIndex);
+}
+
+// ------------------------------------------------------------------ streams
+
+void Reader::nets(const QByteArray& data)
+{
+    QVector<QByteArray> recs;
+    if (!asciiRecords(data, recs)) {
+        warn(QStringLiteral("Nets6: record framing does not land on the stream size — "
+                            "nets are not read"));
+        return;
+    }
+    for (const QByteArray& r : recs)
+        m_netNames.append(recordProps(r).value(QStringLiteral("NAME")));
+    m_res->stats.nets = m_netNames.size();
+}
+
+void Reader::components(const QByteArray& data)
+{
+    QVector<QByteArray> recs;
+    if (!asciiRecords(data, recs)) {
+        warn(QStringLiteral("Components6: record framing does not land on the stream size — "
+                            "components are not read"));
+        return;
+    }
+    for (const QByteArray& r : recs) {
+        const QHash<QString, QString> kv = recordProps(r);
+        Comp c;
+        c.designator = kv.value(QStringLiteral("SOURCEDESIGNATOR"));
+        c.pattern = kv.value(QStringLiteral("PATTERN"));
+        c.pos = Vec2d{lengthMm(kv.value(QStringLiteral("X"))),
+                      lengthMm(kv.value(QStringLiteral("Y")))};
+        c.rotation = kv.value(QStringLiteral("ROTATION")).toDouble() * M_PI / 180.0;
+        const QString ly = kv.value(QStringLiteral("LAYER")).toUpper();
+        c.layer = ly == QLatin1String("BOTTOM") ? 32 : 1;
+        m_comps.append(c);
+
+        // The designator text is the only board text this reader draws; every
+        // other text of Texts6 stays out (declared in the header).
+        auto t = std::make_unique<TextEntity>(c.pos, 1.5, 0.0, c.designator);
+        const EntityId id = add(std::move(t), 33, "designator", -1);
+        if (Entity* e = m_doc->entity(id))
+            e->setExtraValue(QStringLiteral("pcb.comp"), c.designator);
+        m_res->stats.texts += 1;
+    }
+    m_res->stats.components = m_comps.size();
+}
+
+void Reader::polygons(const QByteArray& data)
+{
+    QVector<QByteArray> recs;
+    if (!asciiRecords(data, recs)) {
+        warn(QStringLiteral("Polygons6: record framing does not land on the stream size — "
+                            "polygon pours are not attributed to a net"));
+        return;
+    }
+    for (const QByteArray& r : recs) {
+        const QHash<QString, QString> kv = recordProps(r);
+        Polygon p;
+        p.name = polygonName(kv.value(QStringLiteral("NAME")));
+        p.net = kv.value(QStringLiteral("NET")).toInt();
+        const QString ly = kv.value(QStringLiteral("LAYER")).toUpper();
+        p.layer = ly == QLatin1String("BOTTOM") ? 32 : 1;
+        m_polygons.append(p);
+    }
+    m_res->stats.polygons = m_polygons.size();
+}
+
+void Reader::pads(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        const int type = uchar(data.at(off));
+        off += 1;
+        if (type != 2) {
+            warn(QStringLiteral("Pads6: unexpected record type %1 at offset %2 — "
+                                "pads after it are not read")
+                     .arg(type)
+                     .arg(off - 1));
+            m_res->stats.skipped += 1;
+            return;
+        }
+        QByteArray sub1, sub2, sub3, sub4, sub5, sub6;
+        if (!takeSub(data, off, sub1) || !takeSub(data, off, sub2) || !takeSub(data, off, sub3)
+            || !takeSub(data, off, sub4) || !takeSub(data, off, sub5)
+            || !takeSub(data, off, sub6)) {
+            warn(QStringLiteral("Pads6: truncated pad record at offset %1").arg(off));
+            return;
+        }
+        m_res->stats.pads += 1;
+        if (sub5.size() < 49) {
+            warn(QStringLiteral("Pads6: pad sub-record 5 is %1 bytes (at least 49 needed) — "
+                                "pad skipped")
+                     .arg(sub5.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        // Pad designator: sub-record 1 is u8 length + characters.
+        QString padName;
+        if (!sub1.isEmpty()) {
+            const int n = std::min(int(uchar(sub1.at(0))), int(sub1.size()) - 1);
+            padName = QString::fromLatin1(sub1.mid(1, std::max(0, n)));
+        }
+        const int layer = uchar(sub5.at(0));
+        const int net = rd16(sub5, 3);
+        const int comp = rd16(sub5, 7);
+        const Vec2d pos = pointMm(sub5, 13);
+        const Vec2d topSize{s32(sub5, 21) * kUnitMm, s32(sub5, 25) * kUnitMm};
+        const int shape = uchar(sub5.at(49));
+        const double rotation = sub5.size() >= 60 ? f64(sub5, 52) * M_PI / 180.0 : 0.0;
+
+        if (net == kNoNet)
+            m_res->stats.padsWithoutNet += 1;
+
+        addPad(pos, topSize, rotation, shape, layer, net, comp, padName);
+    }
+}
+
+void Reader::tracks(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        const int type = uchar(data.at(off));
+        off += 1;
+        QByteArray sub;
+        if (!takeSub(data, off, sub)) {
+            warn(QStringLiteral("Tracks6: truncated record at offset %1").arg(off));
+            return;
+        }
+        if (sub.size() < 33) {
+            warn(QStringLiteral("Tracks6: track sub-record is %1 bytes (at least 33 needed)")
+                     .arg(sub.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        (void) type; // 4 for every track; region/pad records live in their own streams
+        const int layer = uchar(sub.at(0));
+        const int net = rd16(sub, 3);
+        const Vec2d a = pointMm(sub, 13);
+        const Vec2d b = pointMm(sub, 21);
+        const double width = s32(sub, 29) * kUnitMm;
+        m_res->stats.tracks += 1;
+        if (net == kNoNet)
+            m_res->stats.drawings += 1;
+        else
+            m_res->stats.tracksWithNet += 1;
+        addStroke({a, b}, false, width, layer, "track", net);
+    }
+}
+
+void Reader::arcs(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        off += 1; // record type 1
+        QByteArray sub;
+        if (!takeSub(data, off, sub)) {
+            warn(QStringLiteral("Arcs6: truncated record at offset %1").arg(off));
+            return;
+        }
+        if (sub.size() < 45) {
+            warn(QStringLiteral("Arcs6: arc sub-record is %1 bytes (at least 45 needed)")
+                     .arg(sub.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        const int layer = uchar(sub.at(0));
+        const int net = rd16(sub, 3);
+        m_res->stats.arcs += 1;
+        if (net == kNoNet)
+            m_res->stats.drawings += 1;
+        else
+            m_res->stats.arcsWithNet += 1;
+        addArc(sub, layer, net);
+    }
+}
+
+void Reader::vias(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        off += 1; // record type 3
+        QByteArray sub;
+        if (!takeSub(data, off, sub)) {
+            warn(QStringLiteral("Vias6: truncated record at offset %1").arg(off));
+            return;
+        }
+        if (sub.size() < 31) {
+            warn(QStringLiteral("Vias6: via sub-record is %1 bytes (at least 31 needed)")
+                     .arg(sub.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        const int net = rd16(sub, 3);
+        const Vec2d pos = pointMm(sub, 13);
+        const double diameter = s32(sub, 21) * kUnitMm;
+        const int startLayer = uchar(sub.at(29));
+        const int endLayer = uchar(sub.at(30));
+        m_res->stats.vias += 1;
+        if (net == kNoNet)
+            m_res->stats.drawings += 1;
+        else
+            m_res->stats.viasWithNet += 1;
+        // A via is a plated barrel: draw it on the layer it starts from, with
+        // its outer diameter.
+        const int layer = isCopper(startLayer) ? startLayer : 1;
+        auto c = std::make_unique<CircleEntity>(pos, std::max(diameter, 0.05) / 2.0);
+        const EntityId id = add(std::move(c), layer, "via", net);
+        if (Entity* e = m_doc->entity(id))
+            e->setExtraValue(QStringLiteral("pcb.via_layers"),
+                             QStringLiteral("%1-%2").arg(startLayer).arg(endLayer));
+        if (net != kNoNet)
+            noteBounds(pos);
+    }
+}
+
+void Reader::fills(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        off += 1; // record type 6
+        QByteArray sub;
+        if (!takeSub(data, off, sub)) {
+            warn(QStringLiteral("Fills6: truncated record at offset %1").arg(off));
+            return;
+        }
+        if (sub.size() < 29) {
+            warn(QStringLiteral("Fills6: fill sub-record is %1 bytes (at least 29 needed)")
+                     .arg(sub.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        const int layer = uchar(sub.at(0));
+        const int net = rd16(sub, 3);
+        const Vec2d p1 = pointMm(sub, 13);
+        const Vec2d p2 = pointMm(sub, 21);
+        const double rotation = sub.size() >= 37 ? f64(sub, 29) : 0.0;
+        m_res->stats.fills += 1;
+        if (net == kNoNet)
+            m_res->stats.drawings += 1;
+        else
+            m_res->stats.fillsWithNet += 1;
+        if (std::abs(rotation) > 1e-9)
+            warn(QStringLiteral("Fills6: fill rotation %1 deg is not applied").arg(rotation));
+        const double x0 = std::min(p1.x, p2.x), x1 = std::max(p1.x, p2.x);
+        const double y0 = std::min(p1.y, p2.y), y1 = std::max(p1.y, p2.y);
+        addStroke({{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, true, 0.0, layer, "fill", net);
+    }
+}
+
+void Reader::regions(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        const int type = uchar(data.at(off));
+        off += 1;
+        QByteArray sub;
+        if (!takeSub(data, off, sub)) {
+            warn(QStringLiteral("Regions6: truncated record at offset %1").arg(off));
+            return;
+        }
+        if (type != 11) {
+            warn(QStringLiteral("Regions6: unexpected record type %1 — region skipped")
+                     .arg(type));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        if (sub.size() < 22) {
+            warn(QStringLiteral("Regions6: region sub-record is %1 bytes (at least 22 needed)")
+                     .arg(sub.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        const int layer = uchar(sub.at(0));
+        const int ownNet = rd16(sub, 3);
+        const int subPoly = rd16(sub, 5);
+        const int holes = rd16(sub, 14);
+        const int propsLen = int(rd32(sub, 18));
+        int o = 22 + propsLen;
+        if (propsLen < 0 || o > sub.size()) {
+            warn(QStringLiteral("Regions6: region property block overruns its record"));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        // A polygon pour keeps its net on the Polygon record, not on the region
+        // that draws it: the region points at it through SUBPOLYINDEX.
+        int net = ownNet;
+        if (subPoly != kNoIndex && subPoly < m_polygons.size())
+            net = m_polygons.at(subPoly).net;
+
+        const auto parts = [&](int count, QVector<std::vector<Vec2d>>& out) {
+            for (int k = 0; k < count; ++k) {
+                if (o + 4 > sub.size())
+                    return false;
+                const int n = int(rd32(sub, o));
+                o += 4;
+                if (n < 0 || o + n * 16 > sub.size())
+                    return false;
+                std::vector<Vec2d> pts;
+                pts.reserve(size_t(std::max(0, n)));
+                for (int i = 0; i < n; ++i) {
+                    pts.push_back(Vec2d{f64(sub, o) * kUnitMm, f64(sub, o + 8) * kUnitMm});
+                    o += 16;
+                }
+                out.push_back(std::move(pts));
+            }
+            return true;
+        };
+        QVector<std::vector<Vec2d>> rings;
+        if (!parts(1 + holes, rings)) {
+            warn(QStringLiteral("Regions6: region outline overruns its record"));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        m_res->stats.regions += 1;
+        if (net == kNoNet)
+            m_res->stats.drawings += 1;
+        else
+            m_res->stats.regionsWithNet += 1;
+        // Rings are drawn as closed strokes: the outline first, then its holes
+        // (a cut-out reads as a hole, which is what the file says it is). Only
+        // the outline is a "region" for counting purposes — a pour with 171
+        // holes is ONE copper object, not 172, and the copper counters have to
+        // line up with the file's record counts.
+        for (int i = 0; i < rings.size(); ++i)
+            addStroke(rings.at(i), true, 0.0, layer, i == 0 ? "region" : "region_hole", net);
+    }
+}
+
+// ------------------------------------------------------------------ entry points
+
+bool Reader::run(const altium::Cfb& cfb)
+{
+    if (!cfb.contains(QStringLiteral("Nets6/Data"))
+        && !cfb.contains(QStringLiteral("Pads6/Data"))) {
+        m_res->error = QStringLiteral("no PcbDoc streams (Nets6, Pads6) — this OLE2 document "
+                                      "is not an Altium PCB");
+        return false;
+    }
+
+    m_doc->beginTransaction(QStringLiteral("Import PcbDoc"));
+
+    // Nets first: every pad and copper record refers to a net by index.
+    nets(cfb.stream(QStringLiteral("Nets6/Data")));
+    polygons(cfb.stream(QStringLiteral("Polygons6/Data")));
+    components(cfb.stream(QStringLiteral("Components6/Data")));
+    pads(cfb.stream(QStringLiteral("Pads6/Data")));
+    tracks(cfb.stream(QStringLiteral("Tracks6/Data")));
+    arcs(cfb.stream(QStringLiteral("Arcs6/Data")));
+    vias(cfb.stream(QStringLiteral("Vias6/Data")));
+    fills(cfb.stream(QStringLiteral("Fills6/Data")));
+    regions(cfb.stream(QStringLiteral("Regions6/Data")));
+
+    m_res->stats.copperObjects = m_res->stats.tracksWithNet + m_res->stats.arcsWithNet
+                                 + m_res->stats.viasWithNet + m_res->stats.fillsWithNet
+                                 + m_res->stats.regionsWithNet;
+    m_doc->commitTransaction();
+    return true;
+}
+
+bool Reader::read(const QString& path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        m_res->error = QStringLiteral("cannot read %1: %2").arg(path, f.errorString());
+        return false;
+    }
+    const QByteArray data = f.readAll();
+    if (data.isEmpty()) {
+        m_res->error = QStringLiteral("%1 is empty").arg(path);
+        return false;
+    }
+    altium::Cfb cfb;
+    QString error;
+    if (!cfb.open(data, error)) {
+        m_res->error = QStringLiteral("%1: %2").arg(path, error);
+        return false;
+    }
+    return run(cfb);
+}
+
+} // namespace
+
+bool looksLikePcbDoc(const QString& path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    const QByteArray head = f.read(8);
+    if (!altium::Cfb::looksLike(head))
+        return false;
+    const QByteArray all = f.readAll().prepend(head);
+    altium::Cfb cfb;
+    QString error;
+    if (!cfb.open(all, error))
+        return false;
+    // The Altium PCB header says "PCB 6.0 Binary File" (or UTF-16 "PCB 5.0" in
+    // the older FileHeader). A .SchDoc says "Schematic Capture", a .PcbLib says
+    // "PCB Library" — both are refused here by name.
+    const QByteArray six = cfb.stream(QStringLiteral("FileHeaderSix"));
+    const QByteArray fh = cfb.stream(QStringLiteral("FileHeader"));
+    const bool pcbHeader = six.contains("PCB ")
+                           || fh.contains("P\x00C\x00B\x00");
+    if (!pcbHeader)
+        return false;
+    if (six.contains("PCB Library") || fh.contains("P\x00C\x00B\x00 \x00L\x00i\x00b"))
+        return false;
+    return cfb.contains(QStringLiteral("Nets6/Data"))
+           || cfb.contains(QStringLiteral("Pads6/Data"));
+}
+
+PcbDocImportResult importPcbDoc(const QString& path)
+{
+    PcbDocImportResult res;
+    res.path = path;
+    Reader reader(res);
+    if (!reader.read(path))
+        return res;
+    res.ok = true;
+    return res;
+}
+
+} // namespace viki
