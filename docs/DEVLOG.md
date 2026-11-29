@@ -4,6 +4,94 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — S6 : NetClass et Design Rules comme objets de premier ordre, + DRC minimal ✅
+
+**Périmètre.** Carte `t_ebb73d63`, suite de la décision de Lex (17:45, verbatim) : « bien sûr que
+nous, dans notre solution native, on va préférer NetClass et Design Rules ». Le natif gagne donc le
+socle que ni S1 ni S2 n'avaient : les **classes de nets** et les **règles de conception** sont
+désormais des objets du modèle, lisibles depuis le fichier, résolubles, persistés dans le `.vkd`, et
+branchés sur un **DRC minimal** qui les confronte à la géométrie. Aucun `.PcbDoc` écrit.
+
+**Les deux cadrages, mesurés, et le piège n°1 de la carte.** `Classes6` a le cadre de `Nets6`
+(`u32 longueur` + enregistrement ASCII) ; **`Rules6` non** : chaque règle est précédée d'un **`u16`
+de TAG de record** (`0x00` Clearance, `0x02` Width, `0x0f` ShortCircuit, `0x14` PolygonConnect…)
+PUIS d'un `u32` de longueur. Lire `Rules6` en `u32` fait donc lire `0x0000014AE` = 84 654 798 octets
+sur le premier enregistrement : le stream paraît corrompu et la carte « n'a aucune règle », sans
+erreur visible. Le piège est neutralisé et le tag est conservé dans `DesignRule::recordTag`. Preuve
+du cadrage : les 37 (PCBA1) et 38 (PCBB1) règles se lisent et le parcours **retombe exactement** sur
+la taille du stream (20 577 / 20 832 o) ; un stream qui ne retombe pas est nommé, jamais avalé.
+
+**Ce qui est modélisé.** `core/pcb/NetClass.{h,cpp}` : classe de nets nommée, famille `KIND`
+(0 net, 1 composant, 2 from-to, 3 pad, 4 couche, 6 paire différentielle, 7 polygone — tout autre code
+reste `Unknown` avec son numéro), drapeau `SUPERCLASS` (classe fournie par l'outil), drapeau et genre
+auto-générés, membres `M0…Mn` dans l'ordre du fichier. Résolution `net → classe` : la superclasse
+`All Nets` est le rattachement par défaut, une classe **utilisateur** revendique un net en le
+LISTANT, et **deux classes qui revendiquent le même net donnent une ambiguïté nommée**, jamais un
+choix silencieux. `core/pcb/DesignRules.{h,cpp}` : règle = (RULEKIND, nom, ENABLED, PRIORITY,
+NETSCOPE, SCOPE1/SCOPE2, couche, paramètres **typés seulement là où le fichier les type** — un
+suffixe `mil`/`mm`/`in` fait une longueur en mm, un nombre nu reste du texte). Résolution par
+**spécificité** : PRIORITY 1 = la plus forte (comme l'éditeur Altium), le gagnant est le plus petit
+numéro, et une **égalité de priorité est un conflit nommé** (`tied`) — jamais une moyenne.
+
+**Ce qui n'est pas évalué est nommé.** Le langage de portée est une requête ; le modèle n'évalue que
+le sous-ensemble non ambigu : `All`, `IsPad/IsVia/IsTrack/IsFill/IsRegion`, `InNet(...)`,
+`InNetClass(...)`, `InComponent(...)`, `InComponentClass(...)`. `IsBGA`, `IsSOIC`, `IsLCC`,
+`(CompPinCount < 5)`, `OnLayer(...)` rendent la règle **non candidate** et apparaissent dans
+`RuleResolution::excluded` avec leur expression — c'est ce qui empêche un « aucune règle » de cacher
+un trou. Sur PCBA1, la résolution de `FanoutControl` rend donc `Fanout_Default` (priorité 5) en
+nommant les quatre portées illisibles, au lieu de faire semblant de choisir un fanout BGA.
+
+**DRC minimal, branché sur ces règles.** `core/pcb/Drc.{h,cpp}` + commande `PCBDRC` : net → classe →
+portée → règle → **mesure sur le dessin**. Deux contrôles seulement : **largeur** (chaque piste et
+chaque arc de cuivre doit tomber dans `[MINLIMIT, MAXLIMIT]` de la règle Width résolue) et
+**clearance** (chaque paire d'objets de cuivre de **nets différents** sur une couche commune doit
+respecter le `GAP` de la règle Clearance résolue). Distance exacte segment-segment / segment-cercle,
+pads multivole mesurés sur toutes les couches de cuivre, tolérence = **une unité du fichier**
+(2,54e-5 mm) : un routage à 45° ne peut pas tomber pile sur un gap nominal.
+**Résultat mesuré : 0 violation de largeur et 0 violation de clearance sur les deux cartes**, la
+paire la plus proche étant exactement à 0,1016 mm = 4 mil, c'est-à-dire sur la règle. 131 075 paires
+comparées sur PCBA1, 150 702 sur PCBB1, en 0,5 s. Ce qui n'est PAS couvert est nommé : les 293 / 270
+objets de cuivre issus de pours (regions) ne sont dessinés qu'en contour et sont exclus de la
+mesure ; les trous de pads ne sont pas modélisés.
+
+**Le bug que le DRC a trouvé, et qui n'était pas dans le DRC.** Premier passage : 16 violations
+« fantômes » sur PCBA1, la plus proche à 0,0578 mm. Cause : un pad Altium de forme 1 avec deux côtés
+**différents** est un **ovale**, et le lecteur S5 le dessinait comme un **cercle de rayon max/2** —
+0,15 mm de cuivre en trop sur l'axe court pour R102.2, soit six fois la règle de 4 mil de la carte.
+Correction : l'ovale est dessiné comme ce qu'il est, un **stade** (capsule) de seize segments par
+bout. Deuxième piège dans la correction elle-même : les deux calottes doivent bomber **vers
+l'extérieur**, sinon le pad rétrécit (60×40 mil ne faisait plus que 40 mil de long) — c'est le test
+de la fixture S5 (`Pads6`, extents 470..550 mil) qui l'a attrapé, et c'est la fixture qui était
+fausse : son pad 2 s'annonce « 60 mil circle » et était écrit 60×40. La fixture est maintenant le
+cercle qu'elle dit être ; aucune assertion n'a été touchée.
+
+**Persistance et exposition.** Le modèle entier (classes + règles) part sur le document comme objet
+`pcb_design` et le `.vkd` le garde dans sa table `meta` (`Document::pcbDesign()`,
+`NativeStore`). Vérifié de bout en bout : `open S5M0PCBB1.PcbDoc --save-as /tmp/s6.vkd` puis
+`open /tmp/s6.vkd` → `PCBRULES NET GND` et `PCBDRC` rendent **exactement** les mêmes chiffres que
+l'import en mémoire (26 761 o de JSON, 38 règles, 15 classes). Les commandes : `PCBRULES` (résumé
+classes + règles par type), `PCBRULES FILE <board>`, `PCBRULES NET <net> [LAYER <n>]`,
+`PCBRULES PAD <designator>.<pad>` (le net et la couche du pad viennent du dessin, pas de la
+question), `PCBDRC [FILE <board>]`. `PCBINFO` gagne les compteurs classes / règles.
+
+**Preuve, comparée à un juge extérieur.** Altium exporte lui-même ses règles dans `.RUL`
+(`RuleKind=Width|RuleName=Width|Scope=Board|Minimum=4.00`) : les quatre minimums que porte le
+fichier de règles sont confrontés au `.RUL` du kit, dans le test. Compteurs lus : 37 règles en 32
+types sur PCBA1 (dont FanoutControl 5, PolygonConnect 2), 38 sur PCBB1 ; 15 classes sur chaque carte
+(net 1, composant 6, pad 1, couche 4, from-to 1, paire différentielle 1, polygone 1 ; 10 superclasses,
+4 auto-générées). Échelles de priorité réelles vérifiées : `PolygonConnect` (IsVia, prio 1) contre
+`PolygonConnect_1` (All, prio 2) sur le même net.
+
+**Suite.** 507 cas · 503 verts · 4 sautés · 10 249 assertions · 0 échec (sous `xvfb-run -a env
+QT_QPA_PLATFORM=xcb`, les 4 sautés sont les kits absents) ; hors display, 9 sautés (les cinq cas de
+rendu offscreen ne tournent pas sans écran — même binaire, même code). Base S5 : 495/491/4/9 940.
+Nouveaux fichiers : `core/pcb/{NetClass,DesignRules,Drc}.{h,cpp}`, `tests/test_pcb_design.cpp`
+(12 cas). Touchés : `core/io/PcbDocIo.{h,cpp}` (streams `Classes6`/`Rules6`, ovale), `core/doc/
+Document.h`, `core/io/NativeStore.cpp` (`meta.pcb_design`), `core/cmd/CommandsPcb.cpp`,
+`tests/test_pcbdoc.cpp` (fixture du pad cercle), `core/CMakeLists.txt`, `tests/CMakeLists.txt`.
+
+---
+
 ## 2026-11-29 (soir) — S5 : connectivité du `.PcbDoc` S5M0 + recoupement avec la netlist `.SchDoc` ✅
 
 **Périmètre.** Carte `t_b6193f99`. La moitié `SchDoc` de la connectivité est livrée depuis S2

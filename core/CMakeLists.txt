@@ -54,6 +54,9 @@ add_library(vikicore STATIC
     cmd/CommandsPcb.cpp
     sch/Netlist.cpp
     pcb/Connectivity.cpp
+    pcb/NetClass.cpp
+    pcb/DesignRules.cpp
+    pcb/Drc.cpp
     cmd/CommandsFeatEdit.cpp
     cmd/CommandsSubShapeOps.cpp
     edit/EditOps.cpp
