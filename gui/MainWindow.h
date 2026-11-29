@@ -39,9 +39,10 @@ public:
     // Opens any supported file (used for command-line / desktop launch).
     // ONE entry point for every path count: several Gerber/Excellon files
     // (a file-manager "Open with" on a selection) open as one kit, one layer
-    // per file; anything else opens one file at a time. false = refused or
-    // failed.
-    bool openPaths(const QStringList& paths);
+    // per file; anything else opens one file at a time. `interactive` = show
+    // failure dialogs (File>Open only — IPC and the command line log to the
+    // command bar). false = refused or failed.
+    bool openPaths(const QStringList& paths, bool interactive = false);
 
 private slots:
     void onCommandEntered(const QString& line);
