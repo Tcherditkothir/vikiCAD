@@ -4,6 +4,35 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — R1 : manques Altium vs KiCad 9, l'inventaire qui rend « supérieur à KiCad » mesurable
+
+**Périmètre.** Carte `t_a03a169e`, recherche bornée exécutée sur le Pi (`v1k2-00-recherchiste`), consignée ici une
+fois l'arbre libre. Déclenchée par le cadrage de Lex : « natif = un produit final SUPÉRIEUR à KiCAD, d'où la
+recherche sur les aspects Altium manquants à KiCad et pour l'ergonomie Altium ». C'est la matière qui empêche
+l'engagement de rester déclaratif.
+
+**Livrable.** `docs/manques-altium-vs-kicad9-2026-11-29.md` — **12 manques réels** de KiCad 9.0 face à Altium,
+hiérarchisés par impact/effort, chacun avec le comportement Altium documenté, l'état exact de KiCad 9.0.x, l'impact
+sur S5M0, l'effort vikiCAD (S/M/L), la vérifiabilité headless et la source. Plus **13 pièges de parité** : ce que
+KiCad 9 a déjà comblé et qu'il serait faux de traiter comme un manque (component classes, multi net classes et
+priorité, back-annotation, cross-probing de base, net navigator, filtres de sélection, rule areas, design blocks).
+
+**Top 5 à trancher** (geste Altium → geste KiCad → geste vikiCAD visé) : M1 édition multi-objets non modale (S) ·
+M3 cross-select continu + placement piloté par le schéma (M) · M5 règles scopées par requête, définies depuis le
+schéma (M) · M4 filtre par langage de requête + masque (M) · M7 gloss/retracing (M-L).
+
+**Budget réel.** 6 recherches web, 2 extractions groupées, ~30 sources touchées dont 18 citées (8 doc Altium
+officielle, 4 doc KiCad 9.0, 5 issues GitLab, 4 perspectives), 0 ligne de code, aucun dépôt touché. Arrêt appliqué
+après trois items consécutifs sans apport.
+
+**Constat qui a déjà changé le plan.** M1 est exactement la mesure SB de S3.0 (53 gestes / 5 dialogues modaux chez
+eeschema pour 5 valeurs) — et S3.3 l'a battue à **7 gestes / 0 modal** le même soir. M5 recoupe l'arbitrage de Lex
+sur NetClass + Design Rules : la recherche dit que KiCad 9 a les net classes multiples mais **pas** de rule sets
+réutilisables, pas de matrice de clearance par paires, et pas de définition des contraintes depuis le schéma — ce
+sont les trois écarts à viser, et ils sont datés.
+
+---
+
 ## 2026-11-29 (nuit) — S4 : passerelles schéma — netlist `.NET`/KiCad, PDF/SVG/DXF, lecture `.kicad_sch` ✅ (3265e46, fusion 0ecf7d3)
 
 **Périmètre.** Carte `t_25e0df01`, branche `bigb/sch-gateways`. Quatre sorties et une seule entrée, toutes
