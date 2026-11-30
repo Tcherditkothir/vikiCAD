@@ -163,9 +163,19 @@ home-directory path baked in), and writes a text + JSON report to `/tmp`:
 ```sh
 scripts/vikicad-maj.sh                 # full pass: refusal checks, git, build, suite, gui-smoke,
                                        #   binary freshness, business proof, final state
-scripts/vikicad-maj.sh --verify        # 3.4 s on this machine: checks everything, mutates nothing
+scripts/vikicad-maj.sh --verify        # 4.7 s measured here: checks everything, mutates nothing
 scripts/vikicad-maj.sh --verify --with-tests --with-smoke
 ```
+
+Install it with a symlink, never a copy, so `git pull` also updates the installed tool:
+
+```sh
+ln -sfn "$PWD/scripts/vikicad-maj.sh" ~/.local/bin/vikicad-maj.sh
+```
+
+The script resolves its own path through symlinks, so the symlink still points at the
+checkout; a copy sitting outside any clone refuses with rc=2 and names `--repo` /
+`VIKICAD_REPO` rather than guessing a repository.
 
 It REFUSES rather than repairs: a branch other than `main`, unpushed commits, a dirty
 tracked tree, a failed `fetch`, an upstream rewritten with no reflog proof (a backup branch

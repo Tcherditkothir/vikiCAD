@@ -6,8 +6,8 @@
 # une séquence unique, idempotente, qui laisse un rapport texte + JSON dans /tmp. Le script est
 # GÉNÉRIQUE : il part du clone où il vit, tourne sur n'importe quelle machine, et REFUSE (sans
 # jamais rien détruire) dès que l'état n'est pas prouvable. Mesuré de bout en bout le
-# 2026-11-30 : 778 cas de test / 744 passés / 34 sautés, gui-smoke 402 PASS / 4 SKIP, passe
-# complète rc=0 en 2 min 42 s, --verify rc=0 en 3,4 s.
+# 2026-11-30 : 784 cas de test / 748 passés / 36 sautés, gui-smoke 402 PASS / 4 SKIP, passe
+# complète rc=0 en 2 min 47 s, --verify rc=0 en 4,7 s.
 #
 # USAGE
 #   scripts/vikicad-maj.sh                  # passe complète sur le clone où vit ce script
@@ -44,6 +44,7 @@
 #   Les binaires attendus sont build/debug/{cli/vikicad-cli,gui/vikicad,tests/vikicad-tests}.
 #
 # ENV
+#   VIKICAD_REPO         clone à mettre à jour (prime sur la déduction par emplacement)
 #   VIKICAD_MAJ_LOCK     fichier de verrou (défaut /tmp/vikicad-maj.lock)
 #   VIKICAD_MAJ_SOCKET   socket IPC sondé pour la péremption (défaut /tmp/vikicad)
 #   TEST_TIMEOUT / SMOKE_TIMEOUT / PROOF_TIMEOUT   délais par phase, en secondes
@@ -75,9 +76,14 @@
 set -uo pipefail
 
 # ---------------------------------------------------------------- réglages --
-# Le clone par défaut est celui qui CONTIENT ce script (scripts/..) : le script se porte,
-# ne dépend pas d'un chemin de home, et un second clone (BigB, CI) s'en sert tel quel.
-REPO_DEFAULT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Le clone par défaut est celui qui CONTIENT ce script (scripts/..). Le chemin du script est
+# résolu à travers les liens symboliques : installé en `ln -s <clone>/scripts/vikicad-maj.sh
+# ~/.local/bin/`, il désigne encore le clone, donc un `git pull` met aussi l'outil à jour.
+# Installé par COPIE hors d'un clone, il refuse en nommant --repo / VIKICAD_REPO : jamais un
+# chemin de home codé en dur, jamais un dépôt deviné.
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+REPO_DEFAULT="$(cd "$(dirname "$SELF")/.." && pwd)"
+[[ -n "${VIKICAD_REPO:-}" ]] && REPO_DEFAULT="$VIKICAD_REPO"
 DOC_DEFAULT=""               # aucun document témoin livré avec le dépôt
 STALE_SOCKET="${VIKICAD_MAJ_SOCKET:-/tmp/vikicad}"
 TEST_TIMEOUT="${TEST_TIMEOUT:-2700}"
@@ -315,7 +321,11 @@ if [[ "$DO_SMOKE" == "yes" ]] || { [[ "$DO_SMOKE" == "auto" ]] && [[ "$MODE" != 
 fi
 need git; need cmake; need ninja; need python3; need stat; need flock; need timeout
 (( SMOKE_PLANNED )) && need xvfb-run
-[[ -d "$REPO/.git" ]] || { raw "vikicad-maj: pas un dépôt git: $REPO"; exit 2; }
+[[ -d "$REPO/.git" ]] || {
+    printf '%s\n' "vikicad-maj: pas un dépôt git: $REPO" >&2
+    printf '%s\n' "        script installé hors d'un clone ? passer --repo PATH ou régler VIKICAD_REPO" >&2
+    exit 2
+}
 OPT_MISSING=""
 for t in ss systemctl systemd-run; do
     command -v "$t" >/dev/null 2>&1 || OPT_MISSING+=" $t"

@@ -43,6 +43,15 @@ compilation APRÈS la décision git que le cas vérifie (écrit dans l'en-tête 
 - Build : rc=0, 0 erreur, 5 avertissements, 23 étapes ; binaires datés 13:20:33 / 13:20:35 /
   13:20:46 pour `vikicad-cli` / `vikicad` / `vikicad-tests`.
 - Suite : 784 cas, 748 passés, 36 sautés, 0 échoué ; 13867 assertions, 13867 passées.
+- **Passe COMPLÈTE du script porté, depuis le dépôt**, poussé et arbre propre (`410368e`) :
+  `rc=0` en 2 min 47 s — build `no-work=1` (0 erreur, 0 avertissement), 784/748/36,
+  gui-smoke 402 PASS / 0 FAIL / 4 SKIP, preuve géométrie `solid 2 created (height 10)`,
+  binaires postérieurs à la source la plus récente, et les deux LIMITES nommées (36 cas
+  sautés ; aucun document témoin). Puis `--verify` : `rc=0` en 4,7 s.
+- Installation : `~/.local/bin/vikicad-maj.sh` → lien symbolique vers
+  `scripts/vikicad-maj.sh` (le script résout son chemin à travers les liens, donc un
+  `git pull` met aussi l'outil à jour). Une COPIE hors clone refuse en rc=2 en nommant
+  `--repo` / `VIKICAD_REPO` au lieu de deviner un dépôt.
 - 36 cas sautés = kits Altium de référence absents sur cette machine (antérieur à ce chantier,
   nommé par le rapport, pas une régression).
 
