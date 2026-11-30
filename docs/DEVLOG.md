@@ -4,6 +4,82 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-B5 / M9 : les dimensions de pad par couche, et un DRC qui mesure la couche ✅
+
+**Périmètre.** Carte `t_252cd35b`, branche `bigb/pcb-padstack`. Verdict praticien du 2026-11-29
+(`t_9fec9cf5`) : **M9 classe n°5**, « utile, rare (≤1×/projet, parfois 0) mais bloquant quand ça
+arrive » — avec la reformulation qui est le mandat : « le cas fréquent n'est pas la forme exotique :
+c'est **mêmes formes, dimensions différentes par couche** (antipad, thermal relief surface/plan) ».
+Donc pas de Crosspad exotique (KiCad #8182) : le pad annulaire qui n'a pas le même diamètre sur le plan
+que sur la surface.
+
+**Mesuré d'abord, sur les deux cartes de référence** (le mandat l'exigeait : « mesurer, citer, ne pas
+supposer »). `Pads6` : sous-record 5 de 171 octets, mode de pad à l'octet 62 (`0` simple, `1`
+top/middle/bottom, `2` full stack) ; sous-record 6 = table 29 couches de 651 octets (X 0..115,
+Y 116..231, formes 232..260, bloc de perçage depuis 275 ; les 596 premiers octets sont ceux que lit
+KiCad 9 `APAD6::APAD6` / `APAD6_SIZE_AND_SHAPE`, juge tiers du format).
+**S5M0PCBA1 : 202 pads — 148 simples, 2 top/middle/bottom, 52 avec la table, et AUCUN pad n'énonce une
+dimension différente par couche** (la table des 52 répète la taille du dessus). PCBB1 : 223 pads,
+24 tables, 0 différence. Les 5 pads qui diffèrent vraiment (2 sur A1, 3 sur B1) diffèrent en **forme**
+par couche (haut rect / milieu cercle / bas rect, tailles égales).
+
+**Ce que ça change dans la conception.** Le modèle ne stocke que les entrées qui **diffèrent** du
+dessin (une table qui répète le dessin n'est pas de l'information, et l'écrire ferait bouger un digest
+pour rien) ; la table de **formes** est lue et **comptée**, pas appliquée — le mandat porte des
+dimensions, et l'écart est nommé dans un warning d'import, jamais silencieux.
+
+**Livré.**
+
+* `core/pcb/PadStack.{h,cpp}` — `PadShape`/`PadSize`/`PadFrame`, `padGeometry()` (l'outline, extrait du
+  lecteur : une seule réponse à « ce pad sur cette couche »), `padFrame()` son **inverse** (centre,
+  rotation, forme, taille) pour bâtir une autre couche sans stocker une seconde copie du placement, et
+  la table par couche (taille, antipad, thermique spoke+gap) en **une** clé d'extension sur l'entité
+  (`pcb.padstack`). Une table vide = la clé ABSENTE, donc un pad d'avant M9 est le même document,
+  digest compris. Clé `INNER` (0) = toutes les couches intérieures : le « mid » d'Altium, une entrée au
+  lieu de trente.
+* `core/io/PcbDocPadStack.{h,cpp}` — le décodeur, testable sur les octets réels ; l'importeur l'appelle
+  pour chaque pad et n'écrit une table que si elle dit autre chose que le dessin. `PcbDocStats` gagne
+  `padInnerTables`, `padStacks`, `padShapeDiffs`, `padStacksUnreadable`, et `PCBINFO` les imprime.
+* `core/pcb/Drc.cpp` — la clearance mesure chaque objet **tel qu'il est sur la couche considérée**
+  (`objOnLayer`, cache par objet et par couche) ; `probeSegment` et `blockingCopper` (le sondeur et la
+  liste d'obstacles du routeur) passent par la même géométrie, sinon le routeur validerait un passage
+  que le DRC refuse. Deux compteurs (`padsWithStack`, `clearancePerLayer`) rendent visible un chemin
+  mort. Le raccordement au plan est stocké et rapporté, **pas mesuré** (le cuivre d'un plan est un pour,
+  lu comme une enveloppe).
+* `core/cmd/CommandsPcbPadStack.cpp` — `PCBPADSTACK <pad> [SIZE|ANTIPAD|THERMAL|RESET|JSON]`, **une
+  transaction sur une entité** (un UNDO défait la commande entière ; une commande qui ne change rien ne
+  commit rien). Refus nommés : couche non cuivre, couche que la carte ne porte pas, couche où le pad est
+  **dessiné** (son cuivre y EST le dessin — sauf pad traversant 74), dimension absurde, raccordement
+  plan sur une couche sans cuivre, et `ANTIPAD`+`THERMAL` sur la même couche (une couche est vidée ou
+  raccordée).
+
+**Preuve.**
+
+* `S5M0PCBA1` : digest **6d3805503dca1e58…** (1519 entités) et `PCBDRC` **identiques** à avant la
+  carte — largeur 400 objets / 0 violation ; clearance 709 objets, **131 075 paires**, 0 violation,
+  plus proche 0.1016 mm ; 38 pads traversants, 293 pours non mesurés. `S5M0PCBB1` : **6f0512e404ab4d2c…**
+  inchangé. Le refactor de géométrie est donc bit-à-bit le lecteur qu'il remplace.
+* Violation **provoquée puis corrigée** : `PCBPADSTACK VREG_5V.02 SIZE TOP=3.0x3.0` → **6 violations**,
+  toutes sur ce pad et cette couche, détail « (the pad's per-layer copper is what was measured) »,
+  `pad stack 1 pad(s) with a per-layer table; 393 pair(s) measured with the layer's own copper` ;
+  `RESET` ramène le rapport et le digest à l'état initial.
+* Tests : 8 cas / 215 assertions (`tests/test_pcb_padstack.cpp`) — aller-retour `padGeometry`↔`padFrame`
+  sur les 4 formes et plusieurs rotations, décodeur sur la table réelle (mode 0/1/2, forme comptée,
+  longueur inconnue refusée), jouet à 3 couches (violation sur MID1 seulement, puis corrigée, puis
+  table jetée), refus nommés, un UNDO, aller-retour `.vkd`, et les deux cartes de référence (sautés si
+  les kits sont absents).
+* Suite complète : **759 cas · 750 verts · 9 sautés · 18 961 assertions · 0 échec** (avant : 751/742/9/
+  18 744) — +8 cas, +217 assertions.
+
+**Écarts nommés.** (1) La table des **formes** par couche n'est pas appliquée (dimensions seulement) :
+2 pads sur A1, 3 sur B1 sont concernés et le warning le dit. (2) Le raccordement au plan (antipad /
+thermique) est du modèle, des commandes et du rapport, pas une mesure : le DRC ne lit pas le cuivre des
+plans (pours = enveloppes). (3) Rien n'a été mesuré sur une carte à plan interne : les deux références
+sont bicouches — le cas « dimension différente entre surface et plan » est prouvé sur un banc d'essai à
+trois couches, pas sur S5M0.
+
+---
+
 ## 2026-11-30 — PCB-B4 / M11 : l'ECO schéma→PCB, statut par entrée et application partielle ✅
 
 **Périmètre.** Carte `t_993bdced`. Verdict praticien du 2026-11-29 (`t_9fec9cf5`) : **M11 classe n°3**,

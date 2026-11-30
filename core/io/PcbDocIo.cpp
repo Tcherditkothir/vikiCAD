@@ -751,6 +751,23 @@ void Reader::pads(const QByteArray& data)
 
         addPad(pos, topSize, rotation, shape, layer, net, comp, padName, table.stack);
     }
+
+    // The per-layer table, said out loud once per import: what was applied and
+    // what was only counted. A silence here would be the gap this card closes.
+    if (m_res->stats.padShapeDiffs > 0)
+        warn(QStringLiteral("Pads6: %1 pad(s) state a different SHAPE per layer "
+                            "(inner_shape/alt_shape). The per-layer DIMENSIONS are read and applied; "
+                            "the shapes are counted and not — a pad stack here carries dimensions")
+                 .arg(m_res->stats.padShapeDiffs));
+    if (m_res->stats.padInnerTables > 0 && m_res->stats.padStacks == 0)
+        warn(QStringLiteral("Pads6: %1 pad(s) carry the 29-layer size table and every one of them "
+                            "repeats the drawn size — nothing is written to the document (a table "
+                            "that says what the drawing says is not information)")
+                 .arg(m_res->stats.padInnerTables));
+    if (m_res->stats.padStacks > 0)
+        warn(QStringLiteral("Pads6: %1 pad(s) state a copper size that differs per layer; it is kept "
+                            "on the pad (`pcb.padstack`) and PCBDRC measures each layer's copper")
+                 .arg(m_res->stats.padStacks));
 }
 
 void Reader::tracks(const QByteArray& data)
