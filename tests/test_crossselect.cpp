@@ -464,7 +464,24 @@ TEST_CASE("S5M0PCBA1: the sheet's GND pins reach the board's footprints, gap nam
     CHECK(report.contains(QStringLiteral("on the board      (28, sorted): C1 C101")));
     for (const QString& ref : rig.ctx.crossSelection().refs())
         CHECK(pcb::findComponent(pcb::boardComponents(*imp.document), ref) != nullptr);
-    CHECK(rig.ctx.selection().size() == 180);
+
+    // A component is the WHOLE set of entities tagged pcb.comp (M3), and since
+    // this importer now reads Texts6, that set includes the part's silkscreen —
+    // its designator AND its comment. A part taken from the sheet takes its silk
+    // with it instead of leaving it behind. 151 copper/pad entities + 58 texts
+    // (29 designators + 29 comments; C118 exists twice on this board).
+    std::size_t selectedTexts = 0;
+    for (const EntityId id : rig.ctx.selection().ids()) {
+        const Entity* e = imp.document->entity(id);
+        REQUIRE(e != nullptr);
+        if (QLatin1String(e->typeName()) != QLatin1String("text"))
+            continue;
+        ++selectedTexts;
+        CHECK(rig.ctx.crossSelection().refs().contains(
+            e->extra().value(QStringLiteral("pcb.comp")).toString()));
+    }
+    CHECK(selectedTexts == 58);
+    CHECK(rig.ctx.selection().size() == 151 + selectedTexts);
 
     // And the placement proof on the real geometry: three parts taken in the
     // order C3, C1, C2 land on the three targets in that order.
