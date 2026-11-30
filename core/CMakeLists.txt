@@ -58,6 +58,7 @@ add_library(vikicore STATIC
     cmd/CommandsPcb.cpp
     cmd/CommandsPcbInspect.cpp
     cmd/CommandsPcbRatsnest.cpp
+    cmd/CommandsPcbExport.cpp
     cmd/Keymap.cpp
     cmd/CommandsKeys.cpp
     cmd/CommandsConstraints.cpp
@@ -124,7 +125,9 @@ add_library(vikicore STATIC
     io/SchDocIo.cpp
     io/KicadSchIo.cpp
     io/PcbDocIo.cpp
+    io/PcbDocWriter.cpp
     io/altium/Cfb.cpp
+    io/altium/CfbWriter.cpp
     io/GerberWriter.cpp
     io/ExcellonIo.cpp
     io/ExcellonWriter.cpp

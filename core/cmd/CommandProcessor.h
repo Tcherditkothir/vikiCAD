@@ -130,6 +130,9 @@ void registerHierarchyCommands(CommandProcessor& processor);
 // S4 — schematic gateways (EXPORTNET, SCHPLOT).
 void registerSchGatewayCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
+// A2 — EXPORTPCBDOC: rewrite the Altium board the document came from, carrying
+// the edits (io/PcbDocWriter.h).
+void registerPcbDocWriteCommands(CommandProcessor& processor);
 // E4 — PCBRULE (edit / inspect the design model) and PCBCLASS (class members).
 void registerPcbRulesCommands(CommandProcessor& processor);
 // E6 — the declarative keymap (cmd/Keymap.h) and its read-out command, KEYS.

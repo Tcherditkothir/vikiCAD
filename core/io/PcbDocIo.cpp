@@ -1078,6 +1078,11 @@ bool Reader::read(const QString& path)
         m_res->error = QStringLiteral("%1: %2").arg(path, error);
         return false;
     }
+    // Provenance: the container this board came out of. EXPORTPCBDOC rewrites
+    // that file, so the document has to remember which one it was — the path
+    // travels in the .vkd ("pcb_source") and is never the save target.
+    if (m_res->document)
+        m_res->document->setPcbSource(QFileInfo(path).absoluteFilePath());
     return run(cfb);
 }
 

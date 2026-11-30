@@ -2500,6 +2500,7 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makePcbtrackdel);
     p.registerCommand(&makePcbtrackmove);
     registerPcbRulesCommands(p);
+    registerPcbDocWriteCommands(p);
 }
 
 } // namespace viki

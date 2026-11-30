@@ -2132,6 +2132,65 @@ Sous Xvfb **sans gestionnaire de fenêtres**, Qt ne devient jamais « actif » :
 partent pas. Le harnais active la fenêtre (`xdotool windowfocus`) puis **clique** l'entrée (dont `query ui`
 publie le rectangle) avant de taper — un clic et une frappe, les gestes qu'une personne fait de toute façon.
 
+### 7g. Écrire un `.PcbDoc` (A2) : `EXPORTPCBDOC`
+
+Le lecteur `.PcbDoc` n'avait pas d'écrivain : tout ce que l'éditeur ajoutait sortait en `.vkd` et nulle part
+ailleurs — impossible de rendre le fichier à Altium, de le faire relire par KiCad/gerbv, ou de prouver qu'un
+geste d'édition survit au disque. `io/PcbDocWriter` (+ `io/altium/CfbWriter`) referme la boucle en
+réécrivant **le fichier**, pas le modèle : le lecteur est lossy par construction (un arc devient une
+polyligne à 16 segments, une pastille son contour), donc re-synthétiser un board depuis les entités
+produirait un autre board.
+
+```
+EXPORTPCBDOC <out.PcbDoc> [FROM <board.PcbDoc>]
+```
+
+La source est celle que l'importateur a notée sur le document (méta `pcb_source`, persistée dans le `.vkd`,
+jamais la cible d'un `--save`) ; `FROM` en nomme une autre — le cas d'un board rechargé depuis un `.vkd`.
+Le contrat a deux étages :
+
+1. **Round trip à l'identique.** Le conteneur est décomposé en streams ; tout stream dont aucun record n'a
+   changé est réémis **à l'octet près** dans un conteneur neuf (MS-CFB v3 : FAT, arbre d'annuaire, mini
+   stream). Réimporté, le fichier rend le **même digest de document** (entités, ordre de dessin, tags,
+   nets, règles, classes, table des composants) et les **mêmes gerbers**.
+2. **Les modifications sortent.** Sont réécrits dans leur record : une piste (couche/net/extrémités/
+   largeur), un via (net/position/diamètre/couches), une **pastille** (position — c'est ce que déplace un
+   `REPOSITION`), un texte (position/hauteur/rotation/chaîne) et une **règle** (champs + paramètres).
+   L'écriture est chirurgicale : le record garde son ordre de clés et tout ce que le modèle ne nomme pas
+   (`UNIQUEID`, table de largeurs par couche, …) survit tel quel.
+
+**Ce qui n'est pas porté est nommé à chaque export** : l'origine `Components6` d'une part déplacée,
+l'appartenance `Classes6`, les tables `Nets6`/`Polygons6`, et `Arcs6`/`Fills6`/`Regions6` (un arc n'est pas
+reconstruit depuis la polyligne du lecteur). Et ce qui ne *peut pas* être porté est un **refus nommé**, pas
+une perte : un objet ajouté ou supprimé depuis l'import (les comptes de records et d'entités divergent), un
+redimensionnement de pastille, une chaîne hors Latin-1, un paramètre de règle absent du record, et un
+`FileHeaderSix` qui n'est pas la trame mesurée « PCB 6.0 Binary File » (une autre version n'est pas
+devinée). Un export refusé **n'écrit aucun fichier**. La source est ouverte en lecture seule : un export sur
+sa propre source est refusé, aucun `.bak`.
+
+**Résolution, nommée.** L'unité du format est 1/10 000 mil = 2,54e-6 mm. Une position hors de cette grille
+est écrite à l'unité la plus proche et le réimport la relit telle quelle (1,0 mm devient 1,000000254 mm) ;
+un geste **sur** la grille survit exactement. C'est une propriété du format, pas une approximation cachée.
+
+```sh
+$CLI open ~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc --exec "EXPORTPCBDOC /tmp/A1.PcbDoc"
+# EXPORTPCBDOC: wrote /tmp/A1.PcbDoc
+#   source        /home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+#   streams       107 (107 carry the source's bytes unchanged)
+#   records       0 rewritten from the document
+#   bytes         2634240 · sha256 27f47192…
+#   named gaps (carried unchanged, not written back):
+#     Components6/Data: 49 record(s) carried unchanged — the ORIGIN/rotation of a moved part …
+$CLI open /tmp/A1.PcbDoc --save-as /tmp/A1.vkd && $CLI query /tmp/A1.vkd --digest
+# le digest du board d'origine : 6d3805503dca1e58a47c96d52379e01e0fad7065a5d3529e8d37ca52e640b8c3
+```
+
+**Preuve rejouable : `scripts/pcbdoc-write-proof.sh`.** Sur les deux boards : 7-Zip (juge tiers) extrait les
+deux conteneurs et les streams sont comparés un à un (107/107 sur PCBA1, 109/109 sur PCBB1), les gerbers du
+fichier réécrit sont comparés fichier par fichier à ceux du board d'origine, un `PCBTRACKMOVE` aligné sur
+la grille revient avec le **même digest** que le document édité, et les refus (autre version, écriture sur
+la source) sont exercés. `gerber-ref-diff.sh` est rejoué dans la même passe.
+
 ### 7b. Measuring on gerbers (G2): MINDIST + DIM, CAM semantics
 
 `MINDIST <idA> <idB>` (alias `MD`; also honors a pre-selected pair) is the
