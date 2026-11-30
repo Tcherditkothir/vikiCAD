@@ -4,6 +4,59 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 (jour, 2) — gui-smoke : « right docks tabified » passe de liste EXACTE à sous-ensemble ✅
+
+**Mandat.** Carte `t_3bf40170` (suite de la mise à jour `t_b443de34`, dépôt à `151fb46`). Aucune ligne de code
+de production : le défaut était dans le **harnais**, et il produisait un faux rouge.
+
+**Le défaut mesuré.** `scripts/gui-smoke.sh` affirmait la liste exacte des docks tabifiés de la colonne de
+droite (`Assembly,Board Setup,Effective rules,Layers,Properties`). E4 avait mis cette ligne à jour en ajoutant ses
+deux panneaux ; **B2** (`f34767a`, chantier `bigb/pcb-netindex`) a ajouté `Nets` et `DRC` sans y toucher. Le
+binaire répondait donc juste (7 docks) et le harnais échouait quand même : **1 FAIL sur 396 checks, rc=1 sur un
+code sain** — un faux rouge qui pollue tout jugement praticien lisant le rc.
+
+**Décision, et pourquoi.** L'invariant qui vaut un échec n'est pas un **registre de noms**, c'est « chaque
+panneau de droite est un onglet du MÊME strip » — ce que voit l'utilisateur et ce que garantit la chaîne de
+`tabifyDockWidget` dans `gui/MainWindow.cpp:210-215`. La ligne est donc devenue un **sous-ensemble** :
+`EXPECTED_DOCKS` (7 noms, `Nets` et `DRC` inclus) doit être contenu dans `tabbedDocks`. Un panneau retiré ou
+sorti du strip **échoue toujours** (il quitte le sous-ensemble) ; un panneau **ajouté** apparaît désormais comme
+un compteur et une liste qui bougent dans la ligne PASS au lieu d'un faux rouge. Le compteur est publié
+(`7 tabs: …`) précisément pour que l'ajout se voie sans casser le rc.
+
+Deux garde-fous, appris en éprouvant la nouvelle forme sur fixtures :
+
+- Une réponse `query ui` morte donne des chaînes vides, et **la chaîne vide EST un sous-ensemble de tout** : sans
+  contrôle du compteur, une requête échouée serait passée en silence alors que l'ancienne forme échouait. Le
+  compteur est donc testé en premier (`query ui published no tabbedDocks`).
+- Le détail d'un FAIL **nomme les docks manquants** (`missing 'DRC,Nets' from '…'`) au lieu de faire comparer
+  deux longues chaînes à l'œil.
+
+**Éprouvé sur fixtures** (`/tmp/docktest/run.sh`, cinq cas, avant de lancer la GUI) : 7 docks réels → PASS ;
+dock inconnu en plus → PASS avec `8 tabs` ; `Nets` sorti du strip → FAIL `missing 'Nets'` ; ancienne liste à
+5 docks → FAIL `missing 'DRC,Nets'` ; JSON illisible → FAIL. La forme a donc des dents, et elle ne mord plus
+sur une addition légitime.
+
+**Rejoué sur Vivi, `build/debug` du 2026-11-30 10:42** (`bash scripts/gui-smoke.sh`, run de 10:47:49) :
+
+```
+PASS | ui: right docks tabified (subset) | 7 tabs: Assembly,Board Setup,DRC,Effective rules,Layers,Nets,Properties
+gui-smoke: ALL GREEN (396 checks)
+RC=0
+```
+
+Compteurs bruts : **392 PASS · 4 SKIP · 0 FAIL · 396 checks**, rc=**0**. Les 4 SKIP sont inchangés et nommés par
+la sortie : `pcb: canvas phase`, `pcb2: selection/inspection/filter phase`, `e4: board setup phase`,
+`link: schematic↔PCB phase` — kits de référence Altium absents sur Vivi (`~/computer/pcbdoc-ref`,
+`~/computer/sch-ref`). Journaux conservés : `/tmp/vikicad-smoke-logs-20261130-104749`.
+
+**Limites.** (1) La correction ne se prouve que sur Vivi : le programmeur de BigB doit rejouer le même script
+sur `main` pour confirmer 0 FAIL de son côté. (2) `query ui` ne publie que le strip **tabifié** : un dock
+rangé dans une SECONDE zone de droite resterait invisible à cette ligne — c'est écrit dans le commentaire du
+harnais ; le fermer demanderait que `query ui` publie aussi les docks de la zone (`separateDocks`), hors
+périmètre de cette carte.
+
+---
+
 ## 2026-11-30 — PCB-B6 / M8 : ActiveRoute — un paquet de nets routé sur un guide, mesuré avant d'écrire ✅
 
 **Périmètre.** Carte `t_3ee03b8c`, branche `bigb/pcb-activeroute`. Dernière carte de la file, volontairement :

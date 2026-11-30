@@ -284,11 +284,40 @@ ui_json="$(rpc query ui)"
 assert_eq "ui: tool tab strip present" \
     "Draw,Modify,Annotate,Measure,Blocks,Solids,Views" \
     "$(jget "$ui_json" "','.join(d['result']['toolTabs'])")"
-# E4 added two tabs to the same strip (Board Setup, Effective rules): the dock
+# E4 added two tabs to the same strip (Board Setup, Effective rules); B2 (the
+# BigB netindex chantier, f34767a) added two more (Nets, DRC) on top of the
+# originals (Assembly, Layers, Properties) and did not touch this row. The dock
 # area is still ONE tabified strip, which is what this check is about.
-assert_eq "ui: right docks tabified" \
-    "Assembly,Board Setup,Effective rules,Layers,Properties" \
-    "$(jget "$ui_json" "','.join(sorted(d['result']['tabbedDocks']))")"
+#
+# This is a SUBSET check on purpose, not the exact list it used to be. The
+# invariant worth failing on is "every right-side panel is a tab of the single
+# right strip" — that is what a user sees and what the tabifyDockWidget chain
+# in MainWindow.cpp guarantees. An exact list asserts a REGISTRY OF NAMES
+# instead, so each legitimate new panel turned the harness red on a healthy
+# binary: measured 2026-11-30 (deposit 151fb46, post-B2), this row was the only
+# FAIL of 396 checks and made gui-smoke exit rc=1 for nothing. A panel that
+# disappears or stops being tabified still FAILs here (it leaves the subset);
+# an ADDED panel now shows up as a count and a list that moved in the PASS
+# detail instead of a false red. Limit: `query ui` publishes only the tabified
+# strip, so a dock parked in a SECOND right-side area cannot be detected here.
+EXPECTED_DOCKS="Assembly,Board Setup,DRC,Effective rules,Layers,Nets,Properties"
+missing_docks="$(jget "$ui_json" \
+    "','.join(x for x in \"$EXPECTED_DOCKS\".split(',') if x not in d['result']['tabbedDocks'])")"
+observed_docks="$(jget "$ui_json" "','.join(sorted(d['result']['tabbedDocks']))")"
+dock_count="$(jget "$ui_json" "len(d['result']['tabbedDocks'])")"
+# An unanswered/failed `query ui` yields empty strings, and an empty string IS a
+# subset of nothing: without this guard a dead query would PASS silently (the
+# exact-list version failed instead). Dock count first, then the subset.
+if [[ -z "$dock_count" ]]; then
+    record FAIL "ui: right docks tabified (subset)" \
+        "query ui published no tabbedDocks ('$ui_json')"
+elif [[ -z "$missing_docks" ]]; then
+    record PASS "ui: right docks tabified (subset)" \
+        "$dock_count tabs: $observed_docks"
+else
+    record FAIL "ui: right docks tabified (subset)" \
+        "missing '$missing_docks' from '$observed_docks'"
+fi
 
 # --- 2D phase ---------------------------------------------------------------
 assert_eq "2d: fresh document empty" 0 "$(count)"
