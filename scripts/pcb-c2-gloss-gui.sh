@@ -305,7 +305,7 @@ case "$p" in
 esac
 if logtext | grep -q "on the NET scope"; then
     record PASS "Tab: le gloss a porté sur TOUT le net de la couche" \
-        "$(logtext | grep -o 'gloss [a-z ]* on the NET scope' | head -1)"
+        "$(logtext | grep -o 'PCBROUTE: the gloss[^/]*on the NET scope' | head -1 | cut -c1-150)"
 else
     record FAIL "Tab: le gloss a porté sur TOUT le net de la couche" "$(logtext | tail -c 220)"
 fi
