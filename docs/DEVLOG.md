@@ -53,8 +53,8 @@ la carte en porte trois (0,4064 ×49, 0,5000 ×36, 0,6000 ×28) et **113/113** d
 prend déjà le diamètre en paramètre (`ActiveRouteOptions::viaDiameter`), la grammaire ne l'écrit pas. C'est à
 Lex de trancher ; le changement ne toucherait que la grammaire.
 
-**Preuve, sur le binaire release (`dd25aeda…`, `e284cedb…`), `scripts/pcb-activeroute-proof.sh` étendu à
-cinq états — 43 vérifications, rc=0 :**
+**Preuve, sur le binaire release (`b99479ee…`, `4ea7b54e…`), `scripts/pcb-activeroute-proof.sh` étendu à
+cinq états — 51 vérifications, rc=0 :**
 
 - états 1–4 : inchangés (paquet LED 12,2026 mm contre 12,5731 mm d'Altium, DRC 0→0, un UNDO ; `NetD10_3`
   refusé nommément ; `NetPIC24F_17` routé entier en deux voies de 11,1032 et 20,8000 mm) ;
@@ -67,8 +67,9 @@ cinq états — 43 vérifications, rc=0 :**
   (`491536dd62e5d772`) ; round trip `EXPORTPCBDOC` → 114 vias relus, celui du net avec `1-32` ; et un
   changement demandé **hors de la tranche** que la voie parcourt est refusé nommément, `journal 4 → 4`.
 
-Tests unitaires : **790 cas · 786 verts · 4 sautés · 19 826 assertions · 0 échec** sous Xvfb (release
-790/781/9/19 546 sans GL). Quatre cas neufs — le plongeon d'une voie (via, deux couches, un UNDO), le pas du
+Tests unitaires : **790 cas · 786 verts · 4 sautés · 19 826 assertions · 0 échec** sous Xvfb sur la branche,
+et **792 / 788 / 4 / 19 843** sur `main` après fusion (les deux cas de `--version` de l'autre clone) ;
+release **792 / 783 / 9 / 19 563**. Quatre cas neufs — le plongeon d'une voie (via, deux couches, un UNDO), le pas du
 fût contre celui de la piste sur le même paquet, le refus nommé du fût qui ne tient pas, et le DRC qui mesure
 un via sur les deux couches (deux passes à 0,1 mm près : 0,1000 mm = violation sur la couche 32, 0,2000 mm =
 propre). Un contrat mis à jour **sans affaiblir aucune assertion** : `test_pcb_padstack` épingle les compteurs
