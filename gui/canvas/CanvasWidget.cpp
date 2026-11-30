@@ -57,6 +57,8 @@ void CanvasWidget::attach(Document* doc, CommandProcessor* processor, SelectionS
     if (m_doc)
         m_doc->addChangeListener([this] { markDocumentDirty(); });
     m_staticDirty = true;
+    m_ratsnestDirty = true;
+    m_ratsnestComputed = false; // another document, another answer
     update();
 }
 
@@ -161,7 +163,85 @@ void CanvasWidget::simulateDoubleClick(const Vec2d& world)
 void CanvasWidget::markDocumentDirty()
 {
     m_staticDirty = true;
+    m_ratsnestDirty = true; // the ratsnest is a function of the entities
     update();
+}
+
+void CanvasWidget::setRatsnestVisible(bool on)
+{
+    if (m_ratsnestVisible == on)
+        return;
+    m_ratsnestVisible = on;
+    update();
+}
+
+void CanvasWidget::setHighlightedNet(const QString& net)
+{
+    if (m_highlightNet == net)
+        return;
+    m_highlightNet = net;
+    update(); // the extinction of the other nets is a repaint, not a rebuild
+}
+
+const pcb::RatsnestReport& CanvasWidget::ratsnest()
+{
+    if (m_ratsnestDirty || !m_ratsnestComputed) {
+        m_ratsnest = m_doc ? pcb::computeRatsnest(*m_doc) : pcb::RatsnestReport{};
+        m_ratsnestDirty = false;
+        m_ratsnestComputed = true;
+    }
+    return m_ratsnest;
+}
+
+// PCB-A1 — the edges the board still misses, over the copper.
+//
+// Thin, cosmetic (1 px at any zoom), one colour per net from a hash of its name,
+// and NEVER part of the static layer: the ratsnest changes with the route in
+// progress, and an entity-less line must never be pickable — it is not an entity,
+// so `hittest::pick` cannot return it, and this is the only reason the click
+// rule needs no special case.
+//
+// E5: when a net is highlighted, its connections stay and every other net's
+// edges are dropped — the same "the highlighted net takes the stage" rule the
+// selection follows.
+void CanvasWidget::drawRatsnest(QPainter& painter)
+{
+    if (!m_ratsnestVisible || !m_doc)
+        return;
+    const pcb::RatsnestReport& rep = ratsnest();
+    if (rep.edges == 0)
+        return;
+
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing, true);
+    for (const pcb::RatsnestNet& n : rep.netsDetail) {
+        if (!m_highlightNet.isEmpty() && n.name != m_highlightNet)
+            continue;
+        if (n.edgesDetail.empty())
+            continue;
+        const QColor colour = QColor::fromRgb(pcb::ratsnestColor(n.name));
+        // A dark halo under the coloured line: a 1 px hue on red copper is
+        // invisible at board scale, and the halo keeps it readable without
+        // thickening it into something that looks like a track.
+        QPen halo(QColor(15, 6, 12, 200), 3.0);
+        halo.setCosmetic(true);
+        QPen pen(colour, 1.0);
+        pen.setCosmetic(true);
+        std::vector<QPainterPath> paths;
+        paths.reserve(n.edgesDetail.size());
+        for (const pcb::RatsnestEdge& e : n.edgesDetail) {
+            QPainterPath path(m_camera.worldToScreen(e.a.pos));
+            path.lineTo(m_camera.worldToScreen(e.b.pos));
+            paths.push_back(std::move(path));
+        }
+        painter.setPen(halo);
+        for (const QPainterPath& p : paths)
+            painter.drawPath(p);
+        painter.setPen(pen);
+        for (const QPainterPath& p : paths)
+            painter.drawPath(p);
+    }
+    painter.restore();
 }
 
 void CanvasWidget::zoomExtents()
@@ -684,6 +764,10 @@ void CanvasWidget::paintEvent(QPaintEvent*)
             drawPrimitives(p, list, kHover);
         }
     }
+
+    // PCB-A1 — the ratsnest, over the copper and under the gesture: what the
+    // board still misses, painted where the click cannot reach it.
+    drawRatsnest(p);
 
     // Active-command preview, anchored at the effective (snapped) cursor.
     if (m_processor && m_processor->hasActiveCommand()) {

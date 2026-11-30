@@ -1270,6 +1270,14 @@ public:
                          .arg(primary.pads)
                          .arg(primary.copper));
 
+        // The window learns which net is highlighted in EVERY case: without a
+        // companion view the net is highlighted on this side only, which is
+        // exactly what the message above says — and the canvas needs to know
+        // (PCB-A1: the highlighted net is the one whose ratsnest edges stay).
+        if (ctx.link())
+            ctx.link()->linkNet(primary.name, primary.objects(),
+                                other ? companionHit.objects() : 0);
+
         if (!other) {
             ctx.info(QStringLiteral("  no companion view: the net is highlighted on this side only"));
             return Step::done();
@@ -1289,8 +1297,6 @@ public:
                                     "this pair (the two drawings name their nets differently)")
                          .arg(QLatin1String(pcb::sideName(os)), primary.name));
         }
-        if (ctx.link())
-            ctx.link()->linkNet(primary.name, primary.objects(), companionHit.objects());
         return Step::done();
     }
 };

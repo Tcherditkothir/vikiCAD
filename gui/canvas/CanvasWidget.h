@@ -10,6 +10,7 @@
 
 #include "Camera2d.h"
 #include "cmd/CommandProcessor.h"
+#include "pcb/Ratsnest.h"
 #include "query/Mask.h"
 #include "snap/SnapEngine.h"
 
@@ -47,6 +48,22 @@ public:
         return true;
     }
     bool objectSnapEnabled() const override { return m_snapSettings.enabled; }
+
+    // PCB-A1 — the RATSNEST, painted as thin lines over the board: the
+    // connections a net still misses. It is NOT an entity, so it is never
+    // pickable (PCBPICK / pickTopmost cannot return it) and it never enters
+    // contentImage() — a clean capture stays geometry-only, which is what the
+    // gerber comparison needs.
+    void setRatsnestVisible(bool on);
+    bool ratsnestVisible() const { return m_ratsnestVisible; }
+    // E5 — a highlighted net takes the whole stage: its connections are the only
+    // ratsnest painted while it is highlighted, exactly as the rest of the board
+    // is dimmed around a highlighted net. Empty = no net highlighted.
+    void setHighlightedNet(const QString& net);
+    QString highlightedNet() const { return m_highlightNet; }
+    // The last computed answer, for the status bar / an IPC proof. Recomputed
+    // from the document when it changed; never cached across edits.
+    const pcb::RatsnestReport& ratsnest();
 
     // Sketch-on-face reference outline (world 2D, in the sketch plane frame).
     void setSketchReference(std::vector<std::vector<Vec2d>> loops);
@@ -275,6 +292,15 @@ private:
     QString m_caption2;
     bool m_captionWarn = false;
     bool m_readOnly = false;
+
+    // PCB-A1 — the ratsnest. Recomputed when the document changes (the change
+    // listener already calls markDocumentDirty), never on every repaint.
+    void drawRatsnest(QPainter& painter);
+    bool m_ratsnestVisible = true;
+    QString m_highlightNet;
+    bool m_ratsnestDirty = true;
+    pcb::RatsnestReport m_ratsnest;
+    bool m_ratsnestComputed = false;
 };
 
 } // namespace viki
