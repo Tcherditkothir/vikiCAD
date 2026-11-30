@@ -6,6 +6,7 @@
 
 #include <QFontMetrics>
 #include <QImage>
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QKeyEvent>
 #include <QMenu>
@@ -15,6 +16,7 @@
 #include <QWheelEvent>
 
 #include "render/HitTest.h"
+#include "pcb/ObjectTypes.h"
 
 namespace viki {
 
@@ -84,6 +86,84 @@ void CanvasWidget::setMirroredX(bool on)
     markDocumentDirty();
 }
 
+void CanvasWidget::setGridSpacingMm(double mm)
+{
+    if (!(mm >= 0.001 && mm <= 1000.0))
+        return;
+    if (qFuzzyCompare(m_gridSpacing, mm))
+        return;
+    m_gridSpacing = mm;
+    markDocumentDirty(); // the grid is painted into the static layer
+}
+
+bool CanvasWidget::setObjectKindVisible(const QString& kind, bool on)
+{
+    const QString token = QString::fromLatin1(
+        pcb::kindToken(pcb::kindFromToken(kind)));
+    if (token.isEmpty())
+        return false; // not one of the five families
+    const bool changed = on ? m_hiddenKinds.erase(token) > 0
+                            : m_hiddenKinds.insert(token).second;
+    if (changed)
+        markDocumentDirty();
+    return true;
+}
+
+bool CanvasWidget::objectKindVisible(const QString& kind) const
+{
+    const QString token = QString::fromLatin1(
+        pcb::kindToken(pcb::kindFromToken(kind)));
+    if (token.isEmpty())
+        return true; // no family = always visible
+    return m_hiddenKinds.find(token) == m_hiddenKinds.end();
+}
+
+bool CanvasWidget::kindHidden(const Entity& e) const
+{
+    if (m_hiddenKinds.empty())
+        return false;
+    const QString role = e.extra().value(QLatin1String("pcb.role")).toString();
+    if (role.isEmpty())
+        return false;
+    const pcb::ObjKind kind = pcb::kindOfRole(role);
+    if (kind == pcb::ObjKind::None)
+        return false; // unclassified: hiding a family never loses it
+    return m_hiddenKinds.find(QString::fromLatin1(pcb::kindToken(kind))) !=
+           m_hiddenKinds.end();
+}
+
+bool CanvasWidget::entityHidden(EntityId id) const
+{
+    if (m_hiddenKinds.empty())
+        return false;
+    const Entity* e = m_doc ? m_doc->entity(id) : nullptr;
+    return e && kindHidden(*e);
+}
+
+QJsonObject CanvasWidget::renderStatsJson()
+{
+    QElapsedTimer timer;
+    timer.start();
+    rebuildStaticLayer(); // the exact work a zoom / visibility toggle costs
+    m_lastRebuildMs = double(timer.nsecsElapsed()) / 1e6;
+
+    QJsonArray hidden;
+    for (const QString& k : m_hiddenKinds)
+        hidden.append(k);
+    QJsonObject out;
+    out.insert(QStringLiteral("renderMs"), m_lastRebuildMs);
+    out.insert(QStringLiteral("objects"), m_lastPainted);
+    out.insert(QStringLiteral("scale"), m_camera.scale());
+    out.insert(QStringLiteral("gridMm"), m_gridSpacing);
+    out.insert(QStringLiteral("hiddenTypes"), hidden);
+    out.insert(QStringLiteral("layerCount"),
+               qint64(m_doc ? m_doc->layers().size() : 0));
+    out.insert(QStringLiteral("widget"),
+               QJsonObject{{QStringLiteral("w"), width()},
+                           {QStringLiteral("h"), height()}});
+    return out;
+}
+
 void CanvasWidget::setSketchReference(std::vector<std::vector<Vec2d>> loops)
 {
     m_sketchRef = std::move(loops);
@@ -138,6 +218,7 @@ void CanvasWidget::rebuildStaticLayer()
     m_staticLayer = QPixmap(size() * devicePixelRatioF());
     m_staticLayer.setDevicePixelRatio(devicePixelRatioF());
     m_staticLayer.fill(kBackground);
+    m_lastPainted = 0;
     if (!m_doc)
         return;
 
@@ -257,6 +338,10 @@ void CanvasWidget::paintDocument(QPainter& painter)
         const Layer* layer = m_doc->layer(e->layerId());
         if (layer && !layer->visible)
             continue;
+        // PCBVIS: a hidden object family is not painted here, and the same
+        // predicate keeps it out of picking (finishRubberBand/entityHidden).
+        if (kindHidden(*e))
+            continue;
         // While sketching on a face OR on a bare world plane, ISOLATE the
         // sketch context (Fusion behaviour): the canvas shows the sketch
         // plane's coordinates (u,v), so model-space 2D entities live in a
@@ -280,6 +365,7 @@ void CanvasWidget::paintDocument(QPainter& painter)
         // View culling.
         if (!m_doc->entityBounds(*e).intersects(ctx.viewBox))
             continue;
+        ++m_lastPainted;
         ctx.resolvedColor = m_doc->resolveColor(*e);
         PrimitiveList list;
         e->buildPrimitives(ctx, list);
@@ -310,8 +396,11 @@ void CanvasWidget::composeLayer(QPainter& target, int64_t layerId,
         const Entity* e = m_doc->entity(id);
         if (!e || e->layerId() != layerId)
             continue;
+        if (kindHidden(*e))
+            continue;
         if (!m_doc->entityBounds(*e).intersects(ctx.viewBox))
             continue;
+        ++m_lastPainted;
         const bool clear = e->extra().value(QLatin1String("gpol")).toString() ==
                            QLatin1String("C");
         // Clear entities erase whatever the layer painted so far (their
@@ -703,6 +792,14 @@ void CanvasWidget::drawGrips(QPainter& p) const
 void CanvasWidget::mousePressEvent(QMouseEvent* event)
 {
     setFocus(); // so Enter/Space repeat-last works right after a click
+    if (event->button() == Qt::LeftButton && m_spacePan) {
+        // Space held (AutoCAD-style pan): the left button drags the view.
+        m_panning = true;
+        m_spacePanned = true;
+        m_panLast = event->position();
+        setCursor(Qt::ClosedHandCursor);
+        return;
+    }
     if (event->button() == Qt::MiddleButton) {
         m_panning = true;
         m_panLast = event->position();
@@ -792,6 +889,12 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent* event)
         setCursor(Qt::BlankCursor);
         return;
     }
+    if (event->button() == Qt::LeftButton && m_panning) {
+        // End of a space-pan drag: the camera already moved in mouseMove.
+        m_panning = false;
+        setCursor(m_spacePan ? Qt::OpenHandCursor : Qt::BlankCursor);
+        return;
+    }
     if (event->button() == Qt::LeftButton && m_grip.active) {
         m_grip.active = false;
         if (m_doc && m_doc->entity(m_grip.id)) {
@@ -822,7 +925,7 @@ void CanvasWidget::mouseDoubleClickEvent(QMouseEvent* event)
     }
     const Vec2d world = m_camera.screenToWorld(event->position());
     const EntityId id = hittest::pick(*m_doc, world, pickTolerance());
-    if (id != kInvalidEntityId)
+    if (id != kInvalidEntityId && !entityHidden(id))
         emit editEntityRequested(id);
 }
 
@@ -837,7 +940,7 @@ void CanvasWidget::handleLeftClick(const Vec2d& world, Qt::KeyboardModifiers)
     case InputKind::EntitySet: {
         const EntityId id =
             hittest::pick(*m_doc, m_camera.screenToWorld(m_cursorPx), pickTolerance());
-        if (id != kInvalidEntityId)
+        if (id != kInvalidEntityId && !entityHidden(id))
             m_processor->provideInput(InputValue::makeEntityRef(id));
         break;
     }
@@ -864,8 +967,10 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
     const bool keep = mods.testFlag(Qt::ShiftModifier);
 
     if (click) {
-        const EntityId id =
+        EntityId id =
             hittest::pick(*m_doc, m_camera.screenToWorld(releasePos), pickTolerance());
+        if (id != kInvalidEntityId && entityHidden(id))
+            id = kInvalidEntityId; // PCBVIS: what is not painted is not clickable
         if (!keep)
             m_selection->clear();
         if (id != kInvalidEntityId) {
@@ -890,6 +995,8 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
         for (const EntityId id : ids) {
             if (m_mask && m_mask->masked(id))
                 continue; // masked: dim and out of reach
+            if (entityHidden(id))
+                continue; // PCBVIS: hidden family, out of reach too
             const Entity* e = m_doc->entity(id);
             const Layer* layer = e ? m_doc->layer(e->layerId()) : nullptr;
             if ((!layer || (!layer->locked && layer->visible)))
@@ -918,6 +1025,17 @@ void CanvasWidget::keyPressEvent(QKeyEvent* event)
         update();
         return;
     }
+    if (event->key() == Qt::Key_Space &&
+        !(m_processor && m_processor->hasActiveCommand())) {
+        // Space arms panning while idle (AutoCAD/Altium habit). While a
+        // command runs, Space keeps its other job: accept / finish the step.
+        if (!event->isAutoRepeat()) {
+            m_spacePan = true;
+            m_spacePanned = false;
+            setCursor(Qt::OpenHandCursor);
+        }
+        return;
+    }
     if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter ||
         event->key() == Qt::Key_Space) {
         if (m_processor && m_processor->hasActiveCommand()) {
@@ -936,6 +1054,24 @@ void CanvasWidget::keyPressEvent(QKeyEvent* event)
         return;
     }
     QWidget::keyPressEvent(event);
+}
+
+void CanvasWidget::keyReleaseEvent(QKeyEvent* event)
+{
+    if (event->key() == Qt::Key_Space && m_spacePan) {
+        if (event->isAutoRepeat())
+            return;
+        const bool panned = m_spacePanned;
+        m_spacePan = false;
+        m_spacePanned = false;
+        if (m_panning)
+            m_panning = false;
+        setCursor(Qt::BlankCursor);
+        if (!panned)
+            emit typed(QString()); // a tap (no drag) still means "repeat last"
+        return;
+    }
+    QWidget::keyReleaseEvent(event);
 }
 
 } // namespace viki
