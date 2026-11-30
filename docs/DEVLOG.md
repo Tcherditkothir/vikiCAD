@@ -4,6 +4,104 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — PCB : le rendu du top silk était faux, le Gerber l'a dit et le lecteur est corrigé ✅
+
+**Mandat.** Carte `t_fe103943`. Observation de Lex sur `S5M0PCBA1.PcbDoc` : « certains éléments ont clairement
+perdu leur alignement (notamment le top silk) ». Le Gerber du même projet est le juge — il ne bouge pas.
+
+**Cause racine, en une phrase.** `core/io/PcbDocIo.cpp`, fonction `components()` : le lecteur ne lisait pas le
+stream **`Texts6`** et fabriquait, pour chaque composant, un texte *inventé* à l'origine du composant, hauteur
+**1,5 mm fixe**, rotation **0**, toujours sur la couche **33** — donc 49 textes (PCBA1) / 36 (PCBB1) placés à
+l'endroit du composant au lieu de leur propre position, et les 49 + 34 autres textes du fichier (commentaires
+`CAP`, `RES`, libellés de connecteurs) purement absents.
+
+**Ce que le fichier dit, mesuré sur les 98 enregistrements de `Texts6/Data` (PCBA1) et 80 (PCBB1)** : `X`,`Y` sont
+**absolus** et ancrent le **coin inférieur-gauche de l'encre** (vérifié : 0,000 mm d'écart médian sur 43 textes
+localisables), `height` est la hauteur de capitale en mm (0,70 / 0,76 / 0,80 / 2,62 selon le texte) et `rotation`
+est en **degrés** (0/90/270 ; 71 textes sur 98 n'ont pas la rotation de leur composant). Les 49 commentaires et
+les 8 textes de la couche 34 (bottom overlay, miroir dans le fichier) ne sortaient pas non plus.
+
+**Deuxième cause trouvée en chemin.** `Reader::addArc` lisait les angles d'arc comme des **radians** : les 23
+arcs de PCBA1 sont tous des cercles complets écrits `0 … 360`, donc 360 rad = 57 tours tracés en 16 points — un
+gribouillis en étoile à la place du cercle (7 en top overlay, 4 en bottom, 12 sur les mécaniques). Le Gerber les
+trace comme des cercles parfaits. Corrigé : degrés, et un balayage nul ou négatif vaut un tour complet.
+
+**Instrument de mesure** (livré, rejouable) : `scripts/pcb-silk-alignment.py`. Il cale les deux référentiels sur
+l'**artwork seul** (pistes + arcs de la couche), prend pour encre de texte tout ce que le Gerber trace et que
+l'artwork n'explique pas — aucune police n'entre dans la localisation — puis mesure le coin d'encre de chaque
+enregistrement. Calage : **résidu moyen 0,00042 mm** (PCBA1, 382 segments) / **0,00018 mm** (PCBB1), une seule
+translation, échelle 1:1.
+
+**Table avant/après** (extrait ; la table complète sort du script, `ROWS=n`) — distances d'ancre au coin d'encre
+du Gerber, en mm, dans le repère du `.PcbDoc` :
+
+| texte | couche | ancre `Texts6` | coin d'encre (Gerber) | rendu AVANT | écart avant | rendu APRÈS | écart après | h | rot |
+|---|---|---|---|---|---|---|---|---|---|
+| to_BB1 | 33 | (144.300, 50.100) | (144.358, 50.100) | (158.800, 55.000) | 15.250 | (144.300, 50.100) | 0.058 | 0.70 | 0° |
+| TOF_AVC | 33 | (122.428, 13.564) | (122.661, 13.447) | (136.350, 11.400) | 13.841 | (122.428, 13.564) | 0.261 | 0.70 | 0° |
+| R102 | 33 | (154.500, 49.500) | (154.500, 49.500) | (166.500, 48.500) | 12.042 | (154.500, 49.500) | 0.000 | 0.70 | 270° |
+| C101 | 33 | (152.500, 49.500) | (152.500, 49.500) | (163.350, 48.500) | 10.896 | (152.500, 49.500) | 0.000 | 0.70 | 270° |
+| PicKit | 33 | (174.600, 52.800) | (174.600, 52.800) | (172.300, 44.300) | 8.806 | (174.600, 52.800) | 0.000 | 0.70 | 90° |
+| L_AVG | 34 | (114.325, 21.057) | (114.325, 20.940) | (109.000, 15.000) | 7.978 | (114.325, 21.057) | 0.116 | 0.70 | 0° |
+| C104 | 33 | (148.900, 49.400) | (148.900, 49.400) | (156.500, 48.600) | 7.642 | (148.900, 49.400) | 0.000 | 0.70 | 270° |
+| U1_ESP32-V1 | 33 | (93.650, 130.404) | (93.650, 130.270) | (108.000, 103.725) | 30.176 | (93.650, 130.404) | 0.133 | 0.80 | 0° |
+| BB1 | 33 | (168.000, 114.700) | (168.000, 114.700) | (155.300, 123.444) | 15.419 | (168.000, 114.700) | 0.000 | 2.62 | 0° |
+| TOF_Gauche | 34 | (106.299, 123.266) | (106.033, 123.133) | (100.500, 114.000) | 10.678 | (106.299, 123.266) | 0.298 | 0.80 | 0° |
+| U3_OLED096 | 34 | (176.100, 109.350) | (176.100, 109.223) | (173.100, 99.650) | 10.032 | (176.100, 109.350) | 0.127 | 0.76 | 0° |
+| C222 | 33 | (132.000, 113.500) | (132.000, 113.500) | (137.800, 113.950) | 5.817 | (132.000, 113.500) | 0.000 | 0.80 | 0° |
+
+Statistiques sur **tous** les textes localisés (désignateurs + commentaires ; la population que l'ancien rendu
+dessinait = les désignateurs) :
+
+| carte | population | n | écart avant moyenne / médiane / max | écart après moyenne / médiane / max |
+|---|---|---|---|---|
+| S5M0PCBA1 | désignateurs | 42 / 49 | **4,985 / 3,201 / 15,250 mm** | **0,037 / 0,000 / 0,261 mm** |
+| S5M0PCBA1 | tous | 47 / 98 | 4,875 / 3,659 / 15,250 mm | 0,076 / 0,000 / 0,790 mm |
+| S5M0PCBB1 | désignateurs | 32 / 36 | **6,509 / 5,130 / 30,176 mm** | **0,049 / 0,000 / 0,298 mm** |
+| S5M0PCBB1 | tous | 40 / 80 | 5,918 / 4,443 / 30,176 mm | 0,057 / 0,000 / 0,298 mm |
+
+Le résidu d'après est du côté de la **mesure**, pas du rendu : l'encre d'un glyphe déborde de `sw/2` (~0,08 mm)
+au-delà de son ancre, et quelques textes ont un côté gauche de glyphe (0,23 mm mesurés). L'ancre **stockée** est
+exacte : sur les 87 textes localisés des deux cartes, `|ancre de l'entité − ancre de l'enregistrement|` = **0,000 mm**
+(contrôlé sur `QUERY OBJECTS IsBoardText` du binaire corrigé, en inversant la boîte du modèle).
+
+**Non-régression, mesurée binaire d'avant (`efecb58`) contre binaire d'après, mêmes commandes** :
+
+- `PCBINFO <carte>` : nets, pads, pads sans net, pistes, arcs, vias, remplissages, régions, objets cuivre
+  (avec et sans net) — **identiques au chiffre près** ; seuls changent `silk texts` 49 → **98** (PCBA1) et
+  36 → **80** (PCBB1), et `entities` 1470 → 1519 / 1613 → 1657. `skipped` reste **0**.
+- `NETLIST PCB` : **32 nets · 202 pads (44 sans net) · 527 objets cuivre (418 sans net)** (PCBA1) et
+  **39 · 223 · 647 (471)** (PCBB1) — inchangés.
+- `PCBDRC` : **0 violation** des deux côtés, **paire la plus proche 0,1016 mm** inchangée, mêmes couples nommés
+  (`+3V3_reg / NetPIC24F_12`, `NetTOF_Droit_3 / +3V3_reg`), 131 075 / 150 702 paires.
+- Suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **618 cas · 614 verts · 4 sautés · 12 214
+  assertions · 0 échec** (617 avant : +1 cas, le nouveau cas d'arc). Aucune assertion affaiblie.
+
+**Tests ajoutés / mis à jour** — `tests/test_pcbdoc.cpp` : la fixture écrit maintenant un vrai enregistrement
+`Texts6` et le cas vérifie position, hauteur, rotation, couche et étiquettes de l'entité produite (l'assertion
+`texts == 1` tient toujours) ; nouveau cas « arc angles are degrees, and 0..360 is a full circle » (17 sommets
+tous à `r` du centre, dernier = premier). `tests/test_crossselect.cpp` : un composant = **tout** ce qui porte son
+`pcb.comp`, donc sa soie aussi — le contrat passe de `selection().size() == 180` à `== 151 + 58` (29 désignateurs
++ 29 commentaires), avec le mécanisme asserté (chaque texte sélectionné nomme bien une référence de la
+sélection) plutôt qu'un nombre magique. `core/pcb/Connectivity.cpp` : les rôles `comment`/`text` ne sont plus
+comptés comme du cuivre sans net (c'est ce qui aurait fait bouger les compteurs de `NETLIST PCB`).
+`core/query` : `IsBoardText` (alias `IsText`) reconnaît désignateur, commentaire et texte libre.
+
+**Limite déclarée, pas contournée.** 8 enregistrements (PCBA1) / 30 (PCBB1) portent le drapeau **miroir** (textes
+de la couche bottom). Le lecteur applique position, rotation et hauteur et pose `pcb.mirrored=true`, mais
+`TextEntity` n'a pas de drapeau miroir : le texte est donc lisible « à l'endroit » là où le Gerber le trace en
+miroir. C'est écrit dans l'en-tête de `PcbDocIo.h` et dans un avertissement d'import. Ce qui n'est **pas**
+mesuré : 51 textes de PCBA1 et 40 de PCBB1 ne sont pas localisables au Gerber par cet instrument (encre de
+voisins fusionnée dans les zones denses) — ils ne sont donc ni revendiqués ni comptés dans les statistiques.
+
+**Hors périmètre, pour mémoire.** Texte cadre/justifié (les deux cartes n'en ont aucun, `isFrame=0` partout),
+mirroir ci-dessus, et le stream `Board6` (contour de carte) toujours non lu. Aucun `.PcbDoc` écrit, aucun CAM
+produit : le Gerber n'a servi qu'à lire. La couche paste/mask ne bouge pas (rien dans son chemin de lecture n'a
+changé) ; les arcs des couches mécaniques, eux, changent de forme pour la bonne raison (cercle au lieu de
+gribouillis), et aucun arc de ces cartes n'est du cuivre — `PCBDRC` le confirme à l'identique.
+
+---
+
 ## 2026-11-29 (nuit) — Jalon : le top 5 de R1 est clos (M1, M5, M4, M3, M7) ✅
 
 **Mandat.** Carte `t_0ee95972`. Aucune ligne de code de production : cette entrée **vérifie l'état fusionné** de
