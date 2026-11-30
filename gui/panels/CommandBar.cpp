@@ -143,6 +143,20 @@ bool CommandBar::eventFilter(QObject* watched, QEvent* event)
     return QWidget::eventFilter(watched, event);
 }
 
+QString CommandBar::inputText() const { return m_input ? m_input->text() : QString(); }
+
+QString CommandBar::promptText() const { return m_prompt ? m_prompt->text() : QString(); }
+
+QStringList CommandBar::historyTail(int n) const
+{
+    if (!m_history)
+        return {};
+    QStringList lines = m_history->toPlainText().split(QLatin1Char('\n'));
+    while (!lines.isEmpty() && lines.back().trimmed().isEmpty())
+        lines.removeLast();
+    return lines.size() <= n ? lines : lines.mid(lines.size() - n);
+}
+
 void CommandBar::beginTyping(const QString& seed)
 {
     // Typing forwarded from a view: anchor the suggestion popup AT THE MOUSE

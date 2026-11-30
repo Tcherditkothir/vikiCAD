@@ -154,6 +154,17 @@ signals:
     // IPC `pick2d` gesture). MainWindow turns it into a cross-selection; only a
     // gesture emits this, never a programmatic selection change.
     void clicked();
+    // E6 — a keymap action asked for a COMMAND (the context menu, the Route menu
+    // when it is clicked outside a gesture). MainWindow owns the routing of a
+    // command line, so the canvas asks instead of submitting behind its back.
+    void commandRequested(const QString& line);
+
+public:
+    // E6 — run one routing-gesture action by its keymap id ("pcb.route.back").
+    // Public because the Route menu entries and the context menu are the same
+    // actions as the keys: one behaviour, three ways to reach it. Returns true when
+    // the action was fed to the active route.
+    bool routeGestureAction(const QString& action);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -165,6 +176,10 @@ protected:
     void wheelEvent(QWheelEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
+    // A right CLICK is Enter here (the AutoCAD contract S3.3/E3 tests). The context
+    // menu is therefore reached the Windows way — the Menu key / Shift+F10 — and it
+    // lists the keymap's bindings for where you are, chords included.
+    void contextMenuEvent(QContextMenuEvent* event) override;
 
 private:
     void rebuildStaticLayer();
@@ -187,6 +202,12 @@ private:
     void clickSelect(const Vec2d& world, bool keepExisting);
     void handleLeftClick(const Vec2d& world, Qt::KeyboardModifiers mods);
     void finishRubberBand(const QPointF& releasePos, Qt::KeyboardModifiers mods);
+    // E6 — the keymap, read at the moment the key arrives: the canonical chord of the
+    // event, then the routing action that chord is bound to. The canvas never names a
+    // key combination; it asks the table.
+    QString eventChord(const QKeyEvent* event) const;
+    bool handleKeymapKey(QKeyEvent* event);
+    void showRouteLayerMenu();
     // Object snap → ortho/polar → grid, in that order.
     Vec2d effectivePoint(const Vec2d& cursorWorld);
     bool commandWantsPoint() const;

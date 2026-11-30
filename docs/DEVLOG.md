@@ -68,14 +68,14 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
 - `docs/AGENT.md` §7f (grammaire, règle, conséquence pratique du zoom) ; le `query pick` d'E5 répond
   désormais avec la **règle du clic** et non « au plus proche ».
 
-**Preuves (sorties brutes, base fusionnée `origin/main` = `425a930`).**
+**Preuves (sorties brutes, base fusionnée `origin/main` = `4bf7a28`, E4+E5+E6 dedans).**
 
-- Suite complète : **658 cas · 654 verts · 4 sautés · 12 811 assertions · 0 échec** (baseline avant la
+- Suite complète : **665 cas · 661 verts · 4 sautés · 13 156 assertions · 0 échec** (baseline avant la
   carte : 621 · 612 · 9 · 11 998). Les 7 nouveaux cas (`tests/test_pcb_inspect.cpp`) couvrent inspection
   objet/net/composant, priorité (rang qui bat la distance, stabilité sous permutation de l'ordre de dessin),
   pad plein vs dessin, et le filtre avec son aller‑retour de digest.
 - `gui-smoke.sh` sous Xvfb, socket **et unité** privés : **537 vérifications, 0 échec, 0 sauté**
-  (`gui-smoke: ALL GREEN (537 checks)`). Le bloc `pcb2:` (49 vérifications) : trois clics réels sur trois
+  (`gui-smoke: ALL GREEN (537 checks)`, base `4bf7a28`, E6 compris). Le bloc `pcb2:` (49 vérifications) : trois clics réels sur trois
   objets nommés de `S5M0PCBA1` — pad 99 (`V_batt`, `VREG_5V`), texte 2 (designator `C106`), piste 681
   (`NetPIC24F_15`, cliquée avec la famille `texts` masquée) —, survol nommé, dock (`pcb rôle`,
   `composant empreinte` = `SAMTEC_DW-03-08-T-S-225`), point de priorité (134.0934, 47.6043 : soie rang 40 à
@@ -100,6 +100,92 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
   « ce qui n'est pas peint n'est pas cliquable » couvre maintenant couches et familles).
 
 ---
+## 2026-11-30 (nuit) — E6 : le clavier de routage parle Altium, et une seule page le dit ✅
+
+**Mandat.** Carte `t_e940d551` : « Éditeur PCB : raccourcis clavier alignés sur Altium 18
+(routage), configurables et visibles au menu ». Demande de Lex : *« j'avais surtout au
+routage l'habitude d'utiliser les raccourcis clavier Altium 18 qui fonctionnent en menu ; ma
+mémoire musculaire va m'aider à reprendre la main. »* Trois autres cartes du même chantier
+(E2, E4, E5) tournaient sur le checkout partagé : travail dans un **worktree privé**
+(`/home/lex/wt/pcb-keymap`, branche `bigb/pcb-keymap`) depuis `origin/main` = `722792e` (E3).
+
+**Ce qui manquait.** Le geste de routage existait (E3), les combinaisons non : `shortcuts.json`
+ne savait que « touche → ligne de commande » (quatre lignes, aucune notion de portée, aucune
+détection de collision, aucun affichage dans un menu), tout ce qui touchait au routage se tapait
+en clair (`VIA 32`, `BACK`), et rien n'était aligné sur Altium.
+
+**Livré.**
+
+1. **`core/cmd/Keymap.{h,cpp}`** — la table, seule source des combinaisons. 32 lignes
+   (21 liées, 11 écarts argumentés), chacune avec l'URL Altium dont elle vient et la
+   combinaison exacte qu'Altium imprime. Semée au premier lancement dans
+   `~/.config/VikiCAD/keymap.json` (ou `$VIKICAD_KEYMAP`), donc modifiable sans recompiler ;
+   `KEYS` / `KEYS <action>` / `KEYS RELOAD` la lisent.
+   **Une collision est un refus nommé** : deux actions sur une combinaison la perdent
+   *toutes les deux* et l'erreur les cite (deux `QAction` sur une même touche font que Qt
+   n'en déclenche aucune — le « Ctrl+Z mort » du début du projet).
+2. **Le geste nourri par les touches.** `PCBROUTE` accepte désormais `NEXTLAYER` /
+   `PREVLAYER` (montée/descente dans le cuivre **du document**, avec pose du via), `ANGLE`,
+   `WIDTH` (mm, ou `MIN`/`PREF`/`MAX` — les trois sources de la règle `Width`), `PROPS`
+   (propriétés sans quitter la route) et `HOTKEYS` (la liste lue dans le fichier, donc un
+   rebind s'y voit). `SNAP` accepte `TOGGLE`. Le canevas ne connaît **aucune** combinaison :
+   il demande à la table quelle action correspond à la touche qu'il vient de recevoir, et
+   n'applique que la portée `route` pendant `PCBROUTE` — c'est ce qui laisse `L` à l'alias de
+   `LINE` et la saisie intacte.
+3. **Menu Route** construit depuis la table (combinaisons affichées, entrées de geste grisées
+   hors route, sous-menu « Altium has them, vikiCAD does not » avec la raison en infobulle) et
+   **menu contextuel clavier** (touche Menu / `Shift+F10`) : le clic droit reste « Entrée »,
+   le geste que S3.3 et E3 testent.
+4. **Instrumentation** : `query ui` renvoie `menus` (titre, texte, raccourci, activé),
+   `prompt`, `commandBar` et `log`. Une preuve sur un menu ou sur « la touche est allée dans
+   la barre » se **lit**, elle ne se capture pas.
+
+**Le piège, et il valait la carte à lui seul.** La première version du normaliseur avalait le
+tiret de `"Numpad-"` comme un séparateur : la ligne `pcb.route.layer.prev` sortait avec une
+combinaison vide, et la lambda qui construisait la table **la jetait en silence**. Le test
+« aucune ligne implémentée sans combinaison » ne l'a pas vu, précisément parce que la ligne
+n'existait plus. Deux corrections de fond : le tiret seul *est* la touche, et **toute** ligne
+est conservée — une ligne implémentée sans combinaison lisible s'affiche `UNREADABLE` dans
+`KEYS` au lieu de disparaître. Trouvé par le harnais (la touche `-` arrivait dans la barre de
+commande), pas par relecture.
+
+Second piège, mesuré : sous X11 sans Verr. Num, `KP_Add` arrive comme un `+` ordinaire **sans**
+`KeypadModifier`. Pendant un geste seulement, `+`, `-`, `*` sont donc acceptés comme leurs
+jumeaux du pavé ; hors geste rien n'est volé.
+
+**Preuves.**
+
+- `tests/test_keymap.cpp`, 5 cas : chaque ligne livrée cite une URL `altium.com`, aucune
+  combinaison réclamée deux fois, les orthographes d'Altium (`Spacebar`, `Esc`, `keypad +`,
+  `num*`) sont lues, une collision est refusée en nommant les deux actions **et aucune ne
+  garde la touche**, rebind/débind s'appliquent, action inconnue nommée, combinaison illisible
+  nommée avec le texte fautif, touche de menu non volable, fichier semé propre.
+- `tests/test_pcb_route.cpp`, 2 cas : `WIDTH`/`WIDTH NEXT`/`ANGLE`/`PROPS`/`HOTKEYS`/
+  `NEXTLAYER` mesurés **sur le document** (largeur de l'entité, nombre de segments, alignement
+  sur les axes, via 1-32, couche du segment), plus le refus nommé d'une carte à une seule
+  couche de cuivre.
+- `scripts/pcb-keymap-bench.sh` (Xvfb, socket privé, `xdotool`) : **35 vérifications vertes**,
+  dont sept touches réellement enfoncées dans la fenêtre — `Shift+W` + `0,35` → piste de
+  **0,3500 mm** lue dans l'entité ; `+` du pavé → **via 1-32** et segment suivant sur la
+  couche 32 ; `Backspace` → le segment est retiré ; `-` du pavé → second via ; `Shift+Space`
+  → le hop suivant fait **deux segments alignés sur les axes** ; `3` → source de largeur
+  **0,1016 mm** (la valeur de la règle) ; `3` tapé **hors** geste → la barre de commande ;
+  menu Route → `Shift+W` et `Backspace` affichés ; `KEYS` → `0 issue(s)` ; **un seul undo**
+  ramène le digest à sa valeur d'avant.
+- Suite complète sous Xvfb : **643 cas · 639 verts · 4 sautés · 12 790 assertions · 0 échec**
+  (référence E3 : 636/632/4/12 451). Rien n'a été affaibli.
+
+**Écarts assumés, écrits et non silencieux** (`docs/KEYMAP.md`, § « Écarts assumés ») : `2`
+(via sans changement de couche — un via de vikiCAD *est* un changement de couche), `4` (tailles
+de via : la règle résout un seul diamètre), `6` (vias aveugles : non modélisés), `Espace`
+(sens de l'épaulement — `Espace` termine l'étape ici, contrat AutoCAD testé), `1` (look-ahead),
+`Shift+R` (pas de push-and-shove), `Shift+D` (pas de suppression de boucles), `Ctrl+Shift+G`
+(glossing = commande sur cuivre posé), `L` (lettre seule = alias de `LINE`, donc le panneau
+Couches reste au menu View), `L` (retournement : pas de mode pose), `Espace` au schéma
+(rotation = commande `ROTATE` ; l'édition en place de S3.3 et `Ctrl+Z` sont inchangés).
+
+**Document de référence** : `docs/KEYMAP.md` (table complète, fichier, collisions, écarts,
+sources datées, preuves). `KEYS` reste l'autorité ; le document le dit.
 
 ## 2026-11-30 (nuit) — E4 : les règles DRC s'éditent et s'inspectent à l'écran ✅
 
@@ -296,6 +382,7 @@ Suite complète sur l'arbre fusionné : **644 cas · 640 verts · 4 sautés · 1
   carte.
 
 ---
+
 
 ## 2026-11-29 (nuit, 4) — E3 : tracer et éditer le cuivre, la largeur demandée aux règles ✅
 

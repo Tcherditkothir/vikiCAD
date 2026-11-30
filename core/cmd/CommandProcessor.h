@@ -132,6 +132,8 @@ void registerSchGatewayCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
 // E4 — PCBRULE (edit / inspect the design model) and PCBCLASS (class members).
 void registerPcbRulesCommands(CommandProcessor& processor);
+// E6 — the declarative keymap (cmd/Keymap.h) and its read-out command, KEYS.
+void registerKeymapCommands(CommandProcessor& processor);
 // M3 — cross-select between the schematic and the board (SELECTPCB, SELECTSCH)
 // and the placement it drives (REPOSITION, ARRANGE, CLASSPCB).
 void registerCrossSelectCommands(CommandProcessor& processor);
