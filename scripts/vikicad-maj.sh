@@ -49,6 +49,19 @@
 #   VIKICAD_MAJ_SOCKET   socket IPC sondé pour la péremption (défaut /tmp/vikicad)
 #   TEST_TIMEOUT / SMOKE_TIMEOUT / PROOF_TIMEOUT   délais par phase, en secondes
 #
+# BANC DE TESTS — points d'injection (scripts/tests-vikicad-maj-echecs.sh)
+#   Aucun chemin de binaire n'est en dur pour l'appelant qui les fixe : le banc joue
+#   chaque code de sortie (4, 5, 6, 7, 8, 9) et la relance de GUI sans toucher au vrai
+#   dépôt, sans lancer le vrai binaire, et sans recompiler. Défaut entre parenthèses.
+#   VIKICAD_MAJ_BUILD_DIR   répertoire de compilation    ($REPO/build/debug)
+#   VIKICAD_MAJ_CLI         binaire de la CLI            ($BUILD_DIR/cli/vikicad-cli)
+#   VIKICAD_MAJ_GUI         binaire de la GUI            ($BUILD_DIR/gui/vikicad)
+#   VIKICAD_MAJ_TESTS       binaire de la suite unitaire ($BUILD_DIR/tests/vikicad-tests)
+#   VIKICAD_MAJ_BUILD_CMD   compilation, via bash -c     (cmake --build "$BUILD_DIR" --parallel N)
+#   VIKICAD_MAJ_NINJA_DRY   étapes en attente, bash -c   (ninja -C "$BUILD_DIR" -n)
+#   VIKICAD_MAJ_SMOKE_CMD   gui-smoke, via bash -c       (xvfb-run … bash scripts/gui-smoke.sh)
+#   VIKICAD_MAJ_REFS        racine des kits de référence ($HOME/computer)
+#
 # CODES DE SORTIE
 #   0 OK · 2 usage ou dépendance absente · 3 état git refusé (commits non poussés, arbre sale,
 #   fetch KO, en retard en --verify) · 4 build rouge · 5 suite rouge · 6 gui-smoke rouge
@@ -146,10 +159,10 @@ if ! [[ "$LOCK_WAIT" =~ ^[0-9]+$ ]]; then
 fi
 DOC="${DOC/#\~/$HOME}"
 
-BUILD_DIR="$REPO/build/debug"
-CLI="$BUILD_DIR/cli/vikicad-cli"
-GUI_BIN="$BUILD_DIR/gui/vikicad"
-TESTS_BIN="$BUILD_DIR/tests/vikicad-tests"
+BUILD_DIR="${VIKICAD_MAJ_BUILD_DIR:-$REPO/build/debug}"
+CLI="${VIKICAD_MAJ_CLI:-$BUILD_DIR/cli/vikicad-cli}"
+GUI_BIN="${VIKICAD_MAJ_GUI:-$BUILD_DIR/gui/vikicad}"
+TESTS_BIN="${VIKICAD_MAJ_TESTS:-$BUILD_DIR/tests/vikicad-tests}"
 [[ -n "$REPORT" ]] || REPORT="/tmp/vikicad-maj-$TS.txt"
 JSON_REPORT="${REPORT%.txt}.json"
 TMP="$(mktemp -d "/tmp/vikicad-maj-$TS.XXXXXX")"
@@ -253,6 +266,24 @@ newest_source() {
          -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1
 }
 
+# Commandes de phase : injectables par le banc, sinon les commandes réelles.
+build_cmd() { # compilation
+    if [[ -n "${VIKICAD_MAJ_BUILD_CMD:-}" ]]; then bash -c "$VIKICAD_MAJ_BUILD_CMD"
+    else cmake --build "$BUILD_DIR" --parallel "$(nproc)"; fi
+}
+ninja_dry() { # étapes en attente (mode --verify)
+    if [[ -n "${VIKICAD_MAJ_NINJA_DRY:-}" ]]; then bash -c "$VIKICAD_MAJ_NINJA_DRY"
+    else ninja -C "$BUILD_DIR" -n; fi
+}
+smoke_cmd() { # gui-smoke (le scoping socket/unité par $$ du harnais reste le vrai)
+    if [[ -n "${VIKICAD_MAJ_SMOKE_CMD:-}" ]]; then bash -c "$VIKICAD_MAJ_SMOKE_CMD"
+    else
+        ( cd "$REPO" && unset VIKICAD_SOCKET VIKICAD_SMOKE_UNIT VIKICAD_GUI_UNIT \
+            && timeout "$SMOKE_TIMEOUT" xvfb-run -a env QT_QPA_PLATFORM=xcb \
+                 bash scripts/gui-smoke.sh )
+    fi
+}
+
 field_num() { # ligne, mot-clé -> nombre du champ qui contient le mot-clé
     printf '%s' "$1" | tr '|' '\n' | grep -i -- "$2" | grep -o '[0-9]\+' | head -1
 }
@@ -279,7 +310,8 @@ PY
 }
 
 exec_pid() { # PID d'un binaire vikicad donné, lu par /proc/PID/exe (jamais pgrep -f)
-    local want="$1" p exe
+    local want p exe
+    want="$(readlink -f "$1" 2>/dev/null || printf '%s' "$1")"
     for p in /proc/[0-9]*; do
         exe="$(readlink -f "$p/exe" 2>/dev/null)" || continue
         exe="${exe% (deleted)}"
@@ -319,8 +351,10 @@ SMOKE_PLANNED=0
 if [[ "$DO_SMOKE" == "yes" ]] || { [[ "$DO_SMOKE" == "auto" ]] && [[ "$MODE" != "verify" ]]; }; then
     SMOKE_PLANNED=1
 fi
-need git; need cmake; need ninja; need python3; need stat; need flock; need timeout
-(( SMOKE_PLANNED )) && need xvfb-run
+need git; need python3; need stat; need flock; need timeout
+# cmake/ninja et xvfb-run ne sont exigés que si la phase n'est pas INJECTÉE (banc de tests).
+if [[ -z "${VIKICAD_MAJ_BUILD_CMD:-}" ]]; then need cmake; need ninja; fi
+(( SMOKE_PLANNED )) && [[ -z "${VIKICAD_MAJ_SMOKE_CMD:-}" ]] && need xvfb-run
 [[ -d "$REPO/.git" ]] || {
     printf '%s\n' "vikicad-maj: pas un dépôt git: $REPO" >&2
     printf '%s\n' "        script installé hors d'un clone ? passer --repo PATH ou régler VIKICAD_REPO" >&2
@@ -565,7 +599,7 @@ NEWEST_SRC="${NEWEST_LINE%% *}"; NEWEST_SRC_FILE="${NEWEST_LINE#* }"
 note "source le + récent : $NEWEST_SRC_FILE ($(date -d "@${NEWEST_SRC%.*}" '+%Y-%m-%d %H:%M:%S' 2>/dev/null))"
 
 if [[ "$MODE" == "verify" ]]; then
-    PENDING_STEPS="$(ninja -C "$BUILD_DIR" -n 2>/dev/null | grep -c '^\[[0-9]*/[0-9]*\]' || true)"
+    PENDING_STEPS="$(ninja_dry 2>/dev/null | grep -c '^\[[0-9]*/[0-9]*\]' || true)"
     if [[ "${PENDING_STEPS:-0}" -gt 0 ]]; then
         log "ÉCHEC (--verify): l'arbre n'est pas compilé à jour — $PENDING_STEPS étape(s) en attente."
         log "       Relancer sans --verify pour recompiler."
@@ -575,7 +609,7 @@ if [[ "$MODE" == "verify" ]]; then
     BUILD_RC=0; BUILD_NOWORK=1; BUILD_ERRORS=0; BUILD_WARNINGS=0
     note "ninja -n     : 0 étape en attente (binaires à jour, rien recompilé)"
 else
-    cmake --build "$BUILD_DIR" --parallel "$(nproc)" > "$TMP/build.log" 2>&1
+    build_cmd > "$TMP/build.log" 2>&1
     BUILD_RC=$?
     BUILD_ERRORS="$(grep -c 'error:' "$TMP/build.log")"
     BUILD_WARNINGS="$(grep -c 'warning:' "$TMP/build.log")"
@@ -621,8 +655,9 @@ else
         finish 5
     fi
     if [[ "${TC_SKIP:-0}" -gt 0 ]]; then
-        if [[ ! -d "$HOME/computer/pcbdoc-ref" || ! -d "$HOME/computer/sch-ref" ]]; then
-            limit "$TC_SKIP cas de test SAUTÉS — kits Altium de référence absents (~/computer/pcbdoc-ref, ~/computer/sch-ref) : ce run ne dit rien de ces cas"
+        REFS_ROOT="${VIKICAD_MAJ_REFS:-$HOME/computer}"
+        if [[ ! -d "$REFS_ROOT/pcbdoc-ref" || ! -d "$REFS_ROOT/sch-ref" ]]; then
+            limit "$TC_SKIP cas de test SAUTÉS — kits Altium de référence absents ($REFS_ROOT/pcbdoc-ref, $REFS_ROOT/sch-ref) : ce run ne dit rien de ces cas"
         else
             limit "$TC_SKIP cas de test SAUTÉS (voir $TMP/tests.log)"
         fi
@@ -640,12 +675,10 @@ elif [[ "$MODE" == "verify" && "$DO_SMOKE" != "yes" ]]; then
     limit "gui-smoke non rejoué en --verify (ajouter --with-smoke pour le forcer)"
 else
     sec "4. GUI-SMOKE"
-    need xvfb-run
+    [[ -n "${VIKICAD_MAJ_SMOKE_CMD:-}" ]] || need xvfb-run
     # VIKICAD_SOCKET et VIKICAD_SMOKE_UNIT ne sont PAS fixés ici : le harnais les
     # scope lui-même par $$ (un nom fixe ferait tuer la GUI d'un autre run).
-    ( cd "$REPO" && unset VIKICAD_SOCKET VIKICAD_SMOKE_UNIT VIKICAD_GUI_UNIT \
-        && timeout "$SMOKE_TIMEOUT" xvfb-run -a env QT_QPA_PLATFORM=xcb \
-             bash scripts/gui-smoke.sh ) > "$TMP/gui-smoke.log" 2>&1
+    smoke_cmd > "$TMP/gui-smoke.log" 2>&1
     SMOKE_RC=$?
     SMOKE_PASS="$(grep -c '^PASS' "$TMP/gui-smoke.log")"
     SMOKE_FAIL="$(grep -c '^FAIL' "$TMP/gui-smoke.log")"

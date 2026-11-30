@@ -229,6 +229,19 @@ Dependencies, all checked before any action (absent -> rc=2, named): `git`, `cma
 actually run. The regression bench for the git decisions sits next door:
 `scripts/tests-vikicad-maj.sh [--maj PATH]` — 10 checks on throwaway repos, no network.
 
+**Every failure path is produced on purpose, not hoped for.** Each binary path and each
+phase command of the script is injectable — `VIKICAD_MAJ_CLI`, `_GUI`, `_TESTS`,
+`_BUILD_CMD`, `_NINJA_DRY`, `_SMOKE_CMD`, `_REFS`, plus `_LOCK` / `_SOCKET` — and
+`scripts/tests-vikicad-maj-echecs.sh [--maj PATH] [--no-gui] [--keep]` uses exactly that to
+make rc 4, 5, 6, 7 and 8 happen for real: 23 checks, `23 PASS, 0 FAIL` in ~49 s on
+throwaway `/tmp` repos, with doubles for the CLI, the suite, gui-smoke and the build. It also
+covers a stale IPC socket (deleted only in a full pass, kept and named in `--verify`) and two
+live-GUI cases that run the REAL binaries under a PID-scoped Xvfb: the document is saved over
+IPC and readable back, the unit is relaunched under the SAME name with a new MainPID and the
+current binary's inode, and a hand-started GUI is named as a LIMIT and never killed. The
+bench runs at the end of `scripts/build-and-test.sh` (pointing `VIKICAD_REAL_CLI/_GUI` at the
+build it just made), so a change that breaks a failure path shows up in the normal round.
+
 ---
 
 ## 2. Command grammar

@@ -60,6 +60,51 @@ compilation APRÈS la décision git que le cas vérifie (écrit dans l'en-tête 
 
 ---
 
+## 2026-11-30 — OUTILLAGE (2/2) : les CHEMINS D'ÉCHEC de la passe, prouvés par injection ✅
+
+**Ce qui manquait.** La passe était prouvée sur ses décisions git et sur un run vert, mais
+AUCUN de ses chemins d'échec n'avait été produit : 4 build rouge, 5 suite rouge, 6 gui-smoke
+rouge, 7 preuve muette, 8 binaires périmés — précisément ce qu'une carte praticien rencontre —
+plus trois situations machine : socket IPC périmé, GUI vivante hors unité, GUI vivante dans une
+unité (sauvegarde IPC + relance sous le MÊME nom + inode de l'image chargée). La carte parente
+les avait nommés comme limites ; elles ne le sont plus.
+
+**Injection (9 points, tous documentés dans l'en-tête, visibles par `--help`).**
+`VIKICAD_MAJ_BUILD_DIR`, `_CLI`, `_GUI`, `_TESTS`, `_BUILD_CMD`, `_NINJA_DRY`, `_SMOKE_CMD`,
+`_REFS` (+ `_LOCK` / `_SOCKET` déjà posés). Aucun chemin de binaire en dur pour l'appelant qui
+les fixe ; `cmake`, `ninja` et `xvfb-run` ne sont exigés que si la phase correspondante n'est
+pas injectée. Sans variable, le comportement est INCHANGÉ : le banc de refus rend `10 PASS,
+0 FAIL` sur l'original comme sur l'injecté.
+
+**Banc.** `scripts/tests-vikicad-maj-echecs.sh [--maj PATH] [--no-gui] [--keep]` — dépôts
+jetables dans `/tmp`, doublures pour la CLI, la suite, gui-smoke et la compilation.
+`23 PASS, 0 FAIL, 0 SKIP` en 48,9 s contre `scripts/vikicad-maj.sh`. Chaque cas vérifie le code
+de sortie ET les lignes du rapport : 4 (`build rouge (rc=1, 1 error)`, et aucune phase 3/4
+ensuite), 5 (`test cases   : 3 | 1 passé(s) | 0 sauté(s) | 2 échoué(s)`), 6
+(`gui-smoke    : rc=1 — 1 PASS, 1 FAIL, 0 SKIP`), 7 ×3 (`ok=false`, aucun message, sortie non
+JSON), 8 ×3 (binaire antérieur à la source, binaires absents, arbre non compilé en `--verify`),
+9 (verrou), 0 nuancé (nominal, cas sautés nommés, `--no-smoke` nommé), socket périmé
+(supprimé en passe complète, conservé ET nommé en `--verify`).
+
+**Les deux cas GUI lancent les VRAIS binaires** sous un Xvfb scopé, unité `vikicad-gui-echecs`
+scopée par PID. Le banc copie `vikicad`, démarre l'unité, puis remplace le fichier
+atomiquement : l'image du processus devient « (deleted) » (inode A) et le chemin porte un inode
+neuf (B) — c'est un rebuild réel, sans toucher au build du dépôt. Résultat mesuré : document
+sauvegardé par IPC (`73728 o`, relu par `open … --exec DESCRIBE` → `ok:true`), unité relancée
+sous le même nom (MainPID `810061` → `811411`), inode du binaire courant `63596` sur l'image
+relancée, socket qui répond. Une GUI lancée à la main donne la LIMITE nommée « lancée HORS
+unité systemd : non tuée », PID vivant et image inchangée après la passe.
+
+**Branchement (pour qu'il ne pourrisse pas).** `scripts/build-and-test.sh` appelle le banc en
+fin de round, avec `VIKICAD_REAL_CLI` / `VIKICAD_REAL_GUI` pointés sur le `build/<type>` qu'il
+vient de construire ; un échec du banc fait échouer `build-and-test.sh`.
+
+**Fichiers.** `scripts/vikicad-maj.sh` (injection), `scripts/tests-vikicad-maj-echecs.sh`
+(nouveau), `scripts/build-and-test.sh`, `docs/AGENT.md` §1d. Aucune ligne de `core/`, `cli/`,
+`gui/` touchée ; aucun code de sortie n'a été adouci (un build rouge reste rc=4).
+
+---
+
 ## 2026-11-30 — PCB-RT1 : franchir un obstacle (le blocage « ACROSS » mesuré en main) ✅
 
 **Mandat.** La vérification praticien du 2026-11-30 (carte `t_7f02f5e3`, dessinateur sur Vivi) rend ce
