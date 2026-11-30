@@ -52,7 +52,13 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
-UNIT=vikicad-gui
+# Instance-scoped SYSTEMD UNIT as well as instance-scoped IPC: several agents (and
+# several worktrees) build this repository on one machine, and with a shared unit
+# name one run's unit stop kills another run's GUI mid-scenario (measured
+# 2026-11-30: 349 phantom FAIL rows, all E_CONNECT, while three other workers
+# restarted the shared unit under a running scenario).
+UNIT="vikicad-gui-$$"
+export VIKICAD_GUI_UNIT="$UNIT"
 # Instance-scoped IPC. The GUI and this client both honour VIKICAD_SOCKET, so
 # the run talks to ITS OWN window: a user's open VikiCAD (which is not this
 # systemd unit and owns the default "vikicad" socket) is never attached to.
@@ -1610,6 +1616,166 @@ if [[ -f "$PCBDOC" ]]; then
     gexec "pcb: ZOOM Extents refits the board" "ZOOM E"
 else
     record SKIP "pcb: canvas phase" "reference board absent: $PCBDOC"
+fi
+
+# ---- E5: the schematic↔PCB link (SKIPs when the sheet is absent) -------------
+# Lex's question — "je ne vois pas comment je peux faire le lien entre le schéma
+# et le PCB" — answered by a LINK, not by a log line: the sheet opens BESIDE the
+# board, one click travels both ways, one net lights on both sides, and the part
+# a drawing does not have is badged in BOTH views. Numbers asserted here were
+# measured on the real S5M0PCBA1 pair: 43 sheet designators / 48 board, 42
+# matched, sheet-only VREG-5V, board-only C105 C106 R103 R104 U-A2-Accel VREG_5V,
+# GND = 47 pads + 63 copper (= the NETLIST PCB line), V_batt = 8 + 13.
+# The pair the LINK is proved on: PCBA1 (the board PCBB1 above carries no gap —
+# its 36 designators all meet), and the sheet that spells VREG-5V.
+LINKPCB=/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+SCHDOC=/home/lex/computer/sch-ref/S5M0PCBA1.SchDoc
+if [[ -f "$LINKPCB" && -f "$SCHDOC" ]]; then
+    # The point a click has to land on, read from the SHEET itself (a schematic
+    # predicate is refused on the open board, and the companion pane is not a
+    # second command context): the headless engine answers with the pin's box.
+    sheet_point() { # component -> "x y" centre of its first pin
+        "$CLI" open "$SCHDOC" --exec "QUERY OBJECTS IsPin And BelongsToComponent('$1')" \
+            2>/dev/null | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for m in d["result"]["messages"]:
+    if m.startswith("{"):
+        o=json.loads(m)["objects"]
+        if o:
+            b=o[0]["bounds"]
+            print("%.4f %.4f" % ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0))
+        break
+'
+    }
+
+    rpc open "$LINKPCB" >/dev/null
+    link="$(rpc companion "$SCHDOC")"
+    assert_eq "link: the companion opens" True \
+        "$(jget "$link" "d['result']['link']['companionOpen']")"
+    assert_eq "link: the board is the edited side" board \
+        "$(jget "$link" "d['result']['link']['primarySide']")"
+    assert_eq "link: the sheet is the companion side" sheet \
+        "$(jget "$link" "d['result']['link']['companionSide']")"
+    assert_eq "link: both files are named" "S5M0PCBA1.PcbDoc S5M0PCBA1.SchDoc" \
+        "$(jget "$link" "d['result']['link']['primaryFile'] + ' ' + d['result']['link']['companionFile']")"
+    # The diagnostic, by name and not as a count.
+    link="$(rpc query ui)"
+    assert_eq "link: 42 designators meet exactly" 42 \
+        "$(jget "$link" "d['result']['link']['gap']['matched']")"
+    assert_eq "link: the sheet-only part is VREG-5V" "['VREG-5V']" \
+        "$(jget "$link" "d['result']['link']['gap']['sheetOnly']")"
+    assert_eq "link: the board-only parts are the six, VREG_5V included" \
+        "['C105', 'C106', 'R103', 'R104', 'U-A2-Accel', 'VREG_5V']" \
+        "$(jget "$link" "d['result']['link']['gap']['boardOnly']")"
+    assert_eq "link: the hyphen/underscore pair is named as one part" "VREG-5V=VREG_5V" \
+        "$(jget "$link" "d['result']['link']['gap']['nearMisses'][0]['sheet'] + '=' + d['result']['link']['gap']['nearMisses'][0]['board']")"
+    assert_eq "link: the gap is BADGED in the board view" True \
+        "$(jget "$link" "'sans symbole' in d['result']['link']['primaryCaption']")"
+    assert_eq "link: and in the sheet view, the other spelling" True \
+        "$(jget "$link" "'sans empreinte: VREG-5V' in d['result']['link']['companionCaption']")"
+
+    # Proof 1 — three symbols clicked in the SHEET pane light three footprints.
+    read -r px py <<<"$(sheet_point C1)"
+    link="$(rpc pick2d "$px" "$py" companion)"
+    read -r px py <<<"$(sheet_point C2)"
+    link="$(rpc pick2d "$px" "$py" companion shift)"
+    read -r px py <<<"$(sheet_point C3)"
+    link="$(rpc pick2d "$px" "$py" companion shift)"
+    assert_eq "link: three sheet clicks name three parts, in click order" \
+        "['C1', 'C2', 'C3']" "$(jget "$link" "d['result']['link']['refs']")"
+    assert_eq "link: the two views hash the SAME selection" True \
+        "$(jget "$link" "d['result']['link']['digest'] == d['result']['link']['companionDigest'] and d['result']['link']['digest'] != ''")"
+    assert_ge "link: the board lights the three footprints" \
+        "$(jget "$link" "int(d['result']['link']['primarySelected'])")" 3
+    assert_ge "link: the sheet lights the three symbols" \
+        "$(jget "$link" "int(d['result']['link']['companionSelected'])")" 3
+    rpc screenshot "$TMP/link_three.png" window >/dev/null
+    if [[ -s "$TMP/link_three.png" ]]; then
+        record PASS "link: both views captured side by side" "$(stat -c%s "$TMP/link_three.png") bytes"
+    else
+        record FAIL "link: both views captured side by side" "no capture"
+    fi
+
+    # Proof 2 — one net, both sides, counted like NETLIST PCB.
+    gexec "link: XNET GND" "XNET GND"
+    link="$(rpc query ui)"
+    assert_eq "link: the highlighted net is named in both views" GND \
+        "$(jget "$link" "d['result']['link']['net']")"
+    gnd="$(rpc exec "NETLIST PCB" | python3 -c '
+import json,re,sys
+d=json.load(sys.stdin)
+for m in d["result"]["messages"]:
+    mo=re.match(r"NET GND\s+pads=(\d+) copper=(\d+)", m)
+    if mo:
+        print(mo.group(1), mo.group(2)); break
+else:
+    print("0 0")')"
+    read -r gnd_pads gnd_copper <<<"$gnd"
+    assert_eq "link: the board highlight is NETLIST PCB's GND, pad for pad" \
+        "$((gnd_pads + gnd_copper))" \
+        "$(jget "$link" "int(d['result']['link']['primarySelected'])")"
+    assert_eq "link: the sheet side lights the net too (42 pins + 10 wires)" 52 \
+        "$(jget "$link" "int(d['result']['link']['companionSelected'])")"
+    rpc screenshot "$TMP/link_net.png" window >/dev/null
+
+    # Proof 3 — cross-navigation, there and back.
+    before_board="$(jget "$link" "d['result']['link']['primaryCenter']")"
+    before_sheet="$(jget "$link" "d['result']['link']['companionCenter']")"
+    gexec "link: XGOTO C1 centres both views" "XGOTO C1"
+    link="$(rpc query ui)"
+    assert_ne "link: the board camera moved to C1" "$before_board" \
+        "$(jget "$link" "d['result']['link']['primaryCenter']")"
+    assert_ne "link: the sheet camera moved to its symbol" "$before_sheet" \
+        "$(jget "$link" "d['result']['link']['companionCenter']")"
+    # …and back from the board side: a double-click on the C1 PAD goes to the
+    # symbol. A pad is picked from its INTERIOR (the rim-only rule made the
+    # gesture impossible on any pad wider than the pick tolerance).
+    pad="$(rpc exec "QUERY OBJECTS IsPad And BelongsToComponent('C1')" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for m in d["result"]["messages"]:
+    if m.startswith("{"):
+        o=json.loads(m)["objects"]
+        if o:
+            b=o[0]["bounds"]
+            print("%.4f %.4f" % ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0))
+        break
+')"
+    read -r padx pady <<<"$pad"
+    assert_eq "link: the pad centre picks the PAD, not the track under it" 1 \
+        "$(jget "$(rpc query pick "$padx" "$pady")" "int(d['result']['id'] > 0 and d['result']['role'] == 'pad')")"
+    rpc exec "ZOOM E" >/dev/null
+    board_fit="$(jget "$(rpc query ui)" "d['result']['link']['primaryCenter']")"
+    rpc pick2d "$padx" "$pady" primary double >/dev/null
+    assert_ne "link: double-clicking the pad re-centres the BOARD on it" "$board_fit" \
+        "$(jget "$(rpc query ui)" "d['result']['link']['primaryCenter']")"
+    # A single click on the same pad lights its net (V_batt: 8 pads + 13 copper).
+    link="$(rpc pick2d "$padx" "$pady" primary)"
+    assert_eq "link: a pad click lights its net on both sides" V_batt \
+        "$(jget "$link" "d['result']['link']['net']")"
+    assert_eq "link: V_batt is NETLIST PCB's 8 pads + 13 copper" 21 \
+        "$(jget "$link" "int(d['result']['link']['primarySelected'])")"
+    assert_ge "link: and the sheet side follows" \
+        "$(jget "$link" "int(d['result']['link']['companionSelected'])")" 8
+
+    # Proof 4 — the diagnostic in words, on demand.
+    out="$(rpc exec "XLINK")"
+    assert_eq "link: XLINK names the sheet-only part" True \
+        "$(jget "$out" "any('absent from the board (1): VREG-5V' in m for m in d['result']['messages'])")"
+    assert_eq "link: XLINK names the spelling pair" True \
+        "$(jget "$out" "any('VREG-5V (sheet) = VREG_5V (board)' in m for m in d['result']['messages'])")"
+    assert_eq "link: XLINK counts the shared net names" True \
+        "$(jget "$out" "any('5 with the same name on both' in m for m in d['result']['messages'])")"
+
+    # Closing the pane leaves the edited document alone.
+    link="$(rpc companion -)"
+    assert_eq "link: the companion closes" False \
+        "$(jget "$link" "d['result']['link']['companionOpen']")"
+    assert_eq "link: closing it does not touch the board" 1519 \
+        "$(jget "$(rpc query entities)" "int(d['result']['count'])")"
+else
+    record SKIP "link: schematic↔PCB phase" "reference board or sheet absent: $SCHDOC"
 fi
 
 # ---- (5) OPTIONAL final stage: pixel diff vs gerbv on the real kits ---------

@@ -60,6 +60,34 @@ public:
     // the interactive render is untouched.
     QImage contentImage();
 
+    // E5 — the caption painted over the canvas (side, file, highlighted net, the
+    // link gap). The companion view of the schematic↔PCB link owns no dock: what
+    // it is showing has to be readable IN the picture, so a screenshot carries
+    // it. `warn` draws the second line in the alert colour (a named gap).
+    void setCaption(const QString& title, const QString& detail = QString(),
+                    bool warn = false);
+    QString captionTitle() const { return m_caption1; }
+    QString captionDetail() const { return m_caption2; }
+    // E5 — a companion canvas shows the other side of a link and never edits it:
+    // no grips, no repeat-last, clicks only select.
+    void setReadOnly(bool on) { m_readOnly = on; update(); }
+    bool readOnly() const { return m_readOnly; }
+
+    // E5 — the click gesture at a WORLD point, for the IPC `pick2d` verb: the
+    // same hit test, the same selection rules and the same `clicked()` signal as
+    // a real press/release, so a headless driver exercises the real path instead
+    // of reaching into the selection set.
+    void simulateClick(const Vec2d& world, bool keepExisting);
+    // The double-click gesture: select what is under the point, then ask for the
+    // entity editor — which, with a companion view open, is the cross-navigation
+    // ("show me this part on the other side").
+    void simulateDoubleClick(const Vec2d& world);
+    // Union of the bounds of the selected entities (invalid when empty).
+    BBox2d selectionBounds() const;
+    // The pick tolerance a click uses, to world units — so a headless driver can
+    // ask the same hit test the gesture uses (`query pick X Y`).
+    double pixelsToWorld(double px) const { return m_camera.pixelsToWorld(px); }
+
     // The world->screen mapping, for a HEADLESS DRIVER (the ergonomics harness of
     // docs/SPEC-ergonomie-schema.md): an agent that measures real gestures has to
     // know where a world point lands in screen pixels, and the answer depends on
@@ -99,6 +127,10 @@ signals:
     // Printable key typed on the canvas — route to the command bar
     // (the AutoCAD "just start typing" workflow).
     void typed(const QString& text);
+    // E5 — a USER click changed the selection (press/release, rubber band, or the
+    // IPC `pick2d` gesture). MainWindow turns it into a cross-selection; only a
+    // gesture emits this, never a programmatic selection change.
+    void clicked();
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -127,6 +159,9 @@ private:
     void drawPrimitives(QPainter& painter, const PrimitiveList& list,
                         const QColor& overrideColor = QColor()) const;
     void drawSnapGlyph(QPainter& painter) const;
+    void drawCaption(QPainter& painter) const;
+    // E5 — the click selection, shared by the mouse path and simulateClick().
+    void clickSelect(const Vec2d& world, bool keepExisting);
     void handleLeftClick(const Vec2d& world, Qt::KeyboardModifiers mods);
     void finishRubberBand(const QPointF& releasePos, Qt::KeyboardModifiers mods);
     // Object snap → ortho/polar → grid, in that order.
@@ -180,6 +215,12 @@ private:
     std::set<QString> m_hiddenKinds; // PCBVIS: hidden object families
     int m_lastPainted = 0;           // entities that survived culling
     double m_lastRebuildMs = 0.0;
+
+    // E5 caption (two lines: what this view IS, then what it is showing).
+    QString m_caption1;
+    QString m_caption2;
+    bool m_captionWarn = false;
+    bool m_readOnly = false;
 };
 
 } // namespace viki
