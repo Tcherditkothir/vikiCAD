@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **`ACTIVEROUTE` can be DRAWN with the mouse (PCB-M8g).** The bundle gesture
+  existed and was unreachable: no keymap row, no menu entry, `InputKind::Text`
+  and nothing else, so the only way to route a bundle was to type it. The command
+  now has two faces that share one grammar. Typed, nothing changes. Left blank (or
+  answered with a click, which means "take the defaults"), it becomes the gesture:
+  the nets come from the **selection** (`SELECT` / `QUERY SELECT`), one click lays
+  one guide vertex, the guide is painted while it is drawn, `Enter` validates
+  (layer / mode / gap are changed mid-guide with `OPTIONS …`), `Esc` abandons it
+  without writing anything (`Command::onCancel`), and `Backspace` takes the last
+  vertex back. A keymap row (`pcb.route.activate` → `Ctrl+Shift+A`, group `Route`)
+  puts it in the Route menu, which is built from that table — Altium prints no
+  combination for ActiveRoute, so the row says the chord is vikiCAD's own. The
+  canvas no longer names `PCBROUTE` in three string comparisons: it asks
+  `Command::isRoutingGesture()`, which `PCBROUTE` and `ACTIVEROUTE` answer — not
+  "this command takes points", because `LINE` takes points too and would be fed
+  `BACK` / `NEXTLAYER` / `GLOSS`. `query ui` now returns 48 lines of command-bar
+  history instead of 12, because a bundle's report is ~17 and the 12-line tail hid
+  the net count and the vertex count a proof has to assert. Proof:
+  `scripts/pcb-m8g-guide-gui.sh` (44 checks, green on debug and release) drives
+  real mouse clicks under Xvfb and counts the pixels the preview changes
+  (3 822 between the gesture and `Esc` with the mouse still), routes the three
+  nets of the LED bundle `connected` at 12.2026 mm — the headless figure exactly —
+  with DRC 0, one journal step and one undo restoring the digest;
+  `scripts/pcb-activeroute-proof.sh` stays at 51 checks / rc=0, and the suite goes
+  792 → 797 cases (19 891 assertions, 0 failed).
+
 - **`ACTIVEROUTE` takes a lane across a layer change, and the DRC finally sees a
   via on both layers (PCB-M8v).** Measured on `S5M0PCBA1` before the card: 22 of
   its 32 nets carry copper on BOTH copper layers (227 top tracks, 173 bottom), so

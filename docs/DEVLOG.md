@@ -4,6 +4,85 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-M8g : `ACTIVEROUTE` se trace à la souris (3ᵉ et dernier maillon) ✅
+
+**Mandat.** Troisième maillon de la chaîne `t_463b3213` (parent `t_77a39afb`, enfant de `t_fb746c52`) : le
+moteur de paquet savait router un net multi-îlots et changer de couche par voie, mais **aucune interface**
+ne l'atteignait. Mesuré avant la carte sur la release `31c5708f…c27895` : `grep -rn "ACTIVEROUTE\|ActiveRoute"
+gui/` → **0** occurrence ; une seule ligne de routage dans la keymap (`pcb.route.start` → `PCBROUTE`,
+`Keymap.cpp:235`) ; la commande en `InputKind::Text`, donc une ligne entière et jamais des points ; le canevas
+ne nourrissait que `PCBROUTE` par **trois** comparaisons de chaîne (`CanvasWidget.cpp:1778` touches, `:1803`
+mots-clés, `:1900` menu contextuel). Autrement dit : le seul moyen de router un paquet était de le **taper**.
+
+**Livré.** Cinq pièces :
+
+1. **La commande prend des points.** `ACTIVEROUTE` garde sa première étape `Text` (les options) et bascule en
+   `InputKind::Point` quand le guide n'est pas sur la ligne : un clic = un sommet, `Entrée` valide (et c'est
+   là que les options en vigueur s'appliquent), `Échap` abandonne, `BACK` retire le dernier sommet, et
+   `OPTIONS [LAYER|MODE|GAP|CHANGE|NOGLOSS]` change les options **sans quitter le geste**. Un refus d'option
+   ne jette plus le guide déjà tracé (on dit ce qui est faux, on rend la main au point suivant).
+2. **Les nets du paquet viennent de la sélection** : `SELECT` / `QUERY SELECT` puis le geste. Le canevas n'a
+   pas de pastille à adopter pour un paquet — il n'y a pas de point de départ unique, le guide **est** le
+   geste — donc la sélection est la seule source honnête ; un `NET <nom>` tapé l'emporte, la ligne reste le
+   chemin scriptable.
+3. **Le prédicat à la place des trois chaînes.** `Command::isRoutingGesture()` (défaut `false`), surchargé par
+   `PCBROUTE` et `ACTIVEROUTE`. Les trois sites du canevas posent cette question. Le prédicat n'est **pas**
+   « ce geste prend des points » : `LINE`, `PLINE`, `RECT` en prennent aussi et se feraient manger `BACK`,
+   `NEXTLAYER`, `GLOSS` — un mensonge sur ce qu'ils font.
+4. **Une ligne de keymap avec un chord** : `pcb.route.activate` → `ACTIVEROUTE`, **Ctrl+Shift+A**, groupe
+   `Route`. Le menu Route étant construit **depuis** la table (`MainWindow.cpp:454-485`), l'entrée y apparaît
+   avec son raccourci sans une ligne de plus ; elle est donc découvrable sans connaître le mot. Altium
+   n'imprime aucune combinaison pour ActiveRoute sur les deux pages que la table cite : `altiumChord` porte
+   « — (none printed) » et la note dit que la combinaison est la nôtre (aucun conflit avec une lettre nue —
+   le piège documenté : `L` est l'alias `LINE`).
+5. **L'aperçu se peint dans `paintEvent`**, par `Command::previewAt` : la rivière tracée (trait fin pointillé),
+   le segment en cours, et un petit carré à chaque sommet reçu. Rien dans un widget voisin.
+
+**Deux pièges mesurés, et ce qu'ils ont changé.**
+
+- **Une tranche de journal cache exactement les lignes à prouver.** `query ui` ne rendait que les **12**
+  dernières lignes de la barre de commandes ; un rapport de paquet en fait **~17**, donc la preuve voyait le
+  cuivre et **pas** les lignes « `3 requested · 3 routed` », « `2 guide point(s) collected from the mouse` ».
+  La fenêtre en rend **48** désormais (surface de harnais, commentée comme telle) : deux vérifications qui
+  échouaient sur un produit sain sont devenues vertes sans qu'une ligne de produit change de comportement.
+- **La souris ne tombe pas où `w2s` l'annonce.** Sur `S5M0PCBA1`, les clics commandés à `139,0` atterrissent à
+  `138,12` en x (31 px d'écart) alors que l'ordonnée tombe juste ; le harnais ne suppose donc rien et lit les
+  coordonnées **dans le journal** (`guide point 2 at (138.1247, 52.4959)`). Le cuivre sort malgré tout à
+  **12,2026 mm**, le chiffre exact du headless — le couloir est vertical et le décalage latéral ne change pas
+  la longueur des voies.
+
+**Preuve.** Debug et release, mêmes chiffres sauf mention :
+
+- build rc=0 ; suite **797 cas · 793 verts · 4 sautés · 19 891 assertions · 0 échec** sous Xvfb (avant :
+  792/788/4/19 843 — les 5 nouveaux cas sont ceux du geste et du prédicat) ; release identique.
+- `scripts/pcb-activeroute-proof.sh` — la grammaire textuelle **n'a pas bougé** : **51 vérifications, 0 FAIL,
+  rc=0** sur debug **et** sur release, 5 états, mêmes chiffres (12,2026 mm, via 113 → 114, DRC 0 → 0).
+- `scripts/pcb-m8g-guide-gui.sh` (nouveau) — **44 vérifications, TOUT VERT** sur debug **et** release :
+  - souris **réelle** sous Xvfb (unité systemd et socket privés), `QUERY SELECT InNet(…) Or …` → 6 entités,
+  - le geste démarre par la barre de commandes (le chemin public que le menu emprunte) et le journal dit
+    `3 net(s) from the selection — NetD10_1, NetD10_4, NetD10_2`,
+  - **l'aperçu est peint** : entre la capture pendant le geste et la même scène après `Échap` à souris
+    immobile, **3 822 pixels** changent au seuil de 12 niveaux (un dhash 8×8 vaut 0 sur ce fantôme) ; le
+    digest et le journal n'ont pas bougé,
+  - après validation, **6 969 pixels** changent entre le geste et le cuivre posé ; les trois nets sont
+    `edges=0`, DRC 0, `journal 4 → 5`, un seul `UNDO` rend le digest `491536dd62e5d772…`,
+  - `KEYS pcb.route.activate` → `implemented`, `Ctrl+Shift+A`, `ACTIVEROUTE` ; `KEYS` → 0 issue ; le menu Route
+    porte l'entrée **active** avec son raccourci.
+
+**Décision prise sans Lex, et pourquoi elle n'en est pas une qui l'engage.** Le chord (`Ctrl+Shift+A`) est un
+choix d'implémentation : la carte exigeait un chord **libre** et **sans conflit avec une lettre nue**, pas un
+chord d'Altium — et la table refuse les doublons par un test unitaire, qui passe. Le prédicat `isRoutingGesture`
+plutôt que « prend des points » va dans le même sens : c'est la question que le canevas pose réellement, et
+la carte demandait d'arrêter de recopier une comparaison de chaîne.
+
+**Hors périmètre, constaté.** `scripts/check-menu-coverage.sh` est **déjà rouge** sur `main` et l'était avant
+cette carte : il cherche des noms de commandes en dur dans `ToolPanels.cpp`/`MainWindow.cpp` et n'y trouve ni
+`PCBROUTE`, ni `SELECT`, ni 70 autres — le menu Route est construit depuis la keymap et les panneaux depuis un
+registre, ce que l'audit ne lit pas. Non corrigé ici (aucun rapport avec la carte), à ouvrir séparément.
+
+---
+
+
 ## 2026-11-30 — PCB-M8v : `ACTIVEROUTE` change de couche par voie, et le DRC voit un via sur ses deux couches ✅
 
 **Mandat.** Deuxième maillon mesuré de `ACTIVEROUTE` (parent `t_fb746c52`, enfant `t_10639aa2`) : le geste
