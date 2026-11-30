@@ -31,6 +31,7 @@ add_library(vikicore STATIC
     cmd/Input.cpp
     cmd/CommandProcessor.cpp
     cmd/Commands2D.cpp
+    cmd/CommandsCrossSelect.cpp
     cmd/CommandsDraw2.cpp
     cmd/CommandsLayer.cpp
     cmd/CommandsModify.cpp
@@ -75,6 +76,7 @@ add_library(vikicore STATIC
     pcb/RuleSets.cpp
     pcb/ClearanceMatrix.cpp
     pcb/Constraints.cpp
+    pcb/CrossSelect.cpp
     pcb/Drc.cpp
     query/Query.cpp
     query/Mask.cpp

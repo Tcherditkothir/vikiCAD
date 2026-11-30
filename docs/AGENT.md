@@ -623,6 +623,60 @@ $CLI query board.vkd --filter "IsPad And InNet('GND')"
 $CLI query board.vkd --filter "InNet('VBAT' And"   # → exit 1, E_QUERY, position + jeton
 ```
 
+### M3 — cross-select schéma↔PCB et placement piloté depuis le schéma
+
+Altium partage UNE sélection entre l'éditeur de schéma et celui de PCB (Shift+Ctrl+X), ce qui permet
+`Tools » Select PCB Components` puis `Reposition Selected Components`, qui place **dans l'ordre de
+sélection**. vikiCAD ouvre un document par fenêtre : l'état partagé est donc explicite — une liste
+**ordonnée** de désignateurs, construite d'un côté, appliquée de l'autre, hachable et lisible en CLI/IPC.
+
+```
+SELECTPCB <sch.vkd|.SchDoc> WHERE <requête>   symboles de la feuille → composants de la carte
+SELECTPCB <sch.vkd|.SchDoc> REFS <ref> …      idem, depuis une liste de références
+SELECTPCB                                     l'état courant : ordre, ensemble trié, digest
+SELECTSCH <sch.vkd|.SchDoc> WHERE <requête>   le sens inverse : requête sur la CARTE ouverte → symboles
+SELECTSCH <sch.vkd|.SchDoc> REFS <ref> …
+REPOSITION <x>,<y> …                          place DANS L'ORDRE de sélection (un point par composant)
+ARRANGE <x1>,<y1> <x2>,<y2>                   range la sélection dans un rectangle (rangée-major)
+CLASSPCB <nom> [<sch file> WHERE <requête>]   classe PCB dont les membres sont EXACTEMENT les nets
+```
+
+L'ensemble se construit avec le langage de requête de M4, jamais à la main : « sélectionner le bloc
+U3+C* » est une expression reproductible, et une faute de syntaxe est signalée avec sa position au lieu
+de sélectionner zéro objet en silence. Exemple réel sur S5M0PCBA1 :
+
+```
+SELECTPCB S5M0PCBA1.SchDoc WHERE IsPin And InNet('GND')
+  named by the sheet (29, sorted): C1 C101 … VREG-3V3 VREG-5V
+  on the board      (28, sorted): C1 C101 … VREG-3V3
+  named by the sheet, absent from the board (1): VREG-5V
+  selection order: TOF_AVG TOF_AVD … PicKit
+  selection digest 83358f3b…  (28 component(s), 180 board entities)
+```
+
+**L'écart est nommé, pas moyenné** : `VREG-5V` (feuille) et `VREG_5V` (carte) sont le même composant
+sous deux graphies ; le rapport dit lequel des deux côtés manque.
+
+**Un composant de carte n'est pas une entité.** Le `.PcbDoc` n'écrit pas de footprint : le composant
+est l'ENSEMBLE des entités qui portent `pcb.comp` (pads + texte de désignateur), et son ancre est
+**définie** comme le centre de la bbox des pads (le texte ne déplace pas le centre). Toutes les sorties
+publient l'ancre, donc la définition est vérifiable sur le dessin.
+
+**L'ordre fait partie de l'état** : le digest est un sha256 sur `ref\n` dans l'ordre de sélection ; deux
+sélections des mêmes membres dans un ordre différent n'ont pas le même digest, parce qu'elles placent
+différemment. La liste triée est publiée à côté pour les comparaisons d'ensembles.
+
+**Une seule transaction** par `REPOSITION` / `ARRANGE` : un seul `UNDO` remet la carte exactement dans
+son état antérieur (le digest du document est la preuve : `78678575…` avant = `78678575…` après
+placement+annulation). Un objet masqué (`QUERY MASK`) est hors de portée de l'édition : un composant
+dont une entité est masquée n'est pas placé du tout, il est nommé.
+
+`ARRANGE` place les **centres** sur une grille rangée-major depuis le coin haut-gauche, dans l'ordre de
+sélection ; il publie chaque centre, la distance au suivant, la plus petite et la plus grande distance,
+et la taille du plus gros footprint — car le rectangle borne les centres, pas les corps.
+`CLASSPCB` écrit le **modèle de design** (comme `RULESET`, non journalisé : choix v1) — il ne change ni
+géométrie ni verdict de `PCBDRC`.
+
 
 ## 3. Sub-shape addressing: INSPECT indices + the parity commands
 
