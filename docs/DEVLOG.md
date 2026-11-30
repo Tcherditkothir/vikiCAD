@@ -26,8 +26,9 @@ d'entités (un record ajouté décale légitimement l'`id` de tout ce qui suit a
 
 **Comment un record et un objet se retrouvent.** Le même emplacement d'abord (un board non touché reste
 octet pour octet), puis la même signification ailleurs dans le fichier, puis, pour les types dont les champs
-sont inversibles (piste, via), les restes appariés **dans l'ordre** — c'est ce qui fait qu'un déplacement
-reste une réécriture et pas un delete+create, et donc que le digest d'entités du board édité survit. Ce qui
+sont inversibles (piste, via), les restes appariés **dans un même net, dans l'ordre** — c'est ce qui fait
+qu'un déplacement reste une réécriture et pas un delete+create (le digest d'entités du board édité survit),
+et qu'un gloss (beaucoup de records supprimés *et* quelques-uns réécrits) ne mélange pas deux nets. Ce qui
 reste : records supprimés, objets créés. Un record que le **lecteur** n'a jamais dessiné (sous-record trop
 court, arc de rayon nul — `addArc` sort avant de créer une entité) n'a pas de clé : il est **porté**, jamais
 supprimé, parce que « pas d'objet » n'est pas une preuve de suppression. Un arc n'est jamais patché (un arc
@@ -54,8 +55,15 @@ passe de `5173.2284mil` à `5174.2284mil` (exactement 1,0000 mil), `Y` ne bouge 
 board réimporté tient ses **1 519 entités** (pastilles et textes) à la grille du format. Côté document, la
 table suit dans la même transaction : `UNDO` la remet exactement (`test_pcbdoc_write.cpp`).
 
-**Compteurs.** Suite complète **689 cas · 680 verts · 9 sautés · 14 144 assertions · 0 échec** (debug et
-release ; avant : 682/673/9/13 120). `scripts/pcbdoc-write-proof.sh` : **32 PASS, ALL GREEN** (+ 32 couches
+**Preuve 5 — les deux à la fois.** `PCBGLOSS WHERE IsTrack` sur tout le board : **85 records réécrits et 126
+supprimés** dans un seul export, et le board réimporté tient ses **1 393 entités** à la grille. C'est ce cas
+qui a cassé la **première** version de l'appariement : avec 126 suppressions et 85 réécritures, les restes
+des deux côtés ne sont pas le même ensemble, et les apparier dans l'ordre du fichier réécrivait un record du
+net 13 avec le cuivre du net 15 (refus nommé, aucun fichier écrit). Les restes se marient désormais **dans
+un même net** ; le cas est un test de régression (`test_pcbdoc_write.cpp`) et un étage du harnais.
+
+**Compteurs.** Suite complète **690 cas · 681 verts · 9 sautés · 14 155 assertions · 0 échec** (debug et
+release ; avant : 682/673/9/13 120). `scripts/pcbdoc-write-proof.sh` : **34 PASS, ALL GREEN** (+ 32 couches
 refdiff). `build/release` reconstruit. Fusion sur `main` sans conflit.
 
 **Piège.** Un objet **créé** doit être posé sur la grille du format pour qu'un digest soit comparable : le

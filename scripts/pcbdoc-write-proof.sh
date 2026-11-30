@@ -482,6 +482,28 @@ PY
             fail "$b: the stripped board's content moved across the round trip ($d_strip_a → $d_strip_b)"
         fi
 
+        # ---- 4b. records DELETED and REWRITTEN in one gesture (a gloss) --
+        "$CLI" open "$BOARD" \
+            --exec "PCBGLOSS WHERE IsTrack" \
+            --exec "EXPORTPCBDOC $TMP/glossed.PcbDoc" \
+            --save-as "$TMP/glossed.vkd" > "$TMP/glossed.log" 2>&1
+        n_del="$(grep -o 'deleted [0-9]* record(s)' "$TMP/glossed.log" | head -1 | grep -o '[0-9]*')"
+        n_rew="$(grep -o 'records *[0-9]* rewritten' "$TMP/glossed.log" | head -1 | grep -o '[0-9]*')"
+        if [[ -s "$TMP/glossed.PcbDoc" && -n "${n_del:-}" && "$n_del" -gt 0 && -n "${n_rew:-}" && "$n_rew" -gt 0 ]]; then
+            pass "$b: PCBGLOSS → $n_rew record(s) rewritten AND $n_del deleted in one export"
+        else
+            fail "$b: the glossed board did not export (rewritten=${n_rew:-?} deleted=${n_del:-?})"
+        fi
+        "$CLI" open "$TMP/glossed.PcbDoc" --save-as "$TMP/glossed-back.vkd" > "$TMP/glossed-back.log" 2>&1
+        "$CLI" query "$TMP/glossed.vkd" --entities > "$TMP/gloss-a.json" 2>/dev/null
+        "$CLI" query "$TMP/glossed-back.vkd" --entities > "$TMP/gloss-b.json" 2>/dev/null
+        if python3 "$TMP/ents_equal.py" "$TMP/gloss-a.json" "$TMP/gloss-b.json" > "$TMP/gloss-eq.log" 2>&1; then
+            pass "$b: the glossed board re-imports identically — $(cat "$TMP/gloss-eq.log")"
+        else
+            fail "$b: the glossed board does not re-import identically"
+            sed -n '1,4p' "$TMP/gloss-eq.log"
+        fi
+
         # ---- 5. the part's ORIGIN follows a REPOSITION -------------------
         read -r TARGET < <(python3 "$TMP/anchor_plus_mil.py" "$TMP/ents.json" R104)
         "$CLI" open "$BOARD" \

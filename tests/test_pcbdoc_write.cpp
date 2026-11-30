@@ -961,6 +961,49 @@ TEST_CASE("pcbdoc write on S5M0PCBA1: a REPOSITION carries the part's ORIGIN wit
     CHECK(std::abs(xUndo - xPre) < 1e-9);
 }
 
+TEST_CASE("pcbdoc write on S5M0PCBA1: a GLOSS — records deleted AND rewritten in one gesture — "
+          "comes back",
+          "[pcb][a2][board]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("glossed.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+
+    // PCBGLOSS is the case that broke the FIRST version of the pairing: on a whole
+    // board it deletes many records and rewrites others, so leftover records and
+    // leftover objects are not the same set, and pairing them in file order rewrote
+    // a record of one net with the copper of another. Leftovers are paired WITHIN A
+    // NET now, and this case is what holds that.
+    SelectionSet sel;
+    CommandContext ctx(doc, sel);
+    CommandProcessor processor{ctx};
+    registerBuiltinCommands(processor);
+    const size_t before = doc.entityCount();
+    REQUIRE(processor.submit(QStringLiteral("PCBGLOSS WHERE IsTrack"), true).ok);
+    REQUIRE(doc.entityCount() < before); // it really merged something
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsDeleted > 0);
+    CHECK(w.recordsUpdated > 0);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    CHECK(second.document->entityCount() == doc.entityCount());
+    // Same copper, on the file's own grid: what the gloss left is what the file holds.
+    CHECK(gridDigest(*second.document) == gridDigest(doc));
+    CHECK(headerCount(out, QStringLiteral("Tracks6")) == quint32(second.stats.tracks));
+}
+
 // ---------------------------------------------------------------------------
 // The real boards: the card's acceptance criteria.
 // ---------------------------------------------------------------------------
