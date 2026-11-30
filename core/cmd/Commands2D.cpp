@@ -770,6 +770,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerCrossSelectCommands(p);
     registerQueryCommands(p);
     registerPcbInspectCommands(p);
+    registerPcbRatsnestCommands(p);
     registerConstraintCommands(p);
     registerFeatEditCommands(p);
     registerSubShapeOpCommands(p);

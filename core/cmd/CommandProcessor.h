@@ -141,6 +141,8 @@ void registerCrossSelectCommands(CommandProcessor& processor);
 void registerQueryCommands(CommandProcessor& processor);
 // E2 — board selection priority (PCBPICK) and inspection (PCBINSPECT).
 void registerPcbInspectCommands(CommandProcessor& processor);
+// PCB-A1 — the ratsnest: the connections a board still misses (PCBRATSNEST).
+void registerPcbRatsnestCommands(CommandProcessor& processor);
 // M5c — constraints stated on the schematic and the headless Constraint
 // Manager (SCHCONSTRAINT, PCBCONSTRAINT).
 void registerConstraintCommands(CommandProcessor& processor);

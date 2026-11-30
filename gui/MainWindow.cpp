@@ -2208,6 +2208,14 @@ void MainWindow::applyLinkNet(const QString& net, int primaryObjects, int compan
         return;
     m_linkSyncing = true;
     m_linkNet = net;
+    // PCB-A1: a highlighted net keeps its own ratsnest and drops the others'
+    // edges — the view shows what the highlighted net still misses, not the
+    // whole board's list. Set on BOTH canvases, so the companion view obeys the
+    // same rule.
+    if (m_canvas)
+        m_canvas->setHighlightedNet(net);
+    if (m_companionCanvas)
+        m_companionCanvas->setHighlightedNet(net);
     m_ctx->crossSelection().clear();
     m_selection.clear();
     m_companionSelection.clear();
@@ -2288,7 +2296,13 @@ void MainWindow::refreshLinkBadges()
     QString detail;
     bool warn = false;
     if (!m_linkNet.isEmpty()) {
-        detail = QStringLiteral("net %1 — surligné des deux côtés").arg(m_linkNet);
+        // XNET with no companion view really does highlight the net on this side
+        // only (the command says so, the canvas paints it, the ratsnest keeps
+        // only its edges): the caption must not claim two sides that do not
+        // exist. (PCB-A1, 2026-11-30.)
+        detail = m_companionDoc
+                     ? QStringLiteral("net %1 — surligné des deux côtés").arg(m_linkNet)
+                     : QStringLiteral("net %1 — surligné sur cette vue").arg(m_linkNet);
     } else if (!m_ctx->crossSelection().empty()) {
         const QStringList refs = m_ctx->crossSelection().refs();
         detail = QStringLiteral("%1 composant(s): %2")
