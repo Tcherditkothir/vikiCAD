@@ -189,21 +189,128 @@ bool anyMasked(CommandContext& ctx, const pcb::BoardComponent& c)
     return false;
 }
 
-// Resolves the selection against the open board, naming every problem instead of
+// ------------------------------------------------------ the placement subject
+//
+// A placement command needs an ORDERED list of components, and two states can
+// name them. Which one was used is PRINTED, never inferred:
+//
+//   1. the DOCUMENT selection, resolved into components in first-occurrence
+//      order. Issue #15: `QUERY SELECT BelongsToComponent('D10')` selects the
+//      six objects that ARE the part, and ALIGN already accepts it
+//      (arrange::itemsFromSelection: a tagged entity designates its component
+//      and the item carries ALL its entities). One selection must mean the same
+//      subject in every placement command, so REPOSITION and ARRANGE use that
+//      same rule instead of refusing a valid selection with a single-route
+//      message. Moving the part with MOVE is NOT the equivalent gesture: MOVE
+//      translates the entities and leaves the Components6 x/y table alone, so
+//      the export would name the old origin.
+//   2. the M3 cross-selection (SELECTPCB / SELECTSCH): ordered designators with
+//      a digest — the Altium "Select PCB Components → Reposition" path.
+//
+// The ORDER of the two sources is ALIGN's order (CommandsArrange.cpp): the
+// document selection first, the cross-selection as the fallback. That is not a
+// detail:
+//   * it is the only order that leaves BOTH paths reachable — nothing clears a
+//     cross-selection, so making it win forever would strand the caller who did
+//     one SELECTPCB and then wanted three ad-hoc parts;
+//   * on the SELECTPCB path the two agree anyway: the command mirrors itself
+//     into the selection, component by component, in the same order.
+struct PlacementSubject {
+    QStringList refs;  // in placement order, de-duplicated
+    QString source;    // "the cross-selection" | "the document selection"
+    QStringList notes; // what the selection held besides whole components
+    QString error;     // non-empty: nothing to place, and why
+};
+
+// The routes out when nothing names a component: the two that BUILD a
+// selection, and the one-part-at-a-time drag whose `from` point is the anchor
+// the board itself reports.
+QStringList noSubjectRoutes()
+{
+    return {QStringLiteral("  cross-selection: SELECTPCB <sch file> WHERE <query>   (or REFS <ref> …)"),
+            QStringLiteral("  board selection: QUERY SELECT <query>   e.g. BelongsToComponent('D10')"),
+            QStringLiteral("  one part only:   PCBDRAG COMPONENT <ref> <from x,y> <to x,y>   "
+                           "(from = its anchor, the point SELECTPCB / REPOSITION print)")};
+}
+
+PlacementSubject placementSubject(CommandContext& ctx)
+{
+    PlacementSubject out;
+    if (ctx.selection().isEmpty()) {
+        if (!ctx.crossSelection().empty()) {
+            out.source = QStringLiteral("the cross-selection");
+            out.refs = ctx.crossSelection().refs();
+            return out;
+        }
+        out.error = QStringLiteral("nothing to place — nothing is selected and the cross-selection "
+                                   "is empty. Three ways to name what to place:");
+        out.notes = noSubjectRoutes();
+        return out;
+    }
+
+    int loose = 0;
+    for (const EntityId id : ctx.selection().ids()) {
+        const QString ref = pcb::componentOfEntity(ctx.doc(), id);
+        if (ref.isEmpty()) {
+            ++loose;
+            continue;
+        }
+        if (!out.refs.contains(ref))
+            out.refs.push_back(ref); // first occurrence order = the placement order
+    }
+    out.source = QStringLiteral("the document selection");
+    if (out.refs.isEmpty()) {
+        out.error = QStringLiteral("the %1 selected object(s) name no component — this command "
+                                   "places PARTS, not loose objects:")
+                        .arg(ctx.selection().size());
+        out.notes << QStringLiteral("  MOVE / COPY translate loose objects; a part moved that way "
+                                    "keeps its Components6 x/y, so the export would disagree");
+        out.notes += noSubjectRoutes();
+        return out;
+    }
+    // Both states set and naming different parts: the selection wins (the last
+    // gesture), and that is SAID rather than left to be discovered.
+    if (!ctx.crossSelection().empty()) {
+        if (sortedCopy(out.refs) != ctx.crossSelection().sortedRefs())
+            out.notes << QStringLiteral("  the cross-selection (%1) is also set and was NOT used: "
+                                        "the document selection is the subject — clear the "
+                                        "selection to place the cross-selection instead")
+                             .arg(ctx.crossSelection().refs().join(QLatin1Char(' ')));
+    }
+    if (loose > 0)
+        out.notes << QStringLiteral("  %1 selected object(s) belong to no component (a track, a "
+                                    "wire, a free text…) — they are not placed")
+                         .arg(loose);
+    // A part is its ENTITY SET (M3), so naming ONE of its entities moves the
+    // whole part. Said out loud, because that is more than the gesture looked
+    // like it selected.
+    const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(ctx.doc());
+    for (const QString& ref : out.refs) {
+        const pcb::BoardComponent* c = pcb::findComponent(comps, ref);
+        if (!c)
+            continue; // absent from the board: named by resolvePlaceable()
+        int held = 0;
+        for (const EntityId id : c->entities)
+            if (ctx.selection().contains(id))
+                ++held;
+        if (held < int(c->entities.size()))
+            out.notes << QStringLiteral("  %1: %2 of %3 entit(ies) selected — a component is its "
+                                        "entity set, so the whole part moves")
+                             .arg(ref)
+                             .arg(held)
+                             .arg(c->entities.size());
+    }
+    return out;
+}
+
+// Resolves the subject against the open board, naming every problem instead of
 // placing what happens to resolve. Empty `error` means every component is
-// placeable and `out` is in selection order. `storage` OWNS the components and
+// placeable and `out` is in subject order. `storage` OWNS the components and
 // must outlive `out`: the pointers alias it.
-bool resolvePlaceable(CommandContext& ctx, const char* who,
+bool resolvePlaceable(CommandContext& ctx, const char* who, const PlacementSubject& subject,
                       std::vector<pcb::BoardComponent>& storage,
                       std::vector<const pcb::BoardComponent*>& out, QString& error)
 {
-    const pcb::CrossSelection& sel = ctx.crossSelection();
-    if (sel.empty()) {
-        error = QStringLiteral("%1: the cross-selection is empty — build it first with "
-                               "SELECTPCB <sch file> WHERE <query> (or REFS <ref> …)")
-                    .arg(QLatin1String(who));
-        return false;
-    }
     storage = pcb::boardComponents(ctx.doc());
     if (storage.empty()) {
         error = QStringLiteral("%1: the open document carries no pcb.comp tag — open the "
@@ -213,7 +320,7 @@ bool resolvePlaceable(CommandContext& ctx, const char* who,
     }
     QStringList missing;
     QStringList masked;
-    for (const QString& ref : sel.refs()) {
+    for (const QString& ref : subject.refs) {
         const pcb::BoardComponent* c = pcb::findComponent(storage, ref);
         if (!c) {
             missing.push_back(ref);
@@ -589,10 +696,11 @@ public:
         else if (v.kind != InputValue::Kind::Finish)
             return Step::cancelled();
 
-        const pcb::CrossSelection& sel = ctx.crossSelection();
-        if (sel.empty()) {
-            ctx.info(QStringLiteral("REPOSITION: the cross-selection is empty — build it with "
-                                    "SELECTPCB <sch file> WHERE <query>"));
+        const PlacementSubject subject = placementSubject(ctx);
+        if (!subject.error.isEmpty()) {
+            ctx.info(QStringLiteral("REPOSITION: %1").arg(subject.error));
+            for (const QString& note : subject.notes)
+                ctx.info(note);
             return Step::cancelled();
         }
 
@@ -605,22 +713,40 @@ public:
             }
             targets.push_back(*p);
         }
-        if (int(targets.size()) != sel.size()) {
+        if (int(targets.size()) != subject.refs.size()) {
             ctx.info(QStringLiteral("REPOSITION: %1 component(s) selected, %2 point(s) given — "
                                     "one target per component, in selection order (%3)")
-                         .arg(sel.size())
+                         .arg(subject.refs.size())
                          .arg(targets.size())
-                         .arg(sel.refs().join(QLatin1Char(' '))));
+                         .arg(subject.refs.join(QLatin1Char(' '))));
+            // The same line carries the anchor each part is at, which is exactly
+            // what PCBDRAG COMPONENT needs as its `from` point: a route out that
+            // does not have to be derived by hand.
+            const std::vector<pcb::BoardComponent> where = pcb::boardComponents(ctx.doc());
+            QStringList anchors;
+            for (const QString& ref : subject.refs) {
+                if (const pcb::BoardComponent* c = pcb::findComponent(where, ref))
+                    anchors << QStringLiteral("%1 at %2").arg(ref, pointText(c->anchor));
+            }
+            if (!anchors.isEmpty())
+                ctx.info(QStringLiteral("  in placement order, with the anchor PCBDRAG COMPONENT "
+                                        "takes: %1")
+                             .arg(anchors.join(QStringLiteral(" · "))));
             return Step::cancelled();
         }
 
         std::vector<pcb::BoardComponent> storage;
         std::vector<const pcb::BoardComponent*> comps;
         QString error;
-        if (!resolvePlaceable(ctx, "REPOSITION", storage, comps, error)) {
+        if (!resolvePlaceable(ctx, "REPOSITION", subject, storage, comps, error)) {
             ctx.info(error);
             return Step::cancelled();
         }
+        ctx.info(QStringLiteral("REPOSITION: subject = %1 — %2 component(s) in placement order")
+                     .arg(subject.source)
+                     .arg(comps.size()));
+        for (const QString& note : subject.notes)
+            ctx.info(note);
 
         QStringList intent;
         for (size_t i = 0; i < comps.size(); ++i)
@@ -702,13 +828,26 @@ public:
             return Step::cancelled();
         }
 
+        const PlacementSubject subject = placementSubject(ctx);
+        if (!subject.error.isEmpty()) {
+            ctx.info(QStringLiteral("ARRANGE: %1").arg(subject.error));
+            for (const QString& note : subject.notes)
+                ctx.info(note);
+            return Step::cancelled();
+        }
+
         std::vector<pcb::BoardComponent> storage;
         std::vector<const pcb::BoardComponent*> comps;
         QString error;
-        if (!resolvePlaceable(ctx, "ARRANGE", storage, comps, error)) {
+        if (!resolvePlaceable(ctx, "ARRANGE", subject, storage, comps, error)) {
             ctx.info(error);
             return Step::cancelled();
         }
+        ctx.info(QStringLiteral("ARRANGE: subject = %1 — %2 component(s)")
+                     .arg(subject.source)
+                     .arg(comps.size()));
+        for (const QString& note : subject.notes)
+            ctx.info(note);
 
         // Row-major from the TOP-LEFT corner, in selection order: the same reading
         // order a person places a block in. Cell centres, so every target is

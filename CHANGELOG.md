@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **A board selection is now enough to place parts (issue #15).** `QUERY SELECT
+  BelongsToComponent('D10')` followed by `REPOSITION 130,13` used to be refused
+  with "the cross-selection is empty — build it with SELECTPCB …": REPOSITION
+  and ARRANGE only read the M3 cross-selection, while ALIGN already accepted
+  the very same selection and moved the whole part. Both placement commands now
+  resolve their subject with ALIGN's rule — the document selection first
+  (ordered by first appearance of its entities, i.e. the click order), the
+  cross-selection as the fallback — and every report prints which one was used,
+  and when both are set and name different parts, that the other was not used.
+  A partial selection is accepted and named ("C1: 1 of 3 entit(ies) selected —
+  a component is its entity set, so the whole part moves"), objects that belong
+  to no component are counted and not placed, and nothing named at all now
+  prints the three routes out — `SELECTPCB …`, `QUERY SELECT …` and `PCBDRAG
+  COMPONENT <ref> <from x,y> <to x,y>` — with the measured anchor of each part
+  ready to be used as the drag's `from` point. `MOVE` is not the equivalent
+  gesture: measured on a real board, it translates a part's six entities and
+  leaves the Components6 origin where it was, so the export would name the old
+  position.
+
 - **Save no longer lies about its container (issue #14).** `connect save
   travail.pcbdoc` (and `--save-as travail.pcbdoc`) used to write the native
   SQLite `.vkd` under that name and answer `ok:true`; the damage only showed at

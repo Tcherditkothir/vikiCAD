@@ -4,6 +4,85 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — Issue #15 : `REPOSITION` prend une sélection PCB pure, et le refus nomme les trois voies ✅
+
+**Mandat.** Issue GitHub #15, rapportée depuis un test praticien sur un vrai board Altium :
+
+```
+ connect exec "QUERY SELECT BelongsToComponent('D10')"   # 6 object(s) match, 6 selected
+ connect exec "REPOSITION 130,13"                        # REPOSITION: the cross-selection is empty — build it with SELECTPCB <sch file> WHERE <query>
+```
+
+`REPOSITION` ne consommait que la sélection croisée M3 (`SELECTPCB`), donc une sélection construite sur la
+carte seule était refusée — et le message n'admettait qu'une voie, alors que le schéma n'est pas toujours
+disponible et que « déplacer trois pièces ad hoc » est un geste courant.
+
+**Ce qui a été mesuré AVANT de coder, et qui a décidé de la forme du correctif.**
+
+- Reproduction sur un board Altium réel de Vivi (`P0005P.PcbDoc`, 3 composants) : `QUERY SELECT
+  BelongsToComponent('LED?')` → **6 objets, 6 sélectionnés** (même compte que la carte du rapport) ;
+  `REPOSITION 40,30` → **exactement** le message de l'issue. Le refus était donc reproductible hors du
+  board privé `S5M0PCBA1` (absent de cette machine : les cas `[crossselect]` qui le lisent SKIPent).
+- `ALIGN`/`DISTRIBUTE` acceptaient **déjà** cette sélection (`arrange::itemsFromSelection` : une entité qui
+  porte `pcb.comp` désigne son composant, et l'item emporte TOUTES ses entités). Deux commandes de
+  placement, un seul et même état d'entrée : l'une refusait, l'autre non. C'est l'incohérence de fond —
+  pas la sélection — que la carte nomme.
+- `MOVE` n'est **pas** le contournement : mesuré sur `LED?` — `QUERY SELECT BelongsToComponent('LED?')`
+  puis `MOVE 0,0 10,10` → « 6 object(s) transformed », et `PCBINSPECT COMPONENT LED?` rend **la même
+  origine** (`x 78.0000 · y 54.0000`). Le cuivre a bougé de 10 mm, la table `Components6` non : un export
+  nommerait l'ancienne origine. Seuls `REPOSITION`, `ARRANGE` et `PCBDRAG COMPONENT` la font suivre.
+- `PCBDRAG COMPONENT <ref> <from x,y> <to x,y>` exige l'ancre de DÉPART. L'ancre est définie
+  (`CrossSelect.h`) et déjà imprimée par `SELECTPCB` et par `REPOSITION`, mais le refus obligeait à aller
+  la chercher ailleurs : il doit la donner.
+- **Rien ne VIDE une sélection croisée** (aucune commande). Faire primer la croisée « toujours » aurait donc
+  rendu le chemin neuf inatteignable dès le premier `SELECTPCB` : c'est le point qui a tranché l'ordre des
+  deux sources.
+
+**Livré.**
+
+- `core/cmd/CommandsCrossSelect.cpp` — `PlacementSubject` : la règle de résolution d'`ALIGN`, écrite **une
+  fois** pour les deux commandes de placement. **La sélection du document d'abord** (ordre de première
+  apparition des entités = ordre des clics), **la sélection croisée en repli**. Conséquences, toutes
+  imprimées et non déduites :
+  - chaque rapport dit son sujet (`subject = the document selection — 1 component(s)`), et si les deux
+    états sont posés et nomment des pièces **différentes**, il dit lequel a servi et que l'autre n'a pas
+    été utilisé ;
+  - une sélection **partielle** est permise et nommée (`C1: 1 of 3 entit(ies) selected — a component is
+    its entity set, so the whole part moves`) ;
+  - les objets **sans composant** sont comptés, nommés, et **pas** placés (`7 selected object(s) belong to
+    no component …`) ; une sélection qui ne nomme aucun composant est refusée en disant que la commande
+    place des PIÈCES et que `MOVE`/`COPY` translatent les objets libres (sans toucher l'origine) ;
+  - **rien de nommé** → le refus liste les **trois** voies : `SELECTPCB`, `QUERY SELECT`, `PCBDRAG
+    COMPONENT` ;
+  - **mauvais nombre de points** → l'ordre de placement **et l'ancre de chaque pièce** sont imprimés : le
+    `from` de `PCBDRAG COMPONENT` est prêt à taper.
+- `ARRANGE` prend le même sujet (elle partageait `resolvePlaceable`) : une sélection pure range désormais
+  aussi, au lieu de refuser.
+- Tests `tests/test_crossselect.cpp` : cinq cas neufs (`[crossselect]`), aucun `SKIP` ajouté —
+  sélection pure + `UNDO` qui restaure le digest ; ordre imposé par les clics (C3 puis C1) respecté ;
+  sélection partielle + objet libre (la pièce entière bouge, l'objet libre est nommé) ; refus vide (trois
+  voies + ancre `C2 at (10.000,0.000)`) et objets libres seuls (rien écrit) ; `ARRANGE` depuis une
+  sélection pure ; priorité sélection > croisée, avec la croisée **non** appliquée (C1 reste à x 1.0).
+- Docs : `AGENT.md` §M3 (le sujet et sa règle, le message, la preuve `MOVE`), `CHANGELOG.md`,
+  `LESSONS.md`.
+
+**Preuve — binaire `build/debug`, board réel `P0005P.PcbDoc` (3 composants, `LED?` = 6 entités).**
+
+| Geste | Avant | Après |
+|---|---|---|
+| `QUERY SELECT BelongsToComponent('LED?')` puis `REPOSITION 40,30` | refus : « the cross-selection is empty — build it with SELECTPCB… » | « subject = the document selection — 1 component(s) », `1. LED? (78.000,54.000) → (40.000,30.000)`, mesuré après le commit à `(40.000,30.000)` |
+| `REPOSITION 40,30` sans rien sélectionner | refus mono-voie | refus qui nomme SELECTPCB, QUERY SELECT **et** PCBDRAG COMPONENT |
+| `QUERY SELECT BelongsToComponent('Batt_1')` puis `REPOSITION 40,30 50,30` | refus sans ancre | « 1 component(s) selected, 2 point(s) given … (Batt_1) » + « Batt_1 at (34.000,40.000) » |
+| `QUERY SELECT WithinRect(76,52,80,56)` (7 objets libres + 4 entités de `LED?`) | refus | place `LED?` (partielle : « 4 of 6 entities »), nomme les 7 objets libres, ne les place pas |
+
+**Reste ouvert, dit ici plutôt que découvert plus tard.** `CLASSPCB` lit encore la SEULE sélection croisée
+(sa frontière n'est pas le placement : elle écrit le modèle de design et son contrat est bâti sur le
+digest de M3) — une sélection pure y donnerait la même classe, c'est une carte à part si un praticien la
+demande. Côté GUI, la barre de commandes exécute ces mêmes verbes : le correctif y est déjà, sans code
+d'interface.
+
+---
+
 ## 2026-11-30 — Issue #14 : le `save` refuse un nom qui annonce un autre format, et dit lequel il écrit ✅
 
 **Mandat.** Issue GitHub #14, rapportée depuis un vrai board Altium sur Vivi :

@@ -647,8 +647,8 @@ SELECTPCB <sch.vkd|.SchDoc> REFS <ref> …      idem, depuis une liste de réfé
 SELECTPCB                                     l'état courant : ordre, ensemble trié, digest
 SELECTSCH <sch.vkd|.SchDoc> WHERE <requête>   le sens inverse : requête sur la CARTE ouverte → symboles
 SELECTSCH <sch.vkd|.SchDoc> REFS <ref> …
-REPOSITION <x>,<y> …                          place DANS L'ORDRE de sélection (un point par composant)
-ARRANGE <x1>,<y1> <x2>,<y2>                   range la sélection dans un rectangle (rangée-major)
+REPOSITION <x>,<y> …                          place la sélection (ou la croisée) DANS SON ORDRE, un point par composant
+ARRANGE <x1>,<y1> <x2>,<y2>                   range la sélection (ou la croisée) dans un rectangle (rangée-major)
 CLASSPCB <nom> [<sch file> WHERE <requête>]   classe PCB dont les membres sont EXACTEMENT les nets
 ```
 
@@ -676,6 +676,27 @@ publient l'ancre, donc la définition est vérifiable sur le dessin.
 **L'ordre fait partie de l'état** : le digest est un sha256 sur `ref\n` dans l'ordre de sélection ; deux
 sélections des mêmes membres dans un ordre différent n'ont pas le même digest, parce qu'elles placent
 différemment. La liste triée est publiée à côté pour les comparaisons d'ensembles.
+
+**Le SUJET de `REPOSITION` / `ARRANGE` : deux états, une seule règle** (issue #15). L'ordre de résolution
+est celui d'`ALIGN` : la **sélection du document** d'abord — une entité qui porte `pcb.comp` désigne son
+composant, et le composant est son ENSEMBLE d'entités, donc cliquer une pastille déplace la pièce —, la
+**sélection croisée** en repli. Conséquence directe : `QUERY SELECT BelongsToComponent('D10')` puis
+`REPOSITION 130,13` **place** la pièce (c'était refusé : le refus n'admettait que `SELECTPCB`), et le même
+état d'entrée veut dire la même chose dans `ALIGN` et dans `REPOSITION`. La croisée ne peut pas primer
+toujours : aucune commande ne la vide, donc elle rendrait le chemin « sélection pure » inatteignable dès le
+premier `SELECTPCB`.
+
+Chaque rapport **imprime son sujet** (`subject = the document selection — 1 component(s)`), et si les deux
+états sont posés et nomment des pièces différentes, il dit lequel a servi et que l'autre n'a pas été
+utilisé. Une sélection **partielle** est permise et nommée (`C1: 1 of 3 entit(ies) selected — a component
+is its entity set, so the whole part moves`) ; les objets **sans composant** sont comptés et ne sont pas
+placés. **Rien de nommé ?** Le refus donne les **trois** voies — `SELECTPCB …, QUERY SELECT …, PCBDRAG
+COMPONENT <ref> <from x,y> <to x,y>` — et un mauvais nombre de points imprime l'ordre **avec l'ancre de
+chaque pièce**, c'est-à-dire le point `from` du drag, prêt à taper.
+
+`MOVE` n'est pas l'équivalent : mesuré sur `LED?` d'un board réel, `MOVE 0,0 10,10` transforme ses 6
+entités et laisse `PCBINSPECT COMPONENT` rendre **la même origine** (`78.0000 · 54.0000`) — le cuivre a
+bougé, la table `Components6` non, et un export nommerait l'ancienne origine.
 
 **Une seule transaction** par `REPOSITION` / `ARRANGE` : un seul `UNDO` remet la carte exactement dans
 son état antérieur (le digest du document est la preuve : `78678575…` avant = `78678575…` après

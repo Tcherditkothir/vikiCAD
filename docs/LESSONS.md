@@ -4,6 +4,32 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un refus qui n'admet qu'une voie décrit l'ÉTAT, pas le besoin (issue #15)
+
+- **Leçon (le refus qui ne nomme qu'un chemin)** : `REPOSITION` refusait une
+  sélection PCB valide avec « build it with SELECTPCB <sch file> WHERE … ».
+  Le message était VRAI sur la lettre et faux sur le besoin : le schéma n'est
+  pas toujours là, et déplacer trois pièces ad hoc est un geste courant. Une
+  commande qui refuse doit nommer **toutes** les voies qui marchent — y compris
+  celle qui n'a pas besoin de l'état qu'elle réclame (`QUERY SELECT` sur la
+  carte) et celle qui n'en a besoin d'aucun (`PCBDRAG COMPONENT <ref> <from>
+  <to>`) — et donner les VALEURS à taper (ici l'ancre de départ), pas le nom de
+  la commande à consulter ailleurs.
+- **Leçon (même état, même sens)** : `ALIGN` acceptait déjà
+  `QUERY SELECT BelongsToComponent('D10')` (elle résout une entité `pcb.comp`
+  vers son composant entier) alors que `REPOSITION` la refusait. Deux commandes
+  qui prennent « la sélection » doivent la résoudre par la MÊME fonction, sinon
+  la différence est un bug qui se répartit sur des cartes. La règle d'un ordre
+  de sources doit aussi laisser les DEUX sources atteignables : rien ne vide une
+  sélection croisée, donc la faire primer toujours aurait enterré le chemin neuf
+  dès le premier `SELECTPCB`.
+- **Leçon (`MOVE` n'est pas un déplacement de pièce)** : `MOVE` translate les
+  entités d'un composant et **ne touche pas** la table `Components6` ; mesuré,
+  `PCBINSPECT COMPONENT` rend la même origine après un `MOVE` de 10 mm. Un geste
+  qui déplace du cuivre étiqueté `pcb.comp` doit faire suivre l'origine, sinon
+  l'export écrit un fichier qui se contredit. C'est ce qui rend le correctif
+  nécessaire plutôt que cosmétique.
+
 ## 2026-11-30 — un save qui répond `ok:true` doit nommer le conteneur qu'il écrit (issue #14)
 
 - **Leçon (mensonge de format)** : `connect save travail.pcbdoc` a répondu

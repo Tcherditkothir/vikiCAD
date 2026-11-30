@@ -342,6 +342,218 @@ TEST_CASE("REPOSITION refuses a wrong count and a masked component instead of pl
     rig.ctx.mask().clear();
 }
 
+// ISSUE #15 — a pcb-pure selection is a valid subject. `QUERY SELECT
+// BelongsToComponent('D10')` names the six objects that ARE the part; ALIGN
+// already accepted that selection while REPOSITION refused it and pointed at
+// SELECTPCB alone. Both placement commands now read the same subject rule.
+TEST_CASE("REPOSITION takes a pcb-pure selection, in the order it was built", "[crossselect]")
+{
+    Document doc;
+    buildBoard(doc);
+    Rig rig(doc);
+
+    // The gesture the issue reports: a query over the board, no schematic.
+    REQUIRE(rig.submit(QStringLiteral("QUERY SELECT BelongsToComponent('C2')")));
+    REQUIRE(rig.ctx.selection().size() == 2); // one pad + its designator
+    const QString before = queryjson::documentDigest(doc);
+
+    const QStringList out = rig.run(QStringLiteral("REPOSITION 30,5"));
+    const QString report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("subject = the document selection")));
+    CHECK(report.contains(QStringLiteral("placement order: C2")));
+
+    const std::vector<pcb::BoardComponent> after = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c2 = pcb::findComponent(after, QStringLiteral("C2"));
+    REQUIRE(c2);
+    CHECK(c2->anchor.x == Approx(30.0));
+    CHECK(c2->anchor.y == Approx(5.0));
+
+    // Still ONE transaction: a single undo restores the document.
+    REQUIRE(rig.submit(QStringLiteral("UNDO")));
+    CHECK(queryjson::documentDigest(doc) == before);
+}
+
+TEST_CASE("the document selection wins over a cross-selection, and that is printed",
+          "[crossselect]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString sheet = dir.filePath(QStringLiteral("sheet.vkd"));
+    REQUIRE(writeSheet(sheet));
+
+    Document doc;
+    buildBoard(doc);
+    Rig rig(doc);
+    REQUIRE(rig.submit(QStringLiteral("SELECTPCB %1 WHERE IsPin").arg(sheet)));
+    REQUIRE(rig.ctx.crossSelection().size() == 3);
+
+    // A later gesture on the board — one click, one part — replaces the subject.
+    // Nothing CLEARS a cross-selection, so letting it win forever would strand
+    // this caller; the report says which state was used and which was not.
+    rig.ctx.selection().clear();
+    const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c2 = pcb::findComponent(comps, QStringLiteral("C2"));
+    REQUIRE(c2);
+    for (const EntityId id : c2->entities)
+        rig.ctx.selection().add(id);
+
+    const QStringList out = rig.run(QStringLiteral("REPOSITION 30,30"));
+    const QString report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("subject = the document selection — 1 component(s)")));
+    CHECK(report.contains(QStringLiteral("the cross-selection (C3 C1 C2) is also set and was NOT used")));
+
+    const std::vector<pcb::BoardComponent> after = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c2b = pcb::findComponent(after, QStringLiteral("C2"));
+    const pcb::BoardComponent* c1b = pcb::findComponent(after, QStringLiteral("C1"));
+    REQUIRE(c2b);
+    REQUIRE(c1b);
+    CHECK(c2b->anchor.x == Approx(30.0));
+    CHECK(c1b->anchor.x == Approx(1.0)); // untouched: the cross-selection was not placed
+}
+
+TEST_CASE("a selection built in a chosen order places in that order, not the board's",
+          "[crossselect]")
+{
+    Document doc;
+    buildBoard(doc);
+    Rig rig(doc);
+
+    // The canvas gesture: three clicks, C3 first, then C1. The placement order is
+    // the order of the first entity each component appears by.
+    const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c3 = pcb::findComponent(comps, QStringLiteral("C3"));
+    const pcb::BoardComponent* c1 = pcb::findComponent(comps, QStringLiteral("C1"));
+    REQUIRE(c3);
+    REQUIRE(c1);
+    for (const EntityId id : c3->entities)
+        rig.ctx.selection().add(id);
+    for (const EntityId id : c1->entities)
+        rig.ctx.selection().add(id);
+
+    const QStringList out = rig.run(QStringLiteral("REPOSITION 50,50 60,60"));
+    CHECK(out.join(QLatin1Char('\n')).contains(QStringLiteral("placement order: C3 C1")));
+
+    const std::vector<pcb::BoardComponent> after = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c3b = pcb::findComponent(after, QStringLiteral("C3"));
+    const pcb::BoardComponent* c1b = pcb::findComponent(after, QStringLiteral("C1"));
+    REQUIRE(c3b);
+    REQUIRE(c1b);
+    CHECK(c3b->anchor.x == Approx(50.0));
+    CHECK(c3b->anchor.y == Approx(50.0));
+    CHECK(c1b->anchor.x == Approx(60.0));
+    CHECK(c1b->anchor.y == Approx(60.0));
+}
+
+TEST_CASE("a partial selection moves the WHOLE part and says so, loose objects are named",
+          "[crossselect]")
+{
+    Document doc;
+    buildBoard(doc);
+    Rig rig(doc);
+
+    // One pad of C1 (which owns three entities) plus an untagged object: a
+    // component is its entity SET (M3), so the whole part moves and the untagged
+    // circle is reported as not placed instead of vanishing silently.
+    const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c1 = pcb::findComponent(comps, QStringLiteral("C1"));
+    REQUIRE(c1);
+    const EntityId pad = c1->entities.front();
+    doc.beginTransaction(QStringLiteral("loose object"));
+    auto loose = std::make_unique<CircleEntity>(Vec2d{5.0, 5.0}, 0.3);
+    const EntityId looseId = doc.addEntity(std::move(loose));
+    doc.commitTransaction();
+    rig.ctx.selection().add(pad);
+    rig.ctx.selection().add(looseId);
+
+    const QStringList out = rig.run(QStringLiteral("REPOSITION 30,30"));
+    const QString report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("C1: 1 of 3 entit(ies) selected")));
+    CHECK(report.contains(QStringLiteral("1 selected object(s) belong to no component")));
+
+    const std::vector<pcb::BoardComponent> after = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c1b = pcb::findComponent(after, QStringLiteral("C1"));
+    REQUIRE(c1b);
+    CHECK(c1b->anchor.x == Approx(30.0));
+    CHECK(c1b->anchor.y == Approx(30.0));
+    // Both pads followed the anchor: the part is still 2 mm wide pad-centre to
+    // pad-centre (2.5 mm of pad bounds with the 0.25 mm radius on each side).
+    CHECK(c1b->pads == 2);
+    CHECK(c1b->padBounds.width() == Approx(2.5).margin(1e-6));
+}
+
+TEST_CASE("with nothing named, the refusal prints every route out, with the anchors",
+          "[crossselect]")
+{
+    Document doc;
+    buildBoard(doc);
+    Rig rig(doc);
+
+    // Nothing selected, no cross-selection: the three gestures are named instead
+    // of the single one the issue complained about.
+    rig.ctx.clearMessages();
+    rig.submit(QStringLiteral("REPOSITION 10,10"));
+    CHECK(rig.anyMessageHas(QStringLiteral("nothing is selected and the cross-selection is empty")));
+    CHECK(rig.anyMessageHas(QStringLiteral("SELECTPCB <sch file> WHERE <query>")));
+    CHECK(rig.anyMessageHas(QStringLiteral("QUERY SELECT <query>")));
+    CHECK(rig.anyMessageHas(QStringLiteral("PCBDRAG COMPONENT <ref> <from x,y> <to x,y>")));
+
+    // A wrong count names the parts in placement order AND the anchor each one is
+    // at — the `from` point PCBDRAG COMPONENT needs as its second argument.
+    rig.ctx.selection().add(pcb::findComponent(pcb::boardComponents(doc),
+                                               QStringLiteral("C2"))->entities.front());
+    rig.ctx.clearMessages();
+    rig.submit(QStringLiteral("REPOSITION 10,10 20,10"));
+    CHECK(rig.anyMessageHas(QStringLiteral("1 component(s) selected, 2 point(s) given")));
+    CHECK(rig.anyMessageHas(QStringLiteral("C2 at (10.000,0.000)")));
+
+    // Objects that name no component at all are refused by name, not placed.
+    Document board;
+    buildBoard(board);
+    Rig other(board);
+    board.beginTransaction(QStringLiteral("loose object"));
+    auto loose = std::make_unique<CircleEntity>(Vec2d{3.0, 3.0}, 0.3);
+    const EntityId looseId = board.addEntity(std::move(loose));
+    board.commitTransaction();
+    other.ctx.selection().add(looseId);
+    const QString before = queryjson::documentDigest(board);
+    other.ctx.clearMessages();
+    other.submit(QStringLiteral("REPOSITION 10,10"));
+    CHECK(other.anyMessageHas(QStringLiteral("name no component")));
+    CHECK(queryjson::documentDigest(board) == before);
+}
+
+TEST_CASE("ARRANGE takes a pcb-pure selection too", "[crossselect]")
+{
+    Document doc;
+    buildBoard(doc);
+    Rig rig(doc);
+
+    REQUIRE(rig.submit(QStringLiteral("QUERY SELECT BelongsToComponent('C2')")));
+    // QUERY SELECT replaces the selection, so a two-part one is built the canvas
+    // way (a click per part) rather than by two queries.
+    const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(doc);
+    for (const QString& ref : {QStringLiteral("C2"), QStringLiteral("C3")}) {
+        const pcb::BoardComponent* c = pcb::findComponent(comps, ref);
+        REQUIRE(c);
+        for (const EntityId id : c->entities)
+            rig.ctx.selection().add(id);
+    }
+
+    const QStringList out = rig.run(QStringLiteral("ARRANGE 0,0 30,30"));
+    const QString report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("subject = the document selection — 2 component(s)")));
+
+    const std::vector<pcb::BoardComponent> after = pcb::boardComponents(doc);
+    for (const QString& ref : {QStringLiteral("C2"), QStringLiteral("C3")}) {
+        const pcb::BoardComponent* c = pcb::findComponent(after, ref);
+        REQUIRE(c);
+        CHECK(c->anchor.x >= 0.0);
+        CHECK(c->anchor.x <= 30.0);
+        CHECK(c->anchor.y >= 0.0);
+        CHECK(c->anchor.y <= 30.0);
+    }
+}
+
 TEST_CASE("ARRANGE keeps every final centre inside the rectangle, distances documented",
           "[crossselect]")
 {
