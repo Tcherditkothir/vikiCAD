@@ -66,6 +66,7 @@ add_library(vikicore STATIC
     cmd/CommandsKeys.cpp
     cmd/CommandsConstraints.cpp
     cmd/CommandsPcbRules.cpp
+    cmd/CommandsPcbEco.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
@@ -92,6 +93,7 @@ add_library(vikicore STATIC
     pcb/Inspect.cpp
     pcb/NetIndex.cpp
     pcb/Drc.cpp
+    pcb/Eco.cpp
     pcb/LayerTable.cpp
     pcb/Route.cpp
     pcb/Drag.cpp
