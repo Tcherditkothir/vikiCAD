@@ -24,15 +24,20 @@ Trois cas, tous réels sur ce dépôt :
 ## 2. Titre
 
 ```
-PRÉALABLE Vivi (<n>e passe) — pull jusqu'à origin/main <SHA ou « post-<jalon> »> + rebuild + preuve <FONCTION>, avant <carte fille>
+PRÉALABLE Vivi (<AAAAMMJJ-HHMM>, <n>e passe) — pull jusqu'à origin/main <SHA ou « post-<jalon> »> + rebuild + preuve <FONCTION>, avant <carte fille>
 ```
 
-Exemples réels : *« PRÉALABLE Vivi (2e passe) — pull jusqu'à origin/main post-B6 + rebuild,
-avant la vérification praticien V2 »* ; *« PRÉALABLE Vivi (3e passe) — pull jusqu'à
+Exemples réels (les trois passes du 2026-11-30, sans horodatage dans le titre — c'est justement
+ce que ce gabarit ajoute) : *« PRÉALABLE Vivi (2e passe) — pull jusqu'à origin/main post-B6 +
+rebuild, avant la vérification praticien V2 »* ; *« PRÉALABLE Vivi (3e passe) — pull jusqu'à
 origin/main d505e1c + rebuild, mise à jour de routine »*.
 
-L'horodatage ne va pas dans le titre (le board le porte). Il va dans le corps, avec le SHA
-d'arrivée attendu — la seule chose qui rend la preuve vérifiable plus tard.
+L'horodatage est celui du moment où la carte est écrite (pas celui du run) : le board stocke
+`created_at`, mais un demandeur distant qui ne voit que le titre et le corps — c'est le cas de
+`fleetd` et du canal inter-agents — doit pouvoir dater la carte sans interroger le board. Le
+SHA d'arrivée attendu reste la seule chose qui rend la preuve vérifiable des jours plus tard ;
+quand il n'est pas connu à la rédaction, écrire `post-<jalon>` et le lire dans la section 1 du
+rapport.
 
 ## 3. Corps — à copier, puis remplacer chaque `<…>`
 
@@ -176,7 +181,8 @@ Carte **`t_45ff5b0c`** (board de Vivi, 2026-11-30), `todo` tant que la carte pro
 `t_84c86f43` (`vikicad-cli --version` dérivé du CMake) n'a pas atterri :
 
 - titre : *« PRÉALABLE Vivi — pull jusqu'à origin/main post-`--version` + rebuild + preuve
-  ratsnest (edge(s) sur P0005P), avant la vérification praticien V3 »* ;
+  ratsnest (edge(s) sur P0005P), avant la vérification praticien V3 »* — créée quelques minutes
+  avant que l'horodatage n'entre dans la règle du §2 ; la prochaine le portera ;
 - parent : `t_84c86f43` — la passe ne part qu'une fois le correctif produit fusionné ;
 - invocation dans le corps : `scripts/vikicad-maj.sh --proof "PCBRATSNEST => edge\(s\)"
   --doc …/P0005P.PcbDoc --report /tmp/maj-$(date +%Y%m%d-%H%M).txt` ;
