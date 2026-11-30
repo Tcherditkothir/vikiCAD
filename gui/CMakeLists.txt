@@ -6,6 +6,8 @@ add_executable(vikicad
     canvas/CanvasWidget.cpp
     panels/CommandBar.cpp
     panels/LayerPanel.cpp
+    panels/BoardSetupPanel.cpp
+    panels/RuleInspectorPanel.cpp
     panels/PropertiesPanel.cpp
     panels/AssemblyPanel.cpp
     panels/TimelinePanel.cpp

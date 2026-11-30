@@ -809,7 +809,7 @@ int cmdConnect(const QStringList& args)
         return emitError(QStringLiteral("E_ARGS"),
                          QStringLiteral("connect needs a method: ping|exec|query|open|"
                                         "save|screenshot|view3d|viewdir|pick3d|"
-                                        "export|insertstep|sketchface|anim"));
+                                        "export|insertstep|sketchface|anim|companion|pick2d"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -854,8 +854,16 @@ int cmdConnect(const QStringList& args)
     QJsonObject params;
     if (method == QLatin1String("exec") && rest.size() > 1)
         params[QStringLiteral("line")] = QStringList(rest.mid(1)).join(QLatin1Char(' '));
-    else if (method == QLatin1String("query") && rest.size() > 1)
+    else if (method == QLatin1String("query") && rest.size() > 1) {
         params[QStringLiteral("kind")] = rest[1];
+        // `query pick X Y [companion]` — what the click gesture would hit there.
+        if (rest[1] == QLatin1String("pick") && rest.size() > 3) {
+            params[QStringLiteral("x")] = rest[2].toDouble();
+            params[QStringLiteral("y")] = rest[3].toDouble();
+            if (rest.contains(QLatin1String("companion")))
+                params[QStringLiteral("target")] = QStringLiteral("companion");
+        }
+    }
     else if (method == QLatin1String("open") && rest.size() > 2) {
         // Several paths = a fab SELECTION: one layer per Gerber/Excellon file
         // (File>Open multi-select parity). The reply and the command-bar
@@ -877,6 +885,10 @@ int cmdConnect(const QStringList& args)
         if (method == QLatin1String("screenshot") && rest.size() > 2 &&
             rest[2] == QLatin1String("clean"))
             params[QStringLiteral("overlays")] = false;
+        // `screenshot PATH window` = the WHOLE window (both panes, docks and the
+        // painted captions): the side-by-side capture of the schematic↔PCB link.
+        if (method == QLatin1String("screenshot") && rest.contains(QLatin1String("window")))
+            params[QStringLiteral("window")] = true;
         // `export OUT.gts <layer>` = one fab layer by name (else the layer is
         // resolved from the extension; a directory path exports the whole kit).
         if (method == QLatin1String("export") && rest.size() > 2)
@@ -884,8 +896,40 @@ int cmdConnect(const QStringList& args)
     }
     else if (method == QLatin1String("view3d") && rest.size() > 1)
         params[QStringLiteral("on")] = rest[1] != QLatin1String("off");
+    // E5 — the companion view: `companion FILE` opens the other side beside the
+    // document, `companion` (no argument) reports / `companion -` closes it.
+    else if (method == QLatin1String("companion")) {
+        params[QStringLiteral("path")] =
+            rest.size() > 1 && rest[1] != QLatin1String("-") ? rest[1] : QString();
+    }
+    // E5 — the CLICK gesture at a world point: `pick2d X Y [companion] [shift]`.
+    else if (method == QLatin1String("pick2d") && rest.size() > 2) {
+        params[QStringLiteral("x")] = rest[1].toDouble();
+        params[QStringLiteral("y")] = rest[2].toDouble();
+        params[QStringLiteral("target")] =
+            rest.contains(QLatin1String("companion")) ? QStringLiteral("companion")
+                                                      : QStringLiteral("primary");
+        params[QStringLiteral("keep")] = rest.contains(QLatin1String("shift"));
+        // `pick2d X Y [companion] [shift] [double]`: the double-click gesture, which
+        // with a companion open is the cross-navigation.
+        if (rest.contains(QLatin1String("double")))
+            params[QStringLiteral("double")] = true;
+    }
     else if (method == QLatin1String("viewdir") && rest.size() > 1)
         params[QStringLiteral("name")] = rest[1]; // TOP/FRONT/.../ISO
+    // E4 — the Board Setup panel and the rules inspector, as a harness sees
+    // them: `boardsetup state|tab N|capture PATH`, `ruleinspector state|capture
+    // PATH`. The reply is the panel's OWN state (the numbers the screenshot
+    // shows), so a proof compares the screen with the command line instead of
+    // reading pixels.
+    else if ((method == QLatin1String("boardsetup") || method == QLatin1String("ruleinspector"))
+             && rest.size() > 1) {
+        params[QStringLiteral("action")] = rest[1];
+        if (rest[1] == QLatin1String("capture") && rest.size() > 2)
+            params[QStringLiteral("path")] = rest[2];
+        if (rest[1] == QLatin1String("tab") && rest.size() > 2)
+            params[QStringLiteral("index")] = rest[2].toInt();
+    }
     else if (method == QLatin1String("pick3d") && rest.size() > 2) {
         params[QStringLiteral("x")] = rest[1].toInt();
         params[QStringLiteral("y")] = rest[2].toInt();

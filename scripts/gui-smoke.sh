@@ -52,7 +52,13 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
-UNIT=vikicad-gui
+# Instance-scoped SYSTEMD UNIT as well as instance-scoped IPC: several agents (and
+# several worktrees) build this repository on one machine, and with a shared unit
+# name one run's unit stop kills another run's GUI mid-scenario (measured
+# 2026-11-30: 349 phantom FAIL rows, all E_CONNECT, while three other workers
+# restarted the shared unit under a running scenario).
+UNIT="vikicad-gui-$$"
+export VIKICAD_GUI_UNIT="$UNIT"
 # Instance-scoped IPC. The GUI and this client both honour VIKICAD_SOCKET, so
 # the run talks to ITS OWN window: a user's open VikiCAD (which is not this
 # systemd unit and owns the default "vikicad" socket) is never attached to.
@@ -271,8 +277,10 @@ ui_json="$(rpc query ui)"
 assert_eq "ui: tool tab strip present" \
     "Draw,Modify,Annotate,Measure,Blocks,Solids,Views" \
     "$(jget "$ui_json" "','.join(d['result']['toolTabs'])")"
+# E4 added two tabs to the same strip (Board Setup, Effective rules): the dock
+# area is still ONE tabified strip, which is what this check is about.
 assert_eq "ui: right docks tabified" \
-    "Assembly,Layers,Properties" \
+    "Assembly,Board Setup,Effective rules,Layers,Properties" \
     "$(jget "$ui_json" "','.join(sorted(d['result']['tabbedDocks']))")"
 
 # --- 2D phase ---------------------------------------------------------------
@@ -1610,6 +1618,277 @@ if [[ -f "$PCBDOC" ]]; then
     gexec "pcb: ZOOM Extents refits the board" "ZOOM E"
 else
     record SKIP "pcb: canvas phase" "reference board absent: $PCBDOC"
+fi
+
+# ---- (4b) E4: Board Setup + the effective-rules inspector -------------------
+# The design model of a real board, on screen: 37 rules and 15 classes, the
+# counters the panel PRINTS must equal what `PCBRULES` prints in the same
+# document (both are read through `boardsetup state`, i.e. from the panel's own
+# label, not from a re-computation). Then the inspector answers for a named net,
+# and the CLI is asked the same question: same winner. Then one rule value is
+# edited: the design digest moves, the DRC verdict changes, and ONE undo puts
+# both back.
+PCBA1=/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+if [[ -f "$PCBA1" ]]; then
+    out="$(rpc open "$PCBA1")"
+    assert_eq "e4: open S5M0PCBA1 (IPC)" True "$(jget "$out" "d['result'].get('ok')")"
+
+    # --- the panel's own counters vs the command line's, same document
+    cli_model="$(VIKICAD_SOCKET= "$CLI" open "$PCBA1" --exec "PCBRULES" 2>/dev/null)"
+    cli_rules="$(jget "$cli_model" "([m for m in d['result']['messages'] if 'rules in force' in m][0]).split()[3]")"
+    cli_classes="$(jget "$cli_model" "([m for m in d['result']['messages'] if 'classes ' in m][0]).split()[1].rstrip(':')")"
+    st="$(rpc boardsetup state)"
+    assert_eq "e4: PCBRULES says 37 rules on this board" 37 "$cli_rules"
+    assert_eq "e4: Board Setup displays the SAME rule count" "$cli_rules" \
+        "$(jget "$st" "d['result']['rules']")"
+    assert_eq "e4: Board Setup displays the SAME class count" "$cli_classes" \
+        "$(jget "$st" "d['result']['classes']")"
+    assert_eq "e4: the panel header carries the counters" True \
+        "$(jget "$st" "'37 rule(s) in force' in d['result']['header'] and '15 class(es)' in d['result']['header']")"
+
+    # --- captures of the panel itself (not the canvas), one per question
+    pshot() { # name path [tab-index]  -> selects the tab, then captures the PANEL
+        local name="$1" path="$2" tab="${3:-}"
+        local out ok
+        [[ -n "$tab" ]] && rpc boardsetup tab "$tab" >/dev/null
+        out="$(rpc boardsetup capture "$path")"
+        ok="$(jget "$out" "d.get('ok')")"
+        if [[ "$ok" == "True" && -s "$path" ]]; then
+            record PASS "$name" "$(stat -c%s "$path") bytes"
+        else
+            record FAIL "$name" "boardsetup capture failed: $out"
+        fi
+    }
+    pshot "e4: capture Rule sets tab" "$TMP/e4_rules.png" 2
+    pshot "e4: capture Stack tab" "$TMP/e4_stack.png" 0
+    pshot "e4: capture Net classes tab" "$TMP/e4_classes.png" 1
+    width="$(jget "$(rpc boardsetup capture "$TMP/e4_rules2.png")" "d['result']['width']")"
+    assert_ge "e4: the panel renders at a readable width" "$width" 800
+
+    # --- the inspector answers for a named net; the CLI gives the same winner
+    net="$(jget "$(rpc query entities)" "([e['pcb.net'] for e in d['result']['entities'] if e.get('pcb.net')] or ['GND'])[0]")"
+    assert_ne "e4: a real net came out of the board" "" "$net"
+    gexec "e4: PCBRULE INSPECT NET $net" "PCBRULE INSPECT NET $net"
+    ins="$(rpc ruleinspector state)"
+    assert_ge "e4: the inspector lists the rules that apply" \
+        "$(jget "$ins" "d['result']['rows']")" 2
+    win_kind="$(jget "$ins" "d['result']['winners'][0].split(':')[0]")"
+    win_name="$(jget "$ins" "d['result']['winners'][0].split(':')[1]")"
+    win_set="$(jget "$ins" "d['result']['winners'][0].split(':')[2]")"
+    cli_net="$(rpc exec "PCBRULES NET $net")"
+    cli_net_log="$(jget "$cli_net" "'\n'.join(d['result']['messages'])")"
+    assert_eq "e4: the command line names the same winning rule" True \
+        "$(python3 -c 'import sys; log=sys.argv[1]; print(("rule %r priority" % sys.argv[3]) in log and ("set %r" % sys.argv[4]) in log)' "$cli_net_log" x "$win_name" "$win_set")"
+    assert_ge "e4: the inspector capture is a real picture" \
+        "$(rpc ruleinspector capture "$TMP/e4_inspector.png" >/dev/null; stat -c%s "$TMP/e4_inspector.png" 2>/dev/null || echo 0)" 2000
+
+    # --- a CONFLICT on screen: a schematic directive outranks the board rule
+    directive_note="$(rpc exec "SCHCONSTRAINT ADD WIDTH NET $net 5.00")"
+    assert_eq "e4: a width directive is stated on the schematic side" True \
+        "$(jget "$directive_note" "d['result'].get('ok')")"
+    sch="$(rpc boardsetup state)"
+    assert_eq "e4: the Board Setup counts the schematic directive apart" 1 \
+        "$(jget "$sch" "d['result']['schematicDirectives']")"
+    gexec "e4: inspect again with the directive in place" "PCBRULE INSPECT NET $net"
+    ins2="$(rpc ruleinspector state)"
+    assert_eq "e4: the conflict is reported as a conflict" True \
+        "$(jget "$ins2" "len(d['result']['conflicts']) >= 1")"
+    assert_eq "e4: the schematic side wins (one net is more specific than the board)" True \
+        "$(jget "$ins2" "'schema' in d['result']['summary'] or 'schematic directive' in d['result']['summary']")"
+    rpc ruleinspector capture "$TMP/e4_inspector_conflict.png" >/dev/null
+    pshot "e4: capture the schematic directives tab" "$TMP/e4_schema.png" 4
+    gexec "e4: remove the directive again" "SCHCONSTRAINT CLEAR"
+
+    # --- the matrix, edited in place: one entry, one undo
+    dig0="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    gexec "e4: author a clearance entry" "PCBCLEARANCE SET pad/track 0.20"
+    st2="$(rpc boardsetup state)"
+    assert_eq "e4: the matrix shows the entry in the pad/track cell" "0.200" \
+        "$(jget "$st2" "d['result']['matrix'][0][1]")"
+    pshot "e4: capture the Clearance matrix" "$TMP/e4_matrix.png" 3
+    gexec "e4: one undo takes the matrix entry back" "UNDO"
+    assert_eq "e4: the design digest is back to what it was" "$dig0" \
+        "$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+
+    # --- editing a rule VALUE: the digest moves, the DRC changes, ONE undo
+    dig0="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    width_rule="$(jget "$(rpc boardsetup state)" "([r['name'] for r in d['result']['selectedSetRules'] if r['kind']=='Width'][0])")"
+    drc0="$(jget "$(rpc exec "PCBDRC")" "'\n'.join(m for m in d['result']['messages'] if 'width ' in m)")"
+    gexec "e4: set the Width rule to 5 mm" "PCBRULE SET \"altium-import\" \"$width_rule\" MINLIMIT 5mm"
+    dig1="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    assert_ne "e4: the edit moved the design digest" "$dig0" "$dig1"
+    drc1="$(jget "$(rpc exec "PCBDRC")" "'\n'.join(m for m in d['result']['messages'] if 'width ' in m)")"
+    assert_ne "e4: the DRC verdict changed with the rule" "$drc0" "$drc1"
+    assert_eq "e4: the width rule now FAILS the board it passed" True \
+        "$(python3 -c 'import sys,re; m=re.search(r"([0-9]+) violation", sys.argv[1]); print(bool(m) and int(m.group(1)) > 0)' "$drc1")"
+    gexec "e4: ONE undo" "UNDO"
+    dig2="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    assert_eq "e4: one undo restores the initial design digest" "$dig0" "$dig2"
+    drc2="$(jget "$(rpc exec "PCBDRC")" "'\n'.join(m for m in d['result']['messages'] if 'width ' in m)")"
+    assert_eq "e4: and PCBDRC gives the verdict it gave before" "$drc0" "$drc2"
+    pshot "e4: capture the restored Rule sets tab" "$TMP/e4_rules_after_undo.png" 2
+else
+    record SKIP "e4: board setup phase" "reference board absent: $PCBA1"
+fi
+
+# ---- E5: the schematic↔PCB link (SKIPs when the sheet is absent) -------------
+# Lex's question — "je ne vois pas comment je peux faire le lien entre le schéma
+# et le PCB" — answered by a LINK, not by a log line: the sheet opens BESIDE the
+# board, one click travels both ways, one net lights on both sides, and the part
+# a drawing does not have is badged in BOTH views. Numbers asserted here were
+# measured on the real S5M0PCBA1 pair: 43 sheet designators / 48 board, 42
+# matched, sheet-only VREG-5V, board-only C105 C106 R103 R104 U-A2-Accel VREG_5V,
+# GND = 47 pads + 63 copper (= the NETLIST PCB line), V_batt = 8 + 13.
+# The pair the LINK is proved on: PCBA1 (the board PCBB1 above carries no gap —
+# its 36 designators all meet), and the sheet that spells VREG-5V.
+LINKPCB=/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+SCHDOC=/home/lex/computer/sch-ref/S5M0PCBA1.SchDoc
+if [[ -f "$LINKPCB" && -f "$SCHDOC" ]]; then
+    # The point a click has to land on, read from the SHEET itself (a schematic
+    # predicate is refused on the open board, and the companion pane is not a
+    # second command context): the headless engine answers with the pin's box.
+    sheet_point() { # component -> "x y" centre of its first pin
+        "$CLI" open "$SCHDOC" --exec "QUERY OBJECTS IsPin And BelongsToComponent('$1')" \
+            2>/dev/null | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for m in d["result"]["messages"]:
+    if m.startswith("{"):
+        o=json.loads(m)["objects"]
+        if o:
+            b=o[0]["bounds"]
+            print("%.4f %.4f" % ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0))
+        break
+'
+    }
+
+    rpc open "$LINKPCB" >/dev/null
+    link="$(rpc companion "$SCHDOC")"
+    assert_eq "link: the companion opens" True \
+        "$(jget "$link" "d['result']['link']['companionOpen']")"
+    assert_eq "link: the board is the edited side" board \
+        "$(jget "$link" "d['result']['link']['primarySide']")"
+    assert_eq "link: the sheet is the companion side" sheet \
+        "$(jget "$link" "d['result']['link']['companionSide']")"
+    assert_eq "link: both files are named" "S5M0PCBA1.PcbDoc S5M0PCBA1.SchDoc" \
+        "$(jget "$link" "d['result']['link']['primaryFile'] + ' ' + d['result']['link']['companionFile']")"
+    # The diagnostic, by name and not as a count.
+    link="$(rpc query ui)"
+    assert_eq "link: 42 designators meet exactly" 42 \
+        "$(jget "$link" "d['result']['link']['gap']['matched']")"
+    assert_eq "link: the sheet-only part is VREG-5V" "['VREG-5V']" \
+        "$(jget "$link" "d['result']['link']['gap']['sheetOnly']")"
+    assert_eq "link: the board-only parts are the six, VREG_5V included" \
+        "['C105', 'C106', 'R103', 'R104', 'U-A2-Accel', 'VREG_5V']" \
+        "$(jget "$link" "d['result']['link']['gap']['boardOnly']")"
+    assert_eq "link: the hyphen/underscore pair is named as one part" "VREG-5V=VREG_5V" \
+        "$(jget "$link" "d['result']['link']['gap']['nearMisses'][0]['sheet'] + '=' + d['result']['link']['gap']['nearMisses'][0]['board']")"
+    assert_eq "link: the gap is BADGED in the board view" True \
+        "$(jget "$link" "'sans symbole' in d['result']['link']['primaryCaption']")"
+    assert_eq "link: and in the sheet view, the other spelling" True \
+        "$(jget "$link" "'sans empreinte: VREG-5V' in d['result']['link']['companionCaption']")"
+
+    # Proof 1 — three symbols clicked in the SHEET pane light three footprints.
+    read -r px py <<<"$(sheet_point C1)"
+    link="$(rpc pick2d "$px" "$py" companion)"
+    read -r px py <<<"$(sheet_point C2)"
+    link="$(rpc pick2d "$px" "$py" companion shift)"
+    read -r px py <<<"$(sheet_point C3)"
+    link="$(rpc pick2d "$px" "$py" companion shift)"
+    assert_eq "link: three sheet clicks name three parts, in click order" \
+        "['C1', 'C2', 'C3']" "$(jget "$link" "d['result']['link']['refs']")"
+    assert_eq "link: the two views hash the SAME selection" True \
+        "$(jget "$link" "d['result']['link']['digest'] == d['result']['link']['companionDigest'] and d['result']['link']['digest'] != ''")"
+    assert_ge "link: the board lights the three footprints" \
+        "$(jget "$link" "int(d['result']['link']['primarySelected'])")" 3
+    assert_ge "link: the sheet lights the three symbols" \
+        "$(jget "$link" "int(d['result']['link']['companionSelected'])")" 3
+    rpc screenshot "$TMP/link_three.png" window >/dev/null
+    if [[ -s "$TMP/link_three.png" ]]; then
+        record PASS "link: both views captured side by side" "$(stat -c%s "$TMP/link_three.png") bytes"
+    else
+        record FAIL "link: both views captured side by side" "no capture"
+    fi
+
+    # Proof 2 — one net, both sides, counted like NETLIST PCB.
+    gexec "link: XNET GND" "XNET GND"
+    link="$(rpc query ui)"
+    assert_eq "link: the highlighted net is named in both views" GND \
+        "$(jget "$link" "d['result']['link']['net']")"
+    gnd="$(rpc exec "NETLIST PCB" | python3 -c '
+import json,re,sys
+d=json.load(sys.stdin)
+for m in d["result"]["messages"]:
+    mo=re.match(r"NET GND\s+pads=(\d+) copper=(\d+)", m)
+    if mo:
+        print(mo.group(1), mo.group(2)); break
+else:
+    print("0 0")')"
+    read -r gnd_pads gnd_copper <<<"$gnd"
+    assert_eq "link: the board highlight is NETLIST PCB's GND, pad for pad" \
+        "$((gnd_pads + gnd_copper))" \
+        "$(jget "$link" "int(d['result']['link']['primarySelected'])")"
+    assert_eq "link: the sheet side lights the net too (42 pins + 10 wires)" 52 \
+        "$(jget "$link" "int(d['result']['link']['companionSelected'])")"
+    rpc screenshot "$TMP/link_net.png" window >/dev/null
+
+    # Proof 3 — cross-navigation, there and back.
+    before_board="$(jget "$link" "d['result']['link']['primaryCenter']")"
+    before_sheet="$(jget "$link" "d['result']['link']['companionCenter']")"
+    gexec "link: XGOTO C1 centres both views" "XGOTO C1"
+    link="$(rpc query ui)"
+    assert_ne "link: the board camera moved to C1" "$before_board" \
+        "$(jget "$link" "d['result']['link']['primaryCenter']")"
+    assert_ne "link: the sheet camera moved to its symbol" "$before_sheet" \
+        "$(jget "$link" "d['result']['link']['companionCenter']")"
+    # …and back from the board side: a double-click on the C1 PAD goes to the
+    # symbol. A pad is picked from its INTERIOR (the rim-only rule made the
+    # gesture impossible on any pad wider than the pick tolerance).
+    pad="$(rpc exec "QUERY OBJECTS IsPad And BelongsToComponent('C1')" | python3 -c '
+import json,sys
+d=json.load(sys.stdin)
+for m in d["result"]["messages"]:
+    if m.startswith("{"):
+        o=json.loads(m)["objects"]
+        if o:
+            b=o[0]["bounds"]
+            print("%.4f %.4f" % ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0))
+        break
+')"
+    read -r padx pady <<<"$pad"
+    assert_eq "link: the pad centre picks the PAD, not the track under it" 1 \
+        "$(jget "$(rpc query pick "$padx" "$pady")" "int(d['result']['id'] > 0 and d['result']['role'] == 'pad')")"
+    rpc exec "ZOOM E" >/dev/null
+    board_fit="$(jget "$(rpc query ui)" "d['result']['link']['primaryCenter']")"
+    rpc pick2d "$padx" "$pady" primary double >/dev/null
+    assert_ne "link: double-clicking the pad re-centres the BOARD on it" "$board_fit" \
+        "$(jget "$(rpc query ui)" "d['result']['link']['primaryCenter']")"
+    # A single click on the same pad lights its net (V_batt: 8 pads + 13 copper).
+    link="$(rpc pick2d "$padx" "$pady" primary)"
+    assert_eq "link: a pad click lights its net on both sides" V_batt \
+        "$(jget "$link" "d['result']['link']['net']")"
+    assert_eq "link: V_batt is NETLIST PCB's 8 pads + 13 copper" 21 \
+        "$(jget "$link" "int(d['result']['link']['primarySelected'])")"
+    assert_ge "link: and the sheet side follows" \
+        "$(jget "$link" "int(d['result']['link']['companionSelected'])")" 8
+
+    # Proof 4 — the diagnostic in words, on demand.
+    out="$(rpc exec "XLINK")"
+    assert_eq "link: XLINK names the sheet-only part" True \
+        "$(jget "$out" "any('absent from the board (1): VREG-5V' in m for m in d['result']['messages'])")"
+    assert_eq "link: XLINK names the spelling pair" True \
+        "$(jget "$out" "any('VREG-5V (sheet) = VREG_5V (board)' in m for m in d['result']['messages'])")"
+    assert_eq "link: XLINK counts the shared net names" True \
+        "$(jget "$out" "any('5 with the same name on both' in m for m in d['result']['messages'])")"
+
+    # Closing the pane leaves the edited document alone.
+    link="$(rpc companion -)"
+    assert_eq "link: the companion closes" False \
+        "$(jget "$link" "d['result']['link']['companionOpen']")"
+    assert_eq "link: closing it does not touch the board" 1519 \
+        "$(jget "$(rpc query entities)" "int(d['result']['count'])")"
+else
+    record SKIP "link: schematic↔PCB phase" "reference board or sheet absent: $SCHDOC"
 fi
 
 # ---- (5) OPTIONAL final stage: pixel diff vs gerbv on the real kits ---------

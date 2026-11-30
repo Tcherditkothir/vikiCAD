@@ -13,6 +13,7 @@
 class QLabel;
 class QPushButton;
 class QShortcut;
+class QSplitter;
 class QStackedWidget;
 class QTabWidget;
 class QTimer;
@@ -24,6 +25,8 @@ namespace viki {
 class CanvasWidget;
 class CommandBar;
 class OcctViewWidget;
+class BoardSetupPanel;
+class RuleInspectorPanel;
 class LayerPanel;
 class PropertiesPanel;
 class AssemblyPanel;
@@ -60,6 +63,9 @@ private slots:
     void toggleUnits();
 
 private:
+    // E4 — grab a panel (not the canvas) for a proof, with the room a reader needs.
+    bool capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
+                      const QSize& want);
     // Load any supported drawing by extension (.vkd/.dxf/.dwg/.step); a
     // DIRECTORY is opened as a Gerber kit. On failure, shows a dialog when
     // interactive, else logs to the command bar.
@@ -126,6 +132,26 @@ private:
     bool maybeSaveBeforeDiscard();
     void closeEvent(QCloseEvent* event) override;
 
+    // ---------------------------------------------------------------- E5 link
+    // The schematic and the board side by side: the companion pane is a second,
+    // READ-ONLY canvas on the other document. The correspondence itself lives in
+    // core/pcb/CrossSelect — this half only shows it.
+    class LinkBridge; // LinkHook: what the commands ask the view to display
+    bool openCompanion(const QString& path, QString& error);
+    void closeCompanion();
+    // The ONE funnel: an ordered designator selection, mirrored into both views.
+    void applyCrossSelection(const QStringList& refs);
+    // A click in either canvas, turned into the gesture core/pcb/CrossSelect
+    // defines (a net, or a component), then applied to both sides.
+    void linkFromClick(bool fromCompanion);
+    // Centre both views on one designator; false when neither draws it.
+    bool linkFocusOn(const QString& ref);
+    // Net highlight on both sides (counts computed in core, shown here).
+    void applyLinkNet(const QString& net, int primaryObjects, int companionObjects);
+    // The captions + the link row of `query ui`.
+    void refreshLinkBadges();
+    QJsonObject linkJson() const;
+
     std::unique_ptr<Document> m_doc;
     SelectionSet m_selection;
     std::unique_ptr<CommandContext> m_ctx;
@@ -136,6 +162,8 @@ private:
     CanvasWidget* m_canvas = nullptr;
     CommandBar* m_commandBar = nullptr;
     LayerPanel* m_layerPanel = nullptr;
+    BoardSetupPanel* m_boardSetupPanel = nullptr;   // E4: the design model, editable
+    RuleInspectorPanel* m_ruleInspectorPanel = nullptr; // E4: the effective rules
     PropertiesPanel* m_propsPanel = nullptr;
     AssemblyPanel* m_assemblyPanel = nullptr;
     TimelinePanel* m_timelinePanel = nullptr;
@@ -151,6 +179,21 @@ private:
     OcctViewWidget* m_occtView = nullptr;
     QStackedWidget* m_viewStack = nullptr;
     QString m_lastCommand;
+
+    // E5 — the companion view and the link it shows. Session state: nothing
+    // about the link travels in a document (M3's decision).
+    std::unique_ptr<Document> m_companionDoc;
+    SelectionSet m_companionSelection;
+    CanvasWidget* m_companionCanvas = nullptr;
+    QSplitter* m_split = nullptr;
+    std::unique_ptr<LinkBridge> m_linkBridge;
+    // The file each pane came from. An IMPORTED document has no filePath() (the
+    // .PcbDoc / .SchDoc is never written back), so the caption would say
+    // "untitled" about a named board; the path is remembered here instead.
+    QString m_docSourcePath;
+    QString m_companionPath;
+    QString m_linkNet;      // the net both views are showing, if any
+    bool m_linkSyncing = false; // recursion guard around the selection funnel
 
     void toggle3D(bool on);
     void setView3D(bool on);  // programmatic switch (keeps the button in sync)

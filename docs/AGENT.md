@@ -675,8 +675,54 @@ dont une entité est masquée n'est pas placé du tout, il est nommé.
 `ARRANGE` place les **centres** sur une grille rangée-major depuis le coin haut-gauche, dans l'ordre de
 sélection ; il publie chaque centre, la distance au suivant, la plus petite et la plus grande distance,
 et la taille du plus gros footprint — car le rectangle borne les centres, pas les corps.
-`CLASSPCB` écrit le **modèle de design** (comme `RULESET`, non journalisé : choix v1) — il ne change ni
-géométrie ni verdict de `PCBDRC`.
+`CLASSPCB` écrit le **modèle de design** (comme `RULESET`) — il ne change ni géométrie ni verdict de
+`PCBDRC`. Depuis E4 ce modèle est **journalisé** quand une transaction est ouverte (voir la section
+« The rules are EDITABLE and INSPECTABLE from the screen ») : un geste, un undo.
+
+### E5 — le lien schéma↔PCB, visible (vue compagne, sélection croisée, net, navigation)
+
+M3 savait dire le lien ; il ne le **montrait** pas. E5 ouvre l'autre côté **à côté** du document édité :
+le canevas central est un `QSplitter`, la vue compagne est une seconde `CanvasWidget` en **lecture seule**
+sur un second `Document` (pas de second `CommandProcessor`, pas de seconde fenêtre, rien de persistant).
+La correspondance reste entièrement dans `core/pcb/CrossSelect` ; l'interface ne recalcule rien.
+
+```
+XLINK [<sch.vkd|.SchDoc|.PcbDoc>]   le diagnostic en mots : appariés, feuille-seule, carte-seule,
+                                    paires même-part-deux-graphies, nets de même nom, digest courant
+XSELECT REFS <ref> … | WHERE <q>   sélection ordonnée construite sur le document OUVERT, miroir des
+                                    deux côtés (le même entonnoir que le clic)
+XNET <nom>                         allume UN net des deux côtés ; les chiffres sont ceux de NETLIST PCB
+XGOTO <ref>                        centre les deux vues sur un composant (aller et retour)
+```
+
+**Le geste décide, la règle est en core.** `pcb::linkPick(doc, id)` dit ce qu'un clic signifie : un **pin**,
+un désignateur ou une légende désignent leur **composant** (le pin est la seule partie d'un symbole Altium
+que l'importeur tague) ; tout autre conducteur — fil, étiquette, port, entrée de feuille, et côté carte
+pad/piste/via/fill/région — désigne son **net**. Un pad porte les deux : c'est le net qui gagne, parce que
+« cliquer un pad pour allumer le net » est le geste quotidien. Le nom du net s'affiche dans les **deux**
+légendes ; le double-clic fait l'inverse (il va au composant de l'autre côté).
+
+**L'écart saute aux yeux, il ne reste pas dans un log.** Les désignateurs qu'un dessin a et que l'autre n'a
+pas sont peints en orange dans la légende de **chaque** vue, avec la graphie de l'autre côté quand ce n'est
+qu'un tiret contre un souligné :
+`⚠ 1 sans empreinte: VREG-5V  (= VREG_5V sur l'autre vue)` côté feuille,
+`⚠ 6 sans symbole: C105 C106 R103 R104 …` côté carte.
+
+**Ce que l'IPC ajoute pour prouver tout ça** (un pilote headless rejoue le GESTE, jamais l'état interne) :
+`companion <fichier>` ouvre / `companion -` ferme la vue compagne, `pick2d X Y [companion] [shift] [double]`
+clique à un point du monde (même hit-test, mêmes règles de sélection, même propagation),
+`query pick X Y [companion]` dit ce que ce clic toucherait, `screenshot <png> window` capture la fenêtre
+entière (les deux vues et leurs légendes), et `query ui` publie `link{...}` : côtés, fichiers, refs, **deux
+digests** (celui de chaque vue, calculé sur les entités qu'elle a réellement sélectionnées), net courant,
+écart nommé, caméras des deux vues.
+
+**Deux corrections de racine trouvées en chemin.** (1) `hittest::pick` ne mesurait que la distance au
+**contour** : cliquer au centre d'un pad de 1,5 mm ne sélectionnait rien, et un tracé sans net passant
+dessous gagnait l'égalité. L'intérieur d'un cuivre fermé (pad/fill/région) vaut désormais distance 0, et un
+pad gagne toute égalité — les cercles/rectangles de CAO, eux, restent piqués par leur contour.
+(2) Le harnais `gui-smoke.sh` et `gerber-ref-diff.sh` partageaient l'unité systemd `vikicad-gui` : deux runs
+sur la même machine se tuaient mutuellement. Une unité par exécution (`vikicad-gui-$$`, exportée par le
+harnais à son sous-script) est la règle.
 
 ### M7 — gloss / retracing d'une sélection de routes
 
@@ -1443,6 +1489,83 @@ an assembly exploded across the scene).
   style and plane connect stay outside the directive model; and there is no
   cross-document ECO — the transport is the project document, so a `.PcbDoc`
   opened alone cannot receive a directive from a separate `.vkd`.
+
+- **The rules are EDITABLE and INSPECTABLE from the screen (E4).** Three parts,
+  and the separation between them is the point: the kernel does the editing, the
+  kernel does the resolving, and the panels only show and route.
+  1. **The design model is journaled.** `Document::setPcbDesign` records a
+     `Change::Kind::Design` (the whole `pcb_design` blob, before/after) when a
+     transaction is open, so a rule value, a set priority or a class membership is
+     undone by **one** UNDO — and the proof is the design digest coming back
+     identical, not a spot check. The importer and the file loader write outside
+     any transaction and stay direct, exactly as before.
+  2. **The gestures live in `core/pcb/RuleEdit.h`**: `setRuleParam` (one
+     parameter, re-typed through `makeRuleParam` so `12mil` keeps its millimetres),
+     `setRuleEnabled`, `setSetPriority`, `setSetApplied`, `add/removeClassMember`,
+     and `designHash` (sha256 of the canonical model JSON). Every refusal is
+     motivated and names what exists — **a parameter the rule does not carry is
+     refused, never invented**; a priority below 1 is refused; a duplicate member
+     is refused. `PCBRULE SET|ENABLE|DISABLE|PRIORITY` and `PCBCLASS ADD|REMOVE`
+     are the command line's face of the same functions (quote a name with a space:
+     `PCBRULE SET "altium-import" "Width" MINLIMIT 5mm`), and `RULESET APPLY`,
+     `RULESET IMPORT`, `PCBCLEARANCE SET|DEFAULT|CLEAR` now open a transaction too.
+  3. **The inspector is `core/pcb/EffectiveRules.h`**: `effectiveRuleRows` lists
+     every rule of a kind that CLAIMS a subject, in the ladder's order (M5c rank
+     first, then per-rule priority, then set priority, then file order), each row
+     carrying its ORIGIN — `pcb` rule of a named set, `class` when the rule applies
+     through `InNetClass(…)`, `schema` for a directive — plus the WINNER named by
+     `RuleLibrary::resolve` (M5a) and `resolveConstraint` (M5c), and a conflict as
+     a conflict (both origins, the winner or nobody). `DesignRules::verdicts` gives
+     one verdict per rule so a row and `resolve()` cannot drift (a test pins
+     `Match` ≡ `sets.resolve().candidates`). `PCBRULE INSPECT NET <net> [LAYER <n>]`
+     prints exactly those rows and stores the subject in the `CommandContext` —
+     the same subject the panel displays, which is why the screen and the command
+     line cannot disagree. `PCBRULE DIGEST`, `PCBRULE` (summary) and `PCBRULE LIST
+     [<kind>]` complete the set. `PCBRULES` did NOT change its words (the CLI
+     contract of M5a/M5c is intact): the inspector is the new surface, and its
+     winner is checked against `PCBRULES NET` on the reference board.
+  4. **The panels.** `gui/panels/BoardSetupPanel.*` is one dock with five tabs —
+     Stack (the paint order), Net classes (family, tag, MEMBERS, add/remove),
+     Rule sets (the sets with an editable PRIORITY column and the rules of the
+     selected set with their values), Clearance (the matrix as a 4×4 grid of
+     object-type pairs, cells edited in place; empty = the matrix names no entry),
+     From schema (the directives, in italic: a different document states them) —
+     and a header line that prints the counters `PCBRULES` prints.
+     `gui/panels/RuleInspectorPanel.*` shows the ordered rows, the winner in bold
+     with `◀ wins`, and a conflict in red ink with the word CONFLICT.
+     Every gesture goes through the ONE `CommandProcessor` (a panel action is a
+     typed command: same messages, same undo), and the subject follows the canvas
+     selection when it holds one object with a `pcb.net`.
+  5. **IPC, so a harness reads the screen instead of OCR-ing it**:
+     `boardsetup state | tab <n> | capture <path> [width height]` and
+     `ruleinspector state | capture <path>`. `state` returns the panel's own
+     numbers (`rules`, `classes`, `sets`, `matrixEntries`, `designSha256`, the
+     matrix grid, the selected set's rules with each parameter's raw text and
+     millimetres) — which is what makes "the counters displayed equal `PCBRULES`"
+     a comparison and not a claim. `capture` grabs the PANEL (not the canvas) and
+     gives it the room a reader needs, because a bare Xvfb session lays docks out
+     at 284×246.
+  **Measured** (`tests/test_pcb_rules_ui.cpp`, `[pcb][rules-ui]`, 7 cases /
+  149 assertions): one undo per gesture restores the exact design digest (rule
+  value, set priority, class membership, and a write that changes nothing is not
+  a journal step); the refusals above; `verdicts` ≡ `resolve` candidates;
+  `PCBRULE INSPECT` == `PCBRULES NET` on the same winner; and on **S5M0PCBA1** the
+  panel's counters are the board's own — **37 rules in force, 15 classes, 1
+  applied set**, `designSha256 7c0422d9…` — with the inspector's winner for a real
+  net equal to the library's. Live on the reference board, `PCBRULE SET
+  "altium-import" "Width" MINLIMIT 5mm` moves the digest to `7a41353e…`, turns
+  `PCBDRC` from `0 violation` into `400 violation(s)` (every track on the board is
+  narrower than 5 mm), and **one UNDO** puts both back — `7c0422d9…` and
+  `0 violation(s)`, `narrowest track 0.2000 mm`. A `SCHCONSTRAINT ADD WIDTH NET
+  <net> 5.00` makes the inspector show the conflict with both origins and the
+  schematic directive as the winner (one net is rank 3, the board rule rank 0).
+  Suite: **628 cases · 624 passed · 4 skipped · 12 427 assertions · 0 failure**
+  (E1 baseline 621 · 617 · 4 · 12 274; the 7 new cases carry 153 assertions), no
+  existing assertion weakened. Not done, and named: the layer-restricted rows of
+  the clearance matrix are not editable in the grid (the cell shows `layer` and
+  points at `PCBCLEARANCE … LAYER`), a new PARAMETER cannot be added to a rule
+  (only existing values edited), and the panel does not yet write a `.PcbDoc` —
+  the model lives in the `.vkd`.
 
 - **Gloss / retracing of a route selection, with a guardrail that cannot be talked
   out of (step M7, the last of R1's top five).** `core/pcb/Gloss.{h,cpp}`:

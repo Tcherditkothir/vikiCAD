@@ -59,6 +59,7 @@ add_library(vikicore STATIC
     cmd/Keymap.cpp
     cmd/CommandsKeys.cpp
     cmd/CommandsConstraints.cpp
+    cmd/CommandsPcbRules.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
@@ -78,6 +79,8 @@ add_library(vikicore STATIC
     pcb/RuleSets.cpp
     pcb/ClearanceMatrix.cpp
     pcb/Constraints.cpp
+    pcb/RuleEdit.cpp
+    pcb/EffectiveRules.cpp
     pcb/CrossSelect.cpp
     pcb/Drc.cpp
     pcb/LayerTable.cpp
