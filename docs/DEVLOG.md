@@ -4,6 +4,93 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — M5c : contraintes posées au schéma, transportées par le document, conflits nommés (reste de M5, écart 3/3) ✅
+
+**Périmètre.** Carte `t_2489ea4b`, branche `bigb/sch-constraints`. Troisième et dernier écart du reste de M5
+(`docs/manques-altium-vs-kicad9-2026-11-29.md`, R1) : **les contraintes se posent depuis le schéma et voyagent
+avec le projet**. Altium ouvre le Constraint Manager *depuis le schéma* et les contraintes (largeur, clearance,
+style de via) descendent au PCB par ECO ; KiCad 9 a un Board Setup côté PCB et des directives de schéma à peu
+près réduites aux net classes. Rien de CAM/Gerber, aucun `.SchDoc` écrit, aucun `.PcbDoc` écrit.
+
+**Livrable — une directive est une entité ordinaire.** `core/pcb/Constraints.{h,cpp}`. La directive n'est pas un
+objet exotique : c'est un `TextEntity` visible, sélectionnable, `INSPECT`able et supprimable, dont le sac
+`extra()` porte quatre tags — `sch.constraint` (`width`|`clearance`), `sch.constraint.target`
+(`net`|`class`|`component`), `sch.constraint.name`, `sch.constraint.mm` — exactement la discipline des tags
+`sch.role` / `sch.comp` que l'importateur écrit déjà. **Rien n'est écrit dans le `.SchDoc`** : le document
+importé reste une lecture, et c'est prouvé par un sha256 (ci-dessous).
+
+**Transport — le `.vkd` EST le projet.** Aucune commande de transfert, aucune seconde copie : la directive est
+une entité du document, donc `save` puis `open` la porte au côté PCB. Le DRC la prélève lui-même
+(`harvestSchConstraints`) une fois par passe ; il n'y a rien à resynchroniser et rien qui puisse diverger.
+
+**Résolution — une échelle, et chaque désaccord est nommé.** Rang 3 = un net (ou une règle PCB scopée
+`InNet(...)`), 2 = une classe de nets (`InNetClass(...)`), 1 = un composant (`InComponent(...)`), 0 = une règle
+de carte (`All`). Le rang le plus haut gagne — donc l'échelle **coupe dans les deux sens** : une règle PCB
+`InNet` bat une directive de CLASSE, ce n'est pas « le schéma gagne toujours ». À rang égal le schéma gagne, et
+la raison est écrite : l'intention énoncée du projet contre l'implémentation actuelle de la carte. Deux valeurs
+qui diffèrent = **conflit** portant les deux valeurs, les deux origines et le gagnant. Deux directives de même
+rang qui divergent = **égalité** : les deux nommées, aucune appliquée, la règle PCB (s'il y en a une) garde la
+main et le dit. Deux valeurs égales = accord, pas une fusion.
+
+**Branchement DRC.** `runDrc` prélève les directives une fois par passe ; quand le schéma gagne, la borne basse
+de largeur vient de la directive. `DrcReport` gagne `widthFromSchema` et `constraintConflicts`,
+`DrcViolation` gagne `fromSchema` + `schemaOrigin`, et le message attribue la borne :
+`too narrow width 0.299999 mm < 5.0000 mm required by schematic directive on net +3V3_reg (entity 1471)`.
+Une carte sans directive garde **exactement** les chiffres de S6 (compteurs à 0, aucune note) — le chemin
+d'origine n'est pas réécrit, il est seulement dépassé quand une directive parle.
+
+**Commandes, trois canaux.** `SCHCONSTRAINT ADD <WIDTH|CLEARANCE> <NET|CLASS|COMPONENT> <cible> <mm>` / `LIST` /
+`REMOVE <entity id>` / `CLEAR` ; et la contrepartie vérifiable d'un panneau, `PCBCONSTRAINT SHOW [NET <net> |
+CLASS <class> | COMPONENT <ref> | ALL] | LIST | CONFLICTS`, qui dit pour un sujet ce qui est en vigueur et
+**d'où ça vient**. `ADD` sur un même (type, cible) **remplace** la valeur au lieu d'empiler deux directives qui
+se mettraient en égalité : l'utilisateur a corrigé une phrase, pas écrit deux.
+
+**Preuves brutes** (PCBA1 = 37 règles, `Width` MINLIMIT 0.1016 mm, 400 pistes, 131 075 paires) :
+- *Aucune directive* — `PCBDRC` : `width 400 object(s) checked with rule 'Width [altium-import]', 0
+  violation(s); narrowest track 0.2000 mm`, `clearance 0 violation(s)`, `closest 0.1016 mm`.
+- *Directive de 5,00 mm sur `+3V3_reg`* — `PCBCONSTRAINT SHOW NET +3V3_reg` :
+  `width 5.0000 mm from schematic directive on net +3V3_reg (entity 1471)` puis
+  `conflict: … = 5.0000 mm vs pcb rule 'Width' in set 'altium-import' = 0.1016 mm` et
+  `winner: schema — the schematic directive is more specific (net +3V3_reg) than the board rule (board-wide)`.
+  `PCBDRC` ensuite : **76 violations**, `76 of them against a schematic directive`, chaque ligne nommant
+  l'entité : `too narrow width 0.299999 mm < 5.0000 mm required by schematic directive on net +3V3_reg
+  (entity 1471) (track on layer 1) on net +3V3_reg`. Une piste trop fine est refusée.
+- *La même carte, directive remplacée par 0,05 mm* — `SCHCONSTRAINT ADD … 0.05` → entité **1472**, « replacing
+  entity 1471 » ; `PCBDRC` : **0 violation**, `narrowest track 0.2000 mm`, `76 of them against a schematic
+  directive`. Une piste conforme passe. Le conflit 0,0500 contre 0,1016 reste nommé — c'est un désaccord, pas
+  une erreur.
+- *Conflit du carton, 0,30 (schéma) contre 0,20 (règle PCB)* : test unitaire `resolveConstraint` (deux origines,
+  deux valeurs, gagnant `schema`, `schemaRank 3` / `pcbRank 0`) **et** sortie CLI ; le cas inverse (règle PCB
+  `InNet` 0,20 contre directive de CLASSE 0,30) donne `winner pcb`, `0.20 mm`, `rep2.widthFromSchema == 0` —
+  l'échelle tranche bien par spécificité, pas par camp.
+- *`.SchDoc` intact* : `sha256` avant `33e772b95354ba0aa11e479c92a9e7ec49ddbd0b6d16306b3cbf7a8b9f25f2bb`,
+  directive posée sur le document importé (entité 1063), `--save-as /tmp/m5c_sch.vkd`, `sha256` après
+  **identique**. Réouverture du `.vkd` : `PCBCONSTRAINT LIST` retrouve `width >= 0.3000 mm on net +3V3_reg
+  (entity 1063)` — la directive a voyagé avec le document, sans ECO.
+- *Suite.* Baseline M5b : **572 cas · 563 verts · 9 sautés · 10 931 assertions · 0 échec**. Après :
+  **579 cas · 570 verts · 9 sautés · 11 075 assertions · 0 échec** — +7 cas, +144 assertions (+140 du nouveau
+  fichier, +4 de la table d'alias AutoCAD qui parcourt le registre, +2 par commande), aucune assertion
+  existante touchée, les 9 sautés sont les mêmes.
+
+**Pièges consignés.** (1) `QLatin1String` sur un littéral UTF-8 compare **trois octets Latin-1**, pas un
+`QChar` : un en-tête contenant un tiret cadratin ne matchait jamais le `QString` produit par le code — écrire
+`QStringLiteral` dans le test. (2) La ligne de violation *width* de `drcToText` était **cassée depuis S6** : les
+placeholders et les arguments étaient décalés, elle imprimait `rule '5.0000'` au lieu du nom de règle — aucun
+test ne l'assertait parce qu'aucune carte de référence n'a de violation de largeur. Corrigée et attribuée à
+l'origine (`required by <règle|directive>`). (3) Une annulation qui **s'explique** renvoie `ok:true`
+(`guardSilentCancellation` ne vise que l'annulation muette) : re-vérifié ici, un refus s'affirme sur le message
+et sur l'état laissé.
+
+**Reste — et clôture du reste de M5.** M5a (jeux de règles), M5b (matrice de clairance) et M5c (contraintes de
+schéma) sont livrés : **le reste de M5 est clos**, les trois écarts que R1 nommait sont refermés. Limites
+nommées ici : v1 applique `WIDTH` dans le DRC ; une directive `CLEARANCE` est résolue, listée et **pas encore**
+branchée sur le contrôle de clearance (la chaîne S6/M5b par paires est intacte) ; le style de via et le
+plane connect restent hors du modèle de directive ; et il n'y a **pas d'ECO entre deux documents distincts** —
+le transport est le document projet, donc un `.PcbDoc` ouvert seul ne peut pas recevoir la directive d'un
+`.vkd` de schéma séparé. Ce dernier point est le prix assumé de « sans commande séparée ».
+
+---
+
 ## 2026-11-29 (nuit) — M5b : matrice de clearance par paires d'objets + par couche, dernier maillon du DRC (reste de M5, écart 2/3) ✅ (399f741)
 
 **Périmètre.** Carte `t_6495b723`, branche `bigb/pcb-clearance-matrix`. Deuxième des trois écarts que R1
