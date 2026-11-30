@@ -2585,11 +2585,12 @@ ACTIVEROUTE NET <nom> NET <nom> … GUIDE <x,y> <x,y> … [LAYER <n>]
 
 | ce que le geste demande | ce qu'il répond |
 |---|---|
-| quels nets | au moins deux. Un net **déjà complet** est sauté et compté ; un net qui rate **deux** connexions ou plus est **refusé en le nommant** (le geste route UNE connexion par net) ; un net déclaré paire différentielle est refusé (le router à moitié est exactement l'échec que R1 décrit) |
-| d'où part chaque voie | le **ratsnest** (A1) : les deux ancres de la connexion manquante sont les centres de pastille à joindre |
-| l'ordre des voies | dérivé, jamais tapé : l'ordre des ancres sur la normale du **premier** segment du guide — c'est ce qui empêche les entrées et les sorties de se croiser |
+| quels nets | **au moins un** (`NET <a> NET <b> …`, PCB-M8c). Un `NET` nomme un net, pas une connexion : un net dont le cuivre tient en **N îlots** rate **N−1** connexions et prend **N−1 voies**. Un net **déjà complet** est sauté et compté ; le plancher du paquet est **deux voies**, pas deux nets. Un net déclaré paire différentielle est refusé (le router à moitié est exactement l'échec que R1 décrit) |
+| d'où partent les voies | le **ratsnest** (A1) : chaque connexion manquante y est déjà nommée, avec ses deux ancres (centres de pastille) |
+| l'ordre des voies | dérivé, jamais tapé : l'ordre des ancres d'entrée sur la normale du **premier** segment du guide — c'est ce qui empêche les entrées et les sorties de se croiser. Une voie entre par l'ancre qui vient en premier **le long** du guide (celle de son îlot), et la chaîne va d'îlot en îlot |
+| quelle longueur de guide chaque voie suit | **la tranche entre ses deux ancres**, pas le guide entier : une chaîne dont les liens sont courts ne fait pas l'aller-retour sur toute la rivière |
 | à quelle distance du guide | la voie est **semée sur son propre ancrage** puis poussée vers l'extérieur seulement si le pas l'exige (`GAP` ajoute des mm) : un empilement centré ferait traverser la pastille du voisin à chaque entrée |
-| le pas entre deux voies | `largeur_i/2 + GAP de la règle + largeur_{i+1}/2`, demandés par `requiredClearance` (la même chaîne que `PCBDRC`). Un pas que personne ne répond est un **refus nommé**, jamais un zéro |
+| le pas entre deux voies | `largeur_i/2 + GAP de la règle + largeur_{i+1}/2`, demandés par `requiredClearance` (la même chaîne que `PCBDRC`). Un pas que personne ne répond est un **refus nommé**, jamais un zéro. Deux liens du **même** net ne sont pas deux voies à espacer : c'est un seul cuivre, pas de pas entre eux |
 | la largeur d'une voie | `PREFEREDWIDTH` (ou `MINLIMIT`) de la règle Width, via `resolveRouteStyle` — la même chaîne que `PCBROUTE` |
 | quand c'est mesuré | **avant d'écrire** : un passage de mesure sur chaque tronçon de chaque voie avec `probeSegment`. En `STOP`, un tronçon refusé annule **tout le paquet** (aucune écriture, aucun pas de journal) |
 | quand ça négocie | en `WALKAROUND`/`PUSHSHOVE`/`IGNORE` le passage de mesure est la référence et l'écriture négocie tronçon par tronçon avec les modes de C1 ; un refus y fait **annuler la transaction** par l'appelant, donc jamais de demi-paquet |
@@ -2600,11 +2601,23 @@ ACTIVEROUTE NET <nom> NET <nom> … GUIDE <x,y> <x,y> … [LAYER <n>]
 ```sh
 $CLI open board.PcbDoc --exec "PCBTRACKDEL NET NetD10_1" --exec "PCBTRACKDEL NET NetD10_2" \
      --exec "ACTIVEROUTE NET NetD10_1 NET NetD10_2 GUIDE 139,55.8 139,52.5 LAYER 1"
+# nets        2 requested · 2 routed · 0 skipped (already complete) · 0 refused
+# links       2 connection(s) to route · 2 laid
 # corridor    3.3000 mm of guide · bundle 4.0100 mm wide · 9 hop(s) measured, 0 refused
-# lane 0 NetD10_1 offset -1.2050 mm · width 0.2000 mm from PREFEREDWIDTH of Width · 3 segment(s) · connected
+# lane 0  NetD10_1       1/1   offset  -1.2050 mm · width 0.2000 mm from PREFEREDWIDTH of Width · 3 segment(s) · connected
 # DRC         0 violation(s) before → 0 after
 # document    491536dd… → bffdecbe…  (one transaction 'ACTIVEROUTE': a single UNDO …)
 ```
+
+Un net multi-îlots **n'a plus besoin d'être demandé à part** : `ACTIVEROUTE NET NetD10_3` (3 pastilles,
+2 connexions) est une demande légale, et la chaîne sort en `links 2 connection(s) · 2 laid` avec deux
+voies `1/2` et `2/2`. Mesuré le 2026-11-30 sur `S5M0PCBA1` : `NetPIC24F_17` coupé en trois îlots (deux
+pistes du bas retirées) est **routé entier** par deux voies de 11,1032 et 20,8000 mm, `edges=0`, DRC 0→0,
+un pas de journal, un seul `UNDO` ramène le digest de départ. Ce que le geste ne peut pas faire est nommé :
+sur le même board, le lien `NetD10_3 → R112.2` n'a **pas de place sur la couche 1** (il passe sous la piste
+de `NetD10_4` ; Altium lui-même y a mis un via — le cuivre supprimé le dit : `8 copper object(s) deleted
+(1 via(s))`), donc `STOP` refuse ce tronçon **en le nommant** et ne journalise rien. C'est la carte du via
+(`t_77a39afb`) qui ouvre ce cas, pas celle-ci.
 
 Deux limites sont **nommées dans l'en-tête** et pas cachées : le guide est une polyligne de coordonnées (le
 tracé à la souris dans le canevas n'est pas encore branché sur ce moteur), et une voie ne change pas de

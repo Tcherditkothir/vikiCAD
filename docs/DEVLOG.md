@@ -4,6 +4,73 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-M8c : `ACTIVEROUTE` route un net à plusieurs îlots ✅
+
+**Mandat.** Troisième manque mesuré de `ACTIVEROUTE` (carte mère `t_463b3213`, issue de PCB-J1) : le
+moteur routait **une** connexion par net, donc refusait par son nom tout net à trois pastilles ou plus.
+Sur `S5M0PCBA1`, **9 nets sur 32** sont dans ce cas — `GND` 47 pads, `+3V3_reg` 25, `+5V_reg` 10,
+`V_batt` 8, `NetPIC24F_18` 6, `NetPIC24F_17` 6, `MCLR` 4, `NetD10_3` 3, `NetPIC24F_2` 3 — soit
+**112 des 158 pads nommés et 103 des 126 connexions (81,7 %)** que le moteur laissait de côté.
+
+**Livré.** Un `NET` nomme désormais un **net**, pas une connexion : le ratsnest (A1) nomme déjà chaque
+connexion manquante, et **chaque arête devient une voie**. Trois décisions, toutes mesurées :
+
+1. **Une voie par arête, en chaîne.** Chaque connexion entre par l'ancre qui vient en premier **le long**
+   du guide, et les voies sont triées par leur ancre d'entrée sur la normale du premier segment — la
+   règle déjà livrée, qui donne îlot k → îlot k+1 sans queues croisées.
+2. **Le spine est découpé entre les deux ancres.** Sans ce découpage, un lien court (NetD10_3 → R112.2,
+   s ∈ [0 ; 0,45]) suivait tout le guide et revenait sur lui-même : mesuré, 25,4020 mm pour un paquet
+   qui doit faire 12,5731 mm, et une assertion du test LED est tombée rouge immédiatement
+   (`CHECK( rep.after.length <= original.length )`). Avec le découpage, le cas mono-connexion est
+   **inchangé au bit près** (3 voies, 12,2026 mm, 0 refus, DRC 0→0).
+3. **Pas de pas de règle entre deux liens du MÊME net.** C'était le défaut le plus coûteux :
+   `NetD10_3` a deux liens qui partent de la même pastille, donc le même latéral ; le pas les poussait
+   à 0,3016 mm l'un de l'autre et sortait la 2ᵉ voie du couloir que la carte avait laissé libre. Deux
+   liens d'un même net sont un seul cuivre : `requiredClearance` n'a rien à y dire, le pas est zéro et
+   la chaîne se soude sur la pastille intermédiaire.
+
+**Le plancher du paquet est deux VOIES, pas deux nets.** `ACTIVEROUTE NET NetD10_3` — refusé jusqu'ici
+d'entrée (« name at least two nets ») — est maintenant légal : 1 net demandé, `links 2 connection(s) to
+route`. Le garde de la commande est descendu à « au moins un net nommé », et le planificateur refuse si
+moins de deux voies sortent.
+
+**Preuve, sur le binaire release (`9de24caa…`, `2f27f018…`), `scripts/pcb-activeroute-proof.sh`
+étendu à quatre états — 30 vérifications, 0 échec :**
+
+- état 1/2 (B6) : paquet LED intact puis routé, **12,2026 mm contre 12,5731 mm d'Altium**, DRC 0→0,
+  un UNDO — inchangé ;
+- état 3 : `NetD10_3` vidé = `3 island(s) · 2 edge(s)`, les **deux** connexions sont planifiées, et le
+  seul tronçon sans place est **refusé nommément** :
+  `NET NetD10_3, connection 1 of 2 (lane 0) hop 3: 0.0000 mm to net NetD10_4` — `journal 2 → 2`,
+  digest inchangé, board intact ;
+- état 4 : `NetPIC24F_17` coupé en **trois îlots** (deux pistes du bas retirées, ids 911 et 913 trouvés
+  par `QUERY OBJECTS`, aucun id écrit en dur dans le script) → **2 voies** de 11,1032 et 20,8000 mm,
+  `edges=0`, DRC 0→0, `journal 2 → 3`, et un seul `UNDO` : le rapport suivant réimprime le digest de
+  départ (`d23ad696f93d78bf`).
+
+Tests unitaires : deux cas neufs (chaîne de 2 voies sur un net à 3 îlots ; chaîne de **5 voies** sur un
+net à 6 pads, `edges=0`) et un cas de carte réelle (les trois îlots de `NetPIC24F_17`), plus les deux
+contrats mis à jour sans affaiblir aucune assertion (le refus « trois îlots » devient un routage ;
+« au moins deux nets » devient « au moins deux voies »). Suite : debug **786 cas · 782 verts · 4 sautés ·
+19 747 assertions · 0 échec** sous Xvfb (777/9/19 467 sans GL), release identique.
+
+**Ce que la mesure a appris et qui change la carte suivante.** Le lien `NetD10_3 → R112.2` **n'a pas de
+place sur la couche 1** : il faut franchir la piste de `NetD10_4`, le dessus est occupé par `+3V3_reg`,
+le dessous par `NetL_AVG_2`/`R116.1`, et le cuivre supprimé le dit lui-même —
+`8 copper object(s) deleted (1 via(s))`. **Altium avait résolu ce lien par un via.** Trois autres nets
+multi-îlots sans via (`MCLR` 4 pads, `NetPIC24F_2` 3 pads) ont été essayés avec plusieurs guides : tous
+refusés par des pastilles voisines, parce que le corridor laissé par une piste est large d'une piste plus
+deux clearances — il ne contient pas un paquet. Conclusion chiffrée : sur une carte **entièrement routée**,
+le multi-îlots se prouve là où le cuivre a été retiré (état 4) et le reste demande le **via**
+(`t_77a39afb`, qui est déjà l'enfant de cette carte et se débloque avec elle).
+
+**Piège consigné.** La commande commitait la transaction dès qu'un segment avait été écrit, même quand
+`rep.ok` était faux : un paquet interrompu en cours d'écriture laissait du cuivre au journal en
+annonçant « le caller doit annuler ». Le garde est maintenant `rep.ok && rep.written` ; c'était
+inatteignable avant ce chantier (seul un mode négociant pouvait échouer en écriture), ça ne l'est plus.
+
+---
+
 ## 2026-11-30 — PCB-RT1 : franchir un obstacle (le blocage « ACROSS » mesuré en main) ✅
 
 **Mandat.** La vérification praticien du 2026-11-30 (carte `t_7f02f5e3`, dessinateur sur Vivi) rend ce

@@ -24,19 +24,26 @@
 // instruments: no autorouter, no topology change, no pin swapping.
 //
 // THE MODEL, stated rather than implied.
-//   * The bundle is a list of nets. Each net must still MISS exactly ONE
-//     connection, and that connection is what the ratsnest (pcb/Ratsnest.h,
-//     A1) already names: its two anchors are the pad CENTRES the lane has to
-//     join. A net that is already complete is SKIPPED and counted; a net that
-//     still misses two or more connections is REFUSED BY NAME — routing a net
-//     whose copper is in three islands is a different gesture, and pretending
-//     otherwise would silently route one of them.
+//   * The bundle is a list of nets. A net whose copper sits in N islands misses
+//     N-1 connections, and EVERY ONE of them is a lane: the ratsnest
+//     (pcb/Ratsnest.h, A1) has already named each of them, with its two anchors
+//     — the pad CENTRES the lane has to join. One lane per connection is what
+//     makes a net with three pads routable at all; refusing it, which is what
+//     this module did before, left 9 of the 32 nets of S5M0PCBA1 (112 of its 158
+//     named pads, 103 of its 126 connections) out of a gesture that had every
+//     number it needed. A net that is already complete is SKIPPED and counted.
+//   * A net's lanes form a CHAIN: each connection is oriented from the anchor
+//     that falls leftmost on the guide's first normal, and the lanes are then
+//     ordered by that same coordinate — so island k's lane ends where island
+//     k+1's lane begins, and no two tails cross. The ratsnest's own tree is what
+//     supplies the connections (it is a spanning tree of the islands); no other
+//     topology is opened.
 //   * The guide is a polyline in millimetres. It is the corridor's REFERENCE
-//     line; each net's lane is that polyline offset laterally. The offset is
-//     SEEDED at the lateral position of the net's own start anchor and pushed
+//     line; each lane is that polyline offset laterally. The offset is
+//     SEEDED at the lateral position of the lane's own start anchor and pushed
 //     out only as far as the pitch demands, because a centred packing would draw
 //     every fan-in tail across its neighbour's pad.
-//   * LANE ORDER IS DERIVED, NOT TYPED. The nets are ordered by where their
+//   * LANE ORDER IS DERIVED, NOT TYPED. The lanes are ordered by where their
 //     start anchor falls on the normal of the guide's FIRST segment. That is
 //     what makes the fan-in and the fan-out not cross each other; a caller's
 //     order is not a request this function can honour without drawing crossing
@@ -47,10 +54,17 @@
 //     uses) and gap from `requiredClearance` (pcb/Drc.h, the same chain PCBDRC
 //     uses) for the pair track/track on the route's layer. An unanswered gap is
 //     a REFUSAL, not a zero: a board that states no clearance cannot be bundled.
+//     Two links of the SAME net are NOT two lanes to space: they are one copper.
+//     Their pitch is zero and they may share the corridor — otherwise a chain
+//     that turns a corner would be pushed out of the channel its own pads left
+//     free. The rule is authoritative between different nets, which is where a
+//     clearance exists at all.
 //   * A LANE IS AN OFFSET POLYLINE. Each guide vertex is offset by the mitre of
 //     its two segments (cap: a direction change sharper than ~78° is refused by
 //     name rather than producing a spike that the probe would then refuse for a
-//     misleading reason).
+//     misleading reason). Only the STRETCH between the lane's two anchors is
+//     kept: a net's chain then runs the corridor piece by piece, island k to
+//     island k+1, instead of every link running the whole river.
 //
 // NOTHING IS WRITTEN BEFORE THE WHOLE BUNDLE HAS BEEN MEASURED. The module runs
 // a MEASURE pass over every hop of every lane with `pcb::probeSegment` — the
@@ -87,10 +101,11 @@ namespace viki {
 namespace pcb {
 
 struct ActiveRouteOptions {
-    std::vector<QString> nets; // the bundle, at least two
+    std::vector<QString> nets; // the bundle, at least one net (two lanes minimum)
     std::vector<Vec2d> guide;  // >= 2 points, the corridor's centre-line, mm
     int layer = 1;             // one copper layer for the whole bundle
-    // How the WRITE pass meets copper it does not own (C1's four modes). The
+    // How the WRITE pass meets copper it does not own (C1's five modes, RT1's
+    // CROSS included). The
     // MEASURE pass measures in STOP semantics either way: with STOP a blocked
     // hop abandons the bundle before anything is written; with a negotiating
     // mode the measure pass is the baseline and the write pass negotiates.
@@ -99,11 +114,17 @@ struct ActiveRouteOptions {
     double extraGap = 0.0; // mm added between lanes on top of the rules
 };
 
-// One net of the bundle, and what happened to it.
+// One LANE of the bundle — that is, one CONNECTION — and what happened to it.
+// A net whose copper sits in N islands contributes N-1 lanes, all carrying the
+// same name and a different `connection`.
 struct ActiveRouteNet {
     QString name;
     int lane = -1;       // 0 = leftmost on the guide's first normal
     double offset = 0.0; // mm from the guide's centre-line
+
+    int connection = 0;  // 1-based, this lane's place in its net's chain
+    int connections = 0; // how many connections the net needed (its islands - 1)
+    int islands = 0;     // how many copper islands the net was found in
 
     Vec2d start, end; // the two anchors the lane joins (pad centres)
     QString startOn;  // "pad D10.1"
@@ -149,6 +170,11 @@ struct ActiveRouteReport {
     int netsRouted = 0;
     int netsSkipped = 0; // already complete: nothing to route
     int netsRefused = 0;
+
+    // The LANES: one per connection. `netsRouted` counts nets whose every lane
+    // was laid; these two count the connections themselves.
+    int connections = 0;
+    int connectionsRouted = 0;
 
     int segments = 0;
     int corners = 0;

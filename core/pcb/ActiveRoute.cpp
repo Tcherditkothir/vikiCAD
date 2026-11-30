@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
@@ -181,6 +182,87 @@ struct Lane {
     double lateral = 0.0;   // where its start anchor falls on the guide's normal
 };
 
+// A polyline with its arc-length parameterisation — what a lane's spine is
+// before it is cut down to the stretch the connection actually needs.
+struct Arc {
+    std::vector<Vec2d> pts;
+    std::vector<double> s; // cumulative length at each point
+    double length = 0.0;
+};
+
+Arc makeArc(const std::vector<Vec2d>& pts)
+{
+    Arc a;
+    a.pts = pts;
+    a.s.assign(pts.size(), 0.0);
+    for (size_t i = 1; i < pts.size(); ++i) {
+        a.s[i] = a.s[i - 1] + (pts[i] - pts[i - 1]).length();
+        a.length = a.s[i];
+    }
+    return a;
+}
+
+// The point at distance `s` along an arc, clamped to its ends.
+Vec2d pointAt(const Arc& a, double s)
+{
+    if (a.pts.empty())
+        return Vec2d{0.0, 0.0};
+    if (s <= 0.0 || a.pts.size() == 1)
+        return a.pts.front();
+    if (s >= a.length)
+        return a.pts.back();
+    for (size_t i = 1; i < a.pts.size(); ++i) {
+        if (a.s[i] < s)
+            continue;
+        const double len = a.s[i] - a.s[i - 1];
+        if (len <= kTol)
+            return a.pts[i];
+        return a.pts[i - 1] + (a.pts[i] - a.pts[i - 1]) * ((s - a.s[i - 1]) / len);
+    }
+    return a.pts.back();
+}
+
+// The distance along the arc of the point closest to `p`.
+double projectOnArc(const Arc& a, const Vec2d& p)
+{
+    double best = 0.0;
+    double bestD = std::numeric_limits<double>::max();
+    for (size_t i = 1; i < a.pts.size(); ++i) {
+        const Vec2d u = a.pts[i] - a.pts[i - 1];
+        const double len = u.length();
+        if (len <= kTol)
+            continue;
+        double t = (p - a.pts[i - 1]).dot(u) / (len * len);
+        t = std::max(0.0, std::min(1.0, t));
+        const Vec2d q = a.pts[i - 1] + u * t;
+        const double d = (p - q).length();
+        if (d < bestD) {
+            bestD = d;
+            best = a.s[i - 1] + t * len;
+        }
+    }
+    if (a.pts.size() == 1)
+        return 0.0;
+    return best;
+}
+
+// The stretch of an arc between two distances, endpoints interpolated, vertices
+// strictly inside kept. This is what makes a CHAIN sane: the lane that joins
+// island k to island k+1 runs along the corridor between them, instead of
+// running the whole corridor out and back.
+void trimArc(const Arc& a, double s0, double s1, std::vector<Vec2d>& out)
+{
+    out.clear();
+    if (s1 < s0)
+        std::swap(s0, s1);
+    out.push_back(pointAt(a, s0));
+    for (size_t i = 0; i < a.pts.size(); ++i) {
+        if (a.s[i] > s0 + kTol && a.s[i] < s1 - kTol)
+            out.push_back(a.pts[i]);
+    }
+    out.push_back(pointAt(a, s1));
+}
+
 } // namespace
 
 // ------------------------------------------------------------------ geometry
@@ -233,8 +315,8 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     rep.layer = options.layer;
     rep.netsRequested = int(options.nets.size());
 
-    if (options.nets.size() < 2) {
-        rep.error = QStringLiteral("a bundle is at least two nets");
+    if (options.nets.empty()) {
+        rep.error = QStringLiteral("a bundle is at least one net");
         return rep;
     }
     if (options.layer < 1 || options.layer > 32) {
@@ -261,8 +343,8 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         nets << n;
         rep.before.nets += 1;
     }
-    if (nets.size() < 2) {
-        rep.error = QStringLiteral("a bundle is at least two DISTINCT nets");
+    if (nets.isEmpty()) {
+        rep.error = QStringLiteral("a bundle is at least one named net");
         return rep;
     }
 
@@ -280,17 +362,22 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     rep.before = stats(nets);
 
     // ------------------------------------------------------------- the anchors
+    // ONE LANE PER CONNECTION. The ratsnest (A1) already names every connection a
+    // net still misses — N islands, N-1 edges, each with its two anchors — so the
+    // planner takes exactly that list instead of insisting on a single edge. A
+    // net's lanes are its CHAIN: oriented from the anchor that falls leftmost on
+    // the guide's first normal, then ordered by that same coordinate.
     std::vector<Lane> lanes;
+    const Vec2d g0 = guide.pts.front();
+    const Vec2d n0 = guide.nrm.front();
+
     for (const QString& net : nets) {
-        Lane lane;
-        lane.info.name = net;
         if (pairs.contains(net)) {
-            lane.info.detail = QStringLiteral("declared a differential pair by the board — this "
-                                              "gesture would route one half of a pair as an "
-                                              "independent lane, and that is refused");
+            const QString detail = QStringLiteral("declared a differential pair by the board — this "
+                                                  "gesture would route one half of a pair as an "
+                                                  "independent lane, and that is refused");
             ++rep.netsRefused;
-            rep.messages << QStringLiteral("NET %1: %2").arg(net, lane.info.detail);
-            lanes.push_back(std::move(lane));
+            rep.messages << QStringLiteral("NET %1: %2").arg(net, detail);
             continue;
         }
         const RatsnestReport rn = computeRatsnest(doc, net);
@@ -300,96 +387,147 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                 nn = &candidate;
         }
         if (!nn || nn->objects == 0) {
-            lane.info.detail = QStringLiteral("no copper on this board under that name");
             ++rep.netsRefused;
-            rep.messages << QStringLiteral("NET %1: %2").arg(net, lane.info.detail);
-            lanes.push_back(std::move(lane));
+            rep.messages << QStringLiteral("NET %1: no copper on this board under that name").arg(net);
             continue;
         }
         if (nn->edges == 0) {
-            lane.info.detail = QStringLiteral("already complete — the ratsnest misses nothing, "
-                                              "so there is nothing to route");
             ++rep.netsSkipped;
-            rep.messages << QStringLiteral("NET %1: %2").arg(net, lane.info.detail);
+            rep.messages << QStringLiteral("NET %1: already complete — the ratsnest misses nothing, "
+                                           "so there is nothing to route")
+                                .arg(net);
             continue;
         }
-        if (nn->edges > 1) {
-            lane.info.detail = QStringLiteral("still misses %1 connections — this gesture routes "
-                                              "ONE connection per net (its copper sits in %2 "
-                                              "islands); split the bundle or route the net first")
-                                   .arg(nn->edges)
-                                   .arg(nn->groups);
+        if (int(nn->edgesDetail.size()) != nn->edges || nn->groups != nn->edges + 1) {
             ++rep.netsRefused;
-            rep.messages << QStringLiteral("NET %1: %2").arg(net, lane.info.detail);
-            lanes.push_back(std::move(lane));
+            rep.messages << QStringLiteral("NET %1: the ratsnest reports %2 connection(s) over %3 "
+                                           "island(s) but details %4 of them — the chain cannot be "
+                                           "built from a report that does not add up")
+                                .arg(net)
+                                .arg(nn->edges)
+                                .arg(nn->groups)
+                                .arg(nn->edgesDetail.size());
             continue;
         }
-        const RatsnestEdge& e = nn->edgesDetail.front();
-        const Vec2d g0 = guide.pts.front();
-        const bool aFirst = (e.a.pos - g0).length() <= (e.b.pos - g0).length();
-        lane.info.start = aFirst ? e.a.pos : e.b.pos;
-        lane.info.end = aFirst ? e.b.pos : e.a.pos;
-        lane.info.startOn = aFirst ? e.a.label : e.b.label;
-        lane.info.endOn = aFirst ? e.b.label : e.a.label;
 
         const RouteStyle style = resolveRouteStyle(doc, classes, rules, net, options.layer);
-        lane.info.widthFound = style.widthFound;
-        lane.info.width = style.width;
-        lane.info.widthParam = style.widthParam;
-        lane.info.widthRule = style.widthRule;
-        lane.info.widthRuleSet = style.widthRuleSet;
         if (!style.widthFound) {
-            lane.info.detail = QStringLiteral("no Width rule resolved for this net on layer %1 — "
-                                              "a lane with no width is not a lane")
-                                   .arg(options.layer);
             ++rep.netsRefused;
-            rep.messages << QStringLiteral("NET %1: %2").arg(net, lane.info.detail);
-            lanes.push_back(std::move(lane));
+            rep.messages << QStringLiteral("NET %1: no Width rule resolved for this net on layer %2 — "
+                                           "a lane with no width is not a lane")
+                                .arg(net)
+                                .arg(options.layer);
             continue;
         }
-        lane.lateral = (lane.info.start - g0).dot(guide.nrm.front());
-        lanes.push_back(std::move(lane));
+
+        for (const RatsnestEdge& e : nn->edgesDetail) {
+            Lane lane;
+            lane.info.name = net;
+            lane.info.connections = nn->edges;
+            lane.info.islands = nn->groups;
+            // THE LANE ENTERS THE CORRIDOR AT ITS NEAR END: it runs from the
+            // anchor that comes first along the guide's direction, exactly as it
+            // did when a net had one lane. Its PLACE across the corridor — the
+            // lateral — is then read off that start anchor, and that is what
+            // orders the bundle (and a net's own chain) left to right.
+            const double sa = (e.a.pos - g0).dot(guide.dir.front());
+            const double sb = (e.b.pos - g0).dot(guide.dir.front());
+            const double la = (e.a.pos - g0).dot(n0);
+            const double lb = (e.b.pos - g0).dot(n0);
+            bool aFirst = sa < sb;
+            if (sa == sb)
+                aFirst = la < lb || (la == lb && e.a.label < e.b.label);
+            lane.info.start = aFirst ? e.a.pos : e.b.pos;
+            lane.info.end = aFirst ? e.b.pos : e.a.pos;
+            lane.info.startOn = aFirst ? e.a.label : e.b.label;
+            lane.info.endOn = aFirst ? e.b.label : e.a.label;
+
+            lane.info.widthFound = style.widthFound;
+            lane.info.width = style.width;
+            lane.info.widthParam = style.widthParam;
+            lane.info.widthRule = style.widthRule;
+            lane.info.widthRuleSet = style.widthRuleSet;
+            lane.lateral = aFirst ? la : lb;
+            lanes.push_back(std::move(lane));
+        }
     }
 
     // A net that cannot be planned abandons the bundle BEFORE anything is
     // measured or written: a bundle is the set, not a subset.
+    // Every way out of this function publishes the lanes it planned, so a
+    // refusal can be read lane by lane instead of only as a total.
+    const auto publishLanes = [&rep, &lanes]() {
+        rep.laneDetail.clear();
+        rep.laneDetail.reserve(lanes.size());
+        for (const Lane& lane : lanes)
+            rep.laneDetail.push_back(lane.info);
+    };
     if (rep.netsRefused > 0) {
         rep.error = QStringLiteral("%1 net(s) of the bundle cannot be planned — nothing was "
                                    "measured and nothing was written")
                         .arg(rep.netsRefused);
+        publishLanes();
         return rep;
     }
     if (lanes.size() < 2) {
-        rep.error = QStringLiteral("fewer than two nets would actually be routed (%1 skipped) — "
-                                   "a bundle needs two lanes")
+        rep.error = QStringLiteral("fewer than two connections would actually be routed (%1 net(s) "
+                                   "skipped as already complete) — a bundle needs two lanes")
                         .arg(rep.netsSkipped);
+        publishLanes();
         return rep;
     }
+    rep.connections = int(lanes.size());
 
     // ------------------------------------------------------------- lane order
     // Left to right on the guide's first normal. That is what keeps the fan-in
-    // and the fan-out from crossing each other.
+    // and the fan-out from crossing each other, and it is what orders a net's own
+    // lanes into the chain island k -> island k+1.
     std::stable_sort(lanes.begin(), lanes.end(), [](const Lane& x, const Lane& y) {
         if (x.lateral != y.lateral)
             return x.lateral < y.lateral;
-        return x.info.name < y.info.name;
+        if (x.info.name != y.info.name)
+            return x.info.name < y.info.name;
+        return x.info.startOn < y.info.startOn;
     });
+    // The connection index is this lane's place in its own net's chain, so the
+    // report and every refusal can say "connection 2 of 5 of NetPIC24F_17".
+    QHash<QString, int> ranked;
+    for (Lane& lane : lanes)
+        lane.info.connection = ++ranked[lane.info.name];
 
     // ------------------------------------------------------------ the pitch
-    // width_i/2 + gap + width_{i+1}/2, asked for, never guessed.
+    // width_i/2 + gap + width_{i+1}/2, asked for, never guessed — BETWEEN TWO
+    // DIFFERENT NETS. Two links of the SAME net are one copper, not two lanes:
+    // they may share the corridor (a chain that turns a corner would otherwise be
+    // pushed out of the very channel its own pads left free), so their pitch is
+    // zero and the ratsnest merges them. The rule stays authoritative wherever it
+    // has something to say, i.e. between neighbours that are not the same net.
     std::vector<double> pitch(lanes.size(), 0.0);
     for (size_t i = 0; i + 1 < lanes.size(); ++i) {
+        if (lanes[i].info.name == lanes[i + 1].info.name) {
+            lanes[i].info.gap = 0.0;
+            lanes[i + 1].info.gap = 0.0;
+            lanes[i].info.gapRule = QStringLiteral("same net — one copper");
+            lanes[i + 1].info.gapRule = QStringLiteral("same net — one copper");
+            continue;
+        }
         const ClearanceRequirement req =
             requiredClearance(classes, rules, matrix, lanes[i].info.name, QStringLiteral("track"),
                               lanes[i + 1].info.name, QStringLiteral("track"), options.layer);
         if (!req.answered || req.conflict) {
-            rep.error = QStringLiteral("the distance between net %1 and net %2 is not answered "
-                                       "(%3) — a bundle whose lanes have no distance to keep is "
-                                       "not a bundle")
-                            .arg(lanes[i].info.name, lanes[i + 1].info.name,
-                                 req.conflict ? QStringLiteral("two clearance-matrix entries tie")
+            rep.error = QStringLiteral("the distance between lane %1 (%2, connection %3) and lane %4 "
+                                       "(%5, connection %6) is not answered (%7) — a bundle whose "
+                                       "lanes have no distance to keep is not a bundle")
+                            .arg(i)
+                            .arg(lanes[i].info.name)
+                            .arg(lanes[i].info.connection)
+                            .arg(i + 1)
+                            .arg(lanes[i + 1].info.name)
+                            .arg(lanes[i + 1].info.connection)
+                            .arg(req.conflict ? QStringLiteral("two clearance-matrix entries tie")
                                               : QStringLiteral("no Clearance rule and no matrix "
                                                                "entry"));
+            publishLanes();
             return rep;
         }
         lanes[i].info.gap = req.mm;
@@ -401,11 +539,11 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         pitch[i] = lanes[i].info.width / 2.0 + req.mm + options.extraGap
                    + lanes[i + 1].info.width / 2.0;
     }
-    // A LANE IS SEEDED WHERE ITS NET ACTUALLY IS, then pushed out only as far as
-    // the pitch demands. A centred packing would draw every tail across its
-    // neighbour's pad — the corridor would be tidy and the fan-in wrong. So lane
-    // i starts at the lateral position of its own start anchor and moves right
-    // only when the lane before it is too close.
+    // A LANE IS SEEDED WHERE ITS CONNECTION ACTUALLY STARTS, then pushed out only
+    // as far as the pitch demands. A centred packing would draw every tail across
+    // its neighbour's pad — the corridor would be tidy and the fan-in wrong. So
+    // lane i starts at the lateral position of its own start anchor and moves
+    // right only when the lane before it is too close.
     std::vector<double> offset(lanes.size(), 0.0);
     for (size_t i = 0; i < lanes.size(); ++i) {
         offset[i] = lanes[i].lateral;
@@ -422,11 +560,23 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         lane.info.offset = offset[i];
         std::vector<Vec2d> spine;
         if (!offsetGuide(guide.pts, offset[i], spine, why)) {
-            rep.error = QStringLiteral("NET %1: %2").arg(lane.info.name, why);
+            rep.error = QStringLiteral("NET %1, connection %2 of %3: %4")
+                            .arg(lane.info.name)
+                            .arg(lane.info.connection)
+                            .arg(lane.info.connections)
+                            .arg(why);
+            publishLanes();
             return rep;
         }
         lane.pts.push_back(lane.info.start);
-        for (const Vec2d& p : spine) {
+        // The lane follows the STRETCH of corridor that lies between its two
+        // anchors: that is what keeps a chain's middle links short instead of
+        // running the whole river out and back over their own copper.
+        const Arc arc = makeArc(spine);
+        std::vector<Vec2d> stretch;
+        trimArc(arc, projectOnArc(arc, lane.info.start), projectOnArc(arc, lane.info.end),
+                stretch);
+        for (const Vec2d& p : stretch) {
             if ((p - lane.pts.back()).length() > kTol)
                 lane.pts.push_back(p);
         }
@@ -453,10 +603,12 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
             if (p.measured && p.margin < -kDrcEps) {
                 ++rep.refusedHops;
                 if (refusals.size() < 12) {
-                    refusals << QStringLiteral("lane %1 (%2) hop %3: %4 mm to net %5 (%6), %7 mm "
-                                               "required by the rules")
-                                    .arg(lane.info.lane)
+                    refusals << QStringLiteral("NET %1, connection %2 of %3 (lane %4) hop %5: %6 mm "
+                                               "to net %7 (%8), %9 mm required by the rules")
                                     .arg(lane.info.name)
+                                    .arg(lane.info.connection)
+                                    .arg(lane.info.connections)
+                                    .arg(lane.info.lane)
                                     .arg(k + 1)
                                     .arg(p.distance, 0, 'f', 4)
                                     .arg(p.netB, p.pair)
@@ -473,6 +625,7 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                         .arg(rep.measuredHops)
                         .arg(refusals.join(QStringLiteral(" · ")));
         rep.messages << refusals;
+        publishLanes();
         return rep;
     }
     if (rep.refusedHops > 0) {
@@ -487,6 +640,9 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     // The WRITE pass. The board now also holds the lanes already written, so a
     // lane is measured against its neighbours for the first time here; a refusal
     // leaves what was written for the CALLER to roll back (`docMutated`).
+    QHash<QString, int> laneCount, laneDone;
+    for (const Lane& lane : lanes)
+        laneCount[lane.info.name] += 1;
     for (Lane& lane : lanes) {
         bool complete = true;
         for (size_t k = 0; k + 1 < lane.pts.size(); ++k) {
@@ -497,7 +653,11 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
             if (!ls.accepted) {
                 ++rep.writeRefusals;
                 lane.info.detail =
-                    QStringLiteral("hop %1 refused: %2").arg(k + 1).arg(ls.detail);
+                    QStringLiteral("connection %1 of %2, hop %3 refused: %4")
+                        .arg(lane.info.connection)
+                        .arg(lane.info.connections)
+                        .arg(k + 1)
+                        .arg(ls.detail);
                 complete = false;
                 break;
             }
@@ -511,16 +671,22 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         }
         if (!complete) {
             ++rep.netsRefused;
-            rep.error = QStringLiteral("net %1 could not be laid (%2); %3 segment(s) are in the "
-                                       "document and the caller must roll the transaction back — "
-                                       "no half-bundle is left as a result")
-                            .arg(lane.info.name, lane.info.detail)
+            rep.error = QStringLiteral("net %1, connection %2 of %3 could not be laid (%4); %5 "
+                                       "segment(s) are in the document and the caller must roll the "
+                                       "transaction back — no half-bundle is left as a result")
+                            .arg(lane.info.name)
+                            .arg(lane.info.connection)
+                            .arg(lane.info.connections)
+                            .arg(lane.info.detail)
                             .arg(rep.created.size());
             rep.written = !rep.created.empty();
+            publishLanes();
             return rep;
         }
         lane.info.routed = true;
-        ++rep.netsRouted;
+        ++rep.connectionsRouted;
+        if (++laneDone[lane.info.name] == laneCount[lane.info.name])
+            ++rep.netsRouted;
         rep.length += lane.info.length;
         rep.corners += lane.info.corners;
     }
@@ -549,27 +715,36 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     }
 
     // ------------------------------------------------- is the net actually JOINED?
-    for (Lane& lane : lanes) {
-        const RatsnestReport rn = computeRatsnest(doc, lane.info.name);
-        lane.info.edgesAfter = -1;
+    // Measured ONCE per net and copied onto every lane that carries it: a chain
+    // is joined when the NET has no edge left, not when one of its links looks
+    // right on its own.
+    QHash<QString, int> edgesAfter;
+    for (const QString& net : nets) {
+        const RatsnestReport rn = computeRatsnest(doc, net);
+        int e = -1;
         for (const RatsnestNet& n : rn.netsDetail) {
-            if (n.name == lane.info.name)
-                lane.info.edgesAfter = n.edges;
+            if (n.name == net)
+                e = n.edges;
         }
+        edgesAfter.insert(net, e);
+    }
+    for (Lane& lane : lanes) {
+        lane.info.edgesAfter = edgesAfter.value(lane.info.name, -1);
         lane.info.connected = lane.info.edgesAfter == 0;
         if (!lane.info.connected) {
-            rep.messages << QStringLiteral("NET %1: the lane is written but the ratsnest still "
-                                           "misses %2 connection(s) — the copper does NOT join "
-                                           "the pads")
+            rep.messages << QStringLiteral("NET %1, connection %2 of %3: the lane is written but "
+                                           "the ratsnest still misses %4 connection(s) — the "
+                                           "copper does NOT join the pads")
                                 .arg(lane.info.name)
+                                .arg(lane.info.connection)
+                                .arg(lane.info.connections)
                                 .arg(lane.info.edgesAfter);
         }
     }
 
     rep.after = stats(nets);
     rep.ok = true;
-    for (Lane& lane : lanes)
-        rep.laneDetail.push_back(lane.info);
+    publishLanes();
     return rep;
 }
 
@@ -590,6 +765,9 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                .arg(r.netsRouted)
                .arg(r.netsSkipped)
                .arg(r.netsRefused);
+    out << QStringLiteral("  links       %1 connection(s) to route · %2 laid")
+               .arg(r.connections)
+               .arg(r.connectionsRouted);
     out << QStringLiteral("  corridor    %1 mm of guide · bundle %2 mm wide · %3 hop(s) measured, "
                           "%4 refused")
                .arg(r.guideLength, 0, 'f', 4)
@@ -598,9 +776,10 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                .arg(r.refusedHops);
     for (const ActiveRouteNet& n : r.laneDetail) {
         const QString param = n.widthParam.isEmpty() ? QStringLiteral("?") : n.widthParam;
-        QString line = QStringLiteral("  lane %1  %2 offset %3 mm · width %4 mm from %5 of %6")
+        QString line = QStringLiteral("  lane %1  %2 %3 offset %4 mm · width %5 mm from %6 of %7")
                            .arg(n.lane)
                            .arg(n.name, -14)
+                           .arg(QStringLiteral("%1/%2").arg(n.connection).arg(n.connections), -5)
                            .arg(n.offset, 8, 'f', 4)
                            .arg(n.width, 0, 'f', 4)
                            .arg(param, n.widthRule);
