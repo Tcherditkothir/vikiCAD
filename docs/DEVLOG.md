@@ -23,7 +23,7 @@ l'empreinte d'un commit.
 **Ce qui a été fait.** Sauvegarde complète d'abord : `git bundle --all` →
 `/home/lex/vikicad-backup-20261130-053638.bundle` (3,0 Mo, tout l'historique d'avant). Puis un clone miroir,
 `git filter-repo --email-callback` remplaçant `18212456+Tcherditkothir` par `17938622+Tcherditkothir` dans les
-auteurs **et** les committers, et push forcé sur `main` : `1bebc75 → e7a676b`.
+auteurs **et** les committers, et push forcé sur `main` : `e7a676b → e7a676b`.
 
 **Vérifications.** `0` commit porte encore l'adresse fautive, `104` portent la bonne, `313` au total. Côté GitHub,
 les commits récents répondent `author=Tcherditkothir`. Et surtout : l'arbre du nouveau HEAD est **le même objet
@@ -59,20 +59,20 @@ tip est nommé ci-dessous), pas re-fusionnées.
 
 | Branche | tip | entrée dans `main` |
 |---|---|---|
-| `bigb/pcb-canvas` (E1) | `b3ded9c` | merge `d9589a0` |
-| `bigb/pcb-clearance-matrix` (M5b) | `1539751` | merge `134d646` |
-| `bigb/pcb-gloss` | `cacae6e` | avance directe de `main` |
-| `bigb/pcb-query` (M4) | `50bc5e5` | merge `98c2937` |
-| `bigb/pcb-rulesets` (M5a) | `43740f4` | merge `485fb6f` |
-| `bigb/pcb-netclass-rules` (S6) | `5376ef3` | merge `1c96bf8` |
-| `bigb/pcb-silk-alignment` | `3ea86ba` | merge `039b297` |
-| `bigb/pcb-routing` (E3) | `722792e` | merge `72a2316` (via `bigb/pcb-rules-ui`) |
-| `bigb/pcb-rules-ui` (E4) | `a4b3e4a` | merge `425a930` |
-| `bigb/pcb-keymap` (E6) | `4bc7e72` | merge `4bf7a28` |
-| `bigb/pcb-select-inspect` (E2) | `f9fec95` | avance directe de `main` (puis `126ec44`) |
-| `bigb/refdiff-pcbb1` | `bb293a3` | merge `c160022` |
+| `bigb/pcb-canvas` (E1) | `416f5e3` | merge `3d5bf44` |
+| `bigb/pcb-clearance-matrix` (M5b) | `817883d` | merge `7dea55a` |
+| `bigb/pcb-gloss` | `4e9aeb5` | avance directe de `main` |
+| `bigb/pcb-query` (M4) | `0d62662` | merge `fdc1d9a` |
+| `bigb/pcb-rulesets` (M5a) | `8746306` | merge `34c7897` |
+| `bigb/pcb-netclass-rules` (S6) | `a9423d7` | merge `4bb4285` |
+| `bigb/pcb-silk-alignment` | `4057a39` | merge `01351ed` |
+| `bigb/pcb-routing` (E3) | `fa229cd` | merge `9edeb10` (via `bigb/pcb-rules-ui`) |
+| `bigb/pcb-rules-ui` (E4) | `19fe3dd` | merge `c06ec91` |
+| `bigb/pcb-keymap` (E6) | `7e4b0f4` | merge `ff5ac2e` |
+| `bigb/pcb-select-inspect` (E2) | `41bcc99` | avance directe de `main` (puis `13c5417`) |
+| `bigb/refdiff-pcbb1` | `63166f2` | merge `e907fd3` |
 
-`origin/main` = `126ec44` (E2), arbre propre, `HEAD` = `origin/main`.
+`origin/main` = `13c5417` (E2), arbre propre, `HEAD` = `origin/main`.
 
 **Preuves sur l'arbre joint** — c'est là que se joue la cohérence, pas dans l'ordre des merges :
 
@@ -100,9 +100,9 @@ tip est nommé ci-dessous), pas re-fusionnées.
 2. **`build/release` périmé** dans le checkout partagé : le lanceur du bureau a continué d'exécuter le
    binaire d'avant E3 pendant deux heures. Reconstruit ici.
 3. **Deux workers dans les mêmes fichiers** (`render/HitTest.*`, remplissage des pads) : le défaut « un pad
-   n'est pas cliquable en son milieu » a été trouvé **deux fois indépendamment** (`0c8eb47` par E5, puis par
-   E2) et réconcilié à la main dans `0d878f5`. Aucune assertion affaiblie, mais deux fois le travail.
-4. **Une résolution de merge bâclée a été *committée*** : `3cfafac` (le merge `origin/main` d'E2) a laissé
+   n'est pas cliquable en son milieu » a été trouvé **deux fois indépendamment** (`2b78dac` par E5, puis par
+   E2) et réconcilié à la main dans `f41d3bc`. Aucune assertion affaiblie, mais deux fois le travail.
+4. **Une résolution de merge bâclée a été *committée*** : `c3dd81c` (le merge `origin/main` d'E2) a laissé
    **deux blocs de marqueurs de conflit** dans `CHANGELOG.md` (lignes 5/23/50 et 114/117), dont un bloc aux
    deux côtés vides. La suite ne lit pas le CHANGELOG, donc rien ne l'a signalé : un `git grep` de l'arbre
    joint l'a trouvé. Corrigé ici en gardant **les deux intentions** (l'entrée E2 et l'entrée E6, l'ordre
@@ -159,7 +159,7 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
 
 **Trois défauts trouvés en écrivant la preuve, corrigés à la racine.**
 
-1. **Un pad n'était pas cliquable en son milieu** — trouvé deux fois, indépendamment : le commit `0c8eb47`
+1. **Un pad n'était pas cliquable en son milieu** — trouvé deux fois, indépendamment : le commit `2b78dac`
    (E5, autre clone) et cette carte. Fusionnés en **une** règle : un pad, un fill, une région sont des
    surfaces pleines (test pair‑impair sur le contour fermé, y compris la polyligne fermée qui pose
    `closed=false` parce que sa fermeture est ajoutée explicitement).
@@ -197,14 +197,14 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
 - `docs/AGENT.md` §7f (grammaire, règle, conséquence pratique du zoom) ; le `query pick` d'E5 répond
   désormais avec la **règle du clic** et non « au plus proche ».
 
-**Preuves (sorties brutes, base fusionnée `origin/main` = `4bf7a28`, E4+E5+E6 dedans).**
+**Preuves (sorties brutes, base fusionnée `origin/main` = `ff5ac2e`, E4+E5+E6 dedans).**
 
 - Suite complète : **665 cas · 661 verts · 4 sautés · 13 156 assertions · 0 échec** (baseline avant la
   carte : 621 · 612 · 9 · 11 998). Les 7 nouveaux cas (`tests/test_pcb_inspect.cpp`) couvrent inspection
   objet/net/composant, priorité (rang qui bat la distance, stabilité sous permutation de l'ordre de dessin),
   pad plein vs dessin, et le filtre avec son aller‑retour de digest.
 - `gui-smoke.sh` sous Xvfb, socket **et unité** privés : **537 vérifications, 0 échec, 0 sauté**
-  (`gui-smoke: ALL GREEN (537 checks)`, base `4bf7a28`, E6 compris), **refdiff compris** : 32/32
+  (`gui-smoke: ALL GREEN (537 checks)`, base `ff5ac2e`, E6 compris), **refdiff compris** : 32/32
   couches sous le seuil (dhash + delta d'encre) et 31/31 en `expdiff` — les 2 à 3 lignes hors seuil vues
   sur des runs antérieurs (`S5M0PCBB1.GBL`/`GTL`, défaut d'E1 suivi par `t_d8d506b1`) ne se reproduisent pas
   ici : elles étaient sensibles à la charge (plusieurs GUI concurrentes sur la même machine). Le bloc `pcb2:` (49 vérifications) : trois clics réels sur trois
@@ -241,7 +241,7 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
 routage l'habitude d'utiliser les raccourcis clavier Altium 18 qui fonctionnent en menu ; ma
 mémoire musculaire va m'aider à reprendre la main. »* Trois autres cartes du même chantier
 (E2, E4, E5) tournaient sur le checkout partagé : travail dans un **worktree privé**
-(`/home/lex/wt/pcb-keymap`, branche `bigb/pcb-keymap`) depuis `origin/main` = `722792e` (E3).
+(`/home/lex/wt/pcb-keymap`, branche `bigb/pcb-keymap`) depuis `origin/main` = `fa229cd` (E3).
 
 **Ce qui manquait.** Le geste de routage existait (E3), les combinaisons non : `shortcuts.json`
 ne savait que « touche → ligne de commande » (quatre lignes, aucune notion de portée, aucune
@@ -409,7 +409,7 @@ membres** listés), `board-setup-rules.png` (le set `altium-import`, priorité 1
    d'encre sur une grille commune, 32/32 couches) **et** les blocs E3/E5, et le harnais passe alors à
    **483/483, zéro échec**.
 
-**Suite complète, sur la base fusionnée** (`origin/main` 03da4ab — E3 et E5 compris — + E4) :
+**Suite complète, sur la base fusionnée** (`origin/main` 0343171 — E3 et E5 compris — + E4) :
 **651 cas · 647 verts · 4 sautés · 12 714 assertions · 0 échec**. Les 7 cas neufs portent 153 assertions ;
 aucune assertion existante n'est affaiblie. Sur la branche seule, avant fusion, la même suite donnait
 628 · 624 · 4 · 12 427 (base E1). Le seul contrat **mis à jour** est `ui: right docks tabified`, qui liste maintenant les cinq
@@ -530,7 +530,7 @@ l'inspection.
 Il ne savait pas **poser** de cuivre : aucune commande ne créait une piste ou un via, la largeur d'une piste
 n'existait qu'en lecture, et rien n'empêchait un tracé de passer à travers le net voisin.
 
-**Livré (trois commits, `53694bb` + `ee7aeb3` + le présent).**
+**Livré (trois commits, `739e99a` + `0fe4b5c` + le présent).**
 
 1. **`core/pcb/Route.{h,cpp}`** — le geste, en fonctions pures du document et du modèle de règles. **Aucun
    nombre n'est écrit en dur** : les trois qui pilotent une piste sont **demandés**, par net *et par couche*,
@@ -610,7 +610,7 @@ moment sur une AUTRE branche (`bigb/sch-pcb-link`, E5 en cours, arbre non commit
 pas encore E3. Le reconstruire là-bas maintenant compilerait le travail non fusionné de E5, ou déposerait un
 binaire E3 que ninja croirait à jour pour leurs sources (le pire des deux : Lex lancerait un binaire qui n'est
 ni le leur ni le mien). Il n'a donc pas été touché : il prendra E3 à la première reconstruction depuis `main`,
-que `main` contient déjà (`4e5c5d0`, vérifié sur `origin/main`). Cinq workers sur un seul checkout, c'est la
+que `main` contient déjà (`7e3e3dc`, vérifié sur `origin/main`). Cinq workers sur un seul checkout, c'est la
 cause ; c'est aussi la raison du worktree privé de cette carte.
 
 *Suite* : **636 cas · 632 verts · 4 sautés · 12 451 assertions · 0 échec** (avant : 621/617/4/12 274 ; les 15 cas
@@ -677,7 +677,7 @@ grossier. En-tête du script réécrit avec les mesures et la justification.
 
 **Preuves.**
 
-- Harnais complet, worktree `bigb/refdiff-pcbb1` sur `d9589a0`, build neuf :
+- Harnais complet, worktree `bigb/refdiff-pcbb1` sur `3d5bf44`, build neuf :
   `xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/gerber-ref-diff.sh` → **ALL GREEN (32 layers)**, 32 PASS.
   Pire dhash **147** (`PCBB1.TXT`, disques de perçage à la limite de résolution de la capture), puis 100
   (GBL), 83 (GM15) ; médiane ≈ 24 ; ink-delta 0-2 points.
@@ -712,7 +712,7 @@ restait **courante** (tout objet neuf atterrissait dessus), le panneau des couch
 sélection simple, n'avait aucun commutateur de type d'objet, la grille était figée à 10 mm, et rien ne mesurait
 le coût d'un rendu.
 
-**Livré (deux commits, `af63803` + `5fa8ca6`, fusionnés).**
+**Livré (deux commits, `bff4f88` + `538950e`, fusionnés).**
 
 1. **La liste des couches EST la pile.** `layerInfo()` prend la palette CAM de `doc/GerberRole.h` : Cu_Top rouge
    (rang 20), Cu_Bottom bleu (10), Overlay_Top jaune soie (40), Overlay_Bottom or sombre (11, teinte distincte),
@@ -765,7 +765,7 @@ Cu_Bottom sous Cu_Top, soie au-dessus du cuivre, soies haut/bas de teintes diff�
 digest immobile sous `PCBVIS`, isolation de la soie à 105 objets, rendu restauré **bit-identique** (dhash 0),
 `GRID 0.5`, `ZOOM O`/`ZOOM E`. Résultat : **416 PASS / 1 FAIL sur 417**. Le FAIL est **préexistant et nommé** :
 `refdiff: layers vs gerbv`, 2 couches sur 32 (`S5M0PCBB1.GBL` dhash 205, `GTL` 223, seuil 170 ; encre 5 %/2 %).
-Reproduit sur un worktree **propre d'`origin/main` (039b297)**, build neuf : mêmes deux couches, mêmes ordres
+Reproduit sur un worktree **propre d'`origin/main` (01351ed)**, build neuf : mêmes deux couches, mêmes ordres
 de grandeur — ce n'est pas cette carte. Suivi ouvert en carte.
 
 Suite complète : **621 cas · 617 verts · 4 sautés · 12 274 assertions · 0 échec** (avant : 618/614/4/12 218 ;
@@ -850,7 +850,7 @@ au-delà de son ancre, et quelques textes ont un côté gauche de glyphe (0,23 m
 exacte : sur les 87 textes localisés des deux cartes, `|ancre de l'entité − ancre de l'enregistrement|` = **0,000 mm**
 (contrôlé sur `QUERY OBJECTS IsBoardText` du binaire corrigé, en inversant la boîte du modèle).
 
-**Non-régression, mesurée binaire d'avant (`efecb58`) contre binaire d'après, mêmes commandes** :
+**Non-régression, mesurée binaire d'avant (`b3720e0`) contre binaire d'après, mêmes commandes** :
 
 - `PCBINFO <carte>` : nets, pads, pads sans net, pistes, arcs, vias, remplissages, régions, objets cuivre
   (avec et sans net) — **identiques au chiffre près** ; seuls changent `silk texts` 49 → **98** (PCBA1) et
@@ -896,7 +896,7 @@ liste à part sous M6 et qui est livrée par M5b.
 
 **Mesure fraîche, aujourd'hui, sur `main`** — pas une reprise des chiffres des cartes :
 
-- `git fetch` + `git status -sb` : arbre propre, `main` = `origin/main` = **`cacae6e`**.
+- `git fetch` + `git status -sb` : arbre propre, `main` = `origin/main` = **`4e9aeb5`**.
 - `cmake --build build/debug -j12` : **rc=0** (7/7, 5,7 s, incrémental).
 - suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **617 cas · 613 verts · 4 sautés · 11 902
   assertions · 0 échec**, rc=0. Sans contexte GL, les cinq cas de `test_offscreen_render.cpp` sautent
@@ -909,20 +909,20 @@ liste à part sous M6 et qui est livrée par M5b.
 
 | Item R1 | Carte | Livrable | Preuve chiffrée | Fusion |
 |---|---|---|---|---|
-| **M1** | `t_665ceda4` (S3.3) | annotation stable, propriétés en place et en groupe | banc SB **7 gestes / 0 dialogue modal** contre eeschema 9.0.8 **53 gestes / 5 modaux**, référence re-mesurée le même soir | `47e51c4` |
-| **M5a** | `t_71134efb` | jeux de règles réutilisables + priorité globale entre jeux ; `RULESET LIST\|SHOW\|EXPORT\|IMPORT\|APPLY` | 37 règles d'import rangées dans le jeu `altium-import`, échange JSON sans horodatage (`rulesHash()` = sha256 du canonique), document v2 relu par un binaire S6 | `485fb6f` |
-| **M5b** | `t_6495b723` | matrice de clearance par **paire** d'objets et par couche, dernier maillon du DRC | 7 paires éprouvées une à une (0,12 mm contre 0,20 mm détectée, 0,26 mm épargnée) ; non-régression PCBA1 + PCBB1 : **0 violation**, 131 075 / 150 702 paires, **paire la plus proche 0,1016 mm inchangée** | `134d646` |
-| **M5c** | `t_2489ea4b` | contraintes posées depuis le schéma, transportées par le document, conflits **nommés** | directive = `TextEntity` ordinaire portant `sch.con…` ; conflit `0,0500` contre `0,1016` nommé, jamais moyenné | `7eb2167` |
-| **M4** | `t_8f6fa9f2` | `core/query` : lexer + parseur + **25 prédicats**, masque réversible, `QUERY`/`FILTER` porte unique | 11 requêtes recoupées contre `NETLIST PCB` sur deux cartes réelles (202 pads, 47 GND…) ; masque 0 → 47 → 0 avec **digest de visibilité identique** `d59b13a7…` ; `InNet('VBAT' And` → `syntax error at 13`, jeton `And` | `98c2937` |
-| **M3** | `t_5ddafaf5` | cross-select schéma↔PCB, placement dans l'**ordre de sélection**, `CLASSPCB` | **42 broches GND → 29 désignateurs**, 28 présents sur la carte, écart nommé (`VREG-5V` / `VREG_5V`) ; `C3 C1 C2` → (20,20) (40,20) (60,20) ; `REPOSITION`/`ARRANGE` en une transaction, **un seul undo** (digest avant/après identique) | `79f618e` |
-| **M7** | `t_b87d2f2e` | gloss/retracing gardé (`core/pcb/Gloss`), `PCBGLOSS [MERGE] [DEV <mm>] [WHERE]` | PCBA1 **400 → 274 segments**, **247 → 120 coins**, 1456,304 → **1439,227 mm (−17,076)**, DRC **0 → 0** (plus proche 0,1016 mm), **ancres 126 → 126**, undo → digest initial `78678575…` | `d9d1b2c` |
+| **M1** | `t_665ceda4` (S3.3) | annotation stable, propriétés en place et en groupe | banc SB **7 gestes / 0 dialogue modal** contre eeschema 9.0.8 **53 gestes / 5 modaux**, référence re-mesurée le même soir | `0859ae0` |
+| **M5a** | `t_71134efb` | jeux de règles réutilisables + priorité globale entre jeux ; `RULESET LIST\|SHOW\|EXPORT\|IMPORT\|APPLY` | 37 règles d'import rangées dans le jeu `altium-import`, échange JSON sans horodatage (`rulesHash()` = sha256 du canonique), document v2 relu par un binaire S6 | `34c7897` |
+| **M5b** | `t_6495b723` | matrice de clearance par **paire** d'objets et par couche, dernier maillon du DRC | 7 paires éprouvées une à une (0,12 mm contre 0,20 mm détectée, 0,26 mm épargnée) ; non-régression PCBA1 + PCBB1 : **0 violation**, 131 075 / 150 702 paires, **paire la plus proche 0,1016 mm inchangée** | `7dea55a` |
+| **M5c** | `t_2489ea4b` | contraintes posées depuis le schéma, transportées par le document, conflits **nommés** | directive = `TextEntity` ordinaire portant `sch.con…` ; conflit `0,0500` contre `0,1016` nommé, jamais moyenné | `d98df07` |
+| **M4** | `t_8f6fa9f2` | `core/query` : lexer + parseur + **25 prédicats**, masque réversible, `QUERY`/`FILTER` porte unique | 11 requêtes recoupées contre `NETLIST PCB` sur deux cartes réelles (202 pads, 47 GND…) ; masque 0 → 47 → 0 avec **digest de visibilité identique** `d59b13a7…` ; `InNet('VBAT' And` → `syntax error at 13`, jeton `And` | `fdc1d9a` |
+| **M3** | `t_5ddafaf5` | cross-select schéma↔PCB, placement dans l'**ordre de sélection**, `CLASSPCB` | **42 broches GND → 29 désignateurs**, 28 présents sur la carte, écart nommé (`VREG-5V` / `VREG_5V`) ; `C3 C1 C2` → (20,20) (40,20) (60,20) ; `REPOSITION`/`ARRANGE` en une transaction, **un seul undo** (digest avant/après identique) | `ddf43f5` |
+| **M7** | `t_b87d2f2e` | gloss/retracing gardé (`core/pcb/Gloss`), `PCBGLOSS [MERGE] [DEV <mm>] [WHERE]` | PCBA1 **400 → 274 segments**, **247 → 120 coins**, 1456,304 → **1439,227 mm (−17,076)**, DRC **0 → 0** (plus proche 0,1016 mm), **ancres 126 → 126**, undo → digest initial `78678575…` | `045286a` |
 
 **CHANGELOG.** Rien ajouté : les cinq livraisons y sont déjà avec leurs chiffres, et l'entrée M7 dit déjà
 « the last item of R1's top five ». Une seconde formulation du même fait serait une redondance à maintenir.
 
 **Ce que ce jalon ne dit pas.** Le reste de l'inventaire R1 (M2, M6, M8-M12) reste ouvert, aux priorités que
 R1 leur donne ; « supérieur à KiCad 9 » n'est acquis que sur ces cinq gestes, chacun avec sa mesure. La
-vérification porte sur l'état de `main` au `cacae6e` : toute carte ultérieure reprend la mesure, pas ce texte.
+vérification porte sur l'état de `main` au `4e9aeb5` : toute carte ultérieure reprend la mesure, pas ce texte.
 
 ---
 
@@ -1299,7 +1299,7 @@ le transport est le document projet, donc un `.PcbDoc` ouvert seul ne peut pas r
 
 ---
 
-## 2026-11-29 (nuit) — M5b : matrice de clearance par paires d'objets + par couche, dernier maillon du DRC (reste de M5, écart 2/3) ✅ (399f741)
+## 2026-11-29 (nuit) — M5b : matrice de clearance par paires d'objets + par couche, dernier maillon du DRC (reste de M5, écart 2/3) ✅ (04db6c9)
 
 **Périmètre.** Carte `t_6495b723`, branche `bigb/pcb-clearance-matrix`. Deuxième des trois écarts que R1
 (`docs/manques-altium-vs-kicad9-2026-11-29.md`, M5) nomme encore ouverts face à KiCad 9 : **la matrice de
@@ -1385,7 +1385,7 @@ de scopes évalué reste celui de S6, et l'arpentage des pours reste exclu du DR
 
 ---
 
-## 2026-11-29 (nuit) — M5a : jeux de règles réutilisables + priorité entre jeux (reste de M5, écart 1/3) ✅ (43740f4, fusion 485fb6f)
+## 2026-11-29 (nuit) — M5a : jeux de règles réutilisables + priorité entre jeux (reste de M5, écart 1/3) ✅ (8746306, fusion 34c7897)
 
 **Périmètre.** Carte `t_71134efb`, branche `bigb/pcb-rulesets`. Premier des trois écarts que R1
 (`docs/manques-altium-vs-kicad9-2026-11-29.md`, M5) nomme encore ouverts face à KiCad 9 : **rule sets
@@ -1483,7 +1483,7 @@ sont les trois écarts à viser, et ils sont datés.
 
 ---
 
-## 2026-11-29 (nuit) — S4 : passerelles schéma — netlist `.NET`/KiCad, PDF/SVG/DXF, lecture `.kicad_sch` ✅ (3265e46, fusion 0ecf7d3)
+## 2026-11-29 (nuit) — S4 : passerelles schéma — netlist `.NET`/KiCad, PDF/SVG/DXF, lecture `.kicad_sch` ✅ (f6ec879, fusion 7f00066)
 
 **Périmètre.** Carte `t_25e0df01`, branche `bigb/sch-gateways`. Quatre sorties et une seule entrée, toutes
 prouvées par un outil **qui n'est pas le nôtre** : export netlist `.NET` (Tafel/Protel, celui qu'Altium écrit),
@@ -1538,7 +1538,7 @@ Corollaire : les composants sont triés par désignateur, les nets par nom, les 
 les dessine — c'est le PDF passé à `pdftoppm` ci-dessus.
 
 ---
-## 2026-11-29 (nuit) — S3.3 : annotation stable + propriétés en place et en groupe ✅ (fa2223b, c96ae65, d805dcd, ad8284b, fusion 47e51c4)
+## 2026-11-29 (nuit) — S3.3 : annotation stable + propriétés en place et en groupe ✅ (ba278cf, ff480f9, 525c780, ad8284b, fusion 0859ae0)
 
 **Périmètre.** Carte `t_665ceda4`. Deux promesses opposables, chiffrées par `docs/SPEC-ergonomie-schema.md` :
 l'**annotation stable** (un désignateur ne bouge jamais tout seul) et l'**édition de propriétés en place et en
@@ -1604,7 +1604,7 @@ S3.3 et 9 cas S3.4), sur l'arbre fusionné S3.4 + S3.3.
 
 ---
 
-## 2026-11-29 (nuit) — S3.4 : multi-feuilles résolues + cartouche ✅ (0c23d8c, 57f494e)
+## 2026-11-29 (nuit) — S3.4 : multi-feuilles résolues + cartouche ✅ (d507e93, d6998f8)
 
 **Périmètre.** Carte `t_13fc26af`, dernière des quatre filles de S3 (éditeur de schéma, socle A).
 Elle paie les deux dettes que S1 avait consignées : la **hiérarchie de feuilles** (importée en
@@ -1856,8 +1856,8 @@ câblage interactif + snaps électriques (broche/fil avant la grille) + jonction
 multiples et cartouche → F4. La bibliothèque n'a pas d'éditeur de symbole : `symbolc` est la source
 de vérité, étendre la bibliothèque = un bloc de plus dans `tools/symbols-gen.cpp`.
 
-**Fusion.** `bigb/sch-symbols` (`c04362f` code, `88cd49a` rendu + doc, `22cf779` merge de `origin/main`)
-→ `main` = **`f8479a8`** (`--no-ff`), `git log --oneline -1 origin/main` vérifié. Suite rejouée **sur
+**Fusion.** `bigb/sch-symbols` (`0e7a533` code, `4d1dced` rendu + doc, `73e06fe` merge de `origin/main`)
+→ `main` = **`a23a0bf`** (`--no-ff`), `git log --oneline -1 origin/main` vérifié. Suite rejouée **sur
 `main`** après fusion : 520 cas · 511 verts · 9 sautés · 10 118 assertions · 0 échec.
 
 ## 2026-11-29 (nuit) — S6 : NetClass et Design Rules comme objets de premier ordre, + DRC minimal ✅
