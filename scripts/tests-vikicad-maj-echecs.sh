@@ -24,6 +24,8 @@
 #     --maj PATH   script testé (défaut : scripts/vikicad-maj.sh du dépôt)
 #     --no-gui     saute les deux cas GUI (machine sans session systemd/Xvfb)
 #     --keep       garde $BASE (dépôts, rapports, logs) et affiche son chemin
+#                  (les cas GUI copient le binaire vikicad — 131 Mo — puis le suppriment :
+#                   /tmp est un tmpfs ici, la copie ne doit pas survivre au cas)
 #
 # CODES DE SORTIE : 0 = tous les cas PASS · 1 = au moins un FAIL · 2 = usage
 set -uo pipefail
@@ -49,6 +51,15 @@ ok()   { ROWS+=("PASS|$1|$2"); PASS=$((PASS+1)); }
 ko()   { ROWS+=("FAIL|$1|$2"); FAIL=$((FAIL+1)); }
 skip() { ROWS+=("SKIP|$1|$2"); SKIP=$((SKIP+1)); }
 note() { printf '  · %s\n' "$*"; }
+
+# /tmp est un tmpfs sur cette machine : la copie du binaire GUI (131 Mo) ne doit pas
+# survivre au cas, sinon chaque passe du banc mange de la RAM. drop_gui_copy est appelé
+# au début de chaque cas (une seule copie vit à la fois) et à la sortie.
+GUI_COPY=""
+drop_gui_copy() {
+    [[ -n "$GUI_COPY" ]] && rm -f "$GUI_COPY" "$GUI_COPY.neuf"
+    GUI_COPY=""
+}
 
 # Binaires RÉELS des cas GUI : build/debug du dépôt qui contient ce script
 # (surchargeables par VIKICAD_REAL_CLI / VIKICAD_REAL_GUI).
@@ -176,6 +187,7 @@ SH
 # Chaque cas a son verrou, son socket et sa racine de kits : aucun état partagé.
 CASE=""
 prepare() {
+    drop_gui_copy
     CASE="$(new_repo "$1")"
     mk_cli    "$CASE/repo/build/debug/cli/vikicad-cli"  ok
     mk_tests  "$CASE/repo/build/debug/tests/vikicad-tests" vert
@@ -375,6 +387,7 @@ gui_ready() {
 XUNIT="vikicad-xvfb-echecs"; GUNIT="vikicad-gui-echecs"
 XVFB_STARTED=0; GUI_UNIT_STARTED=0; GUI_MANUAL_PID=""
 cleanup_gui() {
+    drop_gui_copy
     [[ -n "$GUI_MANUAL_PID" ]] && kill "$GUI_MANUAL_PID" 2>/dev/null
     (( GUI_UNIT_STARTED )) && systemctl --user stop "$GUNIT" 2>/dev/null
     (( XVFB_STARTED )) && systemctl --user stop "$XUNIT" 2>/dev/null
@@ -406,6 +419,7 @@ else
     # que le chemin porte un inode neuf (B). Aucun binaire du dépôt n'est touché.
     prepare gui-unite
     PGUI="$CASE/repo/build/debug/gui/vikicad"
+    GUI_COPY="$PGUI"
     cp "$REAL_GUI" "$PGUI"
     SOCK="vikicad-echecs-$$-a"
     export VIKICAD_MAJ_CLI="$REAL_CLI" VIKICAD_MAJ_GUI="$PGUI"
@@ -458,6 +472,7 @@ else
     # ---- 11b. GUI vivante HORS unité systemd : limite nommée, jamais tuée -----
     prepare gui-hors-unite
     PGUI="$CASE/repo/build/debug/gui/vikicad"
+    GUI_COPY="$PGUI"
     cp "$REAL_GUI" "$PGUI"
     SOCK="vikicad-echecs-$$-b"
     export VIKICAD_MAJ_CLI="$REAL_CLI" VIKICAD_MAJ_GUI="$PGUI"

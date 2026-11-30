@@ -150,6 +150,10 @@ sous le même nom (MainPID `810061` → `811411`), inode du binaire courant `635
 relancée, socket qui répond. Une GUI lancée à la main donne la LIMITE nommée « lancée HORS
 unité systemd : non tuée », PID vivant et image inchangée après la passe.
 
+**Empreinte.** Chaque cas GUI copie `vikicad` (131 Mo) ; la copie est supprimée au début du
+cas suivant et à la sortie du banc — une passe laisse **4,8 Mo** dans `/tmp` (rapports et
+dépôts jetables), pas 257 Mo (`/tmp` est un tmpfs sur cette machine).
+
 **Branchement (pour qu'il ne pourrisse pas).** `scripts/build-and-test.sh` appelle le banc en
 fin de round, avec `VIKICAD_REAL_CLI` / `VIKICAD_REAL_GUI` pointés sur le `build/<type>` qu'il
 vient de construire ; un échec du banc fait échouer `build-and-test.sh`.
