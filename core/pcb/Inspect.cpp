@@ -29,12 +29,7 @@ int rankOfLayer(const Document& doc, LayerId id)
 
 bool isBoard(const Document& doc)
 {
-    for (const EntityId id : doc.drawOrder()) {
-        const Entity* e = doc.entity(id);
-        if (e && e->extra().contains(QStringLiteral("pcb.role")))
-            return true;
-    }
-    return false;
+    return doc.hasPcbTags();
 }
 
 // ------------------------------------------------------------------ object

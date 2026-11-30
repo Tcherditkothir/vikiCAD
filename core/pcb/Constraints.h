@@ -82,6 +82,12 @@ QString constraintKind(const QString& word);
 QString constraintRuleKind(const QString& kind);
 QString constraintRuleParam(const QString& kind);
 
+// How wide a rule's claim is, in the ladder's own terms: 3 = one net,
+// 2 = a net class, 1 = a component, 0 = board-wide (SCOPE = All, or an
+// expression this model cannot read). Public so the inspector shows the rank
+// the resolution actually used instead of computing a second one.
+int scopeRank(const QString& scope1, const QString& scope2);
+
 struct SchConstraint {
     QString kind;       // "width" | "clearance"
     QString targetKind; // "net" | "class" | "component"

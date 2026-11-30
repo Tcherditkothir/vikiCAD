@@ -23,11 +23,18 @@ enum class DisplayUnits { Millimeters, Inches };
 
 // One recorded mutation inside a transaction. Inverses are replayed on undo.
 struct Change {
-    enum class Kind { Added, Removed, Modified };
+    // Design = a whole-document OBJECT that is not an entity: today the PCB
+    // design model (`pcb_design`: net classes, rule sets, clearance matrix).
+    // It is carried as the before/after JSON blob rather than diffed, because
+    // the model is one document-level value that commands replace whole — and
+    // "one undo restores the document" has to hold for a rule edit too, not
+    // only for geometry. `id` and `index` are unused for this kind.
+    enum class Kind { Added, Removed, Modified, Design };
     Kind kind;
     EntityId id;
     QJsonObject before; // Removed / Modified
     QJsonObject after;  // Added / Modified
+    QString metaKey;    // Design: which document object (kPcbDesignKey)
     // Draw-order slot the entity occupied (Added / Removed). The journal restores
     // it, so undo puts a deleted entity back WHERE IT WAS instead of at the end:
     // "one undo restores the document" has to mean the same drawing, not the same
@@ -187,9 +194,16 @@ public:
     // --- PCB design model (net classes + design rules), one document-level
     // object. Written by the .PcbDoc importer, persisted in the .vkd as the
     // "pcb_design" meta object, read back by PCBRULES / PCBDRC. Empty for a
-    // document that is not a board. Not journaled (v1 choice, like layers).
+    // document that is not a board.
+    //
+    // JOURNALED SINCE E4: inside an open transaction the write is recorded as
+    // one Change::Design, so editing a rule value / a set priority / a class
+    // membership is undone by a single UNDO — the reason an edit through the
+    // Board Setup panel is worth anything. Outside a transaction (importer,
+    // file load) the write stays direct, exactly as before: those paths build
+    // the document, they do not edit it.
     const QJsonObject& pcbDesign() const { return m_pcbDesign; }
-    void setPcbDesign(const QJsonObject& d) { m_pcbDesign = d; }
+    void setPcbDesign(const QJsonObject& d);
     bool hasPcbDesign() const { return !m_pcbDesign.isEmpty(); }
 
     // --- PCB component table (E2): the .PcbDoc's Components6 records —
@@ -200,6 +214,12 @@ public:
     // persisted in the .vkd as the "pcb_components" meta object, read back by
     // PCBINSPECT / the Properties dock. Not journaled (v1 choice, like the
     // design model).
+    // True when any entity carries a `pcb.*` tag: this document is a BOARD, so
+    // "top of the layer stack" is a physical fact about it. A schematic also has
+    // ranked layers (wires above symbols) but no stack: picking there stays
+    // nearest-first (render/HitTest.h).
+    bool hasPcbTags() const;
+
     const QJsonObject& pcbComponents() const { return m_pcbComponents; }
     void setPcbComponents(const QJsonObject& c) { m_pcbComponents = c; }
     bool hasPcbComponents() const { return !m_pcbComponents.isEmpty(); }

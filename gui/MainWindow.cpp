@@ -11,6 +11,7 @@
 #include <QMimeData>
 #include <QRegularExpression>
 #include <QShortcut>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QLabel>
@@ -59,9 +60,13 @@
 #include "io/QueryJson.h"
 #include "ipc/RpcServer.h"
 #include "occview/OcctViewWidget.h"
+#include "pcb/CrossSelect.h"
+#include "render/HitTest.h"
 #include "panels/AssemblyPanel.h"
 #include "panels/CommandBar.h"
+#include "panels/BoardSetupPanel.h"
 #include "panels/LayerPanel.h"
+#include "panels/RuleInspectorPanel.h"
 #include "panels/PropertiesPanel.h"
 #include "pcb/Inspect.h"
 #include "query/Mask.h"
@@ -112,7 +117,14 @@ MainWindow::MainWindow()
     m_viewStack->addWidget(m_canvas);
     // The OCCT view (a native window) is created lazily on the first 3D
     // toggle so no native subsurface exists during plain 2D work.
-    setCentralWidget(m_viewStack);
+    // E5: the central area is a splitter so the OTHER side of the link (the
+    // schematic beside the board) can sit next to the document being edited.
+    // The companion pane only exists once a companion is opened.
+    m_split = new QSplitter(Qt::Horizontal, this);
+    m_split->setObjectName(QStringLiteral("linkSplit"));
+    m_split->setChildrenCollapsible(false);
+    m_split->addWidget(m_viewStack);
+    setCentralWidget(m_split);
 
     m_commandBar = new CommandBar(this);
     auto* commandDock = new QDockWidget(QStringLiteral("Command"), this);
@@ -149,14 +161,42 @@ MainWindow::MainWindow()
                          QDockWidget::DockWidgetClosable);
     addDockWidget(Qt::RightDockWidgetArea, asmDock);
 
-    // The three right-side panels stack as TABS of one dock area instead of
-    // piling on top of each other; each can still be floated/closed on its
-    // own. Properties in front by default.
+    // E4 — Board Setup (the design model: stack, classes, rule sets, clearance
+    // matrix, schematic directives) and the EFFECTIVE RULES inspector. Both read
+    // the document; every edit they offer is submitted as the command line's own
+    // command through the shared processor, so a gesture is one transaction and
+    // one UNDO.
+    m_boardSetupPanel = new BoardSetupPanel(this);
+    auto* boardDock = new QDockWidget(QStringLiteral("Board Setup"), this);
+    boardDock->setObjectName(QStringLiteral("boardSetupDock"));
+    boardDock->setWidget(m_boardSetupPanel);
+    boardDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable
+                           | QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, boardDock);
+
+    m_ruleInspectorPanel = new RuleInspectorPanel(this);
+    auto* inspectorDock = new QDockWidget(QStringLiteral("Effective rules"), this);
+    inspectorDock->setObjectName(QStringLiteral("ruleInspectorDock"));
+    inspectorDock->setWidget(m_ruleInspectorPanel);
+    inspectorDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable
+                               | QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, inspectorDock);
+
+    // The right-side panels stack as TABS of one dock area instead of piling on
+    // top of each other; each can still be floated/closed on its own. Properties
+    // in front by default.
     tabifyDockWidget(layerDock, propsDock);
     tabifyDockWidget(propsDock, asmDock);
+    tabifyDockWidget(asmDock, boardDock);
+    tabifyDockWidget(boardDock, inspectorDock);
     // The layer rows are the board's stack: names must be readable without
     // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
     // the tabification, or the first dock's width is all the area gets.
+    // 505 px: what the E1 layer names need. The E4 panels live in the SAME dock
+    // area by design (one tab strip, not a second column), and they do not raise
+    // this minimum: the canvas would lose 55 px and every refdiff dhash moves with
+    // the fit zoom (measured: PCBA1.GBL 172 > 170, PCBB1.GBL 219 → 266). A capture
+    // asks for its own size instead (MainWindow::capturePanel).
     resizeDocks({layerDock}, {505}, Qt::Horizontal);
     propsDock->raise();
 
@@ -246,6 +286,35 @@ MainWindow::MainWindow()
     viewMenu0->addAction(asmDock->toggleViewAction());
     viewMenu0->addAction(timelineDock->toggleViewAction());
     viewMenu0->addAction(commandDock->toggleViewAction());
+    viewMenu0->addSeparator();
+    // E5 — the link Lex asked for: open the other side BESIDE this document.
+    viewMenu0->addAction(QStringLiteral("Open the &other side of the link..."), this, [this] {
+        const QString side = m_doc && pcb::sideOf(*m_doc) == pcb::DocSide::Sheet
+                                 ? QStringLiteral("board (*.PcbDoc *.brd)")
+                                 : QStringLiteral("schematic (*.SchDoc *.sch *.vkd)");
+        const QString path = QFileDialog::getOpenFileName(
+            this, QStringLiteral("Open the other side beside this document"), {},
+            QStringLiteral("%1;;All files (*)").arg(side));
+        if (path.isEmpty())
+            return;
+        QString error;
+        if (!openCompanion(path, error)) {
+            m_commandBar->appendHistory(QStringLiteral("! companion: %1").arg(error));
+            QMessageBox::warning(this, QStringLiteral("Companion view"), error);
+            return;
+        }
+        m_commandBar->appendHistory(
+            QStringLiteral("companion: %1 — click a symbol, a wire, a label or a pad to cross-select")
+                .arg(QFileInfo(path).fileName()));
+    });
+    viewMenu0->addAction(QStringLiteral("&Close the companion view"), this, [this] {
+        if (!m_companionCanvas) {
+            m_commandBar->appendHistory(QStringLiteral("companion: nothing is open"));
+            return;
+        }
+        closeCompanion();
+        m_commandBar->appendHistory(QStringLiteral("companion: closed"));
+    });
     auto* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
     fileMenu->addAction(QStringLiteral("&New"), QKeySequence::New, this, &MainWindow::newFile);
     fileMenu->addAction(QStringLiteral("&Open..."), QKeySequence::Open, this,
@@ -344,6 +413,21 @@ MainWindow::MainWindow()
     viewMenu0->addSeparator();
     viewMenu0->addAction(QStringLiteral("&Zoom..."), this,
                          [this] { onCommandEntered(QStringLiteral("ZOOM")); });
+    // E4 — the two panels that answer "where do I edit my DRC rules": the dock is
+    // closable, so the menu is how it comes back.
+    viewMenu0->addSeparator();
+    QDockWidget* boardDockRef = findChild<QDockWidget*>(QStringLiteral("boardSetupDock"));
+    if (boardDockRef) {
+        QAction* a = boardDockRef->toggleViewAction();
+        a->setText(QStringLiteral("&Board Setup"));
+        viewMenu0->addAction(a);
+    }
+    QDockWidget* inspectorDockRef = findChild<QDockWidget*>(QStringLiteral("ruleInspectorDock"));
+    if (inspectorDockRef) {
+        QAction* a = inspectorDockRef->toggleViewAction();
+        a->setText(QStringLiteral("&Effective rules"));
+        viewMenu0->addAction(a);
+    }
     // CAM stack presets — same BOARDVIEW command as typing it (processor
     // parity): TOP dims the bottom-side layers, BOTTOM dims the top side
     // AND mirrors the view left-right (solder side), ALL restores.
@@ -707,6 +791,15 @@ MainWindow::MainWindow()
     connect(m_layerPanel, &LayerPanel::layersChanged, this, [this] {
         m_canvas->markDocumentDirty();
         m_propsPanel->refresh();
+    });
+    // E4: a gesture in the Board Setup panel goes through the processor like a
+    // typed command, so its messages belong in the command bar and the inspector
+    // must re-answer with the new model.
+    connect(m_boardSetupPanel, &BoardSetupPanel::feedback, this,
+            [this](const QString& msg) { m_commandBar->appendHistory(msg); });
+    connect(m_boardSetupPanel, &BoardSetupPanel::designChanged, this, [this] {
+        m_ruleInspectorPanel->refresh();
+        m_canvas->markDocumentDirty();
     });
     // E1: the Layers panel is also the GUI face of the canvas RENDER filter
     // (PCBVIS object families) — one state, read and written by both.
@@ -1220,6 +1313,41 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // world point, not by guessing pixels.
             result[QStringLiteral("view")] = m_canvas->viewMapJson();
         }
+        if (kind == QLatin1String("pick")) {
+            // What the canvas would pick at a world point (the hit test the click
+            // gesture uses), so a driver can CHECK its target before clicking.
+            const Vec2d world{params[QStringLiteral("x")].toDouble(),
+                              params[QStringLiteral("y")].toDouble()};
+            const bool companion = params[QStringLiteral("target")].toString()
+                                   == QLatin1String("companion");
+            const Document* doc = companion ? m_companionDoc.get() : m_doc.get();
+            CanvasWidget* canvas = companion ? m_companionCanvas : m_canvas;
+            QString role;
+            QString ref;
+            QString net;
+            qint64 hit = -1;
+            if (doc && canvas) {
+                // E2 — the CLICK rule, not "nearest": a driver checks its target
+                // against the same priority a real click applies, or it is
+                // checking a rule the click does not use. (Off a board the two
+                // coincide: the stack falls back to distance.)
+                const EntityId id = canvas->topPickable(world);
+                if (id != kInvalidEntityId) {
+                    hit = qint64(id);
+                    if (const Entity* e = doc->entity(id)) {
+                        role = e->extra().value(QStringLiteral("pcb.role")).toString();
+                        if (role.isEmpty())
+                            role = e->extra().value(QStringLiteral("sch.role")).toString();
+                    }
+                    ref = pcb::componentOfEntity(*doc, id);
+                    net = pcb::netOfEntity(*doc, id);
+                }
+            }
+            result[QStringLiteral("id")] = hit;
+            result[QStringLiteral("role")] = role;
+            result[QStringLiteral("ref")] = ref;
+            result[QStringLiteral("net")] = net;
+        }
         if (kind == QLatin1String("digest")) {
             // The document's identity (see io/QueryJson.h): what "the same state"
             // means across a save, which the SQLite container cannot say.
@@ -1230,9 +1358,15 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // itself: the same rule a real click uses, so a headless proof can
             // say WHY the top-of-stack object was chosen (rank vs distance)
             // instead of only which one it was.
-            result[QStringLiteral("pick")] =
-                m_canvas->pickJson(params.value(QStringLiteral("x")).toDouble(),
-                                   params.value(QStringLiteral("y")).toDouble());
+            // Same canvas the click gesture targets (E5's companion included).
+            CanvasWidget* pickCanvas =
+                params.value(QStringLiteral("target")).toString() == QLatin1String("companion")
+                    ? m_companionCanvas
+                    : m_canvas;
+            if (pickCanvas)
+                result[QStringLiteral("pick")] =
+                    pickCanvas->pickJson(params.value(QStringLiteral("x")).toDouble(),
+                                         params.value(QStringLiteral("y")).toDouble());
         }
         if (kind == QLatin1String("ui")) {
             // Layout self-description for the gui-smoke harness: the tool tab
@@ -1318,6 +1452,12 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                     {QStringLiteral("h"), m_filterClearBtn->height()},
                 };
             }
+            // E5 — what the link is showing: the two sides, the ordered
+            // cross-selection and the digest EACH view would compute, the
+            // highlighted net, and the named gap. An agent proves the two views
+            // agree by comparing primaryDigest and companionDigest, which are
+            // computed from the entities each canvas actually holds.
+            result[QStringLiteral("link")] = linkJson();
         }
         return result;
     }
@@ -1451,10 +1591,130 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                  qint64(m_doc->entityCount())},
                 {QStringLiteral("triangles"), triangles}};
     }
+    if (method == QLatin1String("boardsetup")) {
+        // The Board Setup panel, for a harness: `state` returns the numbers the
+        // screenshot shows, `tab N` shows one tab, `capture` grabs the panel (not
+        // the canvas) to a PNG so a proof can cite the screen itself.
+        const QString action = params[QStringLiteral("action")].toString(
+            QStringLiteral("state"));
+        if (action == QLatin1String("state")) {
+            if (!m_doc->hasPcbDesign())
+                return {{QStringLiteral("ok"), false},
+                        {QStringLiteral("error"),
+                         QStringLiteral("the open document carries no design model")}};
+            m_boardSetupPanel->refresh();
+            return m_boardSetupPanel->stateJson();
+        }
+        if (action == QLatin1String("tab")) {
+            m_boardSetupPanel->showTab(params[QStringLiteral("index")].toInt());
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("tab"), params[QStringLiteral("index")].toInt()}};
+        }
+        if (action == QLatin1String("capture")) {
+            const QString path = params[QStringLiteral("path")].toString();
+            if (path.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("path required")}};
+            m_boardSetupPanel->refresh();
+            // A capture is evidence, so the panel gets the room a reader needs even
+            // when the session is a bare Xvfb (measured: docks lay out at 284x246
+            // there, and the matrix becomes a column of ellipses).
+            const QSize want(params[QStringLiteral("width")].toInt(900),
+                             params[QStringLiteral("height")].toInt(700));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("boardSetupDock"));
+            if (!capturePanel(m_boardSetupPanel, dock, path, want))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), m_boardSetupPanel->width()},
+                    {QStringLiteral("height"), m_boardSetupPanel->height()}};
+        }
+        return {{QStringLiteral("error"),
+                 QStringLiteral("unknown boardsetup action: %1 (state, tab, capture)")
+                     .arg(action)}};
+    }
+    if (method == QLatin1String("ruleinspector")) {
+        const QString action = params[QStringLiteral("action")].toString(
+            QStringLiteral("state"));
+        if (action == QLatin1String("state")) {
+            m_ruleInspectorPanel->refresh();
+            return m_ruleInspectorPanel->stateJson();
+        }
+        if (action == QLatin1String("capture")) {
+            const QString path = params[QStringLiteral("path")].toString();
+            if (path.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("path required")}};
+            m_ruleInspectorPanel->refresh();
+            const QSize want(params[QStringLiteral("width")].toInt(860),
+                             params[QStringLiteral("height")].toInt(320));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("ruleInspectorDock"));
+            if (!capturePanel(m_ruleInspectorPanel, dock, path, want))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), m_ruleInspectorPanel->width()},
+                    {QStringLiteral("height"), m_ruleInspectorPanel->height()}};
+        }
+        return {{QStringLiteral("error"),
+                 QStringLiteral("unknown ruleinspector action: %1 (state, capture)")
+                     .arg(action)}};
+    }
+    if (method == QLatin1String("companion")) {
+        // E5 — the visible half of M3: the OTHER side of the link, beside the
+        // document being edited. `path` empty/missing = report what is open;
+        // `path` present and empty = close the pane.
+        const QString path = params[QStringLiteral("path")].toString();
+        if (path.isEmpty() && params.contains(QStringLiteral("path")) &&
+            params[QStringLiteral("path")].isString()) {
+            closeCompanion();
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("closed"), true},
+                    {QStringLiteral("link"), linkJson()}};
+        }
+        if (!path.isEmpty()) {
+            QString error;
+            if (!openCompanion(path, error))
+                return {{QStringLiteral("ok"), false}, {QStringLiteral("error"), error}};
+        }
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("link"), linkJson()}};
+    }
+    if (method == QLatin1String("pick2d")) {
+        // E5 — the CLICK gesture at a world point on a named canvas (primary or
+        // companion): the same hit test, the same selection rules and the same
+        // link propagation as a press/release. A headless driver drives the
+        // GESTURE, never the selection set.
+        const QString target = params[QStringLiteral("target")].toString();
+        const Vec2d world{params[QStringLiteral("x")].toDouble(),
+                          params[QStringLiteral("y")].toDouble()};
+        const bool keep = params[QStringLiteral("keep")].toBool(false);
+        CanvasWidget* canvas =
+            target == QLatin1String("companion") ? m_companionCanvas : m_canvas;
+        if (!canvas || (target == QLatin1String("companion") && !m_companionDoc))
+            return {{QStringLiteral("ok"), false},
+                    {QStringLiteral("error"),
+                     QStringLiteral("no companion view is open")}};
+        if (params[QStringLiteral("double")].toBool(false))
+            canvas->simulateDoubleClick(world);
+        else
+            canvas->simulateClick(world, keep);
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("link"), linkJson()}};
+    }
     if (method == QLatin1String("screenshot")) {
         const QString path = params[QStringLiteral("path")].toString();
         if (path.isEmpty())
             return {{QStringLiteral("error"), QStringLiteral("path required")}};
+        // E5 — WHOLE WINDOW: both panes, the docks, and the captions painted into
+        // each canvas. This is the capture the schematic↔PCB link is proved with;
+        // the older verbs stay canvas-only (a clean capture must stay geometry).
+        if (params[QStringLiteral("window")].toBool(false)) {
+            const QPixmap shot = grab();
+            if (!shot.save(path))
+                return {{QStringLiteral("error"), QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true}, {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), shot.width()},
+                    {QStringLiteral("height"), shot.height()}};
+        }
         // Optional "overlays": false (CLI: `screenshot PATH clean`) captures
         // the 2D document WITHOUT decorations (grid, UCS icon, crosshair,
         // snap glyphs) — geometry-only, for image diffs against reference
@@ -1653,12 +1913,477 @@ void MainWindow::openPreferences()
 
 MainWindow::~MainWindow() = default;
 
+// =============================================================== E5 — the link
+//
+// Lex's question, verbatim: "je ne vois pas comment je peux faire le lien entre
+// le schéma et le PCB". M3 answered it in a terminal (SELECTPCB, digests,
+// REPOSITION); nothing was VISIBLE. This is the visible half:
+//
+//   * the board stays the editable document; the sheet opens beside it in a
+//     second, read-only canvas (a QSplitter — no second window, no second
+//     processor, no second document model);
+//   * ONE cross-selection (core/pcb/CrossSelect, M3's CrossSelection) drives both
+//     canvases: a click in either one is turned into a net or a component by
+//     core/pcb/CrossSelect::linkPick, then mirrored into both selections;
+//   * what each view is showing (side, file, highlighted net, the named gap) is
+//     PAINTED INTO the canvas, so a screenshot carries the evidence;
+//   * the gap the drawings really have (VREG-5V on the sheet, VREG_5V on the
+//     board) is badged in both views instead of dying in a log line.
+
+// The LinkHook the commands call. It touches nothing but the window's own
+// fields; the CORRESPONDENCE (which entities, which net, which gap) was already
+// computed by core/pcb/CrossSelect before any of this runs.
+class MainWindow::LinkBridge : public LinkHook {
+public:
+    explicit LinkBridge(MainWindow* w) : m_w(w) {}
+    const Document* linkCompanion() const override
+    {
+        return m_w->m_companionDoc ? m_w->m_companionDoc.get() : nullptr;
+    }
+    void linkSelect(const QStringList& refs) override { m_w->applyCrossSelection(refs); }
+    void linkNet(const QString& net, int primary, int companion) override
+    {
+        m_w->applyLinkNet(net, primary, companion);
+    }
+    bool linkFocus(const QString& ref) override { return m_w->linkFocusOn(ref); }
+
+private:
+    MainWindow* m_w;
+};
+
+bool MainWindow::openCompanion(const QString& path, QString& error)
+{
+    OpenFileResult opened = openFileAny(path);
+    if (!opened.ok || !opened.document) {
+        error = opened.error.isEmpty() ? QStringLiteral("cannot read %1").arg(path) : opened.error;
+        return false;
+    }
+    const pcb::DocSide side = pcb::sideOf(*opened.document);
+    if (side == pcb::DocSide::None) {
+        error = QStringLiteral("%1 carries neither sch.* nor pcb.* tags — it is not a sheet "
+                               "or a board")
+                    .arg(QFileInfo(path).fileName());
+        return false;
+    }
+    // Refuse to link a board to a board (or a sheet to a sheet): the companion is
+    // the OTHER side, and quietly accepting the same side would make the whole
+    // pane a slow second view of the same thing.
+    if (m_doc && pcb::sideOf(*m_doc) == side) {
+        error = QStringLiteral("%1 is a %2 like the open document — the companion must be the "
+                               "other side")
+                    .arg(QFileInfo(path).fileName(), QLatin1String(pcb::sideName(side)));
+        return false;
+    }
+
+    if (!m_companionCanvas) {
+        auto* pane = new QWidget(m_split);
+        pane->setObjectName(QStringLiteral("companionPane"));
+        auto* layout = new QVBoxLayout(pane);
+        layout->setContentsMargins(0, 0, 0, 0);
+        layout->setSpacing(0);
+        // No header label: the caption PAINTED into the canvas already says which
+        // side this is, which file, what is selected and what the gap is — and a
+        // painted caption survives a canvas screenshot, a QLabel does not.
+        m_companionCanvas = new CanvasWidget(pane);
+        m_companionCanvas->setObjectName(QStringLiteral("companionCanvas"));
+        m_companionCanvas->setReadOnly(true); // it shows, it does not edit
+        layout->addWidget(m_companionCanvas, 1);
+        m_split->addWidget(pane);
+        m_split->setStretchFactor(0, 1);
+        m_split->setStretchFactor(1, 1);
+        connect(m_companionCanvas, &CanvasWidget::clicked, this,
+                [this] { linkFromClick(/*fromCompanion=*/true); });
+        connect(m_companionCanvas, &CanvasWidget::interaction, this,
+                [this] { refreshLinkBadges(); });
+        // Double-click in the companion = "go to the same part on the other
+        // side" — the cross-navigation of the card, in the sheet→board direction.
+        connect(m_companionCanvas, &CanvasWidget::editEntityRequested, this,
+                [this](EntityId id) {
+                    if (!m_companionDoc)
+                        return;
+                    const pcb::LinkPick pick = pcb::linkPick(*m_companionDoc, id);
+                    const QString ref = pick.target == pcb::LinkTarget::Component
+                                            ? pick.ref
+                                            : pcb::componentOfEntity(*m_companionDoc, id);
+                    if (!ref.isEmpty())
+                        linkFocusOn(ref);
+                });
+        // Same gesture from the editable side: double-click a board object goes
+        // to the sheet. (The text editor keeps priority for an editable text.)
+        connect(m_canvas, &CanvasWidget::clicked, this,
+                [this] { linkFromClick(/*fromCompanion=*/false); });
+    }
+
+    m_companionDoc = std::move(opened.document);
+    m_companionPath = path;
+    m_companionSelection.clear();
+    m_companionCanvas->attach(m_companionDoc.get(), /*processor=*/nullptr,
+                              &m_companionSelection);
+    m_companionCanvas->setMask(nullptr); // the query mask is the edited document's
+    m_companionCanvas->zoomExtents();
+    m_linkNet.clear();
+    m_split->setSizes({width() / 2, width() / 2});
+    refreshLinkBadges();
+    return true;
+}
+
+void MainWindow::closeCompanion()
+{
+    m_companionDoc.reset();
+    m_companionPath.clear();
+    m_companionSelection.clear();
+    m_linkNet.clear();
+    if (m_companionCanvas) {
+        m_companionCanvas->attach(nullptr, nullptr, nullptr);
+        if (auto* pane = m_companionCanvas->parentWidget()) {
+            pane->setParent(nullptr);
+            pane->deleteLater();
+        }
+        m_companionCanvas = nullptr;
+    }
+    refreshLinkBadges();
+}
+
+void MainWindow::applyCrossSelection(const QStringList& refs)
+{
+    if (!m_ctx || !m_doc)
+        return;
+    m_linkSyncing = true;
+    m_ctx->crossSelection().set(refs);
+    const QStringList ordered = m_ctx->crossSelection().refs();
+    m_selection.clear();
+    for (const QString& ref : ordered) {
+        for (const EntityId id : pcb::entitiesOfComponent(*m_doc, ref))
+            m_selection.add(id);
+    }
+    if (m_companionCanvas && m_companionDoc) {
+        m_companionSelection.clear();
+        for (const QString& ref : ordered) {
+            for (const EntityId id : pcb::entitiesOfComponent(*m_companionDoc, ref))
+                m_companionSelection.add(id);
+        }
+        m_companionCanvas->markDocumentDirty();
+    }
+    m_linkNet.clear();
+    m_canvas->markDocumentDirty();
+    m_propsPanel->refresh();
+    m_linkSyncing = false;
+    refreshLinkBadges();
+    statusBar()->showMessage(QStringLiteral("%1 entities — %2 selected")
+                                 .arg(m_doc->entityCount())
+                                 .arg(m_selection.size()),
+                             5000);
+}
+
+void MainWindow::linkFromClick(bool fromCompanion)
+{
+    if (m_linkSyncing)
+        return;
+    const Document* doc = fromCompanion ? m_companionDoc.get() : m_doc.get();
+    const SelectionSet& selection = fromCompanion ? m_companionSelection : m_selection;
+    if (!doc || selection.isEmpty()) {
+        applyCrossSelection({}); // an empty click clears the link, both sides
+        return;
+    }
+
+    QStringList refs;
+    QString net;
+    for (const EntityId id : selection.ids()) {
+        const pcb::LinkPick pick = pcb::linkPick(*doc, id);
+        if (pick.target == pcb::LinkTarget::Net) {
+            net = pick.net; // a conductor: the daily gesture is the net
+        } else if (pick.target == pcb::LinkTarget::Component && !refs.contains(pick.ref)) {
+            refs.push_back(pick.ref);
+        }
+    }
+    if (!net.isEmpty()) {
+        applyLinkNet(net, 0, 0);
+        return;
+    }
+    applyCrossSelection(refs);
+    if (refs.size() > 1)
+        m_commandBar->appendHistory(
+            QStringLiteral("link: %1 component(s) cross-selected — digest %2")
+                .arg(refs.size())
+                .arg(m_ctx->crossSelection().digest()));
+}
+
+void MainWindow::applyLinkNet(const QString& net, int primaryObjects, int companionObjects)
+{
+    if (!m_ctx || !m_doc)
+        return;
+    m_linkSyncing = true;
+    m_linkNet = net;
+    m_ctx->crossSelection().clear();
+    m_selection.clear();
+    m_companionSelection.clear();
+    if (!net.isEmpty()) {
+        // The counts are resolved in core; the view only paints what it is given.
+        const pcb::NetHit here = pcb::sideOf(*m_doc) == pcb::DocSide::Sheet
+                                     ? pcb::netOnSheet(*m_doc, net)
+                                     : pcb::netOnBoard(*m_doc, net);
+        for (const EntityId id : here.entities)
+            m_selection.add(id);
+        primaryObjects = here.objects();
+        if (m_companionCanvas && m_companionDoc) {
+            const pcb::NetHit there =
+                pcb::sideOf(*m_companionDoc) == pcb::DocSide::Sheet
+                    ? pcb::netOnSheet(*m_companionDoc, net)
+                    : pcb::netOnBoard(*m_companionDoc, net);
+            for (const EntityId id : there.entities)
+                m_companionSelection.add(id);
+            companionObjects = there.objects();
+            m_companionCanvas->markDocumentDirty();
+        }
+    }
+    m_canvas->markDocumentDirty();
+    m_propsPanel->refresh();
+    m_linkSyncing = false;
+    refreshLinkBadges();
+    statusBar()->showMessage(QStringLiteral("%1 entities — %2 selected")
+                                 .arg(m_doc->entityCount())
+                                 .arg(m_selection.size()),
+                             5000);
+    if (!net.isEmpty())
+        m_commandBar->appendHistory(
+            QStringLiteral("net %1: %2 object(s) highlighted here, %3 on the companion")
+                .arg(net)
+                .arg(primaryObjects)
+                .arg(m_companionDoc ? QString::number(companionObjects)
+                                    : QStringLiteral("—")));
+}
+
+bool MainWindow::linkFocusOn(const QString& ref)
+{
+    if (!m_doc || ref.isEmpty())
+        return false;
+    const QString wanted = ref;
+    auto frame = [&wanted](CanvasWidget* canvas, const Document& doc) {
+        const BBox2d box = pcb::boundsOfEntities(
+            doc, pcb::entitiesOfComponent(doc, wanted));
+        if (!box.isValid())
+            return false;
+        // A little air around the part: a footprint framed edge-to-edge is a
+        // black square, and the point of the gesture is to SEE where it is.
+        const double mx = std::max(box.width() * 0.5, 2.0);
+        const double my = std::max(box.height() * 0.5, 2.0);
+        const BBox2d view(box.min - Vec2d{mx, my}, box.max + Vec2d{mx, my});
+        canvas->zoomWindow(view);
+        return true;
+    };
+    const bool here = frame(m_canvas, *m_doc);
+    const bool there = (m_companionCanvas && m_companionDoc)
+                           ? frame(m_companionCanvas, *m_companionDoc)
+                           : false;
+    refreshLinkBadges();
+    return here || there;
+}
+
+void MainWindow::refreshLinkBadges()
+{
+    if (!m_doc)
+        return;
+    const pcb::DocSide side = pcb::sideOf(*m_doc);
+    const QString here = m_docSourcePath.isEmpty() ? docBaseName()
+                                                   : QFileInfo(m_docSourcePath).fileName();
+    QString title = QStringLiteral("%1 — %2")
+                        .arg(QString(side == pcb::DocSide::Sheet ? QStringLiteral("SCHÉMA")
+                                                                : QStringLiteral("PCB")),
+                             here.isEmpty() ? QStringLiteral("untitled") : here);
+
+    QString detail;
+    bool warn = false;
+    if (!m_linkNet.isEmpty()) {
+        detail = QStringLiteral("net %1 — surligné des deux côtés").arg(m_linkNet);
+    } else if (!m_ctx->crossSelection().empty()) {
+        const QStringList refs = m_ctx->crossSelection().refs();
+        detail = QStringLiteral("%1 composant(s): %2")
+                     .arg(refs.size())
+                     .arg(QStringList(refs.mid(0, 8)).join(QLatin1Char(' ')));
+        if (refs.size() > 8)
+            detail += QStringLiteral(" …");
+    }
+
+    // The diagnostic, in BOTH views: the part drawn on one side and not on the
+    // other, by the name that side spells.
+    if (m_companionDoc) {
+        const pcb::DocSide other = pcb::sideOf(*m_companionDoc);
+        const bool hereIsSheet = side == pcb::DocSide::Sheet;
+        const pcb::LinkGap gap =
+            hereIsSheet ? pcb::linkGap(*m_doc, *m_companionDoc)
+                        : pcb::linkGap(*m_companionDoc, *m_doc);
+        const QStringList missing =
+            hereIsSheet ? gap.sheetOnly : gap.boardOnly;
+        const QString missingLabel = hereIsSheet ? QStringLiteral("sans empreinte")
+                                                 : QStringLiteral("sans symbole");
+        QString line = detail;
+        if (!missing.isEmpty()) {
+            QStringList shown = missing.mid(0, 4);
+            if (missing.size() > shown.size())
+                shown << QStringLiteral("…");
+            const QString badge = QStringLiteral("⚠ %1 %2: %3")
+                                      .arg(missing.size())
+                                      .arg(missingLabel)
+                                      .arg(shown.join(QLatin1Char(' ')));
+            detail = line.isEmpty() ? badge
+                                    : line + QStringLiteral(" · ") + badge;
+            warn = true;
+        }
+        // The counterpart's own spelling, when the gap is only a hyphen: the
+        // draughtsman has to see both, or "VREG-5V is missing" reads as a lost
+        // part instead of a naming disagreement.
+        for (const pcb::LinkGapPair& p : gap.nearMisses) {
+            if (missing.contains(hereIsSheet ? p.sheet : p.board)) {
+                detail += QStringLiteral("  (= %1 sur l'autre vue)")
+                              .arg(hereIsSheet ? p.board : p.sheet);
+                break;
+            }
+        }
+        if (other == side)
+            detail += QStringLiteral("  (les deux vues sont du même côté)");
+    } else {
+        detail = detail.isEmpty() ? QStringLiteral("aucune vue compagne — ouvrir le lien")
+                                  : detail + QStringLiteral(" · aucune vue compagne");
+    }
+
+    if (m_canvas)
+        m_canvas->setCaption(title, detail, warn);
+    if (m_companionCanvas && m_companionDoc) {
+        const pcb::DocSide other = pcb::sideOf(*m_companionDoc);
+        const QString otherFile =
+            m_companionPath.isEmpty() ? QStringLiteral("companion")
+                                      : QFileInfo(m_companionPath).fileName();
+        QString otherTitle =
+            QStringLiteral("%1 — %2")
+                .arg(QString(other == pcb::DocSide::Sheet ? QStringLiteral("SCHÉMA")
+                                                          : QStringLiteral("PCB")),
+                     otherFile.isEmpty() ? QStringLiteral("companion") : otherFile);
+        QString otherDetail;
+        bool otherWarn = false;
+        if (!m_linkNet.isEmpty()) {
+            otherDetail = QStringLiteral("net %1 — surligné des deux côtés").arg(m_linkNet);
+        } else if (!m_companionSelection.isEmpty()) {
+            QStringList refs;
+            for (const EntityId id : m_companionSelection.ids()) {
+                const QString ref = pcb::componentOfEntity(*m_companionDoc, id);
+                if (!ref.isEmpty() && !refs.contains(ref))
+                    refs.push_back(ref);
+            }
+            otherDetail = QStringLiteral("%1 composant(s): %2")
+                              .arg(refs.size())
+                              .arg(QStringList(refs.mid(0, 8)).join(QLatin1Char(' ')));
+        }
+        // The same gap, spelled the other way round.
+        const bool otherIsSheet = other == pcb::DocSide::Sheet;
+        const pcb::LinkGap otherGap = otherIsSheet ? pcb::linkGap(*m_companionDoc, *m_doc)
+                                                   : pcb::linkGap(*m_doc, *m_companionDoc);
+        const QStringList otherMissing = otherIsSheet ? otherGap.sheetOnly
+                                                      : otherGap.boardOnly;
+        if (!otherMissing.isEmpty()) {
+            QStringList shown = otherMissing.mid(0, 4);
+            if (otherMissing.size() > shown.size())
+                shown << QStringLiteral("…");
+            const QString badge =
+                QStringLiteral("⚠ %1 %2: %3")
+                    .arg(otherMissing.size())
+                    .arg(otherIsSheet ? QStringLiteral("sans empreinte")
+                                      : QStringLiteral("sans symbole"))
+                    .arg(shown.join(QLatin1Char(' ')));
+            otherDetail = otherDetail.isEmpty() ? badge
+                                                : otherDetail + QStringLiteral(" · ") + badge;
+            otherWarn = true;
+        }
+        m_companionCanvas->setCaption(otherTitle, otherDetail, otherWarn);
+    }
+}
+
+QJsonObject MainWindow::linkJson() const
+{
+    QJsonObject out;
+    if (!m_doc)
+        return out;
+    out[QStringLiteral("primarySide")] = QLatin1String(pcb::sideName(pcb::sideOf(*m_doc)));
+    out[QStringLiteral("primaryFile")] =
+        m_docSourcePath.isEmpty() ? QString() : QFileInfo(m_docSourcePath).fileName();
+    out[QStringLiteral("net")] = m_linkNet;
+    if (m_ctx) {
+        // Both digests, computed from the entities each view actually has
+        // selected: the proof that one gesture reached both sides is that the two
+        // hashes agree.
+        QJsonArray selected;
+        for (const QString& ref : m_ctx->crossSelection().refs())
+            selected.append(ref);
+        out[QStringLiteral("refs")] = selected;
+        out[QStringLiteral("digest")] = m_ctx->crossSelection().digest();
+    }
+    if (m_companionDoc) {
+        out[QStringLiteral("companionSide")] =
+            QLatin1String(pcb::sideName(pcb::sideOf(*m_companionDoc)));
+        out[QStringLiteral("companionFile")] =
+            m_companionPath.isEmpty() ? QString() : QFileInfo(m_companionPath).fileName();
+        out[QStringLiteral("companionOpen")] = true;
+        QStringList fromCompanion;
+        for (const EntityId id : m_companionSelection.ids()) {
+            const QString ref = pcb::componentOfEntity(*m_companionDoc, id);
+            if (!ref.isEmpty() && !fromCompanion.contains(ref))
+                fromCompanion.push_back(ref);
+        }
+        pcb::CrossSelection asSeenByCompanion;
+        asSeenByCompanion.set(fromCompanion);
+        out[QStringLiteral("companionDigest")] = asSeenByCompanion.digest();
+        out[QStringLiteral("companionRefs")] = QJsonArray::fromStringList(fromCompanion);
+        out[QStringLiteral("companionSelected")] =
+            qint64(m_companionSelection.size());
+        const pcb::DocSide other = pcb::sideOf(*m_companionDoc);
+        const pcb::LinkGap gap =
+            pcb::sideOf(*m_doc) == pcb::DocSide::Sheet ? pcb::linkGap(*m_doc, *m_companionDoc)
+                                                      : pcb::linkGap(*m_companionDoc, *m_doc);
+        QJsonObject gaps;
+        gaps[QStringLiteral("sheetOnly")] = QJsonArray::fromStringList(gap.sheetOnly);
+        gaps[QStringLiteral("boardOnly")] = QJsonArray::fromStringList(gap.boardOnly);
+        gaps[QStringLiteral("matched")] = gap.matched;
+        QJsonArray near;
+        for (const pcb::LinkGapPair& p : gap.nearMisses)
+            near.append(QJsonObject{{QStringLiteral("sheet"), p.sheet},
+                                    {QStringLiteral("board"), p.board}});
+        gaps[QStringLiteral("nearMisses")] = near;
+        out[QStringLiteral("gap")] = gaps;
+        // Both cameras, so a cross-navigation is a MEASURED claim: the centre
+        // and scale each view ended on, before/after `XGOTO`.
+        if (m_companionCanvas) {
+            const QJsonObject map = m_companionCanvas->viewMapJson();
+            out[QStringLiteral("companionCenter")] = map.value(QStringLiteral("center"));
+            out[QStringLiteral("companionPixelsPerMm")] =
+                map.value(QStringLiteral("pixels_per_mm"));
+            out[QStringLiteral("companionCanvas")] = map.value(QStringLiteral("canvas"));
+            out[QStringLiteral("companionCaption")] = m_companionCanvas->captionDetail();
+        }
+        (void)other;
+    } else {
+        out[QStringLiteral("companionOpen")] = false;
+    }
+    if (m_canvas) {
+        const QJsonObject map = m_canvas->viewMapJson();
+        out[QStringLiteral("primaryCenter")] = map.value(QStringLiteral("center"));
+        out[QStringLiteral("primaryPixelsPerMm")] = map.value(QStringLiteral("pixels_per_mm"));
+        out[QStringLiteral("primaryCaption")] = m_canvas->captionDetail();
+        out[QStringLiteral("primaryTitle")] = m_canvas->captionTitle();
+    }
+    out[QStringLiteral("primarySelected")] = qint64(m_selection.size());
+    return out;
+}
+
+
 void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
 {
     m_selection.clear();
     m_doc = std::move(doc);
     m_ctx = std::make_unique<CommandContext>(*m_doc, m_selection, m_canvas);
     m_ctx->setClipboard(&systemClipboardHook());
+    // E5: the commands express the link, the window shows it (see LinkBridge).
+    if (!m_linkBridge)
+        m_linkBridge = std::make_unique<LinkBridge>(this);
+    m_ctx->setLink(m_linkBridge.get());
     m_processor = std::make_unique<CommandProcessor>(*m_ctx);
     registerBuiltinCommands(*m_processor);
     m_commandBar->setCompletions(m_processor->completionEntries());
@@ -1676,12 +2401,16 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     if (m_occtView)
         m_occtView->attach(m_doc.get(), m_processor.get(), &m_selection);
     m_layerPanel->attach(m_doc.get());
+    m_boardSetupPanel->attach(m_doc.get(), m_ctx.get(), m_processor.get());
+    m_ruleInspectorPanel->attach(m_doc.get(), m_ctx.get());
     m_propsPanel->attach(m_doc.get(), &m_selection);
     m_assemblyPanel->attach(m_doc.get(), &m_selection);
     m_doc->addChangeListener([this] {
         m_docDirty3d = true; // the 3D scene needs a real rebuild on next sync
         m_layerPanel->refresh();
         m_assemblyPanel->refresh();
+        m_boardSetupPanel->refresh();
+        m_ruleInspectorPanel->refresh();
         updateSketchStatus(); // sketch open/close/rename fires this too
         updateWindowTitle();  // the "*" tracks every commit/undo/redo
     });
@@ -1693,6 +2422,14 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     m_canvas->setMirroredX(false); // BOARDVIEW BOTTOM mirror is per-document view state
     m_doc->clearExtraSnapPoints();
     m_canvas->zoomExtents();
+    // E5: a new document can be the same side as the open companion (open a
+    // board while a board is pinned beside it). The link is between a sheet and
+    // a board, so the pane is dropped rather than left lying about the other side.
+    if (m_companionDoc && pcb::sideOf(*m_companionDoc) == pcb::sideOf(*m_doc))
+        closeCompanion();
+    m_ctx->crossSelection().clear();
+    m_linkNet.clear();
+    refreshLinkBadges();
     updateWindowTitle();
     updateUnitsButton();
     refreshPromptAndMessages();
@@ -1773,6 +2510,9 @@ void MainWindow::onInteraction()
 {
     refreshPromptAndMessages();
     m_propsPanel->refresh();
+    // E4: the inspector answers for whatever is now selected on the board.
+    if (m_ruleInspectorPanel)
+        m_ruleInspectorPanel->refresh();
     // Mouse-driven commands mutate solids too (e.g. HOLE placed by a 3D
     // click): keep the 3D view in sync when it is the active view, and light
     // up the selected solid's row in the Assembly tree.
@@ -1780,6 +2520,26 @@ void MainWindow::onInteraction()
         sync3DView();
         m_assemblyPanel->refresh();
     }
+}
+
+// E4 — grab a PANEL (not the canvas) for a proof: give it the room a reader needs,
+// raise its dock, then capture. False when the pixmap cannot be written.
+bool MainWindow::capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
+                              const QSize& want)
+{
+    if (!panel)
+        return false;
+    if (width() < want.width() + 620)
+        resize(want.width() + 620, height());
+    if (height() < want.height() + 240)
+        resize(width(), want.height() + 240);
+    if (auto* dock = qobject_cast<QDockWidget*>(dockWidget)) {
+        dock->raise();
+        resizeDocks({dock}, {want.width()}, Qt::Horizontal);
+        resizeDocks({dock}, {want.height()}, Qt::Vertical);
+    }
+    QCoreApplication::processEvents();
+    return panel->grab().save(path);
 }
 
 void MainWindow::refreshPromptAndMessages()
@@ -1913,7 +2673,10 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
 {
     m_openWarnings.clear();
     m_lastOpenError.clear();
+    const QString previousSource = m_docSourcePath;
+    m_docSourcePath = path; // a named board must not be captioned "untitled"
     const auto reportError = [&](const QString& msg) {
+        m_docSourcePath = previousSource; // the failed load left the old document
         m_lastOpenError = msg;
         if (interactive)
             QMessageBox::warning(this, QStringLiteral("Open failed"), msg);
@@ -2125,6 +2888,7 @@ void MainWindow::newFile()
 {
     if (!maybeSaveBeforeDiscard())
         return;
+    m_docSourcePath.clear();
     adoptDocument(std::make_unique<Document>());
 }
 
@@ -2918,6 +3682,24 @@ void MainWindow::editEntity(EntityId id)
     // Only text has a bespoke editor; other types fall back to the panel.
     QJsonObject full = probe->toJson();
     if (full[QStringLiteral("type")].toString() != QLatin1String("text")) {
+        // E5: with the other side of the link open, a double-click on a board
+        // object means "show me the part on the sheet" (and the reciprocal):
+        // the reverse of a single click, which lights the net. Without a
+        // companion it keeps its old meaning — put the object in the selection.
+        if (m_companionDoc) {
+            const QString ref = pcb::componentOfEntity(*m_doc, id);
+            if (!ref.isEmpty()) {
+                linkFocusOn(ref);
+                m_commandBar->appendHistory(
+                    QStringLiteral("link: %1 — the other view centred on it").arg(ref));
+                return;
+            }
+            const QString net = pcb::netOfEntity(*m_doc, id);
+            if (!net.isEmpty()) {
+                applyLinkNet(net, 0, 0);
+                return;
+            }
+        }
         m_selection.clear();
         m_selection.toggle(id);
         onInteraction();

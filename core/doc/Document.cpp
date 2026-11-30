@@ -168,6 +168,28 @@ QString Document::redo()
     return name;
 }
 
+// The design model's slot name inside a Change::Design (one place, so the
+// commands, the journal and the test spell it the same).
+namespace {
+constexpr const char* kPcbDesignKey = "pcb_design";
+} // namespace
+
+void Document::setPcbDesign(const QJsonObject& d)
+{
+    if (d == m_pcbDesign)
+        return; // an edit that changes nothing is not a step in the journal
+    if (m_openTransaction) {
+        Change c;
+        c.kind = Change::Kind::Design;
+        c.id = 0;
+        c.metaKey = QString::fromLatin1(kPcbDesignKey);
+        c.before = m_pcbDesign;
+        c.after = d;
+        m_openTransaction->changes.push_back(std::move(c));
+    }
+    m_pcbDesign = d;
+}
+
 void Document::applyInverse(const Change& change)
 {
     switch (change.kind) {
@@ -195,6 +217,12 @@ void Document::applyInverse(const Change& change)
         Entity* e = entity(change.id);
         if (e)
             e->fromJson(change.before);
+        break;
+    }
+    case Change::Kind::Design: {
+        // One document-level object, one slot: the whole blob goes back.
+        if (change.metaKey == QLatin1String(kPcbDesignKey))
+            m_pcbDesign = change.before;
         break;
     }
     }
@@ -227,6 +255,11 @@ void Document::applyForward(const Change& change)
             e->fromJson(change.after);
         break;
     }
+    case Change::Kind::Design: {
+        if (change.metaKey == QLatin1String(kPcbDesignKey))
+            m_pcbDesign = change.after;
+        break;
+    }
     }
 }
 
@@ -244,6 +277,17 @@ Layer* Document::layerByName(const QString& name)
         if (l.name.compare(name, Qt::CaseInsensitive) == 0)
             return &l;
     return nullptr;
+}
+
+bool Document::hasPcbTags() const
+{
+    for (const EntityId id : m_drawOrder) {
+        const auto it = m_entities.find(id);
+        if (it != m_entities.end() &&
+            it->second->extra().contains(QStringLiteral("pcb.role")))
+            return true;
+    }
+    return false;
 }
 
 LayerId Document::ensureLayer(const QString& name, uint32_t rgb, bool visible, bool locked)

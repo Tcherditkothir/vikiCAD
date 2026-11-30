@@ -77,6 +77,9 @@ struct NetClassSet {
     int countOf(ClassKind kind) const;
     QStringList names(ClassKind kind) const;
     const NetClass* byName(const QString& name) const;
+    // Non-const twin, for the editing gestures of pcb/RuleEdit.h: the model is
+    // edited in place, and a const_cast at every call site would hide that.
+    NetClass* byName(const QString& name);
     QString superClassName(ClassKind kind) const; // built-in name or empty
 
     NetClassResolution resolveNet(const QString& net) const;

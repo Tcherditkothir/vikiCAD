@@ -55,6 +55,104 @@ void CanvasWidget::attach(Document* doc, CommandProcessor* processor, SelectionS
     update();
 }
 
+void CanvasWidget::setCaption(const QString& title, const QString& detail, bool warn)
+{
+    if (m_caption1 == title && m_caption2 == detail && m_captionWarn == warn)
+        return;
+    m_caption1 = title;
+    m_caption2 = detail;
+    m_captionWarn = warn;
+    update();
+}
+
+// Two lines over a dark plate in the top-left corner: what this view is, and
+// what it is currently showing (net, selection, the link gap). Painted, not a
+// QLabel, so QWidget::grab() — the `screenshot ... window` verb — carries it.
+void CanvasWidget::drawCaption(QPainter& p) const
+{
+    if (m_caption1.isEmpty())
+        return;
+    QFont f = p.font();
+    f.setPointSizeF(std::max(9.0, f.pointSizeF()));
+    p.setFont(f);
+    const QFontMetrics fm(f);
+    const int pad = 6;
+    const int lineH = fm.height();
+    const int lines = m_caption2.isEmpty() ? 1 : 2;
+    // Elided, never clipped: a caption that stops mid-word reads as a rendering
+    // bug, and the pane can be half the window on a laptop.
+    const int maxText = std::max(40, width() - 4 * pad);
+    const QString line1 = fm.elidedText(m_caption1, Qt::ElideRight, maxText);
+    const QString line2 =
+        m_caption2.isEmpty() ? QString() : fm.elidedText(m_caption2, Qt::ElideRight, maxText);
+    const int w = std::max(fm.horizontalAdvance(line1),
+                           line2.isEmpty() ? 0 : fm.horizontalAdvance(line2));
+    const QRect box(pad, pad, std::min(w + 2 * pad, width() - 2 * pad),
+                    lines * lineH + 2 * pad);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(16, 18, 20, 210));
+    p.drawRoundedRect(box, 3.0, 3.0);
+    p.setPen(QColor(226, 230, 234));
+    p.drawText(box.adjusted(pad, pad, -pad, 0), Qt::AlignLeft | Qt::AlignTop, line1);
+    if (!line2.isEmpty()) {
+        p.setPen(m_captionWarn ? QColor(255, 176, 64) : QColor(150, 200, 230));
+        p.drawText(box.adjusted(pad, pad + lineH, -pad, 0), Qt::AlignLeft | Qt::AlignTop,
+                   line2);
+    }
+    p.setRenderHint(QPainter::Antialiasing, false);
+}
+
+BBox2d CanvasWidget::selectionBounds() const
+{
+    BBox2d box;
+    if (!m_doc || !m_selection)
+        return box;
+    for (const EntityId id : m_selection->ids()) {
+        if (const Entity* e = m_doc->entity(id))
+            box.expand(e->bounds());
+    }
+    return box;
+}
+
+// The click selection: the ONE place that decides what a press/release on an
+// empty command means. Used by finishRubberBand (the mouse) and by
+// simulateClick (the IPC `pick2d` gesture), so a driver cannot reach a state a
+// hand cannot.
+void CanvasWidget::clickSelect(const Vec2d& world, bool keepExisting)
+{
+    if (!m_doc || !m_selection)
+        return;
+    // E2 — the CAM pick: top of the layer stack first (render/HitTest.h).
+    // topPickable() already skips what the view holds out of reach — a hidden
+    // object family (PCBVIS), a locked layer, an M4-masked object — so a click
+    // can never land on something the drawing says is out of reach.
+    const EntityId id = topPickable(world);
+    if (!keepExisting)
+        m_selection->clear();
+    if (id != kInvalidEntityId)
+        m_selection->toggle(id);
+}
+
+void CanvasWidget::simulateClick(const Vec2d& world, bool keepExisting)
+{
+    clickSelect(world, keepExisting);
+    markDocumentDirty();
+    emit clicked();
+    emit interaction();
+}
+
+void CanvasWidget::simulateDoubleClick(const Vec2d& world)
+{
+    if (!m_doc)
+        return;
+    const EntityId id = topPickable(world);
+    if (id != kInvalidEntityId)
+        emit editEntityRequested(id);
+    markDocumentDirty();
+    emit interaction();
+}
+
 void CanvasWidget::markDocumentDirty()
 {
     m_staticDirty = true;
@@ -588,13 +686,29 @@ void CanvasWidget::paintEvent(QPaintEvent*)
         m_processor->activeCommand()->previewAt(m_processor->ctx(), m_effectiveCursor,
                                                 preview);
         if (!preview.strokes.empty()) {
-            QPen pen(kPreview);
-            pen.setCosmetic(true);
-            pen.setStyle(Qt::DashLine);
-            p.setPen(pen);
+            // A preview stroke carries its own colour when the command set one
+            // (`rgb` != white) and its own world width when it is a real piece of
+            // copper rather than a rubber band: PCBROUTE draws the pending track
+            // at the width the rules resolved, in the copper colour — or in RED
+            // when the clearance probe already knows the segment it is about to
+            // lay would be refused, which is the "signalé avant validation" half
+            // of the routing gesture.
             for (const StrokePrimitive& s : preview.strokes) {
                 if (s.points.size() < 2)
                     continue;
+                const bool ownColour = s.rgb != 0xFFFFFF;
+                QPen pen(ownColour ? QColor::fromRgb(s.rgb) : QPen(kPreview).color());
+                if (s.width > 0.0) {
+                    // World width -> pixels, so the rubber band looks like the
+                    // copper it will become.
+                    pen.setWidthF(std::max(2.0, s.width / m_camera.pixelsToWorld(1.0)));
+                    pen.setStyle(Qt::SolidLine);
+                    pen.setCosmetic(false);
+                } else {
+                    pen.setCosmetic(true);
+                    pen.setStyle(Qt::DashLine);
+                }
+                p.setPen(pen);
                 QPainterPath path(m_camera.worldToScreen(s.points.front()));
                 for (size_t i = 1; i < s.points.size(); ++i)
                     path.lineTo(m_camera.worldToScreen(s.points[i]));
@@ -717,6 +831,9 @@ void CanvasWidget::paintEvent(QPaintEvent*)
     p.setPen(QPen(kCrosshair, 0));
     p.drawLine(QPointF(0, cross.y()), QPointF(width(), cross.y()));
     p.drawLine(QPointF(cross.x(), 0), QPointF(cross.x(), height()));
+
+    // E5: what this view IS and what it is showing, last so nothing covers it.
+    drawCaption(p);
 }
 
 void CanvasWidget::resizeEvent(QResizeEvent*)
@@ -861,7 +978,8 @@ void CanvasWidget::mousePressEvent(QMouseEvent* event)
             emit interaction();
             markDocumentDirty();
         } else {
-            emit repeatLastRequested();
+            if (!m_readOnly)
+                emit repeatLastRequested(); // a companion view has no command bar
         }
         return;
     }
@@ -871,12 +989,15 @@ void CanvasWidget::mousePressEvent(QMouseEvent* event)
             handleLeftClick(m_effectiveCursor, event->modifiers());
             return;
         }
-        // Grip drag takes precedence over selection.
-        if (const auto grip = gripAt(event->position())) {
-            m_grip.active = true;
-            m_grip.id = grip->first;
-            m_grip.index = grip->second;
-            return;
+        // Grip drag takes precedence over selection (never on a read-only
+        // companion view: it shows the other side of a link, it does not edit it).
+        if (!m_readOnly) {
+            if (const auto grip = gripAt(event->position())) {
+                m_grip.active = true;
+                m_grip.id = grip->first;
+                m_grip.index = grip->second;
+                return;
+            }
         }
         // Otherwise: pick or start a rubber band, decided on release/move.
         m_rubberBand = true;
@@ -919,7 +1040,9 @@ EntityId CanvasWidget::topPickable(const Vec2d& world) const
         if (!e || kindHidden(*e))
             continue;
         const Layer* layer = m_doc->layer(e->layerId());
-        if (layer && layer->locked)
+        // A layer switched OFF is not painted, so it is not clickable either —
+        // the same contract PCBVIS already had for the object families.
+        if (layer && (!layer->visible || layer->locked))
             continue;
         if (m_mask && m_mask->masked(h.id))
             continue;
@@ -1030,6 +1153,17 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent* event)
 
 void CanvasWidget::mouseDoubleClickEvent(QMouseEvent* event)
 {
+    // Double-click while a POINT-driven command runs = "that was the last one":
+    // the routing gesture ends on a double-click exactly as it ends on Enter
+    // (Qt sends the second press as a double-click, so the corner under the
+    // cursor was already placed by the first press — no duplicate point).
+    if (event->button() == Qt::LeftButton && m_processor && m_processor->hasActiveCommand()
+        && commandWantsPoint()) {
+        m_processor->provideInput(InputValue::makeFinish());
+        emit interaction();
+        update();
+        return;
+    }
     // Double-click an entity with no command running -> request an editor.
     if (event->button() != Qt::LeftButton || !m_doc ||
         (m_processor && m_processor->hasActiveCommand())) {
@@ -1061,6 +1195,14 @@ void CanvasWidget::handleLeftClick(const Vec2d& world, Qt::KeyboardModifiers)
         // so keyword stages (HATCH pattern/scale) are mouse-passable.
         m_processor->provideInput(InputValue::makeFinish());
         break;
+    case InputKind::Text:
+        // Same rule for a free-text OPTIONS prompt: the click says "no option,
+        // take the default". Without this, a gesture command whose first stage
+        // lists its options (PCBROUTE) could only be started by typing, and the
+        // first click after it would go nowhere — the opposite of "click the pad
+        // and route".
+        m_processor->provideInput(InputValue::makeText(QString()));
+        break;
     default:
         break;
     }
@@ -1079,14 +1221,7 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
     const bool keep = mods.testFlag(Qt::ShiftModifier);
 
     if (click) {
-        // E2 — the CAM pick: top of the layer stack first (render/HitTest.h).
-        // topPickable() already skips what the view holds out of reach: a hidden
-        // object family (PCBVIS), a locked layer and an M4-masked object.
-        const EntityId id = topPickable(m_camera.screenToWorld(releasePos));
-        if (!keep)
-            m_selection->clear();
-        if (id != kInvalidEntityId)
-            m_selection->toggle(id);
+        clickSelect(m_camera.screenToWorld(releasePos), keep);
     } else {
         const Vec2d a = m_camera.screenToWorld(m_rubberStart);
         const Vec2d b = m_camera.screenToWorld(releasePos);
@@ -1108,6 +1243,7 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
                 m_selection->add(id);
         }
     }
+    emit clicked(); // E5: a gesture, not a programmatic change
     emit interaction();
 }
 

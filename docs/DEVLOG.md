@@ -4,6 +4,479 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 (nuit, 2) — E2 : sélection, inspection et filtre dans l'éditeur PCB ✅
+
+**Mandat.** Carte `t_3c40ab23`, deuxième carte du chantier « éditeur PCB », après E1. Rendre la carte
+**sélectionnable et inspectable** comme un outil CAM : clic sur un objet, sélection multiple, objet sous le
+curseur nommé dans la barre d'état, dock Propriétés alimenté par le modèle S5, et le langage de requête M4
+utilisé comme **filtre** dans l'interface — plus une règle de **priorité de sélection** documentée plutôt que
+laissée au hasard du parcours.
+
+**Le choix qui n'était pas laissé au hasard.** Un clic prend l'objet que le rendu peint **en dernier** :
+
+1. **rang de couche décroissant** (drill/contour 95‑96, overlay 40, mask 35, paste 30, cuivre haut 20,
+   cuivre bas 10) ;
+2. **pastille d'abord** à rang égal (le terminal qu'on vise — règle mesurée par E5, « cliquer un pad pour
+   allumer son net » : son centre était pris par une piste sans net) ;
+3. **trait avant surface** à rang égal (une piste à 0,01 mm est une preuve plus précise que « quelque part
+   dans ce plan de masse ») ;
+4. **distance**, puis 5. **ordre de dessin**.
+
+La règle vit une seule fois (`render/HitTest.h`) : canevas, `PCBPICK` et `query pick` ne peuvent pas diverger.
+**La pile n'existe que sur une carte** : un schéma a lui aussi des couches rangées (fils au‑dessus des
+symboles) et ranger par elles faisait gagner un fil à 1,3 mm contre la broche sous le curseur — sur tout
+document sans tag `pcb.*`, les rangs sont forcés égaux et l'ordre retombe sur la distance. `pick()` garde son
+contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la règle du clic.
+
+**Trois défauts trouvés en écrivant la preuve, corrigés à la racine.**
+
+1. **Un pad n'était pas cliquable en son milieu** — trouvé deux fois, indépendamment : le commit `0c8eb47`
+   (E5, autre clone) et cette carte. Fusionnés en **une** règle : un pad, un fill, une région sont des
+   surfaces pleines (test pair‑impair sur le contour fermé, y compris la polyligne fermée qui pose
+   `closed=false` parce que sa fermeture est ajoutée explicitement).
+2. **Un plan de masse avalait tous les clics de sa couche** : une fois les régions « pleines », le GND de
+   S5M0PCBA1 (14 contours couvrant la carte) était à distance 0 partout. D'où le cran « trait avant
+   surface » : mesuré au point de la piste 681, `region` (0,000 mm) → `track` (0,0098 mm).
+3. **Un schéma n'est pas une pile** : cf. ci‑dessus ; mesuré sur S5M0PCBA1.SchDoc (fil « Fils » rang 20 à
+   1,27 mm gagnant contre la broche à 0).
+
+**Livré.**
+
+- `core/pcb/Inspect.{h,cpp}` — inspection d'un objet (rôle, couche + numéro Altium + rang, net, composant,
+  pastille, texte, bornes, tags bruts), d'un **net** (pastilles triées, compteurs cuivre, objets *sur* le net
+  au sens d'`InNet`, et le nombre d'entités porteuses du tag — les anneaux de perçage et la soie en sont
+  exclus) et d'un **composant** (empreinte, couche, origine, rotation, pastilles, nets). Une implémentation,
+  trois lecteurs : barre d'état, dock Propriétés, commande.
+- **La table des composants entre dans le document** : le `.PcbDoc` dit l'empreinte (`PATTERN`) dans
+  `Components6` et **aucun tag d'entité ne la porte**. L'importeur écrit `pcb_components` (nouvelle méta du
+  document, persistée dans le `.vkd`) ; un document plus ancien répond « inconnue » au lieu de deviner une
+  empreinte à partir des pastilles. Vérifié : `PCBINSPECT COMPONENT C101` → `R_0603`, `PCB_Cu_Top`, 2 pads.
+- `PCBPICK [ADD|TOGGLE] <point>` et `PCBINSPECT [SELECTED|OBJECT|NET|COMPONENT]` — le pendant headless exact
+  du clic et du dock ; `PCBPICK` publie la **pile entière** (rang, distance, masqué/verrouillé par candidat),
+  donc « pourquoi cet objet » est une sortie.
+- **`QUERY FILTER <expr>`** — le geste Altium (F12) posé sur M4 **sans rien changer à M4** : `QUERY MASK`
+  continue d'atténuer **le résultat** (contrat de `tests/test_query.cpp`, et la phrase d'`AGENT.md` qui
+  disait « le reste » est corrigée), `FILTER` masque le **complément** et sélectionne les trouvés ;
+  `QUERY UNMASK` rend le **même** digest de visibilité.
+- **Interface** : barre d'état qui nomme et surligne l'objet sous le curseur (`pad 1 · PCB_Multi · net GND ·
+  C101.1`) ; dock Propriétés avec `pcb rôle`, `pcb couche`, `pcb net`, `pcb pastille`, `pcb composant`, plus
+  le cumul du net (`net membres`, `net pastilles`) et du composant (`composant empreinte`, `composant
+  couche`, `composant pastilles`) ; entrée de filtre au‑dessus du canevas (Entrée = filtrer, Ctrl+Entrée =
+  sélectionner, Échap/bouton = lever). `query ui` publie `selection`, `hover`, `filter`, `mask` (compte +
+  digest), `focusWidget`, `windowActive`, et les rectangles de l'entrée et du bouton ; `query pick X Y
+  [companion]` rend la pile du canevas en JSON.
+- `docs/AGENT.md` §7f (grammaire, règle, conséquence pratique du zoom) ; le `query pick` d'E5 répond
+  désormais avec la **règle du clic** et non « au plus proche ».
+
+**Preuves (sorties brutes, base fusionnée `origin/main` = `425a930`).**
+
+- Suite complète : **658 cas · 654 verts · 4 sautés · 12 811 assertions · 0 échec** (baseline avant la
+  carte : 621 · 612 · 9 · 11 998). Les 7 nouveaux cas (`tests/test_pcb_inspect.cpp`) couvrent inspection
+  objet/net/composant, priorité (rang qui bat la distance, stabilité sous permutation de l'ordre de dessin),
+  pad plein vs dessin, et le filtre avec son aller‑retour de digest.
+- `gui-smoke.sh` sous Xvfb, socket **et unité** privés : **537 vérifications, 0 échec, 0 sauté**
+  (`gui-smoke: ALL GREEN (537 checks)`). Le bloc `pcb2:` (49 vérifications) : trois clics réels sur trois
+  objets nommés de `S5M0PCBA1` — pad 99 (`V_batt`, `VREG_5V`), texte 2 (designator `C106`), piste 681
+  (`NetPIC24F_15`, cliquée avec la famille `texts` masquée) —, survol nommé, dock (`pcb rôle`,
+  `composant empreinte` = `SAMTEC_DW-03-08-T-S-225`), point de priorité (134.0934, 47.6043 : soie rang 40 à
+  0,186 mm choisie devant une région de cuivre à 0,000 mm, réponse stable sur trois demandes), filtre tapé
+  au clavier dans l'entrée (47 pads GND sélectionnés, 1472 objets atténués, digest `524508e4…` →
+  `90aa9e8c…` puis **retour identique**), captures `e2_board.png`, `e2_pad.png`, `e2_priority.png`,
+  `e2_filter.png`, `e2_unmasked.png` (dhash **0** entre l'état initial et l'état après levée du masque).
+- La phase E5 (lien schéma↔PCB, carte déjà close) **reste verte** : son clic de pad se fait désormais avec
+  les deux couches d'overlay éteintes et le point **choisi** (un pad dont le clic prend bien le pad), au lieu
+  d'un point fixe qui, sous la nouvelle règle, tombait sur un arc de soie de 0,4 mm.
+
+**Pièges notés pour la suite.**
+
+- `xdotool` sous Xvfb **sans gestionnaire de fenêtres** : Qt ne devient jamais « actif », les raccourcis
+  clavier ne partent pas et les frappes vont au champ qui a le focus. Le harnais active la fenêtre
+  (`xdotool windowfocus`), **clique** l'entrée de filtre (dont `query ui` publie le rectangle) puis tape.
+  Deux harnais sur la même machine se tuaient mutuellement l'unité `vikicad-gui` (249 puis 349 faux échecs,
+  mesurés) : l'unité est maintenant `vikicad-gui-$$` (et `VIKICAD_SMOKE_UNIT` pour la forcer).
+- Une barre d'outils ajoutée sans `addToolBarBreak()` se range à droite de la précédente : le champ de filtre
+  s'est retrouvé à x=1506 dans une fenêtre de 1400 px, donc invisible et intypable.
+- Une couche éteinte reste **cliquable** si on ne l'exclut pas explicitement du pick : corrigé (le contrat
+  « ce qui n'est pas peint n'est pas cliquable » couvre maintenant couches et familles).
+
+---
+
+## 2026-11-30 (nuit) — E4 : les règles DRC s'éditent et s'inspectent à l'écran ✅
+
+**Mandat.** Carte `t_23169433` (chantier « éditeur PCB »). Question de Lex, mot pour mot : « ni où
+vérifier/éditer mes règles DRC ». Le modèle existait entièrement en commandes (`PCBRULES`, `RULESET`,
+`PCBCLEARANCE`, `PCBCONSTRAINT`) et **rien** n'était visible : `grep pcbDesign gui/` rendait zéro.
+
+**Ce qui manquait, mesuré avant d'écrire.** Trois choses, et la première est celle qui rendait les deux autres
+inutiles : le modèle de design n'était **pas journalisé** (`setPcbDesign`, « choix v1 ») — aucune édition
+n'aurait pu être annulée ; aucune commande n'éditait une **valeur** de règle ni un **membre de classe**
+(`RULESET APPLY` et `PCBCLEARANCE SET` changeaient le modèle hors transaction) ; et aucune fonction du noyau
+ne rendait la liste ordonnée des règles qui s'appliquent **avec leur origine**.
+
+**Livré (quatre unités, même branche `bigb/pcb-rules-ui`).**
+
+1. **Le modèle se journalise.** `Document::setPcbDesign` enregistre un `Change::Kind::Design` (le blob
+   `pcb_design` avant/après) **quand une transaction est ouverte** ; l'importeur et le chargeur de fichier
+   écrivent hors transaction et restent directs. Un geste = un undo, et la preuve est le **digest identique**,
+   pas un contrôle ponctuel.
+2. **Les gestes sont dans le noyau**, `core/pcb/RuleEdit.{h,cpp}` : `setRuleParam` (une valeur, retypée par
+   `makeRuleParam` — `12mil` garde ses millimètres), `setRuleEnabled`, `setSetPriority`, `setSetApplied`,
+   `add/removeClassMember`, `designHash`. Chaque refus est motivé et nomme ce qui existe : **un paramètre que
+   la règle ne porte pas est refusé, jamais inventé** ; priorité < 1 refusée ; membre en double refusé.
+   `PCBRULE SET|ENABLE|DISABLE|PRIORITY|INSPECT|DIGEST|LIST` et `PCBCLASS ADD|REMOVE|LIST` sont la face
+   ligne de commande des mêmes fonctions (noms à espaces entre guillemets), et `RULESET APPLY|IMPORT` /
+   `PCBCLEARANCE SET|DEFAULT|CLEAR` passent désormais en transaction.
+3. **L'inspecteur ne décide de rien**, `core/pcb/EffectiveRules.{h,cpp}` : `effectiveRuleRows` liste chaque
+   règle qui **revendique** un sujet, dans l'ordre de la résolution (rang M5c, puis priorité de règle, puis
+   priorité de set, puis ordre de fichier), avec son **origine** (`pcb` règle d'un set nommé, `class` quand
+   elle s'applique par `InNetClass(…)`, `schema` pour une directive), la **gagnante** nommée par
+   `RuleLibrary::resolve` (M5a) et `resolveConstraint` (M5c), et un **conflit** rendu comme un conflit.
+   `DesignRules::verdicts` donne un verdict par règle, et un test épingle `Match ≡ resolve().candidates` :
+   la ligne et la résolution ne peuvent pas diverger. `PCBRULE INSPECT NET <net> [LAYER <n>]` imprime ces
+   lignes **et** dépose le sujet dans le `CommandContext` — le même sujet que le panneau affiche, donc
+   l'écran et la ligne de commande ne peuvent pas se contredire.
+4. **Les deux panneaux.** `BoardSetupPanel` : cinq onglets — pile (ordre de peinture), classes de nets
+   (famille, étiquette, **membres** avec ajout/retrait), rule sets (priorité **éditable en place** + règles du
+   set sélectionné), matrice de clearance (**grille 4×4** par paires, édition en place, vide = aucune entrée),
+   contraintes du schéma (en italique : c'est un autre document qui les dit) — et une ligne d'en-tête qui
+   imprime les compteurs de `PCBRULES`. `RuleInspectorPanel` : lignes ordonnées, gagnante en gras avec
+   `◀ wins`, conflit en encre rouge avec le mot CONFLICT et les deux origines. Tout geste passe par le
+   `CommandProcessor` **unique** (mêmes messages, même undo) ; le sujet suit la sélection du canevas quand
+   elle tient un objet porteur de `pcb.net`.
+5. **IPC, pour que le harnais lise l'écran sans OCR** : `boardsetup state|tab N|capture PATH` et
+   `ruleinspector state|capture`. `state` rend les chiffres **du panneau** (`rules`, `classes`, `sets`,
+   `matrixEntries`, `designSha256`, la grille de matrice, les règles du set avec chaque paramètre brut et ses
+   millimètres) ; `capture` prend **le panneau** (pas le canevas) et lui donne la place qu'un lecteur demande,
+   parce qu'une session Xvfb nue pose les docks en 284×246 (mesuré).
+
+**Preuves** (binaire **release**, le lanceur du bureau ; socket privé ; Xvfb ;
+`xvfb-run -a env QT_QPA_PLATFORM=xcb`). Captures dans `/home/lex/computer/captures/e4-pcb-rules/` :
+`board-setup-stack.png`, `board-setup-classes.png` (15 classes, la classe `S5M0PCBA1` sélectionnée, **82
+membres** listés), `board-setup-rules.png` (le set `altium-import`, priorité 1, *applied*, **37 règles**),
+`board-setup-matrix.png` (la grille pad/track/via/fill des deux côtés, `pad×track = 0.200`), `board-setup-schema.png`
+(la directive `WIDTH NET V_batt >= 5.00 mm`, en italique, entité 1520), `rules-inspector-net.png`,
+`rules-inspector-conflict.png`. Les sorties brutes sont à côté, dans `logs/`.
+
+1. **Compteurs de l'écran = `PCBRULES`**, même document :
+   `panel : 37 rule(s) in force · 15 class(es) · 1 rule set(s) · 0 clearance entr(ies) · 0 schematic
+   directive(s) · design sha256 7c0422d9332fca64` et, headless sur le même fichier,
+   `PCBRULES: classes 15:`, `PCBRULES: rule sets 1 (1 applied):`, `PCBRULES: rules in force 37 in 32 kind(s):`.
+2. **Le gagnant, deux fois.** Inspecteur sur le net `V_batt` (le premier net porteur du dessin) :
+   `Clearance — 1 row(s), 1 in force` → `[pcb] pcb rule 'Clearance' in set 'altium-import' (set priority 1,
+   rule priority 1) · scope All · rank 0 · 0.1016 mm · WINNER` ; idem `Width`. Le panneau rend
+   `winners ['Clearance:Clearance:altium-import', 'Width:Width:altium-import']` et `PCBRULES NET V_batt`
+   répond `Clearance: rule 'Clearance' priority 1 of set 'altium-import' (priority 1)` et
+   `Width: rule 'Width' priority 1 of set 'altium-import' (priority 1)` — **mêmes gagnantes**.
+3. **Conflit nommé, pas noyé.** `SCHCONSTRAINT ADD WIDTH NET V_batt 5.00` fait apparaître **deux** lignes
+   Width : `[schema] schematic directive on net V_batt (entity 1520) · rank 3 · 5.0000 mm · … · WINNER ·
+   CONFLICT` et `[pcb] pcb rule 'Width' … · rank 0 · 0.1016 mm · … · CONFLICT`, avec la raison
+   (« la directive est plus spécifique (net) que la règle (board-wide) ») — un net (rang 3) bat une règle
+   board-wide (rang 0), et les deux origines restent visibles.
+4. **Éditer puis UN undo.** `PCBRULE SET "altium-import" "Width" MINLIMIT 5mm` :
+   `design sha256 7c0422d9332fca64 → 7a41353efef8670d`, et `PCBDRC` passe de `0 violation(s)` (`narrowest
+   track 0.2000 mm`) à **400 violation(s)** — toutes les pistes de la carte sont plus étroites que 5 mm. Un
+   `UNDO` (`undid PCBRULE SET`) et les deux reviennent : digest
+   `7c0422d9332fca64f882614578a594d4838859368fe1c9385449fd78dbc52c06` et `0 violation(s)`. Même contrat pour
+   la matrice (`PCBCLEARANCE SET pad/track 0.20` → `undid PCBCLEARANCE SET` → digest initial).
+5. **`gui-smoke.sh` : ALL GREEN, 483 vérifications sur 483** (base fusionnée complète), dont un bloc `e4:` de
+   **34 vérifications**. Il
+   vérifie, dans cet ordre : compteurs écran == `PCBRULES` (calculés des deux côtés, jamais écrits en dur),
+   captures des onglets, largeur de capture ≥ 800 px, inspecteur ≥ 2 lignes, **le gagnant de l'inspecteur
+   cherché dans la sortie de `PCBRULES NET`**, le conflit (deux origines, gagnant schéma), la cellule de
+   matrice `0.200`, le digest après `UNDO`, l'édition de `Width` → DRC en échec → `UNDO` → DRC d'avant.
+   Sur la branche seule le `refdiff` échouait encore sur `S5M0PCBB1.GBL`/`GTL` (le défaut d'E1, carte
+   `t_d8d506b1`) : 450 PASS / 1 FAIL sur 451. La fusion d'`origin/main` apporte le correctif de B2 (comparaison
+   d'encre sur une grille commune, 32/32 couches) **et** les blocs E3/E5, et le harnais passe alors à
+   **483/483, zéro échec**.
+
+**Suite complète, sur la base fusionnée** (`origin/main` 03da4ab — E3 et E5 compris — + E4) :
+**651 cas · 647 verts · 4 sautés · 12 714 assertions · 0 échec**. Les 7 cas neufs portent 153 assertions ;
+aucune assertion existante n'est affaiblie. Sur la branche seule, avant fusion, la même suite donnait
+628 · 624 · 4 · 12 427 (base E1). Le seul contrat **mis à jour** est `ui: right docks tabified`, qui liste maintenant les cinq
+onglets du dock de droite (`Assembly,Board Setup,Effective rules,Layers,Properties`) : c'est la réalité
+nouvelle, pas un relâchement.
+
+**Pièges consignés.**
+- **`setPcbDesign` hors transaction est un piège silencieux** : journaliser *toujours* aurait transformé
+  l'import en étape d'undo (et fait échouer un `TransactionScope` non ouvert) ; ne journaliser *jamais* rendait
+  la preuve 3 impossible. La règle est « journalisé **si** une transaction est ouverte », et un `assert` de
+  non-imbrication existe déjà.
+- **Un `QTableWidgetItem` d'en-tête vertical posé avant sa ligne est jeté** : la matrice affichait
+  `1/2/3/4` au lieu de `pad/track/via/fill` (mesuré sur la première capture). Les étiquettes se posent dans
+  `refreshMatrix`, après `setRowCount`.
+- **Le thème est sombre** : une encre `QColor(30,30,30)` « lisible » sur fond clair rend des lignes vides à
+  l'écran (mesuré : tableau de l'inspecteur vide alors que les données étaient là). Les origines se teintent
+  à partir de `palette().color(QPalette::Text)`, et un conflit se marque par une **encre rouge** + le mot
+  CONFLICT, pas par un fond clair.
+- **Élargir un dock déplace tous les dhash de `refdiff`** : passer la zone de docks de 505 à 560 px a fait
+  échouer une couche Gerber de plus (`PCBA1.GBL 172 > 170`) et empiré les deux connues (`PCBB1.GBL 219 → 266`).
+  Les panneaux E4 n'imposent donc **aucune** largeur minimale ; c'est `capture` qui demande sa place. À
+  reproduire avant de conclure d'un dhash qui bouge.
+- **Deux `gui-smoke.sh` simultanés se tuaient mutuellement** : le nom d'unité systemd était fixe
+  (`vikicad-gui`) alors que la socket, elle, était déjà propre à l'instance. Mesuré : un run à **158 FAIL**,
+  tous « no running VikiCAD GUI », parce que l'autre harnais (worker E2, worktree `wt/e2`) faisait
+  `systemctl --user stop vikicad-gui` au milieu du mien. L'unité est maintenant
+  `${VIKICAD_SMOKE_UNIT:-vikicad-gui-$$}` (et `vikicad-refdiff-gui-$$` dans `gerber-ref-diff.sh`). Un harnais
+  qui tue une unité partagée est un harnais qui ment sur ce qu'il a mesuré.
+- **Deux workers du même profil tournaient sur `/home/lex/projects/vikiCAD`** (E2, E3, E5, B2 en plus de moi) :
+  travail dans un worktree privé (`/home/lex/wt/pcb-rules-ui`, branche `bigb/pcb-rules-ui`), fusion depuis un
+  checkout détaché — l'arbre partagé n'a jamais été touché.
+
+**Non fait, et nommé.** Les entrées de matrice **restreintes à une couche** ne s'éditent pas dans la grille
+(la cellule affiche `layer` et renvoie à `PCBCLEARANCE … LAYER`) ; on ne peut pas **ajouter** un paramètre à
+une règle (seulement modifier une valeur existante) ; aucun `.PcbDoc` n'est écrit — le modèle vit dans le
+`.vkd` ; et le sous-ensemble de portée reste celui de S6.
+
+## 2026-11-30 (nuit) — E5 : le lien schéma↔PCB se voit, et il se mesure ✅
+
+**Mandat.** Carte `t_24d19b60`. Question de Lex, mot pour mot : « je ne vois pas comment je peux faire le
+lien entre le schéma et le PCB ». M3 avait le moteur (`core/pcb/CrossSelect` : sélection ordonnée, digest,
+`SELECTPCB`/`SELECTSCH`/`REPOSITION`) et ne le montrait nulle part : aucun panneau, aucune vue compagne,
+aucun état de lien dans la GUI.
+
+**Livré.** Le canevas central est un `QSplitter` : le document édité à gauche, l'autre côté **à côté** à
+droite, dans une seconde `CanvasWidget` **en lecture seule** sur un second `Document` (pas de second
+`CommandProcessor`, pas de seconde fenêtre). Un seul entonnoir — `MainWindow::applyCrossSelection(refs)` —
+alimenté par le clic des deux côtés comme par les commandes ; la correspondance reste en core, l'interface
+copie.
+
+1. **Sélection croisée bidirectionnelle.** Cliquer une broche/un désignateur dans la feuille surligne
+   l'empreinte entière dans la carte (pads + soie), et réciproquement. La règle du geste est en core
+   (`pcb::linkPick`) : pin/légende → **composant**, pad/piste/via/fill/région/fil/étiquette/port → **net**.
+2. **Surbrillance de net des deux côtés**, nom affiché dans **les deux légendes**, chiffres identiques à
+   `NETLIST PCB` par construction (`netOnBoard` réutilise `buildConnectivity`).
+3. **Navigation croisée** aller-retour : `XGOTO <ref>` cadre les deux vues sur le composant ; le double-clic
+   sur un objet de la carte va au symbole, et l'inverse depuis la feuille.
+4. **Diagnostic visible** : les désignateurs présents d'un côté et pas de l'autre sont peints en orange dans
+   la légende de chaque vue, avec la graphie adverse quand ce n'est qu'un tiret contre un souligné.
+5. **Ce que l'IPC ajoute** : `companion <fichier>` / `companion -`, `pick2d X Y [companion|shift|double]`
+   (le geste, pas l'état interne), `query pick X Y`, `screenshot … window` (fenêtre entière, légendes
+   comprises) et `query ui` → `link{…}` avec **les deux digests** (celui que chaque vue calcule sur ses
+   propres entités), le net, l'écart nommé et les caméras des deux vues.
+
+**Preuves, sur le binaire release (celui du lanceur), socket privé, `xvfb-run -a env QT_QPA_PLATFORM=xcb`.**
+
+| preuve | mesure |
+|---|---|
+| 3 symboles cliqués dans la feuille | refs `C1 C2 C3` · digest carte **2c9ffc22ff7a…9fc2** = digest feuille **2c9ffc22ff7a…9fc2** · 12 entités carte, 15 feuille |
+| net `GND` allumé des deux côtés | carte **110** = `pads=47 copper=63` de `NETLIST PCB` · feuille **52** (42 broches + 10 fils) |
+| clic sur le pad C1 | net `V_batt`, **21** = `pads=8 copper=13` · feuille **11** |
+| navigation `XGOTO C1` | carte (136.438,33.056) → (141.532,41.329) · feuille (190.500,120.033) → (220.997,46.990) |
+| retour par geste (double-clic sur le pad C1) | carte recentrée sur (141.532,41.329) |
+| écart nommé | 43 désignateurs feuille / 48 carte, **42 appariés**, feuille-seule `VREG-5V`, carte-seule `C105 C106 R103 R104 U-A2-Accel VREG_5V`, paire `VREG-5V (sheet) = VREG_5V (board)` |
+
+Captures (fenêtre entière, deux vues + légendes) : `/home/lex/computer/captures/e5-sch-pcb-link/`
+`e5-1-three-symbols.png`, `e5-2-net-gnd.png`, `e5-3-goto-C1.png`, `e5-3b-back-from-pad.png`.
+
+`gui-smoke.sh`, sur l'arbre fusionné avec `origin/main` : **ALL GREEN, 449 vérifications** (rc=0) — dont
+les 32 `link:`. (Le run d'avant fusion laissait un FAIL, le `refdiff` GBL/GTL que E1 avait nommé ; B2 a
+corrigé l'instrument entre-temps : il mesure désormais son propre anticrénelage, et la couche passe.)
+Suite complète sur l'arbre fusionné : **644 cas · 640 verts · 4 sautés · 12 561 assertions · 0 échec**
+(avant E5 : 621/617/4/12 274 ; les +5 cas et +102 assertions d'E5 incluent les 8 assertions que les
+4 commandes neuves ajoutent à la table d'alias). Aucune assertion affaiblie.
+
+**Pièges consignés.**
+- **`hittest::pick` ne mesurait que le contour.** Cliquer au centre d'un pad de 1,5 mm ne sélectionnait
+  rien (tolérance 6 px = 0,69 mm au zoom d'ajustement), et là où un pad était atteint, un tracé **sans net**
+  passant dessous gagnait l'égalité — mesuré sur `S5M0PCBA1`, pad `V_batt` de C1 : `pick` rendait un
+  `track` sans net, donc « cliquer le pad pour allumer son net » n'allumait rien. Corrigé en core :
+  l'intérieur d'un cuivre fermé (pad/fill/région) vaut distance 0, et un pad gagne toute égalité. Les
+  cercles et rectangles de CAO restent piqués par leur contour (`PolylineEntity` émet `closed=false` et
+  **ajoute** le segment de fermeture : la boucle se reconnaît à `premier == dernier`).
+- **Un `QLabel` au-dessus du canevas ne survit pas à une capture de canevas.** Toute la légende est donc
+  **peinte** dans le canevas (côté, fichier, sélection, net, écart, texte ellipsé) : elle voyage avec
+  l'image.
+- **Deux runs de harnais se tuaient.** `gui-smoke.sh` et `gerber-ref-diff.sh` partageaient l'unité systemd
+  `vikicad-gui` ; quatre cartes de mon profil tournaient en parallèle (wt/e2, wt/pcb-rules-ui, vikiCAD-e3,
+  la mienne) et l'arrêt de l'unité par l'un tuait la GUI de l'autre : **349 faux FAIL, tous `E_CONNECT`**,
+  mesurés au premier run. Une unité par exécution (`vikicad-gui-$$`, exportée par le harnais à son
+  sous-script) est désormais la règle.
+- **Un prédicat de schéma ne tourne pas sur la carte ouverte** (`IsPin is a schematic predicate…`) : les
+  coordonnées de clic côté feuille se lisent avec le CLI headless sur le fichier, pas par `exec` sur la
+  carte.
+
+---
+
+## 2026-11-29 (nuit, 4) — E3 : tracer et éditer le cuivre, la largeur demandée aux règles ✅
+
+**Mandat.** Carte `t_950e8f51`, troisième du chantier « éditeur PCB » : « tracer et éditer pistes et vias,
+largeur issue des règles, DRC en garde-fou ». E2 (sélection/inspection) tournait en parallèle sur le même
+checkout : le travail a été fait dans un **worktree privé** (`/home/lex/projects/vikiCAD-e3`, branche
+`bigb/pcb-routing`), et il ne dépend d'aucune ligne de E2 — le geste de routage ne touche ni la sélection ni
+l'inspection.
+
+**Ce qui manquait.** Le modèle PCB savait mesurer (`PCBDRC`, M5b/M5c), glosser (M7), afficher et filtrer (E1).
+Il ne savait pas **poser** de cuivre : aucune commande ne créait une piste ou un via, la largeur d'une piste
+n'existait qu'en lecture, et rien n'empêchait un tracé de passer à travers le net voisin.
+
+**Livré (trois commits, `53694bb` + `ee7aeb3` + le présent).**
+
+1. **`core/pcb/Route.{h,cpp}`** — le geste, en fonctions pures du document et du modèle de règles. **Aucun
+   nombre n'est écrit en dur** : les trois qui pilotent une piste sont **demandés**, par net *et par couche*,
+   par la même chaîne que `PCBDRC` (portée de règle → priorité du jeu appliqué → paramètre → matrice de
+   clearance) :
+   - **largeur** : `PREFEREDWIDTH` de la règle `Width` (l'orthographe d'Altium, un seul R ; `MIDLAYERn_PREFWIDTH`
+     pour le cuivre interne ; `MINLIMIT` — nommé comme tel — sur une carte qui ne déclare aucune largeur
+     préférée). Le rapport dit **quel** paramètre a répondu, donc « la dernière largeur utilisée » ne peut pas
+     se faire passer pour une règle ; et une directive de largeur venue du **schéma** (M5c), si elle est plus
+     stricte, élargit la piste et le rapport cite son origine ;
+   - **angle** : `CORNERSTYLE` de la règle `RoutingCorners` (`45-Degree` sur les deux cartes S5M0) ;
+   - **via** : `WIDTH`/`HOLEWIDTH` de la règle `RoutingVias`, recoupés avec les bornes `MINLIMIT`/`MAXLIMIT` de
+     `HoleSize` ; sans règle de via, **aucun via n'est inventé** et le changement de couche est refusé.
+2. **Mesuré AVANT d'écrire.** Chaque segment candidat passe par `pcb::probeSegment` (la même chaîne, la même
+   distance, la même tolérance que le DRC) ; un segment qui violerait la clearance est **refusé avec ses
+   chiffres** (distance, gap requis, net trop proche) et **rien n'est muté** — le digest ne bouge pas.
+   `FORCE` l'écrit quand même et le rapport dit que la violation appartient désormais au DRC : c'est ce qui
+   rend le garde-fou **prouvable** au lieu d'affirmé.
+3. **Commandes** : `PCBROUTE [NET <net>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`
+   (avec des points = tracé d'un coup, sans point = **le geste** : un point de départ, un point par clic,
+   Entrée ou double-clic pour finir, Échap pour abandonner, `VIA <layer>` pour changer de couche avec pose du
+   via, `BACK` pour retirer le dernier segment) ; `PCBTRACKDEL [NET <name>] [<id>…]` (un segment, ou tout le
+   net — les pads ne sont jamais supprimés) ; `PCBTRACKMOVE <from> <to>` (déplace une **extrémité** et entraîne
+   les segments du même net et de la même couche qui s'y terminent : la piste **se plie** au lieu de se
+   déchirer). Le **net est adopté** du cuivre sous le premier point quand l'appelant ne le nomme pas : cliquer
+   un pad, c'est nommer son net.
+4. **Une transaction par geste** : le tracé entier (n segments + vias) vit dans un seul `TransactionScope`, donc
+   **un seul undo** le reprend — prouvé au digest *et* aux pixels.
+5. **Le signal avant validation, visible** : le canevas dessine le segment en cours **à la largeur qu'il aura**
+   (le canevas convertit une largeur monde en pixels), et en **magenta** `0xFF00FF` — couleur qu'aucune couche
+   de la palette CAM n'utilise — dès que la sonde sait qu'il serait refusé. Deux changements de canevas
+   l'accompagnent : un **double-clic termine** une commande qui demande un point, et un **clic répond à un
+   prompt d'options** par son défaut (même règle que le prompt mot-clé), pour que « PCBROUTE puis clic sur le
+   pad » démarre le tracé.
+6. **`SNAP ON|OFF`**, à côté de `GRID` et pour la même raison : le snap est de l'état de **vue**, et une mesure
+   de geste géométrique doit pouvoir dire « clique le centre du pad, exactement » (avec le snap actif, un clic
+   à 0,3 mm du milieu d'un bord de pad est déplacé dessus : on mesurerait le snap, pas le geste).
+7. **La table des couches Altium déménage** dans `core/pcb/LayerTable.h` : le lecteur la partage désormais avec
+   le routeur, qui doit poser une piste neuve sur la couche que l'utilisateur a nommée (une seule source de
+   vérité au lieu de deux).
+
+**Preuves brutes.**
+
+*Headless, sur `S5M0PCBA1` (`NetD10_1`, D10.1 ↔ R114.1), une seule invocation :*
+
+```
+PCBTRACKDEL NET NetD10_1                     → 2 copper object(s) deleted
+PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.795,54.0 137.3,52.15
+  width 0.2000 mm from PREFEREDWIDTH · rule 'Width' [altium-import]
+  angle 45° (rule 'RoutingCorners' CORNERSTYLE = 45-Degree)
+  written 3 segment(s), 1 corner(s), 0 via(s) · 4.255 mm
+  ends start pad D10.1 (NetD10_1) · end pad R114.1 (NetD10_1)
+  closest 0.5184 mm to net NetD10_2
+PCBDRC   → width 401 objets (398 + 3), 0 violation ; clearance 131 556 paires, 0 violation
+```
+Avec `VIA 32` : `4 segments, 1 via — « via 0.7000 mm (drill 0.3000 mm) joining layers 1-32 »`.
+Avec `WIDTH 0.05` : refusé avant tout cuivre — « 0.0500 mm is narrower than the rule allows (0.1016 mm) ».
+Changer la règle change la largeur : un jeu `tight` en priorité 1 disant `PREFEREDWIDTH 0.4mm` fait poser
+0,4000 mm sur le même net (cas de test dédié).
+
+*Le geste, par de VRAIS clics X11* (`scripts/pcb-route-bench.sh`, socket privé, xdotool sous Xvfb, **24/24 vert
+en debug et en release**) : `SNAP OFF`, huit crans de molette à **37,532 px/mm**, puis trois clics et un
+double-clic dans la fenêtre →
+`NET NetD10_1 pads=2 copper=3 (t3 a0 v0)` · `PCBDRC` **0 violation**, 401 objets de largeur · la piste posée
+change **1249 pixels** de canevas, **un seul UNDO rend la capture identique (0 pixel changé)** et le digest
+égal à sa valeur d'avant le tracé (`9607607f…`) · un segment en cours pointé à travers le pad du net voisin est
+peint en magenta (**239 pixels** magenta comptés dans la capture) et **Échap laisse le digest intact**.
+Captures dans `/home/lex/computer/captures/e3-pcb-routing/` : `e3-01-avant.png`, `e3-02-pendant.png` (bande de
+routage), `e3-03-apres.png` (la piste), `e3-04-undo.png` (identique à 01), `e3-05-refus-magenta.png`. Les
+captures debug et release sont **bit-identiques** (md5 `607ec861…` pour `e3-03`), et la release a été
+reconstruite dans le worktree E3 (`build/release/gui/vikicad`, 23h59) **et c'est avec elle que les 24
+vérifications ont tourné**.
+
+**Réserve nommée, et elle compte.** Le lanceur du bureau exécute
+`/home/lex/projects/vikiCAD/build/release/gui/vikicad` — la release du **checkout partagé**, qui est en ce
+moment sur une AUTRE branche (`bigb/sch-pcb-link`, E5 en cours, arbre non commité) : ce binaire ne contient donc
+pas encore E3. Le reconstruire là-bas maintenant compilerait le travail non fusionné de E5, ou déposerait un
+binaire E3 que ninja croirait à jour pour leurs sources (le pire des deux : Lex lancerait un binaire qui n'est
+ni le leur ni le mien). Il n'a donc pas été touché : il prendra E3 à la première reconstruction depuis `main`,
+que `main` contient déjà (`4e5c5d0`, vérifié sur `origin/main`). Cinq workers sur un seul checkout, c'est la
+cause ; c'est aussi la raison du worktree privé de cette carte.
+
+*Suite* : **636 cas · 632 verts · 4 sautés · 12 451 assertions · 0 échec** (avant : 621/617/4/12 274 ; les 15 cas
+neufs de `tests/test_pcb_route.cpp` en ajoutent 169, le reste vient du test du tableau d'alias, qui compte les
+commandes déclarées — `PCBROUTE`, `PCBTRACKDEL`, `PCBTRACKMOVE`, `SNAP`). Aucune assertion existante affaiblie.
+
+*`gui-smoke.sh`* : **417 vérifications, TOUT VERT**, sous Xvfb et socket privé. Avant la fusion de `origin/main`,
+deux lignes `refdiff` étaient rouges sur `S5M0PCBB1.GBL`/`.GTL` (dhash 219/228) — celles et les mêmes qu'a
+laissées E1, carte B2 `t_d8d506b1` ; **B2 ayant été fusionnée entre-temps** (l'instrument mesurait son propre
+anticrénelage), ces deux lignes sont vertes et le harnais est complet : c'est la mesure d'après fusion qui est
+citée ici.
+
+**Pièges consignés.**
+- **`connect exec "PCBROUTE"` ne démarre pas un geste** : l'IPC passe la ligne en mode strict, les Finishes
+  implicites referment la commande. Un geste se démarre donc **au clavier dans la fenêtre** (c'est ce que fait
+  le harnais, et c'est plus honnête : l'IPC ne dessine pas).
+- **Un clic ne fournit pas de point à un prompt Text** : la commande à options restait muette au premier clic.
+  Corrigé (clic = défaut du prompt), et c'est ce qui rend « PCBROUTE puis clic sur le pad » vrai.
+- **Une règle Width en deux objets de même nom** (`MINLIMIT` dans l'un, `PREFEREDWIDTH` dans l'autre) fait
+  répondre le premier du fichier : le fixture de test a dû être écrit en **une** règle portant les deux
+  paramètres. Le modèle ne fusionne pas deux règles homonymes, et c'est voulu.
+- **Le garde-fou « transaction ouverte » du module est réel** : trois des premiers cas de test échouaient
+  parce qu'ils appelaient `traceRoute` hors transaction — le module refusait d'écrire, ce qui est exactement
+  le comportement demandé.
+---
+
+## 2026-11-29 (nuit, 3) — B2 : refdiff PCBB1 GBL/GTL — l'instrument mesurait son propre anticrénelage ✅
+
+**Mandat.** Carte `t_d8d506b1`, fille de E1. `scripts/gerber-ref-diff.sh` échouait sur **2 des 32 couches** des
+kits S5M0 (`S5M0PCBB1.GBL` dhash=205 ink=5 %, `.GTL` dhash=223 ink=2 %), défaut reproduit sur un worktree propre
+d'`origin/main`. Trois pistes étaient ouvertes : trous de zone (`fill`/`region`/`region_hole`), polarité claire
+(LPC), pastilles flashées vs tracées.
+
+**Ce que la mesure a écarté avant de conclure.**
+
+- **Trous de région.** Les 532 régions des quatre fichiers de cuivre (112 + 132 + 114 + 174) ont **un seul
+  contour réel** : le second `D02` est un terminateur nu (`D02*`), pas un contour imbriqué. L'absence de
+  soustraction de trous dans `HatchEntity` (`// v1: rings filled individually`) n'est donc **pas exercée** par
+  ces kits et ne peut pas être la cause.
+- **Polarité.** Un seul `%LPC*%` dans le GBL, un `%LPD*%` : rien qui pèse 2 à 5 % d'encre.
+- **Différence spatiale.** XOR des deux masques, recalé à la même échelle : **92,4 % des pixels divergents sont
+  à ±1 px d'un bord** de la référence, 99,5 % à ±2 px ; 0,4 % de pixels « référence seule » contre 6,7 % de
+  « vikiCAD seule ». Aucune forme manquante, ajoutée ni remplie — le désaccord est un **halo de bord**.
+
+**La cause, nommée : deux biais de l'instrument, pas du rendu.**
+
+1. Le masque VikiCAD déclarait encre **tout** pixel à plus de 30/765 du fond : un pixel couvert à 12 % par
+   l'anticrénelage comptait pour 100 %, épaississant chaque bord vikiCAD d'environ 1 px.
+2. Les deux rasters n'ont pas la même nature : gerbv exporte à **400 dpi** (0,064 mm/px, bords durs) ; la capture
+   est le canevas au zoom d'ajustement (≈150 dpi, anticrénelé). Agrandir le rendu grossier dans le cadre fin puis
+   le binariser convertit sa rampe d'anticrénelage de 1-2 px en encre pleine.
+
+**Livré — `scripts/gerber-ref-diff.sh`, seuils inchangés (170 bits / 3 %).** `ink_cmp` compare désormais des
+**cartes de couverture sur une grille commune** : la référence reste un masque 0/255 à son dpi natif, puis est
+moyennée en surface (filtre BOX) vers la grille de la capture ; la capture devient une couverture par pixel
+(projection de la couleur sur l'axe fond→encre, bornée à [0,1]), donc un pixel à moitié couvert pèse une moitié.
+La grille commune est la plus grossière des deux — on ne fabrique jamais de l'encre avec la rampe d'un rendu
+grossier. En-tête du script réécrit avec les mesures et la justification.
+
+| couche | ancien instrument | nouveau |
+|---|---|---|
+| `S5M0PCBB1.GBL` | dhash **219** · encre 84,5 % / 89,2 % (Δ 4,8) → FAIL | dhash **100** · 82,0 % / 81,8 % (Δ 0,3) → PASS |
+| `S5M0PCBB1.GTL` | dhash **228** · Δ 1,7 → FAIL | dhash **51** · Δ 0,2 → PASS |
+
+**Preuves.**
+
+- Harnais complet, worktree `bigb/refdiff-pcbb1` sur `d9589a0`, build neuf :
+  `xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/gerber-ref-diff.sh` → **ALL GREEN (32 layers)**, 32 PASS.
+  Pire dhash **147** (`PCBB1.TXT`, disques de perçage à la limite de résolution de la capture), puis 100
+  (GBL), 83 (GM15) ; médiane ≈ 24 ; ink-delta 0-2 points.
+- Suite complète : `xvfb-run -a env QT_QPA_PLATFORM=xcb ./build/debug/tests/vikicad-tests` →
+  **621 cas · 617 verts · 4 sautés · 12 274 assertions · 0 échec** (identique à la baseline d'E1 ; sans
+  `xvfb`, 9 cas sautent au lieu de 4 — c'est un besoin d'affichage, pas une régression).
+- **Sensibilité de l'instrument, mesurée sur captures mutées** (le garde-fou contre un instrument devenu
+  aveugle) : un trou de zone rempli (60×40 px) et une perte de cuivre de **3,76 %** sortent en **FAIL** ; un patch
+  de 0,55 % et une translation de 2 px passent — c'est la sensibilité de conception (3 % / 170 bits), identique
+  avant et après. Le harnais n'a pas été affaibli : il a cessé de compter son propre anticrénelage.
+
+**Limite latente consignée, non corrigée (hors périmètre de la carte).** `HatchEntity` peint chaque anneau plein
+sans soustraction de trous : un Gerber dont une région `G36/G37` porterait des contours **imbriqués** serait
+sur-encré, et gerbv verrait le trou. Les kits S5M0 n'en contiennent aucun (mesuré ci-dessus) : c'est la seule
+famille de défaut que ces 32 couches ne peuvent pas révéler.
+
+---
+---
+
+
 ## 2026-11-29 (nuit, 2) — E1 : le PCB s'ouvre enfin comme un PCB ✅
 
 **Mandat.** Carte `t_4a7949f3` (socle du chantier « éditeur PCB »). Déclencheur, mot pour mot : « je ne vois pas

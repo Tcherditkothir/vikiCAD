@@ -2,6 +2,112 @@
 
 ## Unreleased
 
+- **PCB selection, inspection and the F12 filter (E2).** A click on a board now
+  takes what the renderer painted last — layer rank, then a pad, then a stroke
+  before an area, then distance, then draw order (`render/HitTest.h`, one rule
+  shared by the canvas, `PCBPICK` and `query pick`) — and the "stack" is a BOARD
+  fact only: off a board the ranks are forced equal and picking stays
+  nearest-first, which is what a schematic needs (a wire 1.3 mm away must not
+  beat the pin under the cursor). `pcb/Inspect` answers for an object (role,
+  layer + Altium number + rank, net, component, pad, raw tags), a net (pads,
+  copper counts, the objects `InNet` addresses) and a component (footprint —
+  now carried by the document's `pcb_components` table, the one field no entity
+  tag had — layer, origin, pads, nets); the Properties dock, the status-bar
+  hover line and `PCBINSPECT` all read it. `QUERY FILTER <expr>` is Altium's
+  filter on top of M4 without touching M4: the matches become the selection, the
+  rest is dimmed AND locked, and `QUERY UNMASK` restores the exact visibility
+  digest. New GUI: a status-bar readout of the object under the cursor, a filter
+  entry above the canvas (Enter / Ctrl+Enter / Escape), and `query ui` exposing
+  selection, hover, filter, mask count + digest and the widget rectangles.
+
+- **PCB rules on screen (E4): Board Setup and the effective-rules inspector.**
+  The design model (`pcb_design`: net classes, rule sets, clearance matrix,
+  schematic directives) is now editable from the GUI and readable by an agent.
+  `Document::setPcbDesign` is JOURNALED inside an open transaction
+  (`Change::Kind::Design`), so a rule value, a set priority or a class
+  membership is undone by ONE undo — the design digest comes back identical
+  (`7c0422d9…` on S5M0PCBA1). New kernel surface: `core/pcb/RuleEdit.h`
+  (`setRuleParam`, `setRuleEnabled`, `setSetPriority`, `setSetApplied`,
+  `add/removeClassMember`, `designHash`; a parameter a rule does not carry is
+  refused with the ones that exist, never invented) and
+  `core/pcb/EffectiveRules.h` (`effectiveRuleRows`: every rule claiming a
+  subject, in resolution order, with its origin — pcb rule of a set, rule
+  applying through a net class, schematic directive — and the winner named by
+  `RuleLibrary::resolve`/`resolveConstraint`; a conflict stays a conflict).
+  `DesignRules::verdicts` exposes one verdict per rule so the rows and
+  `resolve()` cannot drift. New commands: `PCBRULE
+  LIST|SET|ENABLE|DISABLE|PRIORITY|INSPECT|DIGEST`, `PCBCLASS LIST|ADD|REMOVE`
+  (quote names with spaces); `RULESET APPLY|IMPORT` and `PCBCLEARANCE
+  SET|DEFAULT|CLEAR` now run in a transaction. GUI: a **Board Setup** dock
+  (stack, net classes with members, rule sets with an editable priority, the
+  clearance matrix as an editable 4×4 grid, schematic directives in italic) and
+  an **Effective rules** dock (ordered rows, winner in bold, conflicts in red),
+  every gesture routed through the single `CommandProcessor`; IPC
+  `boardsetup state|tab N|capture PATH` and `ruleinspector state|capture` expose
+  the panels' own numbers and capture the panel itself. Measured on S5M0PCBA1:
+  37 rules in force, 15 classes, 1 applied set — the same numbers `PCBRULES`
+  prints; the inspector's winner equals `PCBRULES NET`'s; setting the Width rule
+  to 5 mm turns `PCBDRC` from 0 into 400 violations and one undo restores both
+  the digest and the verdict. `gui-smoke.sh` is green (483/483 checks on the
+  merged base, 34 of them the new `e4:` block). Suite: 651 cases / 647 passed /
+  4 skipped / 12 714 assertions.
+=======
+- **Schematic↔PCB link, visible (E5).** The engine of M3 (`core/pcb/CrossSelect`)
+  reported the link to a terminal; it is now a thing you SEE. The central area
+  is a splitter: the edited document on the left, the other side beside it in a
+  second, READ-ONLY canvas on a second `Document` (no second processor, no
+  second window, nothing persisted). One funnel mirrors an ordered designator
+  selection into both selections — fed by a click in either canvas and by the
+  commands. New commands: `XLINK [<file>]` (the diagnostic in words: matched /
+  sheet-only / board-only designators, the same-part-two-spellings pairs, shared
+  net names), `XSELECT REFS …|WHERE …`, `XNET <name>` (one net lit on both sides,
+  counted by the same builder `NETLIST PCB` prints), `XGOTO <ref>` (centre both
+  views). The gesture rule lives in core (`pcb::linkPick`): a pin/designator/
+  caption means its COMPONENT, every other conductor (pad, track, via, fill,
+  region, wire, net label, port) means its NET — and a pad carries both, so the
+  net wins, because "click a pad to light the net" is the everyday gesture.
+  Each view paints its own caption (side, file, selection, highlighted net, and
+  the gap in orange, with the other side's spelling), so a screenshot carries
+  the evidence. IPC: `companion FILE` / `companion -`, `pick2d X Y [companion]
+  [shift] [double]` (the real gesture, not a hand-built selection), `query pick
+  X Y`, `screenshot … window` (whole window), and `query ui` → `link{…}` with
+  the digest EACH view computes over its own entities. Measured on the real
+  S5M0PCBA1 pair: three symbols clicked in the sheet → three footprints lit,
+  identical digests `2c9ffc22…`; GND lights 110 objects on the board (47 pads +
+  63 copper, exactly the NETLIST PCB line) and 52 on the sheet; VREG-5V (sheet)
+  vs VREG_5V (board) is badged in both views. Root-cause fix found on the way:
+  `hittest::pick` only measured the distance to an OUTLINE, so clicking the
+  middle of a 1.5 mm pad selected nothing and a net-less track under the pad won
+  the tie — the interior of a closed copper shape now counts as a hit and a pad
+  wins every tie. `gui-smoke.sh` / `gerber-ref-diff.sh` now use a per-run systemd
+  unit (`vikicad-gui-$$`): a shared unit name made two harness runs on one
+  machine kill each other's GUI.
+- **PCB routing (E3): lay and edit copper, with the board's own rules as the only
+  source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
+  [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line
+  the route is laid in one transaction; with none, the command IS the gesture (a
+  start point, a point per click, Enter or a double-click to end, Escape to abandon,
+  `VIA <layer>` to change layer with the via put down, `BACK` to take back the last
+  segment). The width is the Width rule's `PREFEREDWIDTH` per layer (Altium's own
+  spelling; `MINLIMIT`, named as such, when no preferred width is stated), the elbow
+  mode is RoutingCorners' `CORNERSTYLE`, the via is RoutingVias' `WIDTH`/`HOLEWIDTH`
+  checked against HoleSize — never "the last width used", and a schematic width
+  directive (M5c) widens the track when it is stricter. Every candidate segment is
+  measured by `pcb::probeSegment` BEFORE it is written: a segment that would break
+  clearance is refused with its numbers and nothing is mutated (`FORCE` writes it and
+  the report hands the violation to `PCBDRC`). The pending segment is drawn at the
+  width it will have, in MAGENTA when the probe already knows it would be refused.
+  `PCBTRACKDEL [NET <name>] [<id>…]` deletes a segment or a whole net (never a pad);
+  `PCBTRACKMOVE <from> <to>` moves a track END and drags the segments that share the
+  node; `SNAP ON|OFF` joins `GRID` as view state. The Altium layer table moved to
+  `core/pcb/LayerTable.h` so the reader and the router share one mapping. A
+  double-click now ends a point-driven command, and a click answers an options prompt
+  with its default. Measured on S5M0PCBA1: three segments between D10.1 and R114.1 at
+  0.2000 mm, `PCBDRC` 0 violation, one undo back to the digest of before the route;
+  the same gesture driven by real X11 clicks (`scripts/pcb-route-bench.sh`, 24/24
+  green in debug and release) changes 1249 canvas pixels and one undo restores the
+  capture to 0 changed pixels; `gui-smoke.sh` is 417/417 green. Suite 636 cases /
+  632 passed / 4 skipped / 12 451 assertions.
 - **PCB canvas (E1): the board opens as a board.**
   A `.PcbDoc` now lands in the 2D canvas with a layer stack that means
   something: colours and paint ranks come from the CAM palette of

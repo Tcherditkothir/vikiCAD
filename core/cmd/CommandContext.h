@@ -6,6 +6,7 @@
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
 #include "pcb/CrossSelect.h"
+#include "pcb/EffectiveRules.h"
 #include "query/Query.h"
 
 namespace viki {
@@ -39,6 +40,17 @@ public:
         (void)kind;
         return true;
     }
+    // Object snap — the SNAP status-bar toggle. A DRAFTING AID, not a document
+    // property: it changes where a click lands, never what the document holds.
+    // The routing gesture needs it as a command because "click the pad's centre"
+    // is only a reproducible measurement when snap is out of the way (E3's
+    // harness drives real clicks through xdotool).
+    virtual bool setObjectSnapEnabled(bool on)
+    {
+        (void)on;
+        return false;
+    }
+    virtual bool objectSnapEnabled() const { return true; }
 
 };
 
@@ -53,6 +65,29 @@ public:
     virtual QByteArray data() const = 0;
 };
 
+// E5 — the cross-document VIEW. The GUI owns a companion view (a second canvas
+// on the other document: the sheet beside the board); a command only states what
+// must be shown, and the view applies it on BOTH sides. Nothing here computes a
+// correspondence — the caller resolved it in core/pcb/CrossSelect and hands over
+// the result, so the canvas displays and never decides.
+//
+// Null hook (CLI, tests) = no view: the commands still resolve and report, the
+// selection still lands in selection()/crossSelection(), and only the display
+// half is absent.
+class LinkHook {
+public:
+    virtual ~LinkHook() = default;
+    // The other open document (the companion view's document), or nullptr.
+    virtual const Document* linkCompanion() const = 0;
+    // Apply an ORDERED designator selection to both views.
+    virtual void linkSelect(const QStringList& refs) = 0;
+    // Highlight `net` on both sides and print its name on both, with the object
+    // counts the CORE resolved (the view shows them, it does not recount).
+    virtual void linkNet(const QString& net, int primaryObjects, int companionObjects) = 0;
+    // Centre both views on a designator; false when neither view draws it.
+    virtual bool linkFocus(const QString& ref) = 0;
+};
+
 // Everything a command needs to run, front-end agnostic.
 class CommandContext {
 public:
@@ -64,6 +99,10 @@ public:
     ViewHook* view() { return m_view; }
     ClipboardHook* clipboard() { return m_clipboard; }
     void setClipboard(ClipboardHook* hook) { m_clipboard = hook; }
+
+    // E5 — the companion view (see LinkHook). Null headless.
+    LinkHook* link() { return m_link; }
+    void setLink(LinkHook* hook) { m_link = hook; }
 
     // M4 — the filter's session state: the MASK (dimmed + non-editable, shared
     // with the canvas so what the query did is what the user sees) and the
@@ -82,6 +121,12 @@ public:
     // what the cross-selection names.
     pcb::CrossSelection& crossSelection() { return m_crossSelection; }
     const pcb::CrossSelection& crossSelection() const { return m_crossSelection; }
+
+    // E4 — the subject the rules inspector is showing (net / pad / layer). Same
+    // kind of state as the mask and the cross-selection: SESSION only, set by
+    // `PCBRULE INSPECT`, read by the Board Setup panel, never persisted.
+    pcb::RuleInspection& ruleInspection() { return m_ruleInspection; }
+    const pcb::RuleInspection& ruleInspection() const { return m_ruleInspection; }
 
     // mm per display unit — input parsing multiplies bare numbers by this.
     double unitFactor() const
@@ -138,6 +183,7 @@ private:
     SelectionSet& m_selection;
     ViewHook* m_view;
     ClipboardHook* m_clipboard = nullptr;
+    LinkHook* m_link = nullptr;
     PrimitiveList m_overlay;
     Vec2d m_lastPoint;
     Vec2d m_pointerHint;
@@ -146,6 +192,7 @@ private:
     std::vector<QString> m_messages;
     query::QueryUiState m_queryState; // M4: mask + favourites/history
     pcb::CrossSelection m_crossSelection; // M3: the ordered schematic↔board selection
+    pcb::RuleInspection m_ruleInspection; // E4: what the rules inspector is showing
 };
 
 } // namespace viki
