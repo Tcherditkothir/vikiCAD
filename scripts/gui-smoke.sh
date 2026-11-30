@@ -284,10 +284,13 @@ ui_json="$(rpc query ui)"
 assert_eq "ui: tool tab strip present" \
     "Draw,Modify,Annotate,Measure,Blocks,Solids,Views" \
     "$(jget "$ui_json" "','.join(d['result']['toolTabs'])")"
-# E4 added two tabs to the same strip (Board Setup, Effective rules): the dock
-# area is still ONE tabified strip, which is what this check is about.
+# E4 added two tabs to the same strip (Board Setup, Effective rules) and M10
+# added two more (Nets — the connectivity index dock — and DRC — the clickable
+# violation list): the dock area is still ONE tabified strip, which is what
+# this check is about. The list is pinned exactly, so a dock that silently
+# disappears fails here too.
 assert_eq "ui: right docks tabified" \
-    "Assembly,Board Setup,Effective rules,Layers,Properties" \
+    "Assembly,Board Setup,DRC,Effective rules,Layers,Nets,Properties" \
     "$(jget "$ui_json" "','.join(sorted(d['result']['tabbedDocks']))")"
 
 # --- 2D phase ---------------------------------------------------------------
