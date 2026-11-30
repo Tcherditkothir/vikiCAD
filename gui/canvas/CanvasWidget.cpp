@@ -1823,6 +1823,8 @@ bool CanvasWidget::routeGestureAction(const QString& action)
         feed(QStringLiteral("WIDTH")); // opens the width prompt, like Altium's dialog
     else if (action == QLatin1String("pcb.route.width.mode"))
         feed(QStringLiteral("WIDTH"), QStringLiteral("NEXT")); // Altium's `3`
+    else if (action == QLatin1String("pcb.route.conflict"))
+        feed(QStringLiteral("CONFLICT"), QStringLiteral("NEXT")); // Altium's Shift+R cycle
     else if (action == QLatin1String("pcb.route.props"))
         feed(QStringLiteral("PROPS"));
     else if (action == QLatin1String("pcb.route.hotkeys"))

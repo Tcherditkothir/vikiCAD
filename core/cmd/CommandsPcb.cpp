@@ -1497,7 +1497,7 @@ std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>()
 // single UNDO, which is what a hand-drawn route has to cost.
 //
 //   PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] [FORCE]
-//            [VIA <layer>] <x,y> [<x,y> ...]
+//            [CONFLICT STOP|WALKAROUND|PUSHSHOVE|IGNORE] [VIA <layer>] <x,y> [<x,y> ...]
 //
 // With points on the line, the whole route is laid at once (the headless form).
 // With no points, the command becomes the interactive gesture: a start point, a
@@ -1512,6 +1512,11 @@ std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>()
 //   WIDTH    an explicit override, judged against the rule's own range.
 //   FORCE    write the segments the clearance probe refused; PCBDRC then names
 //            the violation. Without it a refused segment writes nothing.
+//   CONFLICT how the route meets copper of another net (Altium's Shift+R):
+//            STOP (default, the historic refusal), WALKAROUND (go round it),
+//            PUSHSHOVE (displace the obstacle track, ends anchored) or IGNORE
+//            (write it and let PCBDRC name it). Mid-gesture, the keyword
+//            CONFLICT cycles the mode without leaving the route.
 //   VIA      after the last point, change to that layer and continue: a via is
 //            put down at the point the route has reached, sized by the
 //            RoutingVias rule. In the interactive gesture the same thing is typed
@@ -1527,7 +1532,8 @@ public:
         return Step::cont(
             InputKind::Text,
             QStringLiteral("PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] "
-                           "[FORCE] [VIA <layer>] <x,y> [<x,y> ...]  [blank = pick points]:"));
+                           "[FORCE] [CONFLICT STOP|WALKAROUND|PUSHSHOVE|IGNORE] [VIA <layer>] "
+                           "<x,y> [<x,y> ...]  [blank = pick points]:"));
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
@@ -1581,6 +1587,13 @@ public:
                 m_pendingAngle = true;
                 return Step::cont(InputKind::Text, anglePrompt(ctx));
             }
+            // Altium's Shift+R: the conflict resolution mode, cycled without
+            // leaving the route. "CONFLICT" alone cycles; "CONFLICT <mode>" sets.
+            if (k == QLatin1String("CONFLICT") || k == QLatin1String("CONFLICTS")
+                || k == QLatin1String("SHIFTR")) {
+                m_pendingConflict = true;
+                return Step::cont(InputKind::Text, conflictPrompt());
+            }
             // E6 — Altium's Shift+W: choose the track width mid-gesture.
             if (k == QLatin1String("WIDTH")) {
                 m_pendingWidth = true;
@@ -1596,13 +1609,17 @@ public:
             if (k == QLatin1String("END") || k == QLatin1String("DONE"))
                 return finish(ctx);
             ctx.info(QStringLiteral("\"%1\" is not an option here — VIA <layer>, NEXTLAYER, "
-                                    "PREVLAYER, ANGLE, WIDTH, PROPS, HOTKEYS, BACK, or Enter "
-                                    "to end").arg(v.text));
+                                    "PREVLAYER, ANGLE, WIDTH, CONFLICT, PROPS, HOTKEYS, BACK, or "
+                                    "Enter to end").arg(v.text));
             return Step::cont(InputKind::Point, prompt());
         }
         if (m_pendingWidth) {
             m_pendingWidth = false;
             return applyWidth(ctx, v);
+        }
+        if (m_pendingConflict) {
+            m_pendingConflict = false;
+            return applyConflict(ctx, v);
         }
         if (m_pendingAngle) {
             m_pendingAngle = false;
@@ -1670,7 +1687,13 @@ public:
                 const pcb::ClearanceProbe probe =
                     pcb::probeSegment(ctx.doc(), from, to, currentWidth(ctx), m_req.net,
                                       m_req.layer, m_classes, m_lib, m_matrix);
-                if (probe.measured && probe.margin < -1e-6)
+                // MAGENTA means "this segment will be REFUSED" — so it is only
+                // painted in the one mode that refuses. Under WALKAROUND or
+                // PUSHSHOVE the same copper WILL be laid (rerouted, or after a
+                // shove), and a red preview would be a lie about what the click
+                // is going to do.
+                if (probe.measured && probe.margin < -1e-6
+                    && m_req.conflict == pcb::ConflictMode::Stop)
                     s.rgb = 0xFF00FF; // MAGENTA: no layer of the CAM palette uses it,
                                       // so a capture can count these pixels and the
                                       // refusal is visible without a legend
@@ -1693,9 +1716,13 @@ private:
 
     QString prompt() const
     {
-        return QStringLiteral("Next point on %1/%2 or [VIA <layer>/BACK]:")
+        return QStringLiteral("Next point on %1/%2%3 or [VIA <layer>/BACK]:")
             .arg(m_req.net.isEmpty() ? QStringLiteral("(no net)") : m_req.net)
-            .arg(pcb::pcbLayerField(m_req.layer));
+            .arg(pcb::pcbLayerField(m_req.layer))
+            .arg(m_req.conflict == pcb::ConflictMode::Stop
+                     ? QString()
+                     : QStringLiteral(" · conflict %1")
+                           .arg(pcb::conflictModeName(m_req.conflict)));
     }
 
     QString interactiveHelp() const
@@ -1703,7 +1730,8 @@ private:
         return QStringLiteral("PCBROUTE: click the start point, then one point per corner. Enter "
                               "or a double-click ends the route, Escape abandons it; VIA <layer> "
                               "changes layer (a via is put down), BACK takes back the last "
-                              "segment. The whole route is ONE transaction: one undo takes it "
+                              "segment, CONFLICT cycles how a conflict is resolved (Altium's "
+                              "Shift+R). The whole route is ONE transaction: one undo takes it "
                               "all back.");
     }
 
@@ -1844,6 +1872,56 @@ private:
         return Step::cont(InputKind::Point, prompt());
     }
 
+    // Altium's Shift+R: the conflict resolution mode. "NEXT" (or nothing) cycles
+    // in the Altium order; a name sets it. The route is NOT interrupted — the
+    // next segment is laid under the new mode, nothing already laid changes.
+    QString conflictPrompt()
+    {
+        return QStringLiteral("Conflict mode [STOP/WALKAROUND/PUSHSHOVE/IGNORE/NEXT] — now %1 "
+                              "(Altium's Shift+R cycles; STOP refuses, the others negotiate):")
+            .arg(pcb::conflictModeName(m_req.conflict));
+    }
+
+    Step applyConflict(CommandContext& ctx, const InputValue& v)
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        const QString t = v.kind == InputValue::Kind::Text ? v.text.trimmed().toUpper() : QString();
+        if (t.isEmpty() || t == QLatin1String("NEXT") || t == QLatin1String("CYCLE")) {
+            m_req.conflict = pcb::nextConflictMode(m_req.conflict);
+        } else {
+            pcb::ConflictMode parsed = m_req.conflict;
+            if (!pcb::parseConflictMode(t, parsed)) {
+                ctx.info(QStringLiteral("PCBROUTE CONFLICT: '%1' is not STOP, WALKAROUND, "
+                                        "PUSHSHOVE, IGNORE or NEXT")
+                             .arg(t));
+                return Step::cont(InputKind::Point, prompt());
+            }
+            m_req.conflict = parsed;
+        }
+        ctx.info(QStringLiteral("PCBROUTE: conflict mode %1 — %2")
+                     .arg(pcb::conflictModeName(m_req.conflict),
+                          [&] {
+                              switch (m_req.conflict) {
+                              case pcb::ConflictMode::Stop:
+                                  return QStringLiteral("a segment that breaks clearance is refused "
+                                                        "and nothing is written");
+                              case pcb::ConflictMode::Walkaround:
+                                  return QStringLiteral("the route goes AROUND the obstacle; "
+                                                        "nothing that exists is moved");
+                              case pcb::ConflictMode::PushShove:
+                                  return QStringLiteral("an existing straight track is pushed aside, "
+                                                        "its ends anchored, or the segment is "
+                                                        "refused by name");
+                              case pcb::ConflictMode::Ignore:
+                                  return QStringLiteral("the segment is written in spite of the "
+                                                        "probe and PCBDRC names the violation");
+                              }
+                              return QString();
+                          }()));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
     QString widthPrompt(CommandContext& ctx)
     {
         if (!m_styleResolved) {
@@ -1958,6 +2036,8 @@ private:
             return applyWidth(ctx, InputValue::makeText(arg));
         if (head == QLatin1String("ANGLE"))
             return applyAngle(ctx, InputValue::makeText(arg));
+        if (head == QLatin1String("CONFLICT"))
+            return applyConflict(ctx, InputValue::makeText(arg));
         if (head == QLatin1String("LAYER")) {
             bool ok = false;
             const int layer = arg.toInt(&ok);
@@ -1978,7 +2058,8 @@ private:
             ctx.info(QStringLiteral("PCBROUTE: net is now %1").arg(m_req.net));
             return Step::cont(InputKind::Point, prompt());
         }
-        ctx.info(QStringLiteral("PCBROUTE PROPS: '%1' is not WIDTH, ANGLE, LAYER or NET").arg(t));
+        ctx.info(QStringLiteral("PCBROUTE PROPS: '%1' is not WIDTH, ANGLE, CONFLICT, LAYER or NET")
+                     .arg(t));
         return Step::cont(InputKind::Point, prompt());
     }
 
@@ -2061,6 +2142,22 @@ private:
             }
             if (upper == QLatin1String("FORCE")) {
                 m_req.force = true;
+                continue;
+            }
+            // PCB-C1 — how the route meets copper it does not own. STOP is the
+            // default, so a board script written before this option existed is
+            // read exactly as it was.
+            if (upper == QLatin1String("CONFLICT")) {
+                if (!need("CONFLICT"))
+                    return false;
+                pcb::ConflictMode mode = m_req.conflict;
+                if (!pcb::parseConflictMode(words.at(++i), mode)) {
+                    ctx.info(QStringLiteral("PCBROUTE CONFLICT: '%1' is not STOP, WALKAROUND, "
+                                            "PUSHSHOVE or IGNORE")
+                                 .arg(words.at(i)));
+                    return false;
+                }
+                m_req.conflict = mode;
                 continue;
             }
             if (upper == QLatin1String("VIA")) {
@@ -2156,8 +2253,11 @@ private:
 
         m_lastHopFrom = m_prev;
         for (const QString& m : hop.messages) {
-            // The style notes repeat on every hop; keep the ones that matter.
-            if (m.contains(QLatin1String("refused")) || m.contains(QLatin1String("FORCED")))
+            // The style notes repeat on every hop; keep the ones that matter —
+            // and the ones the CONFLICT mode earned: a shove and a detour are
+            // things the user must SEE happen, not infer.
+            if (m.contains(QLatin1String("refused")) || m.contains(QLatin1String("FORCED"))
+                || m.contains(QLatin1String("pushed")) || m.contains(QLatin1String("walked")))
                 ctx.info(QStringLiteral("  %1").arg(m));
         }
         if (hop.segments == 0) {
@@ -2284,6 +2384,7 @@ private:
     bool m_pendingWidth = false;
     bool m_pendingAngle = false;
     bool m_pendingProps = false;
+    bool m_pendingConflict = false;
     WidthMode m_widthMode = WidthMode::Preferred;
     int m_pendingViaLayer = 0;
     Vec2d m_prev;

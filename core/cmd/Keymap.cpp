@@ -265,6 +265,14 @@ Keymap Keymap::builtin()
             KeyScope::Route, "Route", "Tab", kUrlKeys));
     add(row("pcb.route.hotkeys", "List the shortcuts valid at this stage", "Shift+F1", "",
             KeyScope::Route, "Route", "Shift+F1", kUrlKeys));
+    // Altium's "conflict resolution" cycle. Until PCB-C1 this row was a declared
+    // GAP ("no push-and-shove and no walkaround"); it is now implemented, so it is
+    // a normal row and the canvas turns the key into the CONFLICT keyword.
+    add(row("pcb.route.conflict", "Cycle the conflict resolution mode", "Shift+R", "",
+            KeyScope::Route, "Route", "Shift+R", kUrlKeys,
+            "Altium offers Ignore / Shove / Push-Shove / Walkaround / Interactive; vikiCAD's "
+            "router implements STOP (refuse), WALKAROUND, PUSHSHOVE and IGNORE, and the "
+            "cycle visits exactly those four"));
 
     // ------------------------------------------------ documented, deliberately not bound
     add(gap("pcb.route.via.stay", "Add a via without changing layer", "2", kUrlKeys,
@@ -283,9 +291,6 @@ Keymap Keymap::builtin()
     add(gap("pcb.route.lookahead", "Toggle look-ahead mode", "1", kUrlKeys,
             "the router commits one point per click and draws its preview in a "
             "different colour; there is no second segment under the cursor to look at"));
-    add(gap("pcb.route.conflict", "Cycle the conflict resolution mode", "Shift+R", kUrlKeys,
-            "no push-and-shove and no walkaround: the clearance probe refuses rather "
-            "than negotiating (pcb/Route.h)"));
     add(gap("pcb.route.loop", "Toggle automatic loop removal", "Shift+D", kUrlKeys,
             "no loop-removal pass exists"));
     add(gap("pcb.route.gloss", "Cycle the glossing effort", "Ctrl+Shift+G", kUrlKeys,
@@ -454,6 +459,19 @@ bool Keymap::loadFile(const QString& path)
             continue;
         }
         const QString raw = e.value(QStringLiteral("key")).toString();
+        // A FILE SEEDED BEFORE A ROW WAS IMPLEMENTED records it as
+        // {"status":"gap","key":""}. That entry is the table's own past, not a
+        // request to unbind: PCB-C1 turned Shift+R from a declared gap into a
+        // working action, and without this rule every keymap.json written before
+        // it would keep the key dead — which is exactly the failure that card
+        // removes. An explicit "unbind", or an entry with no status field, still
+        // wins (the documented ways to say "I do not want this one").
+        if (raw.trimmed().isEmpty()
+            && e.value(QStringLiteral("status")).toString() == QLatin1String("gap")
+            && target->status == KeyStatus::Implemented && !target->chord.isEmpty()) {
+            ++applied; // nothing to do: the shipped chord stands
+            continue;
+        }
         if (raw.trimmed().isEmpty()) {
             unbind(action); // the documented way to say "I do not want this one"
             ++applied;

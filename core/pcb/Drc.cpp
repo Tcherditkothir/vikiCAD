@@ -55,6 +55,7 @@ double segmentDistance(const Vec2d& a, const Vec2d& b, const Vec2d& c, const Vec
 // One copper object as the drawing holds it: a circle, or a stroked/closed
 // polyline. `radius` is what the shape adds around its core segments.
 struct Obj {
+    EntityId id = kInvalidEntityId; // the entity this shape came from
     QString net;
     int layer = 0;
     QString role;
@@ -169,6 +170,7 @@ void collectObjects(const Document& doc, Collected& c)
             continue;
 
         Obj o;
+        o.id = id;
         o.net = net;
         o.layer = layer;
         o.role = role;
@@ -645,6 +647,64 @@ ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b,
             out.required = g.gap;
         }
     }
+    return out;
+}
+
+// Every object a candidate would break clearance against, WITH its id — the
+// probe's own loop, kept beside it so the two cannot drift apart: both call
+// `requiredGap` and `objDistance` on the same `collectObjects` table, so a
+// shove planned here is judged by exactly the rule chain the DRC will run after.
+std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, const Vec2d& b,
+                                           double width, const QString& net, int layer,
+                                           const NetClassSet& classes,
+                                           const RuleLibrary& rules,
+                                           const ClearanceMatrix& matrix)
+{
+    std::vector<BlockingCopper> out;
+    if (!copper(layer))
+        return out;
+
+    Collected col;
+    collectObjects(doc, col);
+
+    Obj candidate;
+    candidate.net = net;
+    candidate.layer = layer;
+    candidate.role = QStringLiteral("track");
+    candidate.label = QStringLiteral("router candidate");
+    candidate.radius = width / 2.0;
+    candidate.points = {a, b};
+    candidate.build();
+
+    for (size_t i = 0; i < col.objects.size(); ++i) {
+        const Obj& o = col.objects[i];
+        if (o.net == net)
+            continue;
+        if (std::find(col.layersOf[i].begin(), col.layersOf[i].end(), layer)
+            == col.layersOf[i].end())
+            continue;
+        const GapAnswer g = requiredGap(candidate, o, layer, classes, rules, matrix);
+        if (!g.answered)
+            continue;
+        const double d = objDistance(candidate, o);
+        BlockingCopper bc;
+        bc.id = o.id;
+        bc.net = o.net;
+        bc.role = o.role;
+        bc.label = o.label == QLatin1String("gloss candidate") ? o.role : o.label;
+        bc.pair = g.pair.isEmpty() ? pairName(typeOfRole(candidate.role), typeOfRole(o.role))
+                                   : g.pair;
+        bc.distance = d;
+        bc.required = g.gap;
+        bc.margin = d - g.gap;
+        bc.layer = layer;
+        bc.circle = o.circle;
+        bc.radius = o.radius;
+        bc.points = o.points;
+        out.push_back(std::move(bc));
+    }
+    std::sort(out.begin(), out.end(),
+              [](const BlockingCopper& x, const BlockingCopper& y) { return x.margin < y.margin; });
     return out;
 }
 

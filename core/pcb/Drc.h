@@ -157,6 +157,35 @@ ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b,
                             const QString& net, int layer, const NetClassSet& classes,
                             const RuleLibrary& rules, const ClearanceMatrix& matrix);
 
+// One copper object a candidate segment would break clearance against, WITH its
+// EntityId. `probeSegment` answers "how much, against which net" and stops
+// there; a router that has to MOVE the obstacle (push-and-shove) needs to know
+// WHICH entity it is, and a walkaround needs its geometry. Same chain, same
+// distance, same rule as the probe: same-net copper is not a clearance question
+// and never lands here.
+struct BlockingCopper {
+    EntityId id = kInvalidEntityId;
+    QString net;
+    QString role;   // pad | via | track | arc | fill
+    QString label;  // "pad D10.1" / "track" / "via"
+    QString pair;   // "track/pad"
+    double distance = 0.0; // mm, boundary to boundary
+    double required = 0.0; // mm the rules ask for
+    double margin = 0.0;   // distance - required, negative = it is in the way
+    int layer = 0;
+    bool circle = false;
+    double radius = 0.0;
+    std::vector<Vec2d> points; // circle: the centre; else the object's polyline
+};
+
+// Every object the candidate `a`→`b` would break clearance against, worst first.
+// Pure: the document is only read, nothing is moved.
+std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, const Vec2d& b,
+                                           double width, const QString& net, int layer,
+                                           const NetClassSet& classes,
+                                           const RuleLibrary& rules,
+                                           const ClearanceMatrix& matrix);
+
 // THE CLEARANCE CHAIN, ASKED FOR ONE PAIR — the same resolution PCBDRC performs
 // (Clearance rule → set priority → clearance matrix), returned as a value so a
 // caller that has to DRAW copper against that distance (PCB-A4's polygon fill)

@@ -4,6 +4,66 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-C1 : `Shift+R` cesse d'être un écart — quatre modes de conflit, un vrai push ✅
+
+**Périmètre.** Carte `t_6574d75e`. `docs/KEYMAP.md` portait `Shift+R` comme **écart assumé**
+(« pas de push-and-shove »). C'est la fonction qui manque le plus à la mémoire musculaire de Lex au
+routage ; la carte la place comme **fondement** (M8 ActiveRoute n'en serait qu'un multiplicateur).
+
+**Ce qui est livré.** `pcb::ConflictMode {Stop, Walkaround, PushShove, Ignore}` dans
+`core/pcb/Route.h`, porté par `RouteRequest::conflict` et par l'option
+`PCBROUTE CONFLICT STOP|WALKAROUND|PUSHSHOVE|IGNORE`. La touche `Shift+R` est **une ligne de table
+implémentée** (`cmd/Keymap.cpp`) : le canevas l'envoie au geste comme le mot-clé `CONFLICT NEXT`,
+qui cycle dans l'ordre d'Altium, et le mode courant est écrit dans le prompt — donc lisible par
+`query ui` sans capture. **`STOP` reste le défaut** : aucun comportement existant ne change par
+surprise (la table de 14 commandes d'édition et les 713 cas de la suite d'avant restent verts).
+
+**Le shove est mesuré, pas espéré.** `pcb::blockingCopper` (dans `pcb/Drc.h`) rend les objets qui
+gênent **avec leur `EntityId`**, par la même chaîne et la même distance que `probeSegment`. Le
+routeur décale la piste obstacle **perpendiculairement** de `required − measured` (+0,1 µm de
+sécurité), ses deux extrémités restant ancrées : la géométrie devient `A → A+n·d → B+n·d → B`
+(deux épaulements, mêmes nœuds). La géométrie prévue est sondée **avant** d'être écrite (les objets
+du même net sont ignorés par la sonde, donc l'obstacle ne se gêne pas lui-même) ; si la sonde du
+segment échoue encore après le déplacement, l'obstacle est **remis en place** et le refus nomme
+l'objet et la règle. Rien n'est écrit tant que le résultat n'a pas été mesuré.
+
+**Le contournement.** `WALKAROUND` calcule de quel côté l'ensemble bloquant s'étend le moins
+(`pad = rayon + GAP + largeur/2`), décale la course de cette valeur et la rejoint par deux raccords
+à angle droit ; **chaque morceau est sondé avant que le premier ne soit écrit**, et un morceau qui
+refuse retire ceux déjà posés. Un détour de plus de 25 mm est refusé plutôt que dessiné.
+
+**Preuves.** `tests/test_pcb_pushshove.cpp`, **8 cas / 114 assertions** : `STOP` refuse et le digest
+ne bouge pas ; `PUSHSHOVE` décale de **0,0501 mm** (0,2 requis − 0,15 mesuré + 0,1 µm), les deux
+extrémités de l'obstacle sont inchangées au chiffre près, et `PCBDRC` redonne **0 violation** ; un
+shove impossible (un pad à 0,225 mm derrière la piste) est refusé **en nommant `THIRD` et la
+distance requise**, avec digest et sommets identiques ; `WALKAROUND` fait trois morceaux à
+0,6251 mm du pad **sans le déplacer**, `PCBDRC` 0 ; `IGNORE` écrit et `PCBDRC` compte exactement
+**1** violation (il en comptait 0 avant) ; la ligne de table est `Implemented` avec `Shift+R` et
+l'entrée `{"status":"gap","key":""}` d'un `keymap.json` semé avant la carte **n'éteint plus la
+touche** ; sur **`S5M0PCBA1`** (site trouvé par balayage déterministe, pas codé en dur) un segment
+refusé en `STOP` **déplace une vraie piste** en `PUSHSHOVE`, `PCBDRC` reste à 0 violation, et un
+seul `UNDO` ramène le digest et les sommets. Côté fenêtre : `scripts/pcb-c1-conflict-gui.sh`
+(Xvfb, socket privé, IPC) lit dans `query ui` le menu Route « Cycle the conflict resolution mode
+Shift+R » **actif**, le mode dans le journal du canevas, et vérifie que `UNDO` ramène le digest.
+Suite complète : **721 cas · 712 verts · 9 sautés · 14 721 assertions · 0 échec**, en debug et en
+release ; rien d'existant n'a été affaibli.
+
+**Le piège qui a failli rendre la carte vide de sens.** Le fichier `~/.config/VikiCAD/keymap.json`
+est la **vérité de l'application**, pas la table compilée : semé avant cette carte, il contenait
+`{"action":"pcb.route.conflict","key":"","status":"gap"}`, et `loadFile` traite `"key":""` comme un
+débrayage explicite. La ligne aurait donc été implémentée dans le code et **morte dans la fenêtre**.
+Règle ajoutée : une entrée qui dit elle-même `status: gap` est ignorée quand la table livrée
+implémente désormais la ligne ; `"unbind"` (ou une entrée sans `status`) reste la façon de refuser.
+Mesuré : avant, `query ui` ne montrait aucun menu de conflit ; après, la ligne y est.
+
+**Limites nommées** (dans le code, pas seulement ici) : le shove ne déplace que des pistes droites
+à deux sommets — un pad, un via, une zone ou un coude ne se poussent pas, et un obstacle qui
+**traverse** le segment est refusé par son nom (il faudrait le fendre autour de la tête du tracé,
+ce que ce routeur ne fait pas) ; le contournement est un chien de fusil, pas un suivi de contour ;
+les vias ne sont jamais poussés.
+
+---
+
 ## 2026-11-30 — PCB-B1 : un geste = un Ctrl+Z — la table mesurée, et le groupement composite ✅
 
 **Périmètre.** Carte `t_6ffe1189`, née du verdict praticien du 2026-11-29 (« un routage défait en
