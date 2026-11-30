@@ -222,6 +222,17 @@ ViaPlacement placeVia(Document& doc, const Vec2d& p, const QString& net, int fro
                       int toLayer, const ViaStyle& style, const NetClassSet& classes,
                       const RuleLibrary& rules, const ClearanceMatrix& matrix, bool force);
 
+// The clearance a BARREL of `diameter` at `p` would have on ONE copper layer.
+// A via's footprint is a CIRCLE and `probeSegment` measures a capsule, so the
+// barrel is probed as the capsule that IS its circle to within a micron: a
+// segment 1 µm long at the via diameter — the same rule chain, the same
+// distance, and it errs by half a micron on the SAFE side. `placeVia` and
+// ActiveRoute's MEASURE pass both read THIS, so a barrel the measure pass
+// accepted is a barrel the write pass will place (PCB-M8v).
+ClearanceProbe probeVia(const Document& doc, const Vec2d& p, double diameter, const QString& net,
+                        int layer, const NetClassSet& classes, const RuleLibrary& rules,
+                        const ClearanceMatrix& matrix);
+
 struct SegmentPlacement {
     bool accepted = false;
     EntityId id = kInvalidEntityId;

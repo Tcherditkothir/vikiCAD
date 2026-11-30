@@ -24,6 +24,16 @@
 #      board's own copper left free. ACTIVEROUTE lays BOTH lanes (1/2 and 2/2),
 #      named after the net, connected, DRC 0 before and after, one journal step —
 #      and one UNDO puts the original digest back.
+#   5. A LANE DIVES (PCB-M8v): the LED bundle is cut again and routed with
+#      `CHANGE NetD10_2 32 AT 2` — the middle lane changes layer at the second
+#      guide point, on ONE barrel sized by the board's own RoutingVias rule. The
+#      three nets come out `connected` (edges=0 on every one, which needs the
+#      through-hole pads of D10 as the far anchors), `QUERY SELECT IsVia` goes
+#      113 → 114, the barrel is relu (re-read) with its two layers after an
+#      EXPORTPCBDOC round trip, the DRC stays at 0 with the barrels measured on
+#      both layers, the pitch between lanes is the BARREL's (0.5516 mm) and ONE
+#      undo puts the digest — vias included — back. A change point that falls
+#      outside the lane's own stretch is refused BY NAME, writing nothing.
 #
 # The exit code is the number of checks that failed; a green run prints PASS.
 set -u
@@ -198,11 +208,111 @@ sys.exit(0 if len(pairs)>=2 and pairs[0][0]==pairs[1][0] else 1)
 PY
 pass_or_fail $? "chain: ONE undo puts the original document digest back" "$tmp/4.json"
 
+# --------------------------------------------------- 5. a lane dives (M8v)
+# The LED bundle is cut again and routed with ONE lane changing layer. The guide
+# runs from the resistor side UP to the LED, so the lane that dives arrives on the
+# through-hole pad of D10 — copper that exists on the bottom layer, which is what
+# makes `edges=0` an honest claim and not a geometric coincidence.
+DIVE="CHANGE NetD10_2 32 AT 2"
+DIVE_GUIDE="139,52.4 139,55.0 139,55.8"
+
+"$CLI" open "$BOARD" \
+    --exec "QUERY SELECT IsVia And InNet('NetD10_2')" \
+    --exec "PCBTRACKDEL NET NetD10_1" \
+    --exec "PCBTRACKDEL NET NetD10_2" \
+    --exec "PCBTRACKDEL NET NetD10_4" \
+    --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 $DIVE" \
+    --exec "QUERY SELECT IsVia" \
+    --exec "QUERY SELECT IsVia And InNet('NetD10_2')" \
+    --exec "PCBRATSNEST NET NetD10_1" \
+    --exec "PCBRATSNEST NET NetD10_2" \
+    --exec "PCBRATSNEST NET NetD10_4" \
+    --exec "UNDO" \
+    --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 $DIVE" >"$tmp/5.json" 2>&1
+
+has  "dive: the bundle is routed whole, one lane changing layer" "$tmp/5.json" \
+     "nets        3 requested · 3 routed · 0 skipped (already complete) · 0 refused"
+has  "dive: ONE barrel, measured before it was written, placed" "$tmp/5.json" \
+     "vias        1 barrel(s) placed · 1 measured before writing · 0 refused"
+has  "dive: the barrel's SIZE is the board's own RoutingVias rule (0.7000/0.3000 mm)" \
+     "$tmp/5.json" "via 0.7000 mm (drill 0.3000 mm) from RoutingVias at guide point 2 · layer 1→32"
+count_is "dive: all THREE nets are connected — in BOTH reports (before and after the undo)" \
+     "$tmp/5.json" "· connected" 6
+count_is "dive: the ratsnest leaves nothing missing on the three nets" "$tmp/5.json" \
+     "edges=0  (complete)" 3
+has  "dive: DRC 0 before AND after, with the barrels measured on both layers" "$tmp/5.json" \
+     "DRC         0 violation(s) before → 0 after"
+has  "dive: the pitch at the change is the BARREL's, not the track's" "$tmp/5.json" \
+     "the pitch is the BARREL's, not the track's — 0.5516 mm apart at guide point 2"
+has  "dive: a lane carrying a barrel is NOT glossed, and the report says so" "$tmp/5.json" \
+     "gloss skip  1 lane(s) changing layer"
+has  "dive: NetD10_2 had no via of its own before the gesture" "$tmp/5.json" \
+     "0 object(s) match, 0 selected"
+has  "dive: ONE transaction — a single UNDO restores the whole bundle" "$tmp/5.json" \
+     "one transaction 'ACTIVEROUTE': a single UNDO restores the whole bundle"
+python3 - "$tmp/5.json" <<'PY'
+import json,re,sys
+d=json.load(open(sys.argv[1]))
+t="\n".join(d["result"]["messages"])
+# 113 vias before the gesture, 114 after; and exactly ONE of them on NetD10_2.
+counts=re.findall(r"(\d+) object\(s\) match", t)
+sys.exit(0 if counts[:3]==["0","114","1"] else 1)
+PY
+pass_or_fail $? "dive: QUERY SELECT IsVia goes 113 → 114, and one of them is NetD10_2's" "$tmp/5.json"
+python3 - "$tmp/5.json" <<'PY'
+import json,re,sys
+d=json.load(open(sys.argv[1]))
+t="\n".join(d["result"]["messages"])
+pairs=re.findall(r"document\s+([0-9a-f]{16})\s+→\s+([0-9a-f]{16})", t)
+sys.exit(0 if len(pairs)>=2 and pairs[0][0]==pairs[1][0] else 1)
+PY
+pass_or_fail $? "dive: ONE undo puts the original digest back — the via included" "$tmp/5.json"
+
+# The barrel must RELIRE: the modified document is written back to a .PcbDoc and
+# re-opened, and the via the gesture placed is still there, on both layers, with
+# its net's link complete. A via that is written but does not read back is not a
+# via — it is a hole the next session cannot see.
+"$CLI" open "$BOARD" \
+    --exec "PCBTRACKDEL NET NetD10_1" \
+    --exec "PCBTRACKDEL NET NetD10_2" \
+    --exec "PCBTRACKDEL NET NetD10_4" \
+    --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 $DIVE" \
+    --exec "EXPORTPCBDOC $tmp/5-dive.PcbDoc" >"$tmp/5a.json" 2>&1
+has  "dive: the modified board is written back to a .PcbDoc" "$tmp/5a.json" \
+     "EXPORTPCBDOC: wrote"
+[ -s "$tmp/5-dive.PcbDoc" ] || { echo "FAIL  dive: nothing was written to the .PcbDoc"; fail=$((fail + 1)); }
+
+"$CLI" open "$tmp/5-dive.PcbDoc" \
+    --exec "QUERY SELECT IsVia" \
+    --exec "QUERY SELECT IsVia And InNet('NetD10_2') And Like('pcb.via_layers','1-32')" \
+    --exec "PCBRATSNEST NET NetD10_2" \
+    --exec "PCBDRC" >"$tmp/5b.json" 2>&1
+has  "round trip: 114 vias read back from the written board" "$tmp/5b.json" \
+     "114 object(s) match"
+has  "round trip: the gesture's via reads back with BOTH its layers (1-32)" "$tmp/5b.json" \
+     "1 object(s) match"
+has  "round trip: the link it closes is still complete (edges=0)" "$tmp/5b.json" \
+     "edges=0  (complete)"
+has  "round trip: the written board still passes the DRC, barrels on both layers" "$tmp/5b.json" \
+     "via barrel  114 via(s) measured on every copper layer they join"
+
+# A change point OUTSIDE the stretch a lane runs is refused BY NAME, and nothing is
+# written: the third guide point is where the lane's far anchor already sits.
+"$CLI" open "$BOARD" \
+    --exec "PCBTRACKDEL NET NetD10_1" \
+    --exec "PCBTRACKDEL NET NetD10_2" \
+    --exec "PCBTRACKDEL NET NetD10_4" \
+    --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 CHANGE NetD10_2 32 AT 3" >"$tmp/5c.json" 2>&1
+has  "refusal: a change at the lane's own end is named, not drawn" "$tmp/5c.json" \
+     "outside the stretch this lane runs"
+has  "refusal: nothing was journaled" "$tmp/5c.json" "journal     4 → 4 step(s)"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "PASS — S5M0PCBA1: the LED bundle routes as before, a net in three islands is"
-    echo "       planned as two lanes and refused by name where a via is needed, and a"
-    echo "       chain of two connections is laid whole with one undo."
+    echo "       planned as two lanes and refused by name where a via is needed, a chain of"
+    echo "       two connections is laid whole with one undo, and a lane that changes layer"
+    echo "       dives through ONE rule-sized barrel which relit (reads back) from the .PcbDoc."
 else
     echo "FAIL — $fail check(s) failed"
 fi

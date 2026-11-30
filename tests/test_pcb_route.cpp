@@ -543,6 +543,58 @@ TEST_CASE("route: a layer change puts down the via the RoutingVias rule names", 
     CHECK(bottomTrack);
 }
 
+// PCB-M8v — THE BARREL'S BOTTOM COPPER IS MEASURED. A 1-32 via is drawn once, on
+// the layer it starts from; before this card `pcb/Drc` only ever saw that layer,
+// so a bottom-layer track could run along a barrel and read "clean" — exactly the
+// hole that made a route on layer 32 unprovable. The two runs below differ only by
+// 0.1 mm of the track's own y, and only the closer one is a violation.
+TEST_CASE("route: DRC measures a via on BOTH layers it joins", "[pcb][e3]")
+{
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2, /*viaDia*/ 0.8, /*viaHole*/ 0.4);
+    const pcb::ClearanceMatrix matrix;
+
+    pcb::ViaStyle style;
+    style.found = true;
+    style.diameter = 0.8;
+    style.hole = 0.4;
+    style.rule = QStringLiteral("RoutingVias");
+
+    const auto boardWith = [&](double trackY) {
+        auto doc = std::make_unique<Document>();
+        {
+            OpenTx tx(*doc);
+            // A via of SIG joining layers 1 and 32 at the origin.
+            REQUIRE(pcb::placeVia(*doc, Vec2d{0.0, 0.0}, QStringLiteral("SIG"), 1, 32, style,
+                                  classes, lib, matrix, false)
+                        .accepted);
+            // A track of ANOTHER net on the BOTTOM layer, at `trackY`: its copper
+            // is 0.4 + 0.1 away from the barrel's centre, so trackY = 0.6 leaves
+            // 0.1000 mm (below the 0.2 mm rule) and trackY = 0.7 leaves 0.2000 mm.
+            addTrack(*doc, Vec2d{-3.0, trackY}, Vec2d{3.0, trackY}, 0.2, 32,
+                     QStringLiteral("OTHER"));
+        }
+        return doc;
+    };
+
+    const auto close = boardWith(0.6);
+    const pcb::DrcReport bad = pcb::runDrc(*close, classes, lib, matrix);
+    CHECK(bad.viaLayers == 1);         // the barrel WAS measured on both layers
+    REQUIRE(bad.clearanceViolations == 1);
+    const pcb::DrcViolation& v = bad.violations.front();
+    CHECK(v.layer == 32);              // the violation is on the layer it JOINS...
+    CHECK(v.pair == QLatin1String("track/via"));
+    CHECK(v.measured == Approx(0.1).margin(1e-6));
+    CHECK(v.required == Approx(0.2).margin(1e-6));
+
+    const auto spare = boardWith(0.7);
+    const pcb::DrcReport good = pcb::runDrc(*spare, classes, lib, matrix);
+    CHECK(good.viaLayers == 1);
+    CHECK(good.clearanceViolations == 0); // at the rule's own distance: clean
+    CHECK(good.minClearance == Approx(0.2).margin(1e-6));
+    CHECK(good.minClearanceLayer == 32);
+}
+
 TEST_CASE("route: with no RoutingVias rule the layer change is refused, not invented",
          "[pcb][e3]")
 {

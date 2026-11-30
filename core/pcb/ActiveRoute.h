@@ -91,19 +91,87 @@
 //   * no pin swapping, no meander/length tuning, no differential pairs — each
 //     is its own piece of work (and a diff pair is REFUSED here rather than
 //     routed as two independent lanes, which is the failure mode R1 describes);
-//   * no vias: the whole bundle is laid on ONE layer (a via per net would need
-//     a stack decision per lane, not a clearance one);
+//   * ONE layer change per lane, at a guide vertex the caller names — see the
+//     block below. No microvia/blind/buried (the board model has no stack to
+//     express them: a via is a through barrel, pcb/Route.h `ViaStyle`), no via
+//     tenting, no back-drill;
 //   * no arcs, no zones, and the tails from the pads to the corridor are
 //     STRAIGHT — the river is the shape the user drew, the tails only reach it;
 //   * the guide is not validated against the board outline (no object models
 //     the outline; see docs/AGENT.md on `WithinRect`).
+//
+// THE STACK, PER LANE (PCB-M8v). Measured on S5M0PCBA1 before this card: 22 of
+// its 32 nets carry copper on BOTH copper layers (227 tracks on top, 173 on the
+// bottom), so a gesture that lays the whole bundle on one layer cannot express
+// what the board actually is. `ActiveRouteOptions::stacks` names, per lane, the
+// layer the lane changes TO and the guide vertex where it does so (0 = no
+// change, which is the historic gesture, byte for byte). At that vertex:
+//   * the lane's copper before the vertex is on the bundle's layer, after it on
+//     the new one, and ONE through via joins them — resolved from the board's
+//     own RoutingVias rule through `resolveRouteStyle`, never a hard-coded
+//     diameter;
+//   * the barrel is MEASURED before it is written, on BOTH layers it joins, by
+//     `pcb::probeVia` — the same chain, the same distance, the same tolerance as
+//     the DRC that runs afterwards. A barrel that does not fit is refused BY
+//     NAME (the lane, the guide point, the obstacle, both distances) and nothing
+//     is written;
+//   * THE PITCH AT THE CHANGE IS THE BARREL'S, NOT THE TRACK'S. A 0.7000 mm via
+//     is 3.5 times a 0.2000 mm track: where lanes are spaced for their tracks, a
+//     bundle that passes anywhere becomes illegal exactly at the vertex where it
+//     dives. The distance between two neighbouring lanes is therefore the
+//     LARGEST the corridor demands — the track pair's and, at every change point
+//     of the two, the barrel's, with the clearance pair (via/via or via/track)
+//     asked of the clearance matrix on each layer both lanes share there;
+//   * THE MEASUREMENT TRAVERSES THE CHANGE. `pcb/Drc` measures a barrel on every
+//     copper layer it joins (M8v), so a via this gesture writes is a via the
+//     DRC and the next `probeSegment` see on the bottom too — before this card a
+//     1-32 via was only measured on layer 1, which is how a bottom-layer track
+//     could sit on a barrel and read clean;
+//   * the via is written in the SAME TransactionScope as the segments, so one
+//     UNDO takes tracks and barrels back together;
+//   * a lane that changes layer is NOT glossed: `pcb/Gloss` merges joints and
+//     replaces bending nodes by their chord, and it does not know that a barrel
+//     is nailed to one node. The report says so per lane instead of quietly
+//     leaving a via hanging off its copper.
+//
+// THE VIA'S SIZE IS THE RULE'S, and that is a decision left OPEN on the card:
+// the board this gesture is measured against carries three sizes (0.4064 mm x49,
+// 0.5000 mm x36, 0.6000 mm x28) while its own RoutingVias rule states one
+// (0.7000 mm), so 113 of its 113 barrels differ from the rule. Reproducing an
+// existing board would need an instance size (`VIA <mm>` in the grammar); the
+// engine is ready for it (the diameter is a parameter of the barrel, not a
+// constant), the grammar is not — that spelling waits for the arbitration.
 namespace viki {
 namespace pcb {
+
+// One LANE's stack: the layer it changes to, and where. A bundle with no stack
+// at all is the historic gesture — every lane on `ActiveRouteOptions::layer`,
+// no via — so a caller who types nothing gets exactly what it got before.
+//
+// `net` scopes the stack to one net of the bundle (empty = every net) and
+// `connection` to one link of that net's chain (0 = every lane of the net), so
+// "the third link of NetX dives" and "everything dives" are both spellable. When
+// two stacks match one lane equally well, the LAST one given wins: a later
+// clause overrides an earlier one, which is what a caller expects.
+struct LaneStack {
+    QString net;        // the net whose lanes this stack covers; empty = every net
+    int connection = 0; // 1-based place in that net's chain; 0 = every lane of it
+    int to = 0;         // the copper layer after the change; 0 = no change at all
+    int changeAt = -1;  // 0-based guide vertex where the layer changes and the via
+                        // is placed (the guide's points, duplicates removed)
+};
 
 struct ActiveRouteOptions {
     std::vector<QString> nets; // the bundle, at least one net (two lanes minimum)
     std::vector<Vec2d> guide;  // >= 2 points, the corridor's centre-line, mm
-    int layer = 1;             // one copper layer for the whole bundle
+    int layer = 1;             // the copper layer the bundle starts on
+    // PCB-M8v — per lane, where (and to which layer) it changes. Empty = the
+    // whole bundle stays on `layer`, which is the behaviour every earlier caller
+    // and every earlier script depends on.
+    std::vector<LaneStack> stacks;
+    // An INSTANCE via diameter, mm: 0 = the board's RoutingVias rule decides
+    // (the only spelling the grammar offers today — see the open decision above).
+    double viaDiameter = 0.0;
     // How the WRITE pass meets copper it does not own (C1's five modes, RT1's
     // CROSS included). The
     // MEASURE pass measures in STOP semantics either way: with STOP a blocked
@@ -148,6 +216,22 @@ struct ActiveRouteNet {
     bool connected = false;   // the ratsnest no longer misses this net
     int edgesAfter = -1;      // -1 = not measured
     std::vector<EntityId> ids;
+
+    // PCB-M8v — THE LANE'S STACK. `layer` is where it starts (the bundle's own
+    // layer), `changeLayer` where it goes (0 = no change), `changeAt` the 1-based
+    // guide point it changes at (0 = none). `vias` is 1 when the barrel was
+    // placed; the style it was resolved from is carried so the report can say
+    // WHICH rule sized it instead of only how wide it is.
+    int layer = 0;
+    int changeLayer = 0;
+    int changeAt = 0;
+    Vec2d viaAt;
+    int vias = 0;
+    double viaDiameter = 0.0; // mm, WIDTH of the RoutingVias rule
+    double viaHole = 0.0;     // mm, HOLEWIDTH
+    QString viaRule;
+    QString viaRuleSet;
+    std::vector<EntityId> viaIds;
 };
 
 // What the bundle's nets already held, measured around the gesture so "before
@@ -183,6 +267,13 @@ struct ActiveRouteReport {
     double guideLength = 0.0;   // mm
     int measuredHops = 0;       // probe calls of the MEASURE pass
     int refusedHops = 0;        // of those, the ones that answered "too close"
+    // The barrels: how many were measured BEFORE anything was written, how many
+    // of those did not fit (a named refusal, nothing written), and how many were
+    // actually placed. `vias` == the number of lanes that asked for a change.
+    int measuredVias = 0;
+    int refusedVias = 0;
+    int vias = 0;
+    int glossSkipped = 0; // lanes left unglossed because a barrel is nailed to a node
 
     // The MEASURE pass and the WRITE pass disagreeing is a bug; it is counted.
     int writeRefusals = 0;
@@ -196,6 +287,7 @@ struct ActiveRouteReport {
     // The lanes in LANE ORDER (left to right on the guide's first normal).
     std::vector<ActiveRouteNet> laneDetail;
     std::vector<EntityId> created; // every track written, in write order
+    std::vector<EntityId> viasCreated; // every barrel written, in write order
     QStringList messages;
 };
 

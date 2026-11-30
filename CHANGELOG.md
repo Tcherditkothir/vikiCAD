@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **`ACTIVEROUTE` takes a lane across a layer change, and the DRC finally sees a
+  via on both layers (PCB-M8v).** Measured on `S5M0PCBA1` before the card: 22 of
+  its 32 nets carry copper on BOTH copper layers (227 top tracks, 173 bottom), so
+  a gesture that lays the whole bundle on one layer cannot express the board it
+  is routing. `ACTIVEROUTE` gains `CHANGE <net|*> <layer> AT <guide point>`: at
+  that vertex the named lane's copper moves from `LAYER` to `<layer>` and ONE
+  through via joins the two, sized by the board's own `RoutingVias` rule (never a
+  hard-coded diameter) and written in the SAME transaction, so one `UNDO` takes
+  tracks and barrels back together. The pitch between neighbours at a change is
+  the BARREL's — 0.7000 mm against 0.2000 mm is 3.5x wider — asked of the same
+  clearance chain (via/via or via/track, on every layer the two lanes share
+  there): measured at 0.5516 mm on the reference board. The barrel is measured
+  before it is written, on both layers, by `probeDisk` — a via is a disk, and the
+  one-micron capsule it used to be probed as refused a via placed exactly at the
+  clearance the rules ask (measured: 0.1995 mm against 0.2000 required). And the
+  measurement now TRAVERSES the change: `pcb/Drc` measures a via on every copper
+  layer it joins (`pcb.via_layers`), so a 1-32 barrel is no longer invisible on
+  layer 32 — on `S5M0PCBA1` 113 barrels are now measured on both layers
+  (clearance pairs 131 075 → 159 904) and the board stays at 0 violations, with
+  the closest pair moving from a layer-1 track to a layer-32 track. A lane that
+  carries a barrel is NOT glossed (the gloss would replace the node the via is
+  nailed to), and the report says so. Proof: `scripts/pcb-activeroute-proof.sh`
+  state 5 — the LED bundle routed with one lane diving gives three nets
+  `connected`, `QUERY SELECT IsVia` 113 → 114, the barrel re-read with its two
+  layers after `EXPORTPCBDOC`, DRC 0 → 0, one undo restoring the digest. The
+  via's SIZE being the rule's while the file states three sizes is a decision
+  left OPEN on the card (the engine takes the diameter as a parameter; the
+  grammar does not spell an instance size yet).
+
 - **`vikicad-cli --version` reports the project version instead of a hard-coded `0.1.0`.**
   The string sat in `core/Version.cpp` while `CMakeLists.txt` declared `0.2.0`, so the flag
   named nothing: a six-hour-old binary and a fresh one answered alike. The project VERSION is

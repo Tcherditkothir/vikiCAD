@@ -423,6 +423,19 @@ CopperPick copperAt(const Document& doc, const Vec2d& p, double tolerance)
 
 // ---------------------------------------------------------------- writing
 
+// A via is copper on every layer it crosses, and its footprint is a CIRCLE — so
+// it is measured as a DISK (pcb/Drc.h `probeDisk`), not as the capsule a track
+// is. Approximating it with a one-micron capsule used to refuse a barrel placed
+// exactly at the clearance the rules ask, which is where a bundle's pitch puts
+// it. ONE function, because ActiveRoute's MEASURE pass has to ask exactly the
+// question this write pass will ask (PCB-M8v).
+ClearanceProbe probeVia(const Document& doc, const Vec2d& p, double diameter, const QString& net,
+                        int layer, const NetClassSet& classes, const RuleLibrary& rules,
+                        const ClearanceMatrix& matrix)
+{
+    return probeDisk(doc, p, diameter, net, layer, classes, rules, matrix);
+}
+
 ViaPlacement placeVia(Document& doc, const Vec2d& p, const QString& net, int fromLayer,
                       int toLayer, const ViaStyle& style, const NetClassSet& classes,
                       const RuleLibrary& rules, const ClearanceMatrix& matrix, bool force)
@@ -440,17 +453,11 @@ ViaPlacement placeVia(Document& doc, const Vec2d& p, const QString& net, int fro
                          .arg(toLayer);
         return out;
     }
-    // A via is copper on every layer it crosses, and its footprint is a CIRCLE.
-    // `probeSegment` measures a capsule (a track of width w between two points),
-    // so the barrel is probed as the capsule that IS its circle to within a
-    // micron: a segment one micron long, at the via diameter. That is the same
-    // chain (rule -> set priority -> matrix), the same distance, and it errs by
-    // half a micron on the SAFE side.
-    const double kMicro = 1e-3; // mm
+    // The barrel's copper exists on BOTH layers it joins, so both are measured —
+    // with the same probe the DRC and the next route will apply.
     for (const int layer : {lo, hi}) {
-        const ClearanceProbe probe =
-            probeSegment(doc, p - Vec2d{kMicro / 2.0, 0.0}, p + Vec2d{kMicro / 2.0, 0.0},
-                         style.diameter, net, layer, classes, rules, matrix);
+        const ClearanceProbe probe = probeVia(doc, p, style.diameter, net, layer, classes, rules,
+                                              matrix);
         if (probe.measured && probe.margin < -kDrcEps && !force) {
             out.detail = QStringLiteral("refused: the barrel would leave %1 mm to net %2 (%3), "
                                         "%4 mm required on layer %5")

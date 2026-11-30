@@ -73,6 +73,12 @@ struct Obj {
     bool hasStack = false;
     PadFrame frame;
     PadStack stack;
+    // PCB-M8v — a VIA is a plated barrel: the copper it carries exists on EVERY
+    // copper layer between the two it joins (`pcb.via_layers`, "a-b"), not only
+    // on the layer it is drawn from. Read once at collection, expanded into
+    // `layersOf` below. 0/0 = not a via, or a via that states no span.
+    int viaFrom = 0;
+    int viaTo = 0;
 
     void build()
     {
@@ -162,6 +168,7 @@ struct Collected {
     int poursSkipped = 0;
     int padsWithStack = 0;   // pads carrying a per-layer table
     int planePads = 0;       // pads declaring an antipad / thermal (plane connect)
+    int viaLayers = 0;       // vias measured on every copper layer they join
     // Outlines built for the layers a pad's table names, keyed by (index, layer).
     // Built once per object and layer: the pair loop asks for the same shape
     // thousands of times and must not rebuild it.
@@ -226,6 +233,22 @@ void collectObjects(const Document& doc, Collected& c)
         o.net = net;
         o.layer = layer;
         o.role = role;
+        if (role == QLatin1String("via")) {
+            // The span the barrel actually joins. A via written by the router
+            // carries it (`placeVia`, pcb/Route.cpp); the importer carries it
+            // from the file's start/end layer fields.
+            const QStringList lr = x.value(QStringLiteral("pcb.via_layers"))
+                                       .toString()
+                                       .split(QLatin1Char('-'));
+            if (lr.size() == 2) {
+                const int a = lr.at(0).toInt();
+                const int b = lr.at(1).toInt();
+                if (copper(a) && copper(b) && a != b) {
+                    o.viaFrom = std::min(a, b);
+                    o.viaTo = std::max(a, b);
+                }
+            }
+        }
 
         if (const auto* circ = dynamic_cast<const CircleEntity*>(e)) {
             o.circle = true;
@@ -287,6 +310,24 @@ void collectObjects(const Document& doc, Collected& c)
     c.layersOf.assign(c.objects.size(), {});
     for (size_t i = 0; i < c.objects.size(); ++i) {
         c.layersOf[i] = layerSetFor(c.objects[i].layer, c.boardLayers);
+        // PCB-M8v — A VIA'S COPPER SITS ON EVERY LAYER IT JOINS. A 1-32 barrel
+        // is drawn once, on the layer it starts from, and before this the check
+        // only ever saw that one: a bottom-layer track could run along a barrel
+        // and read "clean". The span comes from `pcb.via_layers`; the layers
+        // kept are the BOARD'S own copper layers inside it, so a 1-32 via on a
+        // two-layer board is measured on 1 and 32 — not on the 30 layers between
+        // that carry no copper at all.
+        if (c.objects[i].viaFrom > 0) {
+            std::vector<int> span;
+            for (const int layer : c.boardLayers) {
+                if (layer >= c.objects[i].viaFrom && layer <= c.objects[i].viaTo)
+                    span.push_back(layer);
+            }
+            if (span.size() >= 2) {
+                c.layersOf[i] = std::move(span);
+                c.viaLayers += 1;
+            }
+        }
         // A pad's table can put copper on a layer the pad's own code does not
         // name (an entry on MID2 of an SMD pad): that is what the table MEANS,
         // so the layer joins the set the pad is measured on.
@@ -454,6 +495,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
     const int multiPads = col.multiPads;
     rep.padsWithStack = col.padsWithStack;
     rep.planePads = col.planePads;
+    rep.viaLayers = col.viaLayers;
 
     // ------------------------------------------------------------------ width
     // Constraints stated on the SCHEMATIC side travel with the project document
@@ -726,9 +768,14 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
 
 // ---------------------------------------------------------------- guardrail
 
-ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b, double width,
-                            const QString& net, int layer, const NetClassSet& classes,
-                            const RuleLibrary& rules, const ClearanceMatrix& matrix)
+namespace {
+
+// The ONE measurement loop: a candidate shape against the board, with the rule
+// chain `requiredGap` decides. `probeSegment` (a capsule) and `probeDisk` (a
+// barrel) both call it, so the two cannot drift apart.
+ClearanceProbe probeShapes(const Document& doc, Obj& candidate, int layer,
+                           const NetClassSet& classes, const RuleLibrary& rules,
+                           const ClearanceMatrix& matrix)
 {
     ClearanceProbe out;
     out.layer = layer;
@@ -740,19 +787,10 @@ ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b,
     Collected col;
     collectObjects(doc, col);
 
-    Obj candidate;
-    candidate.net = net;
-    candidate.layer = layer;
-    candidate.role = QStringLiteral("track");
-    candidate.label = QStringLiteral("gloss candidate");
-    candidate.radius = width / 2.0;
-    candidate.points = {a, b};
-    candidate.build();
-
     double best = std::numeric_limits<double>::max();
     for (size_t i = 0; i < col.objects.size(); ++i) {
         const Obj& o = col.objects[i];
-        if (o.net == net)
+        if (o.net == candidate.net)
             continue;
         if (std::find(col.layersOf[i].begin(), col.layersOf[i].end(), layer)
             == col.layersOf[i].end())
@@ -776,6 +814,41 @@ ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b,
         }
     }
     return out;
+}
+
+} // namespace
+
+ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b, double width,
+                            const QString& net, int layer, const NetClassSet& classes,
+                            const RuleLibrary& rules, const ClearanceMatrix& matrix)
+{
+    Obj candidate;
+    candidate.net = net;
+    candidate.layer = layer;
+    candidate.role = QStringLiteral("track");
+    candidate.label = QStringLiteral("gloss candidate");
+    candidate.radius = width / 2.0;
+    candidate.points = {a, b};
+    candidate.build();
+    return probeShapes(doc, candidate, layer, classes, rules, matrix);
+}
+
+ClearanceProbe probeDisk(const Document& doc, const Vec2d& p, double diameter, const QString& net,
+                         int layer, const NetClassSet& classes, const RuleLibrary& rules,
+                         const ClearanceMatrix& matrix)
+{
+    Obj candidate;
+    candidate.net = net;
+    candidate.layer = layer;
+    // A via, not a track: the clearance matrix has a pair for it, and a barrel
+    // asked as a track would be answered by the wrong row of the board's rules.
+    candidate.role = QStringLiteral("via");
+    candidate.label = QStringLiteral("via candidate");
+    candidate.circle = true;
+    candidate.radius = diameter / 2.0;
+    candidate.points = {p};
+    candidate.build();
+    return probeShapes(doc, candidate, layer, classes, rules, matrix);
 }
 
 // Every object a candidate would break clearance against, WITH its id — the
@@ -872,6 +945,12 @@ QString drcToText(const DrcReport& r, const QString& source)
                .arg(r.minClearanceNets.isEmpty() ? QStringLiteral("—") : r.minClearanceNets)
                .arg(r.minClearancePair.isEmpty() ? QStringLiteral("unknown") : r.minClearancePair)
                .arg(r.minClearanceLayer);
+    // M8v — a via's copper is on every layer it joins; the count says the path
+    // is open. Printed only when the board HAS such a barrel, so a board with no
+    // via keeps exactly the report it printed before this card.
+    if (r.viaLayers > 0)
+        out << QStringLiteral("  via barrel  %1 via(s) measured on every copper layer they join")
+                   .arg(r.viaLayers);
     // M9 — printed only when the board HAS per-layer tables, so a board without
     // one keeps exactly the report it printed before this card.
     if (r.padsWithStack > 0)

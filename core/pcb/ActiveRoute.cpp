@@ -180,7 +180,38 @@ struct Lane {
     ActiveRouteNet info;
     std::vector<Vec2d> pts; // the full route polyline
     double lateral = 0.0;   // where its start anchor falls on the guide's normal
+    // PCB-M8v — THE LANE'S STACK. `toLayer` 0 = the historic gesture (one layer,
+    // no via). Otherwise the copper before `viaIndex` is on the bundle's layer,
+    // after it on `toLayer`, and ONE barrel sits on the node `viaIndex`.
+    int toLayer = 0;
+    int changeAt = -1;  // 0-based guide vertex the change was asked at
+    Vec2d viaPoint;     // where the barrel goes, on THIS lane's own offset
+    int viaIndex = -1;  // index of viaPoint in `pts`
+    ViaStyle via;       // resolved from the board's RoutingVias rule, never typed
+
+    bool changesLayer() const { return toLayer > 0; }
 };
+
+// The stack that applies to one lane: an exact (net, connection) match beats a
+// net-wide one, which beats the bundle-wide one; between two equally specific
+// clauses the LAST given wins, because that is how a caller overrides.
+const LaneStack* stackFor(const std::vector<LaneStack>& stacks, const QString& net, int connection)
+{
+    const LaneStack* best = nullptr;
+    int bestScore = -1;
+    for (const LaneStack& s : stacks) {
+        if (!s.net.isEmpty() && s.net != net)
+            continue;
+        if (s.connection != 0 && s.connection != connection)
+            continue;
+        const int score = (s.net.isEmpty() ? 0 : 2) + (s.connection == 0 ? 0 : 1);
+        if (score >= bestScore) {
+            bestScore = score;
+            best = &s;
+        }
+    }
+    return best;
+}
 
 // A polyline with its arc-length parameterisation — what a lane's spine is
 // before it is cut down to the stretch the connection actually needs.
@@ -348,14 +379,26 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         return rep;
     }
 
-    const auto stats = [&doc, &options](const QStringList& names) {
+    // PCB-M8v — the copper layers this gesture may touch: the bundle's own, plus
+    // every layer a stack names. `before`/`after` are then measured on the same
+    // set, so a lane that dives is counted where it actually went.
+    std::vector<int> copperLayers{options.layer};
+    for (const LaneStack& s : options.stacks) {
+        if (s.to >= 1 && s.to <= 32
+            && std::find(copperLayers.begin(), copperLayers.end(), s.to) == copperLayers.end())
+            copperLayers.push_back(s.to);
+    }
+
+    const auto stats = [&doc, &copperLayers](const QStringList& names) {
         BundleStats s;
         s.nets = int(names.size());
         for (const QString& n : names) {
-            const CopperMeasure m = measureCopper(doc, n, options.layer, nullptr);
-            s.tracks += m.tracks;
-            s.corners += m.corners;
-            s.length += m.length;
+            for (const int layer : copperLayers) {
+                const CopperMeasure m = measureCopper(doc, n, layer, nullptr);
+                s.tracks += m.tracks;
+                s.corners += m.corners;
+                s.length += m.length;
+            }
         }
         return s;
     };
@@ -462,6 +505,49 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         for (const Lane& lane : lanes)
             rep.laneDetail.push_back(lane.info);
     };
+    // ------------------------------------------------- the stacks, before planning
+    // A clause that cannot be honoured is named BEFORE anything is measured, and
+    // the whole bundle is abandoned: a bundle whose lanes have no stack to keep is
+    // not the bundle that was asked for.
+    for (const LaneStack& s : options.stacks) {
+        if (s.to == 0)
+            continue;
+        if (s.to < 1 || s.to > 32) {
+            rep.error = QStringLiteral("the stack of NET %1 names layer %2, which is not a copper "
+                                       "layer (1..32) — nothing was measured and nothing was "
+                                       "written")
+                            .arg(s.net.isEmpty() ? QStringLiteral("*") : s.net)
+                            .arg(s.to);
+            publishLanes();
+            return rep;
+        }
+        if (s.to == options.layer) {
+            rep.error = QStringLiteral("the stack of NET %1 changes from layer %2 to layer %2 — a "
+                                       "via joins two DIFFERENT layers, so nothing was written")
+                            .arg(s.net.isEmpty() ? QStringLiteral("*") : s.net)
+                            .arg(s.to);
+            publishLanes();
+            return rep;
+        }
+        if (s.changeAt < 0 || s.changeAt >= int(guide.pts.size())) {
+            rep.error = QStringLiteral("the stack of NET %1 changes layer at guide point %2, but the "
+                                       "guide has %3 point(s) — nothing was measured and nothing "
+                                       "was written")
+                            .arg(s.net.isEmpty() ? QStringLiteral("*") : s.net)
+                            .arg(s.changeAt + 1)
+                            .arg(guide.pts.size());
+            publishLanes();
+            return rep;
+        }
+        if (!s.net.isEmpty() && !nets.contains(s.net)) {
+            rep.error = QStringLiteral("the stack names NET %1, which is not in the bundle — a stack "
+                                       "no lane of this gesture can wear is a typo, not a "
+                                       "request").arg(s.net);
+            publishLanes();
+            return rep;
+        }
+    }
+
     if (rep.netsRefused > 0) {
         rep.error = QStringLiteral("%1 net(s) of the bundle cannot be planned — nothing was "
                                    "measured and nothing was written")
@@ -495,6 +581,48 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     for (Lane& lane : lanes)
         lane.info.connection = ++ranked[lane.info.name];
 
+    // ------------------------------------------------------------- the stacks
+    // PCB-M8v — WHICH LANE CHANGES LAYER, resolved now that a lane knows its place
+    // in its net's chain (a lane is named by (net, connection)). The barrel's SIZE
+    // is the board's own RoutingVias rule through `resolveRouteStyle` — never a
+    // constant — so a lane that asks for a change on a board that states no via
+    // size is refused by name and nothing is written.
+    QHash<QString, RouteStyle> netStyles;
+    for (const QString& net : nets)
+        netStyles.insert(net, resolveRouteStyle(doc, classes, rules, net, options.layer));
+    for (Lane& lane : lanes) {
+        lane.info.layer = options.layer;
+        const LaneStack* st = stackFor(options.stacks, lane.info.name, lane.info.connection);
+        if (st == nullptr || st->to == 0)
+            continue;
+        const RouteStyle& style = netStyles[lane.info.name];
+        const double dia = options.viaDiameter > 0.0 ? options.viaDiameter : style.via.diameter;
+        if (!style.via.found || !(dia > 0.0)) {
+            rep.error = QStringLiteral("NET %1, connection %2 of %3 changes layer at guide point %4, "
+                                       "but the board states no via size (%5) — the layer change is "
+                                       "refused and nothing was written")
+                            .arg(lane.info.name)
+                            .arg(lane.info.connection)
+                            .arg(lane.info.connections)
+                            .arg(st->changeAt + 1)
+                            .arg(style.via.detail.isEmpty()
+                                     ? QStringLiteral("no RoutingVias rule resolved")
+                                     : style.via.detail);
+            publishLanes();
+            return rep;
+        }
+        lane.toLayer = st->to;
+        lane.changeAt = st->changeAt;
+        lane.via = style.via;
+        lane.via.diameter = dia;
+        lane.info.changeLayer = st->to;
+        lane.info.changeAt = st->changeAt + 1; // 1-based in every message
+        lane.info.viaDiameter = dia;
+        lane.info.viaHole = style.via.hole;
+        lane.info.viaRule = style.via.rule;
+        lane.info.viaRuleSet = style.via.ruleSet;
+    }
+
     // ------------------------------------------------------------ the pitch
     // width_i/2 + gap + width_{i+1}/2, asked for, never guessed — BETWEEN TWO
     // DIFFERENT NETS. Two links of the SAME net are one copper, not two lanes:
@@ -503,6 +631,21 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     // zero and the ratsnest merges them. The rule stays authoritative wherever it
     // has something to say, i.e. between neighbours that are not the same net.
     std::vector<double> pitch(lanes.size(), 0.0);
+    // The copper a lane has AT a guide vertex: the layer(s) it sits on there, and
+    // whether that copper is a BARREL. Before its change point a lane is on the
+    // bundle's layer, after it on its new one, and AT the change point it carries
+    // a barrel on both.
+    const auto copperAt = [&options](const Lane& l, int k) {
+        std::vector<std::pair<int, bool>> out;
+        if (!l.changesLayer() || k != l.changeAt) {
+            const int layer = (l.changesLayer() && k > l.changeAt) ? l.toLayer : options.layer;
+            out.push_back({layer, false});
+            return out;
+        }
+        out.push_back({options.layer, true});
+        out.push_back({l.toLayer, true});
+        return out;
+    };
     for (size_t i = 0; i + 1 < lanes.size(); ++i) {
         if (lanes[i].info.name == lanes[i + 1].info.name) {
             lanes[i].info.gap = 0.0;
@@ -536,8 +679,71 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         lanes[i + 1].info.gap = req.mm;
         lanes[i + 1].info.gapRule = req.rule;
         lanes[i + 1].info.gapRuleSet = req.ruleSet;
-        pitch[i] = lanes[i].info.width / 2.0 + req.mm + options.extraGap
-                   + lanes[i + 1].info.width / 2.0;
+        const double trackPitch = lanes[i].info.width / 2.0 + req.mm + options.extraGap
+                                  + lanes[i + 1].info.width / 2.0;
+        pitch[i] = trackPitch;
+        // PCB-M8v — AND THE BARREL'S PITCH. Where a lane dives, the copper at that
+        // vertex is a circle of the via's diameter, not a 0.2000 mm track: 0.7000
+        // against 0.2000 is 3.5x wider, so a bundle spaced for its tracks alone is
+        // illegal exactly at the vertex where it changes layer. Both change points
+        // of the pair are measured, on every layer the two lanes share there, with
+        // (via/via or via/track) asked of the SAME chain as the track pair.
+        double need = 0.0;
+        int needAt = 0;
+        for (const int k : {lanes[i].changeAt, lanes[i + 1].changeAt}) {
+            if (k < 0)
+                continue;
+            for (const auto& a : copperAt(lanes[i], k)) {
+                for (const auto& b : copperAt(lanes[i + 1], k)) {
+                    if (a.first != b.first)
+                        continue;
+                    if (!a.second && !b.second)
+                        continue; // the track pair already asked, on this very layer
+                    const ClearanceRequirement barrelReq = requiredClearance(
+                        classes, rules, matrix, lanes[i].info.name,
+                        a.second ? QStringLiteral("via") : QStringLiteral("track"),
+                        lanes[i + 1].info.name,
+                        b.second ? QStringLiteral("via") : QStringLiteral("track"), a.first);
+                    if (!barrelReq.answered || barrelReq.conflict) {
+                        rep.error = QStringLiteral("the distance between lane %1 (%2) and lane %3 "
+                                                   "(%4) AT THE BARREL on guide point %5 / layer %6 "
+                                                   "is not answered — a bundle that dives together "
+                                                   "must know how far apart its vias keep")
+                                        .arg(i)
+                                        .arg(lanes[i].info.name)
+                                        .arg(i + 1)
+                                        .arg(lanes[i + 1].info.name)
+                                        .arg(k + 1)
+                                        .arg(a.first);
+                        publishLanes();
+                        return rep;
+                    }
+                    const double ri = a.second ? lanes[i].info.viaDiameter / 2.0
+                                               : lanes[i].info.width / 2.0;
+                    const double rj = b.second ? lanes[i + 1].info.viaDiameter / 2.0
+                                               : lanes[i + 1].info.width / 2.0;
+                    const double d = ri + barrelReq.mm + options.extraGap + rj;
+                    if (d > need) {
+                        need = d;
+                        needAt = k + 1;
+                    }
+                }
+            }
+        }
+        if (need > trackPitch + kTol) {
+            pitch[i] = need;
+            rep.messages << QStringLiteral("lane %1 / lane %2: the pitch is the BARREL's, not the "
+                                           "track's — %3 mm apart at guide point %4 (%5 mm via "
+                                           "diameter against %6 / %7 mm tracks)")
+                                .arg(i)
+                                .arg(i + 1)
+                                .arg(need, 0, 'f', 4)
+                                .arg(needAt)
+                                .arg(std::max(lanes[i].info.viaDiameter, lanes[i + 1].info.viaDiameter),
+                                     0, 'f', 4)
+                                .arg(lanes[i].info.width, 0, 'f', 4)
+                                .arg(lanes[i + 1].info.width, 0, 'f', 4);
+        }
     }
     // A LANE IS SEEDED WHERE ITS CONNECTION ACTUALLY STARTS, then pushed out only
     // as far as the pitch demands. A centred packing would draw every tail across
@@ -550,8 +756,14 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         if (i > 0 && offset[i] < offset[i - 1] + pitch[i - 1])
             offset[i] = offset[i - 1] + pitch[i - 1];
     }
-    rep.bundleWidth = (offset.back() + lanes.back().info.width / 2.0)
-                      - (offset.front() - lanes.front().info.width / 2.0);
+    // PCB-M8v — the outer lanes are tracks for their whole run, but a lane that
+    // dives is a BARREL at its change point, so the bundle's edge is taken on the
+    // widest copper that lane actually puts down.
+    const auto widest = [](const Lane& l) {
+        return l.changesLayer() ? std::max(l.info.width, l.via.diameter) : l.info.width;
+    };
+    rep.bundleWidth = (offset.back() + widest(lanes.back()) / 2.0)
+                      - (offset.front() - widest(lanes.front()) / 2.0);
 
     // ------------------------------------------------------------ the lanes
     for (size_t i = 0; i < lanes.size(); ++i) {
@@ -573,15 +785,73 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         // anchors: that is what keeps a chain's middle links short instead of
         // running the whole river out and back over their own copper.
         const Arc arc = makeArc(spine);
+        double s0 = projectOnArc(arc, lane.info.start);
+        double s1 = projectOnArc(arc, lane.info.end);
+        if (s1 < s0)
+            std::swap(s0, s1);
+        double sVia = -1.0;
+        if (lane.changesLayer()) {
+            sVia = arc.s[size_t(lane.changeAt)];
+            // THE BARREL MUST LAND INSIDE THE STRETCH THIS LANE RUNS. At its very
+            // end it would sit on a pad anchor, and outside it the lane never goes
+            // there at all — both would be a via hanging off the lane's own copper.
+            if (!(sVia > s0 + kTol && sVia < s1 - kTol)) {
+                rep.error = QStringLiteral("NET %1, connection %2 of %3: the layer change at guide "
+                                           "point %4 falls %5 mm along the corridor, outside the "
+                                           "stretch this lane runs (%6 to %7 mm) — the via would "
+                                           "hang off the lane's own copper, so nothing was written")
+                                .arg(lane.info.name)
+                                .arg(lane.info.connection)
+                                .arg(lane.info.connections)
+                                .arg(lane.changeAt + 1)
+                                .arg(sVia, 0, 'f', 4)
+                                .arg(s0, 0, 'f', 4)
+                                .arg(s1, 0, 'f', 4);
+                publishLanes();
+                return rep;
+            }
+        }
         std::vector<Vec2d> stretch;
-        trimArc(arc, projectOnArc(arc, lane.info.start), projectOnArc(arc, lane.info.end),
-                stretch);
+        if (lane.changesLayer()) {
+            std::vector<Vec2d> head, tail;
+            trimArc(arc, s0, sVia, head);
+            trimArc(arc, sVia, s1, tail);
+            stretch = std::move(head);
+            for (const Vec2d& p : tail) {
+                if ((p - stretch.back()).length() > kTol)
+                    stretch.push_back(p);
+            }
+        } else {
+            trimArc(arc, s0, s1, stretch);
+        }
         for (const Vec2d& p : stretch) {
             if ((p - lane.pts.back()).length() > kTol)
                 lane.pts.push_back(p);
         }
         if ((lane.info.end - lane.pts.back()).length() > kTol)
             lane.pts.push_back(lane.info.end);
+        if (lane.changesLayer()) {
+            lane.viaPoint = pointAt(arc, sVia);
+            lane.info.viaAt = lane.viaPoint;
+            for (size_t k = 0; k < lane.pts.size(); ++k) {
+                if ((lane.pts[k] - lane.viaPoint).length() <= kTol) {
+                    lane.viaIndex = int(k);
+                    break;
+                }
+            }
+            if (lane.viaIndex <= 0) {
+                rep.error = QStringLiteral("NET %1, connection %2 of %3: the layer change at guide "
+                                           "point %4 is not a node of the lane's own polyline — no "
+                                           "via can be placed where there is no copper, so nothing "
+                                           "was written")
+                                .arg(lane.info.name)
+                                .arg(lane.info.connection)
+                                .arg(lane.info.connections)
+                                .arg(lane.changeAt + 1);
+                publishLanes();
+                return rep;
+            }
+        }
         lane.info.corners = cornerCount(lane.pts);
     }
 
@@ -596,15 +866,22 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     QStringList refusals;
     for (const Lane& lane : lanes) {
         for (size_t k = 0; k + 1 < lane.pts.size(); ++k) {
+            // PCB-M8v — the hop's layer: before the change the lane is on the
+            // bundle's layer, after it on the new one. Measuring the second half on
+            // the old layer would green-light a bottom-layer run against top-layer
+            // copper and hand the DRC a violation this pass was supposed to catch.
+            const int hopLayer = (lane.viaIndex >= 0 && int(k) >= lane.viaIndex) ? lane.toLayer
+                                                                                : options.layer;
             const ClearanceProbe p =
                 probeSegment(doc, lane.pts[k], lane.pts[k + 1], lane.info.width, lane.info.name,
-                             options.layer, classes, rules, matrix);
+                             hopLayer, classes, rules, matrix);
             ++rep.measuredHops;
             if (p.measured && p.margin < -kDrcEps) {
                 ++rep.refusedHops;
                 if (refusals.size() < 12) {
                     refusals << QStringLiteral("NET %1, connection %2 of %3 (lane %4) hop %5: %6 mm "
-                                               "to net %7 (%8), %9 mm required by the rules")
+                                               "to net %7 (%8) on layer %9, %10 mm required by the "
+                                               "rules")
                                     .arg(lane.info.name)
                                     .arg(lane.info.connection)
                                     .arg(lane.info.connections)
@@ -612,27 +889,66 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                                     .arg(k + 1)
                                     .arg(p.distance, 0, 'f', 4)
                                     .arg(p.netB, p.pair)
+                                    .arg(hopLayer)
                                     .arg(p.required, 0, 'f', 4);
                 }
             }
         }
     }
-    if (rep.refusedHops > 0 && options.mode == ConflictMode::Stop) {
-        rep.error = QStringLiteral("the corridor is not clean: %1 hop(s) of %2 measured would "
+    // The BARRELS, measured before anything is written on BOTH layers they join —
+    // with the same `probeVia` the write pass will use, so the two cannot disagree.
+    for (const Lane& lane : lanes) {
+        if (!lane.changesLayer())
+            continue;
+        ++rep.measuredVias;
+        bool fits = true;
+        for (const int layer : {std::min(options.layer, lane.toLayer),
+                                std::max(options.layer, lane.toLayer)}) {
+            const ClearanceProbe p = probeVia(doc, lane.viaPoint, lane.info.viaDiameter,
+                                              lane.info.name, layer, classes, rules, matrix);
+            if (!(p.measured && p.margin < -kDrcEps))
+                continue;
+            fits = false;
+            if (refusals.size() < 12) {
+                refusals << QStringLiteral("NET %1, connection %2 of %3: the via of the lane does "
+                                           "not fit at guide point %4 — %5 mm to net %6 (%7) on "
+                                           "layer %8, %9 mm required by the rules")
+                                .arg(lane.info.name)
+                                .arg(lane.info.connection)
+                                .arg(lane.info.connections)
+                                .arg(lane.changeAt + 1)
+                                .arg(p.distance, 0, 'f', 4)
+                                .arg(p.netB, p.pair)
+                                .arg(layer)
+                                .arg(p.required, 0, 'f', 4);
+            }
+        }
+        if (!fits)
+            ++rep.refusedVias;
+    }
+    if ((rep.refusedHops > 0 || rep.refusedVias > 0) && options.mode == ConflictMode::Stop) {
+        const QString barrels =
+            rep.refusedVias > 0
+                ? QStringLiteral(" and %1 via(s) of %2").arg(rep.refusedVias).arg(rep.measuredVias)
+                : QString();
+        rep.error = QStringLiteral("the corridor is not clean: %1 hop(s) of %2 measured%3 would "
                                    "break clearance, and the mode is STOP — nothing was written "
-                                   "(%3)")
+                                   "(%4)")
                         .arg(rep.refusedHops)
                         .arg(rep.measuredHops)
+                        .arg(barrels)
                         .arg(refusals.join(QStringLiteral(" · ")));
         rep.messages << refusals;
         publishLanes();
         return rep;
     }
-    if (rep.refusedHops > 0) {
-        rep.messages << QStringLiteral("the corridor is not clean in STOP: %1 hop(s) of %2 — mode "
-                                       "%3 negotiates them hop by hop")
+    if (rep.refusedHops > 0 || rep.refusedVias > 0) {
+        rep.messages << QStringLiteral("the corridor is not clean in STOP: %1 hop(s) of %2 and %3 "
+                                       "via(s) of %4 — mode %5 negotiates them hop by hop")
                             .arg(rep.refusedHops)
                             .arg(rep.measuredHops)
+                            .arg(rep.refusedVias)
+                            .arg(rep.measuredVias)
                             .arg(conflictModeName(options.mode));
         rep.messages << refusals;
     }
@@ -646,9 +962,11 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     for (Lane& lane : lanes) {
         bool complete = true;
         for (size_t k = 0; k + 1 < lane.pts.size(); ++k) {
+            const int hopLayer = (lane.viaIndex >= 0 && int(k) >= lane.viaIndex) ? lane.toLayer
+                                                                                : options.layer;
             const LaidSegment ls =
                 placeSegmentInMode(doc, lane.pts[k], lane.pts[k + 1], lane.info.width,
-                                   lane.info.name, options.layer, options.mode, false, classes,
+                                   lane.info.name, hopLayer, options.mode, false, classes,
                                    rules, matrix);
             if (!ls.accepted) {
                 ++rep.writeRefusals;
@@ -668,6 +986,30 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
             lane.info.segments += int(ls.ids.size());
             lane.info.length += ls.length;
             ++rep.segments;
+            // PCB-M8v — THE BARREL goes on the node where the lane changes layer,
+            // in the SAME transaction as the copper it joins: one UNDO takes the
+            // tracks and the vias back together.
+            if (lane.viaIndex >= 0 && int(k) + 1 == lane.viaIndex) {
+                const ViaPlacement vp =
+                    placeVia(doc, lane.viaPoint, lane.info.name, options.layer, lane.toLayer,
+                             lane.via, classes, rules, matrix, options.mode == ConflictMode::Ignore);
+                if (!vp.accepted) {
+                    ++rep.writeRefusals;
+                    lane.info.detail =
+                        QStringLiteral("connection %1 of %2: the via at guide point %3 was refused "
+                                       "(%4)")
+                            .arg(lane.info.connection)
+                            .arg(lane.info.connections)
+                            .arg(lane.changeAt + 1)
+                            .arg(vp.detail);
+                    complete = false;
+                    break;
+                }
+                lane.info.vias += 1;
+                lane.info.viaIds.push_back(vp.id);
+                rep.vias += 1;
+                rep.viasCreated.push_back(vp.id);
+            }
         }
         if (!complete) {
             ++rep.netsRefused;
@@ -693,21 +1035,37 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
     rep.written = true;
 
     // ------------------------------------------------- gloss at arrival
-    if (options.gloss && !rep.created.empty()) {
-        std::vector<EntityId> scope = rep.created;
-        const GlossReport g = glossBoard(doc, scope, classes, rules, matrix);
+    // PCB-M8v — a lane that CHANGES LAYER is not glossed: the gloss merges
+    // collinear joints and replaces a bending node by its chord, and it does not
+    // know that a barrel is nailed to one node — the via would be left hanging off
+    // the copper it joins. The skip is COUNTED and named per lane in the report,
+    // never silent.
+    std::vector<EntityId> glossable;
+    for (const Lane& lane : lanes) {
+        if (lane.changesLayer()) {
+            ++rep.glossSkipped;
+            continue;
+        }
+        glossable.insert(glossable.end(), lane.info.ids.begin(), lane.info.ids.end());
+    }
+    if (options.gloss && !glossable.empty()) {
+        const GlossReport g = glossBoard(doc, glossable, classes, rules, matrix);
         rep.gloss = g;
         rep.glossRan = true;
         for (Lane& lane : lanes) {
             // The gloss deletes the segments it merged, so a lane's copper is
             // measured by the ids it still owns.
+            if (lane.changesLayer()) {
+                lane.info.glossedLength = lane.info.length;
+                continue;
+            }
             std::vector<EntityId> alive;
             for (const EntityId id : lane.info.ids) {
                 if (doc.entity(id))
                     alive.push_back(id);
             }
-            const CopperMeasure m = measureCopper(doc, lane.info.name, options.layer, &alive);
-            lane.info.glossedLength = m.length;
+            lane.info.glossedLength =
+                measureCopper(doc, lane.info.name, options.layer, &alive).length;
         }
     } else {
         for (Lane& lane : lanes)
@@ -774,6 +1132,14 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                .arg(r.bundleWidth, 0, 'f', 4)
                .arg(r.measuredHops)
                .arg(r.refusedHops);
+    // PCB-M8v — the barrels, printed only when the bundle asked for a layer change
+    // so a one-layer bundle keeps exactly the report it printed before.
+    if (r.measuredVias > 0 || r.vias > 0)
+        out << QStringLiteral("  vias        %1 barrel(s) placed · %2 measured before writing · "
+                              "%3 refused")
+                   .arg(r.vias)
+                   .arg(r.measuredVias)
+                   .arg(r.refusedVias);
     for (const ActiveRouteNet& n : r.laneDetail) {
         const QString param = n.widthParam.isEmpty() ? QStringLiteral("?") : n.widthParam;
         QString line = QStringLiteral("  lane %1  %2 %3 offset %4 mm · width %5 mm from %6 of %7")
@@ -788,6 +1154,19 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                         .arg(n.segments)
                         .arg(n.corners)
                         .arg(n.length, 0, 'f', 4);
+            // PCB-M8v — the lane's stack: WHERE it dived and WHICH rule sized the
+            // barrel. A layer change that is not printed is a change nobody can
+            // audit.
+            if (n.changeLayer > 0) {
+                line += QStringLiteral(" · via %1 mm (drill %2 mm) from %3 at guide point %4 · "
+                                       "layer %5→%6")
+                            .arg(n.viaDiameter, 0, 'f', 4)
+                            .arg(n.viaHole, 0, 'f', 4)
+                            .arg(n.viaRule.isEmpty() ? QStringLiteral("?") : n.viaRule)
+                            .arg(n.changeAt)
+                            .arg(n.layer)
+                            .arg(n.changeLayer);
+            }
             if (n.glossedLength > 0.0 && std::fabs(n.glossedLength - n.length) > kTol)
                 line += QStringLiteral(" → %1 mm after the gloss").arg(n.glossedLength, 0, 'f', 4);
             line += n.connected ? QStringLiteral(" · connected")
@@ -824,6 +1203,10 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                    .arg(r.gloss.refusedContact)
                    .arg(r.gloss.refusedDeviation);
     }
+    if (r.glossSkipped > 0)
+        out << QStringLiteral("  gloss skip  %1 lane(s) changing layer — a barrel is nailed to a "
+                              "node, so those lanes are left unglossed")
+                   .arg(r.glossSkipped);
     for (const QString& m : r.messages)
         out << QStringLiteral("  %1").arg(m);
     return out.join(QLatin1Char('\n'));
