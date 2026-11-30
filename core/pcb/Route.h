@@ -48,14 +48,68 @@
 // the DRC's to name.
 //
 // WHAT THIS DOES NOT DO, named rather than hidden:
-//   * no push-and-shove, no autorouter, no zones or fills (the card says so);
+//   * no autorouter, no zones or fills (the card says so);
 //   * a pad is measured and picked at the size the importer drew (top-layer
 //     size): the same declared approximation the DRC carries;
 //   * arcs are not generated — a route is straight segments, the 16-segment
 //     polyline standing for an arc is the importer's, not the router's;
 //   * a via is always a through via spanning the two layers it joins.
+//
+// ------------------------------------------------------------------ conflicts
+//
+// Altium's Shift+R cycles how a route MEETS copper it does not own, and
+// `Stop` — refuse and write nothing — is what this router did before this card
+// existed. It stays the DEFAULT, so an existing script or a muscle memory that
+// relied on "refused, nothing written" cannot change behaviour by surprise:
+//
+//   STOP        the candidate is measured, refused and never written (the
+//               historic behaviour, byte for byte);
+//   WALKAROUND  the candidate is rerouted around the obstacle: a lateral dogleg
+//               (offset run plus two right-angle connectors), each of its
+//               sub-segments measured BEFORE anything is written. Nothing that
+//               already existed is moved;
+//   PUSHSHOVE   an obstacle TRACK is displaced perpendicular to itself, its two
+//               ends staying anchored (the ends are re-joined by shoulders), so
+//               the copper keeps its two nodes. Accepted only if the probe then
+//               passes; otherwise the shove is undone and the refusal is NAMED
+//               with the object and the rule, the laid copper intact;
+//   IGNORE      the candidate is written in spite of the probe and PCBDRC is
+//               expected to name the violation (this is `force` as a mode).
+//
+// The three modes that act are measured, not promised: `RouteReport` counts what
+// each one did (shoved tracks, detours, ignored segments) and the counters are
+// asserted in tests/test_pcb_pushshove.cpp. Three limits are declared here
+// because a router that hides them is a router that lies:
+//   * the shove is MONO-NET and MONO-OBJECT: it displaces straight two-vertex
+//     tracks by a perpendicular translation; a pad, a via, a pour or a bend
+//     cannot be pushed, and an obstacle that runs ACROSS the candidate cannot be
+//     cleared by displacing it (that would need splitting it around the route
+//     head) — both are refused by name;
+//   * the walkaround is a dogleg, not a contour hugging: it goes round the whole
+//     blocking set on the nearer side, and a detour wider than kWalkaroundLimit
+//     is refused by name rather than drawn absurdly;
+//   * vias are never shoved (a via carries copper on every layer it crosses, so
+//     moving it is a stack decision, not a clearance one).
 namespace viki {
 namespace pcb {
+
+// How a route meets copper of another net. `Stop` is the default and the
+// historic behaviour; every other value is a negotiation, and every negotiation
+// is measured before it is written.
+enum class ConflictMode { Stop, Walkaround, PushShove, Ignore };
+
+// "STOP" / "WALKAROUND" / "PUSHSHOVE" / "IGNORE", and the two spellings a hand
+// types for Altium's own mode list ("PUSH", "SHOVE", "PUSH&SHOVE", "WALK").
+QString conflictModeName(ConflictMode mode);
+// Returns false and leaves `out` untouched when the word is not a mode: the
+// caller names the refusal, it does not guess.
+bool parseConflictMode(const QString& text, ConflictMode& out);
+// The Altium order, so Shift+R is a cycle a hand can learn: Stop → Walkaround
+// → PushAndShove → Ignore → Stop.
+ConflictMode nextConflictMode(ConflictMode mode);
+// The widest detour a walkaround will draw, in millimetres. Past it the refusal
+// is named instead of the copper being flung across the board.
+constexpr double kWalkaroundLimit = 25.0;
 
 // The via a layer change puts down, resolved from the board's RoutingVias rule.
 struct ViaStyle {
@@ -153,6 +207,50 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
                               const NetClassSet& classes, const RuleLibrary& rules,
                               const ClearanceMatrix& matrix);
 
+// One obstacle a shove displaced: what moved, and by how much. The card asks for
+// the displacement to be MEASURED, so it is reported rather than assumed.
+struct ShoveRecord {
+    EntityId id = kInvalidEntityId;
+    QString net;
+    double delta = 0.0;      // mm, perpendicular displacement of the track
+    double before = 0.0;     // mm, the clearance that was too small
+    double required = 0.0;   // mm, the clearance the rules asked for
+};
+
+// One candidate laid under a conflict mode: the tracks it produced (one, or
+// three for a detour), what the mode had to do to make room, and the refusal
+// when it could not. `probe` is the measurement of the candidate AS ASKED, so a
+// caller can print why the router had to negotiate at all.
+struct LaidSegment {
+    bool accepted = false;
+    std::vector<EntityId> ids;
+    ClearanceProbe probe;        // the candidate AS ASKED, before any negotiation
+    QString detail;              // the refusal, WITH the object and the rule
+    bool shoved = false;
+    bool walkedAround = false;
+    bool ignored = false;
+    double length = 0.0;         // mm of copper written (the detour included)
+    // The measurement of the copper that was actually written (the detour's
+    // pieces, or the displacement's result). `probe` is what the caller asked
+    // for; this is what the board now holds.
+    bool marginMeasured = false;
+    double margin = 0.0;
+    std::vector<ShoveRecord> shoves;
+};
+
+// THE one entry point the route gesture uses: lays `a`→`b` under `mode`.
+//   Stop        = placeSegment(force=false), unchanged;
+//   Ignore      = placeSegment(force=true), counted as ignored;
+//   PushShove   = displace the blocking tracks (ends anchored), re-measure, write;
+//   Walkaround  = reroute around the blocking set, each piece measured, write.
+// Nothing is written unless every piece of the result has been measured against
+// the board as it will be. A refusal names the object and the rule and leaves
+// the board exactly as it was.
+LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, double width,
+                               const QString& net, int layer, ConflictMode mode, bool force,
+                               const NetClassSet& classes, const RuleLibrary& rules,
+                               const ClearanceMatrix& matrix);
+
 // ------------------------------------------------------------------ the gesture
 
 struct RoutePoint {
@@ -166,6 +264,9 @@ struct RouteRequest {
     int angle = 0;        // 0 = the board's RoutingCorners rule; else 45 / 90
     double width = 0.0;   // 0 = the rules resolve it; > 0 = an explicit override
     bool force = false;   // write segments the probe refused (the DRC will name them)
+    // How the route meets copper of another net. `Stop` reproduces the historic
+    // behaviour exactly; see the block at the top of this file.
+    ConflictMode conflict = ConflictMode::Stop;
     std::vector<RoutePoint> points;
 };
 
@@ -194,6 +295,17 @@ struct RouteReport {
     int refused = 0;      // segments the clearance probe refused
     int forced = 0;       // segments written in spite of the probe
     int widthRefusals = 0;
+
+    // What the conflict mode DID, counted so a report can be judged instead of
+    // believed. `mode` is the mode the route ran in (Stop when none was asked).
+    ConflictMode mode = ConflictMode::Stop;
+    int shoved = 0;          // existing tracks displaced out of the way
+    int walkarounds = 0;     // candidates rerouted around an obstacle
+    int walkaroundSegments = 0; // the extra segments those detours cost
+    int ignored = 0;         // segments written by IGNORE in spite of the probe
+    // The tracks a shove moved, with the distance each one was displaced: the
+    // measure the card asks for ("décalage attendu mesuré").
+    std::vector<ShoveRecord> shoves;
 
     double length = 0.0;  // mm of copper actually written
     double worstMargin = 0.0; // mm, the smallest margin among the segments written

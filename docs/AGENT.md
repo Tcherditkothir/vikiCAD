@@ -1662,6 +1662,20 @@ an assembly exploded across the scene).
   undo. The canvas draws the pending segment at the width it will have, and in
   MAGENTA (`0xFF00FF`, a colour no CAM layer uses) when the probe already knows it
   would be refused — the "signalled before validation" half, countable in a capture.
+  **`CONFLICT <mode>` (and Altium's `Shift+R`, cycled mid-gesture as the keyword
+  `CONFLICT`) decides what happens when the candidate does break clearance**:
+  `STOP` (the default, refuse and write nothing), `WALKAROUND` (a lateral dogleg
+  around the blocking set — offset run plus two right-angle connectors — with every
+  piece measured before the first one is written, nothing existing moved),
+  `PUSHSHOVE` (an obstacle straight track is displaced perpendicularly by
+  `required − measured`, its two ends re-anchored by shoulders, accepted only if the
+  probe then passes, otherwise refused by name with the object and the rule and the
+  board left exactly as it was) and `IGNORE` (`FORCE` as a mode: written, and
+  `PCBDRC` names it). The mode is in the route report (`conflict   PUSHSHOVE`) and in
+  the gesture prompt, so `query ui` reads it without a screenshot. Named limits, in
+  `pcb/Route.h`: the shove moves straight two-vertex tracks only (a pad, a via, a
+  pour or a bend cannot be pushed) and an obstacle running ACROSS the candidate is
+  refused rather than faked; the detour is a dogleg, capped at 25 mm.
 
 ```sh
 # a net between two pads of S5M0PCBA1, in one transaction (headless)
@@ -1674,6 +1688,9 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 13
 #   4 segments, 1 via: "via 0.7000 mm (drill 0.3000 mm) joining layers 1-32"
 $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2 137.9,50"
 #   error: width 0.0500 mm is narrower than the rule allows (0.1016 mm) — nothing written
+$CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYER 1 40,40 45,40"
+#   conflict   PUSHSHOVE · written 1 segment(s) — and, if a track of another net was in
+#   the way, "pushed    1 existing track(s) aside — their ends stay anchored"
 ```
 
   With no points on the line the same command IS the interactive gesture — a start

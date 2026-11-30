@@ -82,12 +82,37 @@ de `LINE` et à la saisie de ne jamais être cassée.
 | `Shift+W` | Largeur de piste | la piste posée fait 0,3500 mm (lu dans l'entité) | `Shift+W` | implémenté |
 | `3` | Source de la largeur | passe à Rule Minimum : 0,1016 mm (la valeur de la règle) | `3` | implémenté |
 | `Tab` | Propriétés sans quitter le geste | largeur / angle / couche / net réglables, la route continue | `Tab` | implémenté |
+| `Shift+R` | Mode de résolution de conflit | cycle `STOP → WALKAROUND → PUSHSHOVE → IGNORE` ; le mode courant est dans le prompt | `Shift+R` | implémenté (PCB-C1) |
 | `Shift+E` | Snap électrique | bascule le collage aux objets | `Shift+E` | implémenté |
 | `Shift+F1` | Liste des touches valides à cette étape | lit la table chargée, donc un rebind s'y voit | `Shift+F1` | implémenté |
 
 Le clavier d'un portable n'a pas de pavé numérique : sans Verr. Num, X11 livre `KP_Add`
 comme un `+` ordinaire. Pendant un geste, vikiCAD accepte donc `+`, `-`, `*` comme leurs
 jumeaux du pavé — la mémoire musculaire passe, et hors geste rien n'est volé.
+
+### `Shift+R` — les quatre modes de conflit (PCB-C1)
+
+`Shift+R` cycle le mode dans l'ordre d'Altium, et le mode courant est écrit dans le prompt
+(`Next point on … · conflict PUSHSHOVE`), donc lisible par `query ui` sans capture :
+
+| Mode | Ce que le routeur fait d'un segment qui casse la clearance |
+|---|---|
+| `STOP` (défaut) | il est **refusé**, rien n'est écrit — le comportement historique, à l'octet près |
+| `WALKAROUND` | la route passe **autour** de l'obstacle (chien de fusil latéral + deux raccords, chaque morceau mesuré avant écriture) ; rien d'existant ne bouge |
+| `PUSHSHOVE` | la piste obstacle est **décalée perpendiculairement** de la valeur mesurée, ses deux extrémités restant ancrées (deux épaulements) ; si le décalage ne peut pas aboutir, refus **nommé** (objet + règle) et tracé intact |
+| `IGNORE` | le segment est écrit malgré la sonde, et `PCBDRC` nomme la violation |
+
+Limites nommées (elles sont dans `pcb/Route.h`, pas seulement ici) : le shove ne déplace que
+des pistes droites à deux sommets (ni pad, ni via, ni zone, ni coude), et un obstacle qui
+**traverse** le segment ne peut pas être écarté par un déplacement latéral (il faudrait le
+fendre autour de la tête du tracé) — refus nommé ; le contournement est un chien de fusil, pas
+un suivi de contour, et au-delà de 25 mm il est refusé plutôt que dessiné.
+
+**Un fichier `keymap.json` semé avant PCB-C1** contient `{"status":"gap","key":""}` pour
+`pcb.route.conflict`. Cette entrée est ignorée quand la table livrée implémente désormais la
+ligne : sans ça, la touche serait morte dans l'application alors qu'elle marche dans le code —
+c'est précisément l'écart que la carte devait supprimer. Un `"unbind"` explicite (ou une
+entrée sans champ `status`) reste la façon de refuser la touche.
 
 ### Partout dans la fenêtre
 
@@ -128,7 +153,6 @@ Ces combinaisons existent dans Altium et **ne sont pas** reprises ici. Chacune e
 | `6` | Cyclage des types de via (aveugle/enterré) | vikiCAD ne pose que des vias traversants (`pcb/Route.h`), la pile de couches ne modélise pas les autres |
 | `Espace` | Basculer le sens de l'épaulement | sur ce canevas `Espace` = « accepter / terminer l'étape » (le contrat AutoCAD que S3.3 et E3 testent) ; le retirer casserait la saisie et la fin de commande. Cliquer le point suivant du côté voulu |
 | `1` | Mode « look-ahead » | le routeur engage un point par clic et dessine son aperçu dans une autre couleur ; il n'y a pas de second segment sous le curseur à regarder |
-| `Shift+R` | Mode de résolution de conflit (push/walkaround) | pas de push-and-shove ni de contournement : la sonde de clearance **refuse** au lieu de négocier |
 | `Shift+D` | Suppression automatique des boucles | aucune passe de suppression de boucles |
 | `Ctrl+Shift+G` | Effort de glossing en direct | le glossing existe comme commande `PCBGLOSS` sur du cuivre posé, pas comme réglage du routeur en cours |
 | `L` | Panneau View Configuration | une **lettre seule** appartient à la barre de commande : `L` est l'alias de `LINE`. Le lier volerait `L` à la saisie. Le même panneau est le dock Couches (menu View) |
@@ -172,3 +196,16 @@ Les combinaisons ont été **lues** (2026-11-30), pas récitées :
   vérifiée sur l'**état du document** (`query entities` : largeur, couche, via, nombre de
   segments) et non sur une capture. Le harnais lit aussi `query ui` pour le prompt, la barre
   de commande, le journal et les **menus** tels que la fenêtre les a construits.
+- **Conflits (`Shift+R`)** : `tests/test_pcb_pushshove.cpp` — 8 cas : `STOP` refuse et le
+  digest ne bouge pas, `PUSHSHOVE` décale la piste de la valeur mesurée (0,0501 mm) en gardant
+  ses deux extrémités ancrées puis `PCBDRC` reste à 0 violation, un shove impossible est refusé
+  **en nommant le pad et la règle** sans rien modifier, `WALKAROUND` contourne un pad en trois
+  morceaux sans le déplacer, `IGNORE` écrit et `PCBDRC` compte exactement une violation, la
+  ligne de table est `Implemented` avec `Shift+R`, l'entrée `gap` d'un `keymap.json` ancien
+  n'éteint plus la touche, et sur `S5M0PCBA1` un segment refusé en `STOP` déplace une vraie
+  piste en `PUSHSHOVE` avec `PCBDRC` à 0 violation et un seul `UNDO`.
+  Côté fenêtre : `scripts/pcb-c1-conflict-gui.sh` (Xvfb + IPC) lit le menu Route
+  (« Cycle the conflict resolution mode  Shift+R », actif), le mode dans le journal publié par
+  `query ui`, et vérifie qu'un `UNDO` ramène le digest. `Shift+R` **n'y est pas tapé** : sans
+  gestionnaire de fenêtres sous Xvfb, aucun raccourci Qt ne reçoit de touche synthétique —
+  la chaîne touche → action → mot-clé est prouvée par les tests unitaires, pas par une capture.

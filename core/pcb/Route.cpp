@@ -127,7 +127,67 @@ bool pointInPolygon(const std::vector<Vec2d>& poly, const Vec2d& p)
 
 } // namespace
 
-// ---------------------------------------------------------------- the style
+// ------------------------------------------------------------- conflict modes
+
+QString conflictModeName(ConflictMode mode)
+{
+    switch (mode) {
+    case ConflictMode::Walkaround:
+        return QStringLiteral("WALKAROUND");
+    case ConflictMode::PushShove:
+        return QStringLiteral("PUSHSHOVE");
+    case ConflictMode::Ignore:
+        return QStringLiteral("IGNORE");
+    case ConflictMode::Stop:
+        break;
+    }
+    return QStringLiteral("STOP");
+}
+
+bool parseConflictMode(const QString& text, ConflictMode& out)
+{
+    QString t = text.trimmed().toUpper();
+    t.remove(QLatin1Char(' '));
+    if (t.isEmpty())
+        return false;
+    if (t == QLatin1String("STOP") || t == QLatin1String("NONE") || t == QLatin1String("REFUSE")) {
+        out = ConflictMode::Stop;
+        return true;
+    }
+    if (t == QLatin1String("WALKAROUND") || t == QLatin1String("WALK")
+        || t == QLatin1String("AROUND")) {
+        out = ConflictMode::Walkaround;
+        return true;
+    }
+    if (t == QLatin1String("PUSHSHOVE") || t == QLatin1String("PUSH")
+        || t == QLatin1String("SHOVE") || t == QLatin1String("PUSH&SHOVE")
+        || t == QLatin1String("PUSHANDSHOVE") || t == QLatin1String("PUSH+SHOVE")) {
+        out = ConflictMode::PushShove;
+        return true;
+    }
+    if (t == QLatin1String("IGNORE") || t == QLatin1String("IGNOREALL")) {
+        out = ConflictMode::Ignore;
+        return true;
+    }
+    return false;
+}
+
+ConflictMode nextConflictMode(ConflictMode mode)
+{
+    switch (mode) {
+    case ConflictMode::Stop:
+        return ConflictMode::Walkaround;
+    case ConflictMode::Walkaround:
+        return ConflictMode::PushShove;
+    case ConflictMode::PushShove:
+        return ConflictMode::Ignore;
+    case ConflictMode::Ignore:
+        break;
+    }
+    return ConflictMode::Stop;
+}
+
+
 
 RouteStyle resolveRouteStyle(const Document& doc, const NetClassSet& classes,
                              const RuleLibrary& rules, const QString& net, int layer)
@@ -442,6 +502,399 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
     return out;
 }
 
+// ------------------------------------------------- the conflict negotiation
+namespace {
+
+// How much extra distance a shove or a detour adds beyond the rule's own
+// requirement. A tenth of a micron: enough to keep a measurement ON the
+// boundary from reading as a violation, small enough that the reported
+// displacement is the rule's number and not a fudge factor.
+constexpr double kConflictSafety = 1e-4; // mm
+
+// The router's own crossing test: two straight runs that INTERSECT. Used to
+// refuse a push-and-shove that could never work by displacing the obstacle —
+// naming that instead of drawing a 25 mm absurdity.
+bool segmentsCross(const Vec2d& a, const Vec2d& b, const Vec2d& c, const Vec2d& d)
+{
+    const auto cross = [](const Vec2d& o, const Vec2d& p, const Vec2d& q) {
+        return (p.x - o.x) * (q.y - o.y) - (p.y - o.y) * (q.x - o.x);
+    };
+    const double d1 = cross(c, d, a), d2 = cross(c, d, b);
+    const double d3 = cross(a, b, c), d4 = cross(a, b, d);
+    return ((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0));
+}
+
+// One straight track as a displacement sees it. Anything that is not a
+// two-vertex open polyline cannot be pushed, and says why in `reason`.
+struct TrackBox {
+    bool ok = false;
+    EntityId id = kInvalidEntityId;
+    Vec2d a, b;
+    double width = 0.0;
+    QString reason;
+};
+
+TrackBox trackBox(const Document& doc, EntityId id)
+{
+    TrackBox t;
+    t.id = id;
+    const Entity* e = doc.entity(id);
+    if (!e) {
+        t.reason = QStringLiteral("the object is no longer in the document");
+        return t;
+    }
+    const auto* p = dynamic_cast<const PolylineEntity*>(e);
+    if (!p || p->isClosed() || p->vertices().size() != 2) {
+        t.reason = QStringLiteral("it is not a straight two-vertex track");
+        return t;
+    }
+    t.a = p->vertices()[0].pos;
+    t.b = p->vertices()[1].pos;
+    t.width = p->width();
+    if ((t.b - t.a).lengthSq() <= 1e-12) {
+        t.reason = QStringLiteral("it has no length");
+        return t;
+    }
+    t.ok = true;
+    return t;
+}
+
+bool writeVertices(Document& doc, EntityId id, const std::vector<PolyVertex>& v)
+{
+    auto* p = dynamic_cast<PolylineEntity*>(doc.beginModify(id));
+    if (!p) {
+        doc.endModify(id);
+        return false;
+    }
+    p->setVertices(v);
+    doc.endModify(id);
+    return true;
+}
+
+std::vector<PolyVertex> polylineOf(const std::vector<Vec2d>& pts)
+{
+    std::vector<PolyVertex> out;
+    out.reserve(pts.size());
+    for (const Vec2d& p : pts)
+        out.push_back(PolyVertex{p, 0.0});
+    return out;
+}
+
+// Measures a PLANNED geometry (a future obstacle position, or a detour) against
+// the board as it stands, with the same probe the written copper will face.
+// Same-net copper is skipped by the probe, so an obstacle cannot make its own
+// future position fail. `why` carries the numbers of the first piece that does
+// not clear.
+bool plannedGeometryClears(const Document& doc, const std::vector<Vec2d>& pts, double width,
+                           const QString& net, int layer, const NetClassSet& classes,
+                           const RuleLibrary& rules, const ClearanceMatrix& matrix, QString& why)
+{
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        if ((pts[i + 1] - pts[i]).lengthSq() <= kTol * kTol)
+            continue;
+        const ClearanceProbe p =
+            probeSegment(doc, pts[i], pts[i + 1], width, net, layer, classes, rules, matrix);
+        if (p.measured && p.margin < -kDrcEps) {
+            why = QStringLiteral("leave %1 mm to net %2 (%3) where %4 mm are required")
+                      .arg(p.distance, 0, 'f', 4)
+                      .arg(p.netB)
+                      .arg(p.pair)
+                      .arg(p.required, 0, 'f', 4);
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+// The measurement of a candidate that a negotiation must beat.
+static bool blockedBy(const ClearanceProbe& p) { return p.measured && p.margin < -kDrcEps; }
+
+LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, double width,
+                               const QString& net, int layer, ConflictMode mode, bool force,
+                               const NetClassSet& classes, const RuleLibrary& rules,
+                               const ClearanceMatrix& matrix)
+{
+    LaidSegment out;
+    out.probe = probeSegment(doc, a, b, width, net, layer, classes, rules, matrix);
+    out.marginMeasured = out.probe.measured;
+    out.margin = out.probe.margin;
+
+    const auto writePlain = [&](bool forced) {
+        const SegmentPlacement sp =
+            placeSegment(doc, a, b, width, net, layer, forced, classes, rules, matrix);
+        out.detail = sp.detail;
+        if (sp.accepted) {
+            out.accepted = true;
+            out.ids.push_back(sp.id);
+            out.length = (b - a).length();
+            out.ignored = forced && blockedBy(sp.probe);
+        }
+        return out;
+    };
+
+    // IGNORE is `force` as a mode: the copper is written and the DRC is left to
+    // name it. It does not even read the probe to decide.
+    if (mode == ConflictMode::Ignore)
+        return writePlain(true);
+
+    // No conflict: every mode writes the segment as asked. This is what keeps
+    // STOP byte-identical to the router that existed before this card.
+    if (!blockedBy(out.probe) || mode == ConflictMode::Stop || force)
+        return writePlain(force);
+
+    // What is actually in the way, with ids and geometry. One collection serves
+    // both negotiations below.
+    std::vector<BlockingCopper> inTheWay;
+    for (const BlockingCopper& bk :
+         blockingCopper(doc, a, b, width, net, layer, classes, rules, matrix))
+        if (bk.margin < -kDrcEps)
+            inTheWay.push_back(bk);
+    if (inTheWay.empty()) {
+        out.detail = QStringLiteral("%1 mm to net %2 (%3), %4 mm required by the rules — and the "
+                                    "obstacle could not be named, so nothing was negotiated")
+                         .arg(out.probe.distance, 0, 'f', 4)
+                         .arg(out.probe.netB)
+                         .arg(out.probe.pair)
+                         .arg(out.probe.required, 0, 'f', 4);
+        return out;
+    }
+
+    if (mode == ConflictMode::Walkaround) {
+        // ---- WALKAROUND: a lateral dogleg around the whole blocking set, on the
+        // nearer side. Nothing already laid is moved.
+        const Vec2d d = b - a;
+        const double len = d.length();
+        const Vec2d u = d / len;
+        const Vec2d n = u.perp();
+        double lo = 0.0, hi = 0.0;
+        bool any = false;
+        for (const BlockingCopper& bk : inTheWay) {
+            const double pad = bk.radius + bk.required + width / 2.0 + kConflictSafety;
+            const auto widen = [&](double s) {
+                lo = any ? std::min(lo, s - pad) : s - pad;
+                hi = any ? std::max(hi, s + pad) : s + pad;
+                any = true;
+            };
+            if (bk.circle) {
+                widen((bk.points.front() - a).dot(n));
+            } else {
+                for (const Vec2d& p : bk.points)
+                    widen((p - a).dot(n));
+            }
+        }
+        // The offset line must sit entirely beyond the blocking set; the nearer
+        // of the two sides is the one a hand would take.
+        bool found = false;
+        double t = 0.0;
+        if (hi > kConflictSafety) {
+            t = hi;
+            found = true;
+        }
+        if (lo < -kConflictSafety && (!found || std::abs(lo) < std::abs(t))) {
+            t = lo;
+            found = true;
+        }
+        if (!found) {
+            out.detail = QStringLiteral("no side is free: the blocking copper spans the candidate "
+                                        "from %1 mm to %2 mm across it")
+                             .arg(lo, 0, 'f', 4)
+                             .arg(hi, 0, 'f', 4);
+            return out;
+        }
+        if (std::abs(t) > kWalkaroundLimit) {
+            out.detail = QStringLiteral("the detour would have to go %1 mm aside (limit %2 mm): "
+                                        "refused rather than drawn")
+                             .arg(std::abs(t), 0, 'f', 4)
+                             .arg(kWalkaroundLimit, 0, 'f', 4);
+            return out;
+        }
+        std::vector<Vec2d> pts{a, a + n * t, b + n * t, b};
+        // Drop the pieces the dogleg makes degenerate (a zero offset, or a run
+        // that starts where the connector lands).
+        std::vector<Vec2d> path{a};
+        for (const Vec2d& p : pts)
+            if ((p - path.back()).lengthSq() > kTol * kTol)
+                path.push_back(p);
+        QString why;
+        if (!plannedGeometryClears(doc, path, width, net, layer, classes, rules, matrix, why)) {
+            out.detail = QStringLiteral("the %1 mm detour would %2")
+                             .arg(std::abs(t), 0, 'f', 4)
+                             .arg(why);
+            return out;
+        }
+        // Every piece measured before the first one is written; a piece that
+        // still refuses takes the written ones back, so a refusal writes nothing.
+        // The reported margin is the DETOUR's, not the refused candidate's: what
+        // the board now holds is what a report has to describe.
+        out.marginMeasured = false;
+        out.margin = 0.0;
+        for (size_t i = 0; i + 1 < path.size(); ++i) {
+            const SegmentPlacement sp = placeSegment(doc, path[i], path[i + 1], width, net,
+                                                     layer, false, classes, rules, matrix);
+            if (!sp.accepted) {
+                for (const EntityId id : out.ids)
+                    doc.removeEntity(id);
+                out.ids.clear();
+                out.length = 0.0;
+                out.detail = QStringLiteral("the detour's piece %1 was refused by the probe: %2")
+                                 .arg(int(i) + 1)
+                                 .arg(sp.detail);
+                return out;
+            }
+            out.ids.push_back(sp.id);
+            out.length += (path[i + 1] - path[i]).length();
+            if (sp.probe.measured)
+                out.margin = out.marginMeasured ? std::min(out.margin, sp.probe.margin)
+                                                : sp.probe.margin;
+            out.marginMeasured = out.marginMeasured || sp.probe.measured;
+        }
+        out.accepted = true;
+        out.walkedAround = true;
+        out.detail = QStringLiteral("walked around: %1 mm aside, %2 segment(s) where one was asked")
+                         .arg(std::abs(t), 0, 'f', 4)
+                         .arg(int(out.ids.size()));
+        return out;
+    }
+
+    // ---- PUSHSHOVE: displace the blocking tracks, ends anchored, and write the
+    // candidate only once the board - as the shove leaves it - passes.
+    struct Applied {
+        EntityId id;
+        std::vector<PolyVertex> original;
+        ShoveRecord record;
+    };
+    std::vector<Applied> applied;
+    QString refusal;
+    const Vec2d mid = (a + b) * 0.5;
+    for (const BlockingCopper& bk : inTheWay) {
+        if (applied.size() >= 4) {
+            refusal = QStringLiteral("more than four tracks are in the way of one hop — the route "
+                                     "is refused rather than cascading a shove");
+            break;
+        }
+        const TrackBox t = trackBox(doc, bk.id);
+        if (!t.ok) {
+            refusal = QStringLiteral("%1 of net %2 cannot be pushed: %3")
+                          .arg(bk.label, bk.net, t.reason);
+            break;
+        }
+        if (segmentsCross(a, b, t.a, t.b)) {
+            refusal = QStringLiteral("%1 of net %2 runs ACROSS the candidate: displacing it would "
+                                     "never clear a crossing (that needs the obstacle split around "
+                                     "the route head, which this router does not do) — %3 mm "
+                                     "required by %4")
+                          .arg(bk.label, bk.net)
+                          .arg(bk.required, 0, 'f', 4)
+                          .arg(bk.pair);
+            break;
+        }
+        const Vec2d u = (t.b - t.a).normalized();
+        const Vec2d n = u.perp();
+        const Vec2d away = (mid - t.a).dot(n) >= 0.0 ? n * -1.0 : n;
+        const double delta = std::max(kConflictSafety, bk.required - bk.distance + kConflictSafety);
+        if (delta > kWalkaroundLimit) {
+            refusal = QStringLiteral("%1 of net %2 would have to move %3 mm, past the %4 mm this "
+                                     "router will displace")
+                          .arg(bk.label, bk.net)
+                          .arg(delta, 0, 'f', 4)
+                          .arg(kWalkaroundLimit, 0, 'f', 4);
+            break;
+        }
+        const std::vector<Vec2d> planned{t.a, t.a + away * delta, t.b + away * delta, t.b};
+        QString why;
+        if (!plannedGeometryClears(doc, planned, t.width, bk.net, layer, classes, rules, matrix,
+                                   why)) {
+            refusal = QStringLiteral("%1 of net %2 has nowhere to go: %3 mm aside it would %4")
+                          .arg(bk.label, bk.net)
+                          .arg(delta, 0, 'f', 4)
+                          .arg(why);
+            break;
+        }
+        Applied ap;
+        ap.id = bk.id;
+        if (const auto* p = dynamic_cast<const PolylineEntity*>(doc.entity(bk.id)))
+            ap.original = p->vertices();
+        if (!writeVertices(doc, bk.id, polylineOf(planned))) {
+            refusal = QStringLiteral("%1 of net %2 could not be modified").arg(bk.label, bk.net);
+            break;
+        }
+        const ClearanceProbe after =
+            probeSegment(doc, a, b, width, net, layer, classes, rules, matrix);
+        if (blockedBy(after)) {
+            writeVertices(doc, bk.id, ap.original); // it did not work: put it back
+            refusal = QStringLiteral("%1 of net %2 pushed %3 mm aside still leaves %4 mm to net %5 "
+                                     "(%6 mm required)")
+                          .arg(bk.label, bk.net)
+                          .arg(delta, 0, 'f', 4)
+                          .arg(after.distance, 0, 'f', 4)
+                          .arg(after.netB)
+                          .arg(after.required, 0, 'f', 4);
+            break;
+        }
+        ap.record.id = bk.id;
+        ap.record.net = bk.net;
+        ap.record.delta = delta;
+        ap.record.before = bk.distance;
+        ap.record.required = bk.required;
+        applied.push_back(std::move(ap));
+    }
+    const auto restoreAll = [&]() {
+        for (auto it = applied.rbegin(); it != applied.rend(); ++it)
+            writeVertices(doc, it->id, it->original);
+        applied.clear();
+    };
+    if (!refusal.isEmpty()) {
+        // A refusal leaves the board exactly as it was: every displacement that
+        // was applied to measure it is taken back, and nothing was written.
+        restoreAll();
+        out.detail = refusal;
+        return out;
+    }
+    const ClearanceProbe final =
+        probeSegment(doc, a, b, width, net, layer, classes, rules, matrix);
+    if (blockedBy(final)) {
+        restoreAll();
+        out.detail = QStringLiteral("after pushing %1 track(s) the candidate still leaves %2 mm to "
+                                    "net %3, %4 mm required")
+                         .arg(int(applied.size()))
+                         .arg(final.distance, 0, 'f', 4)
+                         .arg(final.netB)
+                         .arg(final.required, 0, 'f', 4);
+        return out;
+    }
+    const SegmentPlacement sp =
+        placeSegment(doc, a, b, width, net, layer, false, classes, rules, matrix);
+    if (!sp.accepted) {
+        restoreAll();
+        out.detail = sp.detail;
+        return out;
+    }
+    out.accepted = true;
+    out.shoved = !applied.empty();
+    out.ids.push_back(sp.id);
+    out.length = (b - a).length();
+    out.marginMeasured = final.measured;
+    out.margin = final.margin;
+    for (const Applied& ap : applied)
+        out.shoves.push_back(ap.record);
+    if (out.shoved)
+        out.detail = QStringLiteral("pushed %1 track(s) aside: ").arg(int(applied.size()))
+                     + [&] {
+                           QStringList parts;
+                           for (const Applied& ap : applied)
+                               parts << QStringLiteral("%1 (%2 mm, %3 mm required)")
+                                            .arg(ap.record.net)
+                                            .arg(ap.record.delta, 0, 'f', 4)
+                                            .arg(ap.record.required, 0, 'f', 4);
+                           return parts.join(QStringLiteral(", "));
+                       }();
+    return out;
+}
+
+
+
 // ---------------------------------------------------------------- the gesture
 
 RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet& classes,
@@ -450,6 +903,7 @@ RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet
     RouteReport rep;
     rep.net = req.net;
     rep.layer = req.layer;
+    rep.mode = req.conflict;
     if (req.points.size() < 2) {
         rep.error = QStringLiteral("a route needs at least two points (got %1)")
                         .arg(req.points.size());
@@ -577,8 +1031,9 @@ RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet
             rep.corners += int(pts.size()) - 1;
         Vec2d from = prev;
         for (const Vec2d& to : pts) {
-            const SegmentPlacement sp = placeSegment(doc, from, to, width, rep.net, layer,
-                                                      req.force, classes, rules, matrix);
+            const LaidSegment sp = placeSegmentInMode(doc, from, to, width, rep.net, layer,
+                                                      req.conflict, req.force, classes, rules,
+                                                      matrix);
             if (!sp.accepted) {
                 rep.refused += 1;
                 rep.messages << QStringLiteral("segment (%1, %2) → (%3, %4) refused: %5")
@@ -589,16 +1044,45 @@ RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet
                                     .arg(sp.detail);
                 break;
             }
-            rep.segments += 1;
-            rep.created.push_back(sp.id);
-            rep.length += (to - from).length();
-            if (sp.probe.measured) {
-                if (rep.segments == 1 || sp.probe.margin < rep.worstMargin) {
-                    rep.worstMargin = sp.probe.margin;
+            rep.segments += int(sp.ids.size());
+            for (const EntityId id : sp.ids)
+                rep.created.push_back(id);
+            rep.length += sp.length;
+            if (sp.walkedAround) {
+                rep.walkarounds += 1;
+                rep.walkaroundSegments += int(sp.ids.size()) - 1;
+                rep.messages << QStringLiteral("segment (%1, %2) → (%3, %4) %5")
+                                    .arg(from.x, 0, 'f', 3)
+                                    .arg(from.y, 0, 'f', 3)
+                                    .arg(to.x, 0, 'f', 3)
+                                    .arg(to.y, 0, 'f', 3)
+                                    .arg(sp.detail);
+            }
+            if (sp.shoved) {
+                for (const ShoveRecord& r : sp.shoves) {
+                    rep.shoved += 1;
+                    rep.shoves.push_back(r);
+                    rep.messages << QStringLiteral("pushed a track of net %1 %2 mm aside (it left "
+                                                   "%3 mm where %4 mm are required) to lay segment "
+                                                   "(%5, %6) → (%7, %8)")
+                                        .arg(r.net)
+                                        .arg(r.delta, 0, 'f', 4)
+                                        .arg(r.before, 0, 'f', 4)
+                                        .arg(r.required, 0, 'f', 4)
+                                        .arg(from.x, 0, 'f', 3)
+                                        .arg(from.y, 0, 'f', 3)
+                                        .arg(to.x, 0, 'f', 3)
+                                        .arg(to.y, 0, 'f', 3);
+                }
+            }
+            if (sp.marginMeasured) {
+                if (rep.segments == int(sp.ids.size()) || sp.margin < rep.worstMargin) {
+                    rep.worstMargin = sp.margin;
                     rep.worstMarginNet = sp.probe.netB;
                 }
-                if (sp.probe.margin < -kDrcEps) {
+                if (sp.ignored) {
                     rep.forced += 1;
+                    rep.ignored += 1;
                     rep.messages << QStringLiteral("segment (%1, %2) → (%3, %4) FORCED: %5 mm to "
                                                    "net %6, %7 mm required — PCBDRC will name it")
                                         .arg(from.x, 0, 'f', 3)
@@ -772,11 +1256,25 @@ QString routeToText(const RouteReport& r, const QString& source)
                                        ? QString()
                                        : QStringLiteral(" [%1]").arg(r.widthRuleSet)));
     out << QStringLiteral("  angle      %1° (%2)").arg(r.angle).arg(r.angleOrigin);
+    out << QStringLiteral("  conflict   %1").arg(conflictModeName(r.mode));
     out << QStringLiteral("  written    %1 segment(s), %2 corner(s), %3 via(s); %4 mm of copper")
                .arg(r.segments)
                .arg(r.corners)
                .arg(r.vias)
                .arg(r.length, 0, 'f', 3);
+    if (r.shoved > 0)
+        out << QStringLiteral("  pushed     %1 existing track(s) aside — their ends stay anchored, "
+                              "nothing was deleted")
+                   .arg(r.shoved);
+    if (r.walkarounds > 0)
+        out << QStringLiteral("  walked     %1 hop(s) went around an obstacle instead, costing %2 "
+                              "extra segment(s)")
+                   .arg(r.walkarounds)
+                   .arg(r.walkaroundSegments);
+    if (r.ignored > 0)
+        out << QStringLiteral("  ignored    %1 segment(s) written in spite of the probe (conflict "
+                              "mode IGNORE) — PCBDRC names them")
+                   .arg(r.ignored);
     if (r.refused > 0)
         out << QStringLiteral("  refused    %1 segment(s) — the clearance probe spoke BEFORE "
                               "anything was written")
