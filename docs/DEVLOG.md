@@ -43,8 +43,8 @@ reste juste **sans reconstruction**.
 
 | opération | coût mesuré |
 |---|---|
-| reconstruction complète de l'index | **3,7 ms** |
-| delta après `PCBROUTE` de 3 segments (`traceRoute`) | **19–27 µs, 5 entités relues** |
+| reconstruction complète de l'index | **3,7 ms** (debug) · **1,1 ms** (release) |
+| delta après `PCBROUTE` de 3 segments (`traceRoute`) | **7 µs** (release) · 19–27 µs (debug), 5 entités relues |
 | delta après `PCBTRACKDEL NET NetD10_1` dans la fenêtre (`query ui`) | **2 entités relues, rescan=false** |
 | digest après delta vs digest d'une reconstruction complète | **identiques** (assertion du test) |
 
