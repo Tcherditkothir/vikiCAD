@@ -1541,6 +1541,9 @@ std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>()
 class PcbrRouteCommand : public Command {
 public:
     const char* name() const override { return "PCBROUTE"; }
+    // E6/PCB-M8g — the keys the keymap binds for KeyScope::Route belong to the
+    // routing gesture; the canvas asks the command instead of its name.
+    bool isRoutingGesture() const override { return true; }
 
     Step start(CommandContext& ctx) override
     {
