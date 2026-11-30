@@ -36,7 +36,8 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
-UNIT=vikicad-gui
+# Instance-scoped: a second harness run must not stop this one's GUI.
+UNIT="vikicad-refdiff-gui-$$"
 # Instance-scoped IPC (see AGENT.md §1b): this script starts its own unit, so
 # it must give it a socket name of its own. With the shared default name, the
 # unit could not bind while the user's window owned "vikicad" — and a second

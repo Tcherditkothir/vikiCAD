@@ -19,20 +19,22 @@ namespace {
 
 enum Col { ColKind = 0, ColOrigin, ColRule, ColSet, ColRank, ColValue, ColVerdict, ColCount };
 
-QColor originInk(pcb::RuleOrigin o)
+QColor originInk(const QPalette& palette, pcb::RuleOrigin o)
 {
     // The three origins must be told apart at a glance: the board's rules in the
-    // ordinary ink, a rule that applies through a class in a cool tint, and a
-    // schematic directive in a warm one — it is a different document that says it.
+    // theme's ordinary ink, a rule that applies through a class in a cool tint, and
+    // a schematic directive in a warm one — it is a different document that says it.
+    // The tints are mid-tones on purpose: the panel is read on a dark theme and on
+    // a light one, and a hard-coded dark grey was invisible on the dark one.
     switch (o) {
     case pcb::RuleOrigin::Schematic:
-        return QColor(90, 120, 40);
+        return QColor(214, 150, 50);
     case pcb::RuleOrigin::NetClass:
-        return QColor(40, 90, 150);
+        return QColor(90, 160, 230);
     case pcb::RuleOrigin::PcbRule:
         break;
     }
-    return QColor(30, 30, 30);
+    return palette.color(QPalette::Text);
 }
 
 } // namespace
@@ -152,7 +154,7 @@ void RuleInspectorPanel::rebuild()
             verdict += QStringLiteral(" — %1").arg(r.note);
         auto* verdictItem = new QTableWidgetItem(verdict);
 
-        const QColor ink = originInk(r.origin);
+        const QColor ink = originInk(m_table->palette(), r.origin);
         for (QTableWidgetItem* item : {kind, origin, name, set, rank, value, verdictItem})
             item->setForeground(ink);
         // The winner is bold AND says so: a coloured row alone is not an answer.
@@ -161,9 +163,12 @@ void RuleInspectorPanel::rebuild()
         for (QTableWidgetItem* item : {kind, origin, name, set, rank, value, verdictItem})
             item->setFont(f);
         if (r.conflict) {
-            const QBrush red(QColor(255, 235, 235));
+            // A conflict is red INK and the word CONFLICT, on whatever theme the
+            // reader uses: a background tint that reads on a light theme is a black
+            // hole on a dark one.
+            const QColor red(240, 110, 110);
             for (QTableWidgetItem* item : {kind, origin, name, set, rank, value, verdictItem})
-                item->setBackground(red);
+                item->setForeground(red);
         }
         m_table->setItem(row, ColKind, kind);
         m_table->setItem(row, ColOrigin, origin);

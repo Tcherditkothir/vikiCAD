@@ -62,6 +62,9 @@ private slots:
     void toggleUnits();
 
 private:
+    // E4 — grab a panel (not the canvas) for a proof, with the room a reader needs.
+    bool capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
+                      const QSize& want);
     // Load any supported drawing by extension (.vkd/.dxf/.dwg/.step); a
     // DIRECTORY is opened as a Gerber kit. On failure, shows a dialog when
     // interactive, else logs to the command bar.

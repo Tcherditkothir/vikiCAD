@@ -133,6 +133,7 @@ BoardSetupPanel::BoardSetupPanel(QWidget* parent) : QWidget(parent)
                                    | QAbstractItemView::EditKeyPressed);
     // The grid IS the matrix: one entry per pair of object types. An empty cell
     // means the matrix does not name that pair (no distance is invented).
+    m_matrixTable->verticalHeader()->setVisible(true);
     for (int r = 0; r < 4; ++r)
         m_matrixTable->setVerticalHeaderItem(
             r, new QTableWidgetItem(pcb::clearanceObjectName(kTypes[r])));
@@ -154,9 +155,14 @@ BoardSetupPanel::BoardSetupPanel(QWidget* parent) : QWidget(parent)
     m_schTable->setStyleSheet(QStringLiteral("QTableWidget { font-style: italic; }"));
     m_tabs->addTab(m_schTable, QStringLiteral("From schema"));
 
-    connect(m_classTable, &QTableWidget::itemSelectionChanged, this,
-            [this] { refreshClasses(); });
-    connect(m_setTable, &QTableWidget::itemSelectionChanged, this, [this] { refreshRules(); });
+    connect(m_classTable, &QTableWidget::itemSelectionChanged, this, [this] {
+        if (!m_refreshing)
+            refreshClasses(); // show the MEMBERS of the class now selected
+    });
+    connect(m_setTable, &QTableWidget::itemSelectionChanged, this, [this] {
+        if (!m_refreshing)
+            refreshRules();
+    });
     connect(m_setTable, &QTableWidget::cellChanged, this, &BoardSetupPanel::setCellChanged);
     connect(m_matrixTable, &QTableWidget::cellChanged, this,
             &BoardSetupPanel::matrixCellChanged);
@@ -236,6 +242,26 @@ QJsonObject BoardSetupPanel::stateJson() const
     out[QStringLiteral("selectedClassMembers")] = members;
     out[QStringLiteral("selectedClass")] = selectedClassName();
     out[QStringLiteral("selectedSet")] = selectedSetName();
+    // The rules of the selected set, whole: a harness (and a reader of the JSON)
+    // sees the same rows the "Rule sets" tab shows, with each parameter's raw
+    // text and, when it is a length, its millimetres.
+    QJsonArray ruleRows;
+    if (const pcb::RuleSet* set = m_lib.byName(selectedSetName())) {
+        for (const pcb::DesignRule& r : set->rules.rules) {
+            QJsonArray params;
+            for (const pcb::RuleParam& p : r.params)
+                params.append(QJsonObject{{QStringLiteral("name"), p.name},
+                                          {QStringLiteral("raw"), p.raw},
+                                          {QStringLiteral("length"), p.isLength},
+                                          {QStringLiteral("mm"), p.mm}});
+            ruleRows.append(QJsonObject{{QStringLiteral("kind"), r.kind},
+                                        {QStringLiteral("name"), r.name},
+                                        {QStringLiteral("priority"), r.priority},
+                                        {QStringLiteral("enabled"), r.enabled},
+                                        {QStringLiteral("params"), params}});
+        }
+    }
+    out[QStringLiteral("selectedSetRules")] = ruleRows;
     return out;
 }
 
@@ -389,6 +415,10 @@ void BoardSetupPanel::refreshClasses()
     }
     m_classTable->blockSignals(false);
     m_classTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
+    // The member list is half the answer ("classes with their members"): with no
+    // row selected it would read empty on a fresh board.
+    if (m_classTable->rowCount() > 0 && m_classTable->selectionModel()->selectedRows().isEmpty())
+        m_classTable->selectRow(0);
 
     // The member list follows the selected class.
     m_memberList->clear();
@@ -449,6 +479,12 @@ void BoardSetupPanel::refreshMatrix()
 {
     m_matrixTable->blockSignals(true);
     m_matrixTable->setRowCount(4);
+    // The row labels are set HERE, not in the constructor: a vertical header item
+    // only sticks once its row exists (measured — the grid read 1/2/3/4).
+    m_matrixTable->verticalHeader()->setVisible(true);
+    for (int r = 0; r < 4; ++r)
+        m_matrixTable->setVerticalHeaderItem(
+            r, new QTableWidgetItem(pcb::clearanceObjectName(kTypes[r])));
     for (int r = 0; r < 4; ++r) {
         for (int c = 0; c < 4; ++c) {
             const pcb::ClearanceEntry* e = m_matrix.find(kTypes[r], kTypes[c], 0, QString());

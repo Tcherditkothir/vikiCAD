@@ -177,6 +177,11 @@ MainWindow::MainWindow()
     // The layer rows are the board's stack: names must be readable without
     // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
     // the tabification, or the first dock's width is all the area gets.
+    // 505 px: what the E1 layer names need. The E4 panels live in the SAME dock
+    // area by design (one tab strip, not a second column), and they do not raise
+    // this minimum: the canvas would lose 55 px and every refdiff dhash moves with
+    // the fit zoom (measured: PCBA1.GBL 172 > 170, PCBB1.GBL 219 → 266). A capture
+    // asks for its own size instead (MainWindow::capturePanel).
     resizeDocks({layerDock}, {505}, Qt::Horizontal);
     propsDock->raise();
 
@@ -1391,11 +1396,19 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             if (path.isEmpty())
                 return {{QStringLiteral("error"), QStringLiteral("path required")}};
             m_boardSetupPanel->refresh();
-            const QPixmap shot = m_boardSetupPanel->grab();
-            if (!shot.save(path))
+            // A capture is evidence, so the panel gets the room a reader needs even
+            // when the session is a bare Xvfb (measured: docks lay out at 284x246
+            // there, and the matrix becomes a column of ellipses).
+            const QSize want(params[QStringLiteral("width")].toInt(900),
+                             params[QStringLiteral("height")].toInt(700));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("boardSetupDock"));
+            if (!capturePanel(m_boardSetupPanel, dock, path, want))
                 return {{QStringLiteral("error"),
                          QStringLiteral("cannot write %1").arg(path)}};
-            return {{QStringLiteral("ok"), true}, {QStringLiteral("savedTo"), path}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), m_boardSetupPanel->width()},
+                    {QStringLiteral("height"), m_boardSetupPanel->height()}};
         }
         return {{QStringLiteral("error"),
                  QStringLiteral("unknown boardsetup action: %1 (state, tab, capture)")
@@ -1413,11 +1426,16 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             if (path.isEmpty())
                 return {{QStringLiteral("error"), QStringLiteral("path required")}};
             m_ruleInspectorPanel->refresh();
-            const QPixmap shot = m_ruleInspectorPanel->grab();
-            if (!shot.save(path))
+            const QSize want(params[QStringLiteral("width")].toInt(860),
+                             params[QStringLiteral("height")].toInt(320));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("ruleInspectorDock"));
+            if (!capturePanel(m_ruleInspectorPanel, dock, path, want))
                 return {{QStringLiteral("error"),
                          QStringLiteral("cannot write %1").arg(path)}};
-            return {{QStringLiteral("ok"), true}, {QStringLiteral("savedTo"), path}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), m_ruleInspectorPanel->width()},
+                    {QStringLiteral("height"), m_ruleInspectorPanel->height()}};
         }
         return {{QStringLiteral("error"),
                  QStringLiteral("unknown ruleinspector action: %1 (state, capture)")
@@ -1753,6 +1771,26 @@ void MainWindow::onInteraction()
         sync3DView();
         m_assemblyPanel->refresh();
     }
+}
+
+// E4 — grab a PANEL (not the canvas) for a proof: give it the room a reader needs,
+// raise its dock, then capture. False when the pixmap cannot be written.
+bool MainWindow::capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
+                              const QSize& want)
+{
+    if (!panel)
+        return false;
+    if (width() < want.width() + 620)
+        resize(want.width() + 620, height());
+    if (height() < want.height() + 240)
+        resize(width(), want.height() + 240);
+    if (auto* dock = qobject_cast<QDockWidget*>(dockWidget)) {
+        dock->raise();
+        resizeDocks({dock}, {want.width()}, Qt::Horizontal);
+        resizeDocks({dock}, {want.height()}, Qt::Vertical);
+    }
+    QCoreApplication::processEvents();
+    return panel->grab().save(path);
 }
 
 void MainWindow::refreshPromptAndMessages()

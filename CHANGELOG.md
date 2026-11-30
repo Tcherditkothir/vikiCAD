@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **PCB rules on screen (E4): Board Setup and the effective-rules inspector.**
+  The design model (`pcb_design`: net classes, rule sets, clearance matrix,
+  schematic directives) is now editable from the GUI and readable by an agent.
+  `Document::setPcbDesign` is JOURNALED inside an open transaction
+  (`Change::Kind::Design`), so a rule value, a set priority or a class
+  membership is undone by ONE undo — the design digest comes back identical
+  (`7c0422d9…` on S5M0PCBA1). New kernel surface: `core/pcb/RuleEdit.h`
+  (`setRuleParam`, `setRuleEnabled`, `setSetPriority`, `setSetApplied`,
+  `add/removeClassMember`, `designHash`; a parameter a rule does not carry is
+  refused with the ones that exist, never invented) and
+  `core/pcb/EffectiveRules.h` (`effectiveRuleRows`: every rule claiming a
+  subject, in resolution order, with its origin — pcb rule of a set, rule
+  applying through a net class, schematic directive — and the winner named by
+  `RuleLibrary::resolve`/`resolveConstraint`; a conflict stays a conflict).
+  `DesignRules::verdicts` exposes one verdict per rule so the rows and
+  `resolve()` cannot drift. New commands: `PCBRULE
+  LIST|SET|ENABLE|DISABLE|PRIORITY|INSPECT|DIGEST`, `PCBCLASS LIST|ADD|REMOVE`
+  (quote names with spaces); `RULESET APPLY|IMPORT` and `PCBCLEARANCE
+  SET|DEFAULT|CLEAR` now run in a transaction. GUI: a **Board Setup** dock
+  (stack, net classes with members, rule sets with an editable priority, the
+  clearance matrix as an editable 4×4 grid, schematic directives in italic) and
+  an **Effective rules** dock (ordered rows, winner in bold, conflicts in red),
+  every gesture routed through the single `CommandProcessor`; IPC
+  `boardsetup state|tab N|capture PATH` and `ruleinspector state|capture` expose
+  the panels' own numbers and capture the panel itself. Measured on S5M0PCBA1:
+  37 rules in force, 15 classes, 1 applied set — the same numbers `PCBRULES`
+  prints; the inspector's winner equals `PCBRULES NET`'s; setting the Width rule
+  to 5 mm turns `PCBDRC` from 0 into 400 violations and one undo restores both
+  the digest and the verdict. Suite: 628 cases / 624 passed / 4 skipped /
+  12 427 assertions.
 - **PCB canvas (E1): the board opens as a board.**
   A `.PcbDoc` now lands in the 2D canvas with a layer stack that means
   something: colours and paint ranks come from the CAM palette of
