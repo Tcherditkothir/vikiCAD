@@ -75,7 +75,10 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
   objet/net/composant, priorité (rang qui bat la distance, stabilité sous permutation de l'ordre de dessin),
   pad plein vs dessin, et le filtre avec son aller‑retour de digest.
 - `gui-smoke.sh` sous Xvfb, socket **et unité** privés : **537 vérifications, 0 échec, 0 sauté**
-  (`gui-smoke: ALL GREEN (537 checks)`, base `4bf7a28`, E6 compris). Le bloc `pcb2:` (49 vérifications) : trois clics réels sur trois
+  (`gui-smoke: ALL GREEN (537 checks)`, base `4bf7a28`, E6 compris), **refdiff compris** : 32/32
+  couches sous le seuil (dhash + delta d'encre) et 31/31 en `expdiff` — les 2 à 3 lignes hors seuil vues
+  sur des runs antérieurs (`S5M0PCBB1.GBL`/`GTL`, défaut d'E1 suivi par `t_d8d506b1`) ne se reproduisent pas
+  ici : elles étaient sensibles à la charge (plusieurs GUI concurrentes sur la même machine). Le bloc `pcb2:` (49 vérifications) : trois clics réels sur trois
   objets nommés de `S5M0PCBA1` — pad 99 (`V_batt`, `VREG_5V`), texte 2 (designator `C106`), piste 681
   (`NetPIC24F_15`, cliquée avec la famille `texts` masquée) —, survol nommé, dock (`pcb rôle`,
   `composant empreinte` = `SAMTEC_DW-03-08-T-S-225`), point de priorité (134.0934, 47.6043 : soie rang 40 à
