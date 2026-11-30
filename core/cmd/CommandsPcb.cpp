@@ -95,6 +95,15 @@ private:
         ctx.info(QStringLiteral("  pads                  %1  (without net: %2)")
                      .arg(st.pads)
                      .arg(st.padsWithoutNet));
+        // M9 — the per-layer table: how many records carried one, how many said
+        // something the drawing does not, and how many differ in SHAPE only (read,
+        // counted, not applied).
+        ctx.info(QStringLiteral("  pad per-layer tables  %1  (kept: %2, shape-only: %3, unreadable: "
+                                "%4)")
+                     .arg(st.padInnerTables)
+                     .arg(st.padStacks)
+                     .arg(st.padShapeDiffs)
+                     .arg(st.padStacksUnreadable));
         ctx.info(QStringLiteral("  tracks                %1  (with net: %2)")
                      .arg(st.tracks)
                      .arg(st.tracksWithNet));
@@ -2923,6 +2932,7 @@ void registerPcbCommands(CommandProcessor& p)
     registerPcbDragCommands(p);
     registerPcbPolyCommands(p);
     registerPcbEcoCommands(p);
+    registerPcbPadStackCommands(p);
 }
 
 } // namespace viki

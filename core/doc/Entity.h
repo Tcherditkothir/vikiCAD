@@ -92,6 +92,10 @@ public:
     const QJsonObject& extra() const { return m_extra; }
     void setExtra(const QJsonObject& e) { m_extra = e; }
     void setExtraValue(const QString& key, const QJsonValue& v) { m_extra[key] = v; }
+    // Drops one extension key. A model that can say "no table" and "an empty
+    // table" as two different JSON objects is a model with two states where the
+    // document has one; the pad stack (pcb/PadStack.h) needs the key GONE.
+    void removeExtraValue(const QString& key) { m_extra.remove(key); }
 
 protected:
     virtual void geomToJson(QJsonObject& obj) const = 0;

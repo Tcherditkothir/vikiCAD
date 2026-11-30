@@ -77,12 +77,20 @@
 //
 // Limitations, each declared in warnings rather than silently dropped: arcs are
 // drawn as polylines (16 segments), pad holes are not drawn, pad rotation is
-// applied to the top-layer shape only, the per-layer size table (Pads6
-// sub-record 6) is not applied — a pad is drawn at its top-layer size on every
-// layer it sits on — a mirrored text keeps its position, rotation and height
-// but the mirroring itself is not represented (TextEntity has no mirror flag),
-// and the board OUTLINE stream (Board6) is not read — the copper pours in
-// Regions6 already delimit the board.
+// applied to the top-layer shape only, a mirrored text keeps its position,
+// rotation and height but the mirroring itself is not represented (TextEntity has
+// no mirror flag), and the board OUTLINE stream (Board6) is not read — the copper
+// pours in Regions6 already delimit the board.
+//
+// PADS6 PER-LAYER SIZES (M9, io/PcbDocPadStack.h). The sub-record 6 table IS read
+// and IS applied since M9: a pad whose record states another copper size on a
+// layer carries that table on the entity (`pcb.padstack`), the DRC measures the
+// layer's copper, and a pad whose table repeats the drawn size carries nothing —
+// which is every pad of both reference boards, measured (0 of 202 of
+// S5M0PCBA1, 0 of 223 of S5M0PCBB1), and the reason their digests did not move.
+// The per-layer SHAPE table (inner_shape[29], alt_shape[32]) is read and COUNTED
+// but not applied: the model carries dimensions, and the count of pads that
+// differ in shape is reported so the gap is visible.
 //
 // Pad shapes (sub-record 5 byte 49): 2 = rect, 3 = octagon, 1 = circle when both
 // sides are equal and an OVAL (a stadium — a capsule) when they are not. The
@@ -97,6 +105,16 @@ struct PcbDocStats {
     int components = 0;     // Components6 records
     int pads = 0;
     int padsWithoutNet = 0; // net code 0xFFFF
+    // M9 — the per-layer table (Pads6 sub-record 6, see io/PcbDocPadStack.h).
+    // `padInnerTables` counts the records that carried the 29-layer table at all
+    // (52 on S5M0PCBA1), `padStacks` those whose table said something the drawn
+    // size does not (0 on both reference boards — measured, and the reason their
+    // digests do not move). `padShapeDiffs` counts pads whose per-layer SHAPE
+    // differs: read, counted, NOT applied (this model carries dimensions).
+    int padInnerTables = 0;
+    int padStacks = 0;
+    int padShapeDiffs = 0;
+    int padStacksUnreadable = 0;
     int tracks = 0;
     int arcs = 0;
     int vias = 0;

@@ -170,6 +170,9 @@ public:
     const std::vector<Layer>& layers() const { return m_layers; }
     const Layer* layer(LayerId id) const;
     Layer* layerByName(const QString& name);
+    // Read-only twin: a report that asks "does this board carry MID3" must not
+    // need a mutable document (the pad stack command asks exactly that).
+    const Layer* layerByName(const QString& name) const;
     // Direct (non-journaled) layer creation/update — import, load, manager.
     LayerId ensureLayer(const QString& name, uint32_t rgb = 0xFFFFFF,
                         bool visible = true, bool locked = false);

@@ -160,6 +160,8 @@ void registerConstraintCommands(CommandProcessor& processor);
 // M11 (PCB-B4) — ECODIFF / ECO: the schematic→board update, one entry per
 // change with its own status and a partial application (pcb/Eco.h).
 void registerPcbEcoCommands(CommandProcessor& processor);
+// M9 — PCBPADSTACK: the per-layer copper of one pad (pcb/PadStack.h).
+void registerPcbPadStackCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
 

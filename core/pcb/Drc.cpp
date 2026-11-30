@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <unordered_map>
 
 #include <QHash>
 
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "pcb/Constraints.h"
+#include "pcb/PadStack.h"
 
 namespace viki {
 namespace pcb {
@@ -64,6 +66,13 @@ struct Obj {
     double radius = 0.0;
     std::vector<Vec2d> points; // circle: one point (the centre)
     std::vector<std::pair<Vec2d, Vec2d>> segments;
+    // M9 — a pad's per-layer table (pcb/PadStack.h). `frame` is the pad AS DRAWN;
+    // `stack` names the layers whose copper is not the drawn size. Both are empty
+    // for every object that is not a pad with a table, so a board that carries
+    // none measures exactly what it measured before.
+    bool hasStack = false;
+    PadFrame frame;
+    PadStack stack;
 
     void build()
     {
@@ -76,6 +85,12 @@ struct Obj {
             segments.push_back({points[i], points[i + 1]});
     }
 };
+
+// The object as it is ON one copper layer. A pad whose table states another
+// size on that layer is measured with THAT outline — the point of the whole
+// card — and every other object is returned untouched.
+struct Collected; // below: it owns the cache
+const Obj& objOnLayer(Collected& c, size_t index, int layer);
 
 double objDistance(const Obj& a, const Obj& b)
 {
@@ -145,7 +160,44 @@ struct Collected {
     std::vector<std::vector<int>> layersOf; // per object, multi-layer pads expanded
     int multiPads = 0;
     int poursSkipped = 0;
+    int padsWithStack = 0;   // pads carrying a per-layer table
+    int planePads = 0;       // pads declaring an antipad / thermal (plane connect)
+    // Outlines built for the layers a pad's table names, keyed by (index, layer).
+    // Built once per object and layer: the pair loop asks for the same shape
+    // thousands of times and must not rebuild it.
+    std::unordered_map<uint64_t, Obj> layerObjs;
 };
+
+const Obj& objOnLayer(Collected& c, size_t index, int layer)
+{
+    const Obj& o = c.objects[index];
+    if (!o.hasStack)
+        return o;
+    const PadLayerEntry* e = o.stack.entryFor(layer);
+    if (!e)
+        return o;
+    if (!e->hasSize)
+        return o; // plane behaviour only: the copper is still the drawn size
+    if (std::abs(e->size.w - o.frame.size.w) < 1e-6
+        && std::abs(e->size.h - o.frame.size.h) < 1e-6)
+        return o; // the table repeats the drawing for this layer
+    const uint64_t key = (uint64_t(index) << 8) | uint64_t(layer & 0xFF);
+    auto it = c.layerObjs.find(key);
+    if (it != c.layerObjs.end())
+        return it->second;
+
+    Obj v = o;
+    const PadGeometry g = padGeometry(o.frame.centre, e->size, o.frame.rotation, o.frame.shape);
+    v.circle = g.circle;
+    v.radius = g.radius;
+    v.points.clear();
+    if (g.circle)
+        v.points.push_back(g.centre);
+    else
+        v.points = g.outline;
+    v.build();
+    return c.layerObjs.emplace(key, std::move(v)).first->second;
+}
 
 void collectObjects(const Document& doc, Collected& c)
 {
@@ -197,6 +249,24 @@ void collectObjects(const Document& doc, Collected& c)
             continue;
         }
         o.build();
+        // A pad's per-layer table, when it has one. `padFrame` recovers what the
+        // drawn outline means (centre, rotation, shape, size) so another layer's
+        // outline can be built from it — the same function the commands use.
+        if (role == QLatin1String("pad")) {
+            const PadStack s = padStackOf(*e);
+            if (!s.empty() && padFrame(*e, o.frame)) {
+                o.hasStack = true;
+                o.stack = s;
+                c.padsWithStack += 1;
+                for (const int layer : s.layers()) {
+                    const PadLayerEntry* entry = s.entry(layer);
+                    if (entry && (entry->hasAntipad || entry->thermal)) {
+                        c.planePads += 1;
+                        break;
+                    }
+                }
+            }
+        }
         c.objects.push_back(std::move(o));
 
         if (layer == 74)
@@ -215,8 +285,29 @@ void collectObjects(const Document& doc, Collected& c)
         c.boardLayers = {1};
 
     c.layersOf.assign(c.objects.size(), {});
-    for (size_t i = 0; i < c.objects.size(); ++i)
+    for (size_t i = 0; i < c.objects.size(); ++i) {
         c.layersOf[i] = layerSetFor(c.objects[i].layer, c.boardLayers);
+        // A pad's table can put copper on a layer the pad's own code does not
+        // name (an entry on MID2 of an SMD pad): that is what the table MEANS,
+        // so the layer joins the set the pad is measured on.
+        if (c.objects[i].hasStack) {
+            const PadStack& s = c.objects[i].stack;
+            const auto add = [&i, &c](int layer) {
+                if (std::find(c.layersOf[i].begin(), c.layersOf[i].end(), layer)
+                    == c.layersOf[i].end())
+                    c.layersOf[i].push_back(layer);
+            };
+            for (const int layer : s.layers())
+                if (copper(layer))
+                    add(layer); // INNER (0) is not a layer: expanded just below
+            if (s.hasEntry(PadStack::kInnerLayer))
+                for (const int layer : c.boardLayers)
+                    if (layer > 1 && layer < 32)
+                        add(layer);
+        }
+    }
+    for (auto& ls : c.layersOf)
+        std::sort(ls.begin(), ls.end());
 }
 
 // The rule a resolution names, found in the set that resolved it. A library
@@ -361,6 +452,8 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
     const std::vector<Obj>& objects = col.objects;
     const std::vector<std::vector<int>>& layersOf = col.layersOf;
     const int multiPads = col.multiPads;
+    rep.padsWithStack = col.padsWithStack;
+    rep.planePads = col.planePads;
 
     // ------------------------------------------------------------------ width
     // Constraints stated on the SCHEMATIC side travel with the project document
@@ -493,6 +586,16 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                     continue;
                 rep.clearancePairs += 1;
 
+                // M9: measure each object AS IT IS ON THIS LAYER. For a pad with
+                // a per-layer table that is a different outline from the drawn
+                // one, which is exactly the case this card exists for.
+                const int layer = it.key();
+                const Obj& pa = objOnLayer(col, size_t(ids[a]), layer);
+                const Obj& pb = objOnLayer(col, size_t(ids[b]), layer);
+                const bool perLayer = &pa != &oa || &pb != &ob;
+                if (perLayer)
+                    rep.clearancePerLayer += 1;
+
                 // The chain for this pair: the Clearance rule that wins (and
                 // the set it came from), else the clearance matrix. `requiredGap`
                 // is the ONE place that decides, so the gloss guardrail
@@ -521,7 +624,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                 const ClearanceObject ta = typeOfRole(oa.role);
                 const ClearanceObject tb = typeOfRole(ob.role);
 
-                const double d = objDistance(oa, ob);
+                const double d = objDistance(pa, pb);
                 if (d < bestClearance) {
                     bestClearance = d;
                     rep.minClearance = d;
@@ -545,9 +648,12 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                         v.layer = it.key();
                         v.measured = d;
                         v.required = gap;
-                        v.detail = QStringLiteral("%1 vs %2 on layer %3")
+                        v.detail = QStringLiteral("%1 vs %2 on layer %3%4")
                                        .arg(oa.label, ob.label)
-                                       .arg(it.key());
+                                       .arg(it.key())
+                                       .arg(perLayer ? QStringLiteral(" (the pad's per-layer copper "
+                                                                      "is what was measured)")
+                                                     : QString());
                         rep.violations.push_back(v);
                     } else {
                         rep.violationsNotListed += 1;
@@ -562,6 +668,21 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
     if (multiPads > 0)
         rep.warnings.append(
             QStringLiteral("%1 through-hole pad(s) measured on every copper layer").arg(multiPads));
+    // M9 — the per-layer tables, said out loud: how many pads carry one, how many
+    // pairs were measured with it (a zero here on a board that HAS tables would
+    // mean the path is dead), and the one thing this model still cannot measure.
+    if (rep.padsWithStack > 0)
+        rep.warnings.append(
+            QStringLiteral("%1 pad(s) carry a per-layer table; %2 pair(s) measured with the copper "
+                           "of the layer considered, not the drawn size")
+                .arg(rep.padsWithStack)
+                .arg(rep.clearancePerLayer));
+    if (rep.planePads > 0)
+        rep.warnings.append(
+            QStringLiteral("%1 pad(s) declare a plane connection (antipad or thermal relief); the "
+                           "plane's own copper is a pour, read as an outline, so that connection is "
+                           "stored and reported but NOT measured")
+                .arg(rep.planePads));
     if (rep.poursSkipped > 0)
         rep.warnings.append(QStringLiteral("%1 pour object(s) skipped: regions are read as outlines "
                                            "and cannot be measured")
@@ -639,7 +760,10 @@ ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b,
         const GapAnswer g = requiredGap(candidate, o, layer, classes, rules, matrix);
         if (!g.answered)
             continue;
-        const double d = objDistance(candidate, o);
+        // The obstacle AS IT IS ON THIS LAYER: a pad with a per-layer table is
+        // bigger or smaller there than the drawing says, and a probe that used
+        // the drawn size would green-light a route the DRC will then refuse.
+        const double d = objDistance(candidate, objOnLayer(col, i, layer));
         const double margin = d - g.gap;
         if (margin < best) {
             best = margin;
@@ -690,7 +814,8 @@ std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, 
         const GapAnswer g = requiredGap(candidate, o, layer, classes, rules, matrix);
         if (!g.answered)
             continue;
-        const double d = objDistance(candidate, o);
+        const Obj& onLayer = objOnLayer(col, i, layer);
+        const double d = objDistance(candidate, onLayer);
         BlockingCopper bc;
         bc.id = o.id;
         bc.net = o.net;
@@ -702,9 +827,11 @@ std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, 
         bc.required = g.gap;
         bc.margin = d - g.gap;
         bc.layer = layer;
-        bc.circle = o.circle;
-        bc.radius = o.radius;
-        bc.points = o.points;
+        // The geometry a shove must respect is the one on THIS layer, not the
+        // drawn one: the router moves an obstacle it could not see otherwise.
+        bc.circle = onLayer.circle;
+        bc.radius = onLayer.radius;
+        bc.points = onLayer.points;
         out.push_back(std::move(bc));
     }
     std::sort(out.begin(), out.end(),
@@ -745,6 +872,13 @@ QString drcToText(const DrcReport& r, const QString& source)
                .arg(r.minClearanceNets.isEmpty() ? QStringLiteral("—") : r.minClearanceNets)
                .arg(r.minClearancePair.isEmpty() ? QStringLiteral("unknown") : r.minClearancePair)
                .arg(r.minClearanceLayer);
+    // M9 — printed only when the board HAS per-layer tables, so a board without
+    // one keeps exactly the report it printed before this card.
+    if (r.padsWithStack > 0)
+        out << QStringLiteral("  pad stack  %1 pad(s) with a per-layer table; %2 pair(s) measured "
+                              "with the layer's own copper")
+                   .arg(r.padsWithStack)
+                   .arg(r.clearancePerLayer);
     for (const DrcViolation& v : r.violations) {
         if (v.check == QLatin1String("width")) {
             // The bound is attributed to where it came from: a board rule named

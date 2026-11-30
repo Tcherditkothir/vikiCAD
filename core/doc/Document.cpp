@@ -384,6 +384,14 @@ Layer* Document::layerByName(const QString& name)
     return nullptr;
 }
 
+const Layer* Document::layerByName(const QString& name) const
+{
+    for (const Layer& l : m_layers)
+        if (l.name.compare(name, Qt::CaseInsensitive) == 0)
+            return &l;
+    return nullptr;
+}
+
 bool Document::hasPcbTags() const
 {
     for (const EntityId id : m_drawOrder) {

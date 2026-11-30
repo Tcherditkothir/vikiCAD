@@ -29,9 +29,14 @@
 //
 // Geometry is the drawing's, with its declared approximations, and the report
 // names every gap rather than burying it:
-//   * pads are measured at the size the importer drew (the top-layer size), so a
-//     pad whose per-layer size table differs from its top size is measured at
-//     the top size — the count of such pads is reported;
+//   * a pad is measured with the copper of the LAYER CONSIDERED: its drawn size
+//     unless it carries a per-layer table (pcb/PadStack.h, M9), in which case the
+//     layer's entry is used — the count of pads with a table and the count of
+//     pairs measured that way are both reported, so a board with tables and a
+//     zero on the second says "dead path", not "clean board";
+//   * a pad's plane connection (antipad / thermal relief) is STORED and REPORTED
+//     but not measured: the plane's copper is a pour, this DRC reads pours as
+//     outlines, and a distance to a shape that is not modelled would be invented;
 //   * pad holes are not modelled, so hole-to-copper clearance is not checked;
 //   * arcs are 16-segment polylines (the importer's own approximation);
 //   * copper pours (regions / polygons) are drawn as OUTLINES only, so they are
@@ -98,6 +103,16 @@ struct DrcReport {
     int matrixPairs = 0;   // pairs whose required distance came from the matrix
     int matrixConflicts = 0; // pairs the matrix could not decide (two entries tied)
     QString minClearancePair; // "pad/track", the pair of the closest measured pair
+
+    // M9 — PER-LAYER PAD COPPER (pcb/PadStack.h). `padsWithStack` counts the pads
+    // carrying a table, `clearancePerLayer` the pairs that were measured with the
+    // copper of the layer considered instead of the drawn size. A board with
+    // tables and a zero on the second is a dead path, not a clean board: that is
+    // why both are reported. `planePads` counts the pads declaring an antipad or a
+    // thermal relief — stored, reported, and NOT measured (see the header).
+    int padsWithStack = 0;
+    int clearancePerLayer = 0;
+    int planePads = 0;
 
     // Schematic-stated constraints (pcb/Constraints.h): how many objects were
     // measured against a value that came from the SCHEMATIC side, and how many
