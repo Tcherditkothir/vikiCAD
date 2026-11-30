@@ -12,7 +12,7 @@ corps de carte différents, trois façons de lire le code de sortie. Le script �
 la carte ne l'était pas. C'est le dernier maillon : un MODÈLE de carte et la règle qui dit
 quand la fille peut partir.
 
-**Livré.** `docs/GABARIT-carte-prealable.md` (nouveau, ~180 lignes) et un pointeur
+**Livré.** `docs/GABARIT-carte-prealable.md` (nouveau, 215 lignes) et un pointeur
 `docs/AGENT.md` §1e. Aucune ligne de `core/`, `cli/`, `gui/` touchée.
 
 - **Corps de carte à copier** (§3) : état git attendu avec le SHA visé, l'invocation exacte,
