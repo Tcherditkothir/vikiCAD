@@ -144,6 +144,28 @@ public:
     // said "nothing to save" in the middle of a paste-then-place would be a lie.
     uint64_t stateId() const { return m_currentStateId; }
 
+    // --- change journal (PCB-B2 / M10)
+    //
+    // stateId() answers "is this the same STATE?", which is what the undo
+    // history and the unsaved flag need. A live index needs a different
+    // question: "WHICH entities moved since I last looked?" Without an answer
+    // every query has to rescan the whole document, and a panel that asks on
+    // every mouse-move pays for the whole board.
+    //
+    // So the document keeps a small, capped log of the entity ids it touched,
+    // each stamped with a monotonically increasing `revision`. It is a CACHE of
+    // the journal's own traffic, not a second source of truth: the ids are
+    // appended at the same three funnels that mutating already goes through
+    // (addEntity, removeEntity, endModify) and on every undo/redo replay
+    // (applyInverse/applyForward), so nothing can change an entity behind it.
+    //
+    // `entityChangesSince(revision, out)` is honest about its limits: when the
+    // asked revision has fallen out of the capped log it returns FALSE and the
+    // caller must rescan — a stale answer is never returned as a delta.
+    uint64_t revision() const { return m_revision; }
+    bool entityChangesSince(uint64_t since, std::vector<EntityId>& out) const;
+
+
     // --- layers
     const std::vector<Layer>& layers() const { return m_layers; }
     const Layer* layer(LayerId id) const;
@@ -319,6 +341,20 @@ private:
     void applyInverse(const Change& change);
     void applyForward(const Change& change);
     void notifyChanged();
+    // The change journal's one writer (see revision()). Called by every funnel
+    // that creates, removes or rewrites an entity.
+    void noteEntityChanged(EntityId id);
+
+    // Capped ring of (revision, entity) pairs. 8192 is far more than one gesture
+    // can touch (a whole-board paste on S5M0PCBA1 is ~1 500) and small enough to
+    // cost nothing to keep.
+    struct RevisionEntry {
+        uint64_t rev = 0;
+        EntityId id = kInvalidEntityId;
+    };
+    static constexpr size_t kMaxRevisionLog = 8192;
+    uint64_t m_revision = 0;
+    std::vector<RevisionEntry> m_revisionLog; // ascending rev, oldest first
 
     std::unordered_map<EntityId, std::unique_ptr<Entity>> m_entities;
     std::vector<EntityId> m_drawOrder;

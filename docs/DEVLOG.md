@@ -4,6 +4,76 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-B2 / M10 : l'index de connectivité VIF, l'arbre Nets, le cross-probe, la liste DRC cliquable ✅
+
+**Périmètre.** Carte `t_bbb60fdb`. Le verdict praticien du 2026-11-29 classait M10 **n°1 des sept manques
+restants** — « "Où passe NET13" = des dizaines de fois par jour » — et laissait la faisabilité du « vif »
+en **[non jugé]**. Cette carte répond aux deux : l'index existe, il est interrogé comme un arbre, et il
+reste juste **sans reconstruction**.
+
+**Ce qui est livré.**
+
+* `core/pcb/NetIndex.{h,cpp}` — nets → objets/pastilles/composants **et l'inverse**, construit depuis les
+  mêmes tags `pcb.*` que `pcb/Connectivity` (règle d'appartenance et règle de comptage copiées exprès :
+  les anneaux de perçage et la soie sont tagués mais ne sont pas du cuivre ; un composant est un
+  designator porté par des entités, dédoublonné comme `inspectComponent`). Digest `sha256:` sur le contenu
+  entier, objets triés par id pour que **deux chemins donnent le même digest**.
+* `core/doc/Document` — un **journal de changement borné** (8192 entrées) : `revision()` et
+  `entityChangesSince(since, ids)`. Écrit aux trois entonnoirs de mutation (`addEntity`, `removeEntity`,
+  `endModify`) **et** au rejeu `applyInverse`/`applyForward` — un undo est un changement comme un autre.
+  La fonction **refuse** de répondre quand la révision demandée est sortie du journal : jamais de delta
+  partiel présenté comme complet.
+* `PCBINDEX [NET <nom>|COMPONENT <ref>]` — la commande, sans aucun verbe de reconstruction : demander est
+  ce qui met à jour. Elle imprime les compteurs, le digest, et **le coût chiffré** de la dernière mise à
+  jour (`patched`/`rebuilt`, µs, entités relues) plus le coût d'un build complet.
+* Dock **Nets** (`gui/panels/NetPanel`) — arbre `Nets (32)` / `Components (48)`, recherche qui filtre et
+  ouvre les branches, double-clic = cross-probe : net sélectionné + surligné des deux côtés du lien (E5),
+  vue cadrée sur sa boîte ; composant → `applyCrossSelection` ; objet → sélection + cadrage. Sens inverse :
+  un clic sur le canevas dont les objets partagent un net sélectionne sa ligne (sans réémettre).
+* Dock **DRC** (`gui/panels/DrcPanel`) — `DrcViolation` porte désormais `idA`/`idB` ; `PCBDRC` publie son
+  rapport dans le `CommandContext` et le dock liste `Check | Nets | Rule | Mesuré/requis | Objects` ;
+  double-clic sur une ligne = sélection + cadrage des objets fautifs. **Le texte de `PCBDRC` est inchangé.**
+* `query ui` publie `nets` (net sélectionné, entrée de recherche, lignes, digest, coût) et `drc` (lignes
+  avec ids). Deux verbes pilotent les panneaux headless, sur le modèle de `anim` : `nets show|expand|
+  filter TEXT|activate net|component|object KEY` et `drc show|row N` — `activate` appelle **le slot que le
+  signal de double-clic appelle**, ce n'est pas une seconde implémentation.
+
+**Le chiffre du « vif » (la question laissée ouverte).** Sur `S5M0PCBA1` — 1 519 entités taguées, 32 nets,
+202 pastilles, 528 objets cuivre :
+
+| opération | coût mesuré |
+|---|---|
+| reconstruction complète de l'index | **3,7 ms** |
+| delta après `PCBROUTE` de 3 segments (`traceRoute`) | **19–27 µs, 5 entités relues** |
+| delta après `PCBTRACKDEL NET NetD10_1` dans la fenêtre (`query ui`) | **2 entités relues, rescan=false** |
+| digest après delta vs digest d'une reconstruction complète | **identiques** (assertion du test) |
+
+Le vif est donc **tenable et prouvé** : ~140× moins cher qu'une reconstruction, et le résultat est
+bit-à-bit celui d'une reconstruction. Le repli est nommé : si le journal ne couvre plus la révision
+demandée (plus de 8192 mutations depuis le dernier sync), `sync()` reconstruit **et le publie**
+(`lastUpdateRescan`), cas testé avec 9 000 ajouts.
+
+**Piège corrigé au passage.** `NetPanel::refresh()` appelle `sync()` à chaque interaction ; un appel
+**sans travail** écrasait les compteurs de la dernière mise à jour (`0 entité relue`) et la preuve devenait
+illisible — le harnais a mesuré exactement ça (`0 entité(s) relue(s)` alors que le digest avait changé).
+Séparé en `lastSyncMicros` (le coût de l'appel) et `lastUpdate*` (le dernier travail réel).
+
+**Limite nommée.** L'index est l'image des **entités** : un composant déclaré dans `Components6` sans
+aucune entité portée n'apparaît pas dans l'arbre (48 designators distincts sur les 49 enregistrements de
+`S5M0PCBA1`).
+
+**Preuves.** `tests/test_pcb_netindex.cpp` — **5 cas / 3 547 assertions** : comparaison **exhaustive** de
+l'index avec `PCBINSPECT NET` sur **tous** les nets des deux cartes de référence (compteurs, `padRefs`,
+ids d'objets) et avec `PCBINSPECT <composant>` sur **tous** les designators, dans les deux sens ; vif après
+route et après undo (digest == rebuild) ; `PCBROUTE` par le processeur de commandes ; repli nommé ; ids de
+violation DRC. `scripts/pcb-b2-netindex-gui.sh` sous Xvfb — **30 vérifications, 0 échec** : panneau et
+commande partagent le même digest, mutation + undo suivis sans reconstruction, recherche `NetD` (17 lignes
+sur 32), cross-probe (écart de centrage **0,000 mm**), 360 violations listées avec `idA=679` et le clic de
+la ligne sélectionnant exactement cet objet ; **4 captures** (arbre ouvert, recherche, vue centrée, liste
+DRC). Suite complète : **733 cas / 724 verts / 9 sautés / 18 406 assertions / 0 échec** (debug et release).
+
+---
+
 ## 2026-11-30 — PCB-C2 : `Ctrl+Shift+G` glosse EN DIRECT pendant le routage, et `Tab` élargit le scope ✅
 
 **Périmètre.** Carte `t_b7449f3d`. `PCBGLOSS` existait (M7 : retracing d'une **sélection**), mais

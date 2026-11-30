@@ -68,6 +68,8 @@
 #include "panels/CommandBar.h"
 #include "panels/BoardSetupPanel.h"
 #include "panels/LayerPanel.h"
+#include "panels/DrcPanel.h"
+#include "panels/NetPanel.h"
 #include "panels/RuleInspectorPanel.h"
 #include "panels/PropertiesPanel.h"
 #include "pcb/Inspect.h"
@@ -187,10 +189,47 @@ MainWindow::MainWindow()
     // The right-side panels stack as TABS of one dock area instead of piling on
     // top of each other; each can still be floated/closed on its own. Properties
     // in front by default.
+    // M10 — the Nets tree and the clickable DRC list. Same dock area, one more
+    // tab each: the tree is something you keep open while drawing, not a dialog.
+    m_netPanel = new NetPanel(this);
+    auto* netDock = new QDockWidget(QStringLiteral("Nets"), this);
+    netDock->setObjectName(QStringLiteral("netDock"));
+    netDock->setWidget(m_netPanel);
+    netDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                         QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, netDock);
+
+    m_drcPanel = new DrcPanel(this);
+    auto* drcDock = new QDockWidget(QStringLiteral("DRC"), this);
+    drcDock->setObjectName(QStringLiteral("drcDock"));
+    drcDock->setWidget(m_drcPanel);
+    drcDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                         QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, drcDock);
+
     tabifyDockWidget(layerDock, propsDock);
     tabifyDockWidget(propsDock, asmDock);
     tabifyDockWidget(asmDock, boardDock);
     tabifyDockWidget(boardDock, inspectorDock);
+    tabifyDockWidget(inspectorDock, netDock);
+    tabifyDockWidget(netDock, drcDock);
+
+    // The cross-probe, wired once: a tree row asks the window for a gesture, the
+    // window performs it on the board AND on the sheet when the link is open.
+    connect(m_netPanel, &NetPanel::netActivated, this, &MainWindow::focusNet);
+    connect(m_netPanel, &NetPanel::componentActivated, this, &MainWindow::focusComponent);
+    connect(m_netPanel, &NetPanel::objectActivated, this, [this](qint64 id) {
+        focusObjects({EntityId(id)});
+    });
+    connect(m_drcPanel, &DrcPanel::violationActivated, this,
+            [this](qint64 a, qint64 b) {
+                std::vector<EntityId> ids;
+                if (a > 0)
+                    ids.push_back(EntityId(a));
+                if (b > 0)
+                    ids.push_back(EntityId(b));
+                focusObjects(ids);
+            });
     // The layer rows are the board's stack: names must be readable without
     // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
     // the tabification, or the first dock's width is all the area gets.
@@ -487,6 +526,15 @@ MainWindow::MainWindow()
     if (inspectorDockRef) {
         QAction* a = inspectorDockRef->toggleViewAction();
         a->setText(QStringLiteral("&Effective rules"));
+        viewMenu0->addAction(a);
+    }
+    for (const char* name : {"netDock", "drcDock"}) {
+        QDockWidget* dock = findChild<QDockWidget*>(QString::fromLatin1(name));
+        if (!dock)
+            continue;
+        QAction* a = dock->toggleViewAction();
+        a->setText(QLatin1String(name) == QLatin1String("netDock") ? QStringLiteral("&Nets")
+                                                                  : QStringLiteral("&DRC"));
         viewMenu0->addAction(a);
     }
     // CAM stack presets — same BOARDVIEW command as typing it (processor
@@ -1332,6 +1380,8 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         // refresh would drop the row selection on every exec).
         m_propsPanel->refresh();
         m_layerPanel->refreshObjectTypes();
+        m_netPanel->refresh();
+        m_drcPanel->refresh();
         // Issue #6: the reply must not wait on the 3D rebuild. On a real
         // assembly `refreshFrom` (recomputes every shape's selection
         // structures) can exceed the CLI's 10 s read timeout, so the caller
@@ -1451,6 +1501,14 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // What the Properties panel currently SHOWS (key/value rows):
             // lets an agent verify the gerber inspector after a SELECT.
             result[QStringLiteral("propRows")] = m_propsPanel->tableRows();
+            // M10 — the Nets tree and the DRC list as the WINDOW shows them: the
+            // selected net, the search entry, the visible row count, the index's
+            // digest and what the last update cost. A headless harness asserts on
+            // this instead of on a screenshot of a tree.
+            result[QStringLiteral("nets")] = m_netPanel ? m_netPanel->stateJson()
+                                                        : QJsonObject{};
+            result[QStringLiteral("drc")] = m_drcPanel ? m_drcPanel->stateJson()
+                                                       : QJsonObject{};
             // PCB-A3 — the DRAG gesture: what is grabbed right now (object,
             // preview, the transaction the release opens) and what the last drag
             // did (entities moved, followers, ONE undo, the DRC verdict around it).
@@ -1869,6 +1927,61 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         if (!shot.save(path))
             return {{QStringLiteral("error"), QStringLiteral("cannot write %1").arg(path)}};
         return {{QStringLiteral("ok"), true}, {QStringLiteral("savedTo"), path}};
+    }
+    // M10 — the Nets tree and the DRC list, driven headlessly (the `anim` verb's
+    // precedent): raise the dock, type in the search box, or activate a row.
+    // `activate` runs the SAME slot the double-click signal is connected to, so a
+    // harness proves the gesture and not a second implementation of it.
+    if (method == QLatin1String("nets")) {
+        if (!m_netPanel)
+            return {{QStringLiteral("error"), QStringLiteral("no nets panel")}};
+        if (params.value(QStringLiteral("show")).toBool(false)) {
+            if (auto* dock = findChild<QDockWidget*>(QStringLiteral("netDock")))
+                dock->raise();
+        }
+        if (params.contains(QStringLiteral("filter"))) {
+            m_netPanel->setFilter(params.value(QStringLiteral("filter")).toString());
+        }
+        if (params.contains(QStringLiteral("expand")))
+            m_netPanel->expandNets(params.value(QStringLiteral("expand")).toBool());
+        const QJsonObject activate = params.value(QStringLiteral("activate")).toObject();
+        if (!activate.isEmpty()) {
+            const QString kind = activate.value(QStringLiteral("kind")).toString();
+            const QString key = activate.value(QStringLiteral("key")).toString();
+            if (kind == QLatin1String("net"))
+                focusNet(key);
+            else if (kind == QLatin1String("component"))
+                focusComponent(key);
+            else if (kind == QLatin1String("object"))
+                focusObjects({EntityId(key.toLongLong())});
+            else
+                return {{QStringLiteral("error"),
+                         QStringLiteral("activate.kind must be net, component or object")}};
+        }
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("nets"), m_netPanel->stateJson()}};
+    }
+    if (method == QLatin1String("drc")) {
+        if (!m_drcPanel)
+            return {{QStringLiteral("error"), QStringLiteral("no DRC panel")}};
+        if (params.value(QStringLiteral("show")).toBool(false)) {
+            if (auto* dock = findChild<QDockWidget*>(QStringLiteral("drcDock")))
+                dock->raise();
+        }
+        if (params.contains(QStringLiteral("row"))) {
+            const QJsonObject state = m_drcPanel->stateJson();
+            const QJsonArray rows = state.value(QStringLiteral("violations")).toArray();
+            const int row = params.value(QStringLiteral("row")).toInt(-1);
+            if (row < 0 || row >= int(rows.size()))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("no DRC row %1 (the list holds %2)")
+                             .arg(row)
+                             .arg(rows.size())}};
+            const QJsonObject v = rows.at(row).toObject();
+            focusObjects({EntityId(qint64(v.value(QStringLiteral("idA")).toDouble())),
+                          EntityId(qint64(v.value(QStringLiteral("idB")).toDouble()))});
+        }
+        return {{QStringLiteral("ok"), true}, {QStringLiteral("drc"), m_drcPanel->stateJson()}};
     }
     if (method == QLatin1String("anim")) {
         // Drive the Timeline panel headlessly (gui-smoke + agents):
@@ -2314,6 +2427,125 @@ bool MainWindow::linkFocusOn(const QString& ref)
     return here || there;
 }
 
+// M10 — the cross-probe. One net: the E5 funnel does the whole job on both
+// sides (core resolves netOnBoard / netOnSheet, the views only paint), then the
+// board is framed on what was selected.
+void MainWindow::focusNet(const QString& net)
+{
+    if (!m_doc || !m_ctx || !m_canvas)
+        return;
+    applyLinkNet(net, 0, 0);
+    const std::vector<EntityId> ids = m_selection.ids();
+    if (ids.empty()) {
+        m_commandBar->appendHistory(
+            QStringLiteral("net %1 — nothing to centre (no object on this side)")
+                .arg(net.isEmpty() ? QStringLiteral("(none)") : net));
+        return;
+    }
+    const BBox2d box = pcb::boundsOfEntities(*m_doc, ids);
+    if (box.isValid()) {
+        const double mx = std::max(box.width() * 0.5, 1.0);
+        const double my = std::max(box.height() * 0.5, 1.0);
+        m_canvas->zoomWindow(BBox2d(box.min - Vec2d{mx, my}, box.max + Vec2d{mx, my}));
+    }
+    m_netPanel->followSelection(net);
+    m_propsPanel->refresh();
+    m_canvas->update();
+}
+
+// A component: the same funnel the schematic link already uses (designator
+// selection mirrored both sides), plus the framed board.
+void MainWindow::focusComponent(const QString& designator)
+{
+    if (!m_doc || designator.isEmpty())
+        return;
+    applyCrossSelection({designator});
+    const std::vector<EntityId> ids = m_selection.ids();
+    if (ids.empty()) {
+        m_commandBar->appendHistory(
+            QStringLiteral("component %1 — no entity on this side").arg(designator));
+        return;
+    }
+    const BBox2d box = pcb::boundsOfEntities(*m_doc, ids);
+    if (box.isValid() && m_canvas) {
+        const double mx = std::max(box.width() * 0.5, 2.0);
+        const double my = std::max(box.height() * 0.5, 2.0);
+        m_canvas->zoomWindow(BBox2d(box.min - Vec2d{mx, my}, box.max + Vec2d{mx, my}));
+    }
+    m_propsPanel->refresh();
+    refreshLinkBadges();
+    if (m_canvas)
+        m_canvas->update();
+}
+
+// One object (or the two of a clearance pair): select, light its net on both
+// sides, centre. This is what a DRC row click and a tree leaf both land on.
+void MainWindow::focusObjects(const std::vector<EntityId>& ids)
+{
+    if (!m_doc || !m_canvas || ids.empty())
+        return;
+    m_selection.clear();
+    QString net;
+    bool sameNet = true;
+    bool first = true;
+    for (const EntityId id : ids) {
+        if (!m_doc->entity(id))
+            continue;
+        m_selection.add(id);
+        const QString n = m_ctx ? m_ctx->netIndex().netOf(id) : QString();
+        if (first) {
+            net = n;
+            first = false;
+        } else if (n != net) {
+            sameNet = false;
+        }
+    }
+    if (m_selection.ids().empty())
+        return;
+    if (sameNet && !net.isEmpty()) {
+        m_linkNet = net;
+        m_canvas->setHighlightedNet(net);
+        if (m_companionCanvas)
+            m_companionCanvas->setHighlightedNet(net);
+    }
+    const BBox2d box = pcb::boundsOfEntities(*m_doc, m_selection.ids());
+    if (box.isValid()) {
+        const double mx = std::max(box.width() * 0.5, 1.0);
+        const double my = std::max(box.height() * 0.5, 1.0);
+        m_canvas->zoomWindow(BBox2d(box.min - Vec2d{mx, my}, box.max + Vec2d{mx, my}));
+    }
+    m_netPanel->followSelection(sameNet ? net : QString());
+    m_propsPanel->refresh();
+    refreshLinkBadges();
+    m_canvas->update();
+}
+
+// The other direction: a click on the board whose objects all sit on one net
+// selects that net's row in the tree. Session state only — it emits nothing, so
+// a click never loops back into the canvas.
+void MainWindow::followCanvasSelection()
+{
+    if (!m_doc || !m_ctx || !m_netPanel)
+        return;
+    const std::vector<EntityId>& ids = m_selection.ids();
+    if (ids.empty())
+        return;
+    QString net;
+    bool first = true;
+    for (const EntityId id : ids) {
+        const QString n = m_ctx->netIndex().netOf(id);
+        if (n.isEmpty())
+            return; // an object off any net: the tree keeps its row
+        if (first) {
+            net = n;
+            first = false;
+        } else if (n != net) {
+            return; // a multi-net selection is not "a net"
+        }
+    }
+    m_netPanel->followSelection(net);
+}
+
 void MainWindow::refreshLinkBadges()
 {
     if (!m_doc)
@@ -2544,6 +2776,8 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     m_layerPanel->attach(m_doc.get());
     m_boardSetupPanel->attach(m_doc.get(), m_ctx.get(), m_processor.get());
     m_ruleInspectorPanel->attach(m_doc.get(), m_ctx.get());
+    m_netPanel->attach(m_doc.get(), m_ctx.get());
+    m_drcPanel->attach(m_doc.get(), m_ctx.get());
     m_propsPanel->attach(m_doc.get(), &m_selection);
     m_assemblyPanel->attach(m_doc.get(), &m_selection);
     m_doc->addChangeListener([this] {
@@ -2552,6 +2786,8 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
         m_assemblyPanel->refresh();
         m_boardSetupPanel->refresh();
         m_ruleInspectorPanel->refresh();
+        // M10: the tree follows the document (its index takes the delta path).
+        m_netPanel->refresh();
         updateSketchStatus(); // sketch open/close/rename fires this too
         updateWindowTitle();  // the "*" tracks every commit/undo/redo
     });
@@ -2654,6 +2890,12 @@ void MainWindow::onInteraction()
     // E4: the inspector answers for whatever is now selected on the board.
     if (m_ruleInspectorPanel)
         m_ruleInspectorPanel->refresh();
+    // M10: the tree follows the board, and the board follows the tree.
+    if (m_netPanel)
+        m_netPanel->refresh();
+    followCanvasSelection();
+    if (m_drcPanel)
+        m_drcPanel->refresh();
     // Mouse-driven commands mutate solids too (e.g. HOLE placed by a 3D
     // click): keep the 3D view in sync when it is the active view, and light
     // up the selected solid's row in the Assembly tree.

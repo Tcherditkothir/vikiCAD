@@ -27,6 +27,13 @@
 //   PCBINSPECT OBJECT <id>        one object's raw fields
 //   PCBINSPECT NET <name>         a net: its pads, its copper counts, its members
 //   PCBINSPECT COMPONENT <ref>    a designator: footprint, layer, pads, nets
+//   PCBINDEX [NET <name>|COMPONENT <ref>]
+//                                 the LIVE connectivity index (pcb/NetIndex.h):
+//                                 nets -> objects/pads/components and back, with
+//                                 a digest, and the cost of the update that got
+//                                 it there. There is deliberately NO "reindex"
+//                                 verb: asking the question is what keeps it
+//                                 live (M10's whole point).
 //
 // Read-only: nothing here mutates the document or the selection (except
 // PCBPICK, whose whole job is the selection).
@@ -322,12 +329,170 @@ private:
     St m_st = St::What;
 };
 
+// ------------------------------------------------------------------ PCBINDEX
+//
+// M10 — the tree, answered from the index rather than recomputed per question.
+// The command is thin ON PURPOSE: the same `pcb::NetIndex` object the Nets panel
+// renders is the one that answers here (CommandContext::netIndex()), so a
+// headless proof of "the tree is right" is a proof about the window's tree too.
+class PcbIndexCommand : public Command {
+public:
+    const char* name() const override { return "PCBINDEX"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("PCBINDEX [Net <name>|Component <ref>] [blank = the "
+                                         "whole index]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        if (v.kind != InputValue::Kind::Text && v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+        const QString text = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
+
+        pcb::NetIndex& index = ctx.netIndex();
+        // THE ONLY UPDATE POINT: no command rebuilds on demand, so what the
+        // answer costs is what a mutation really costs.
+        const bool patched = index.sync(ctx.doc());
+
+        QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (!words.isEmpty()) {
+            const QString what = words.first().toUpper();
+            const QString arg = words.mid(1).join(QLatin1Char(' ')).trimmed();
+            if (what.startsWith(QLatin1String("N"))) {
+                const pcb::NetIndexEntry* e = index.net(arg);
+                if (!e) {
+                    ctx.info(QStringLiteral("PCBINDEX: no net named '%1' — known nets: %2")
+                                 .arg(arg, index.netNames().join(QLatin1String(", "))));
+                    return Step::cancelled();
+                }
+                ctx.info(QStringLiteral("net %1 — %2 pad(s) · %3 copper object(s) "
+                                        "(t%4 a%5 v%6 f%7 r%8)")
+                             .arg(e->name).arg(e->pads).arg(e->copper())
+                             .arg(e->tracks).arg(e->arcs).arg(e->vias).arg(e->fills)
+                             .arg(e->regions));
+                ctx.info(QStringLiteral("  pads        %1")
+                             .arg(e->padRefs.isEmpty() ? QStringLiteral("—")
+                                                       : e->padRefs.join(QLatin1Char(' '))));
+                ctx.info(QStringLiteral("  components  %1")
+                             .arg(e->components.isEmpty()
+                                      ? QStringLiteral("—")
+                                      : e->components.join(QLatin1String(", "))));
+                ctx.info(QStringLiteral("  objects     %1 on the net").arg(e->objects.size()));
+                const size_t cap = std::min<size_t>(e->objects.size(), 12);
+                for (size_t i = 0; i < cap; ++i) {
+                    const pcb::NetObjectRef& o = e->objects[i];
+                    ctx.info(QStringLiteral("    id %1 %2%3%4")
+                                 .arg(o.id)
+                                 .arg(o.role.isEmpty() ? QStringLiteral("?") : o.role)
+                                 .arg(o.layer.isEmpty() ? QString()
+                                                        : QLatin1Char(' ') + o.layer)
+                                 .arg(o.component.isEmpty()
+                                          ? QString()
+                                          : QStringLiteral(" %1.%2")
+                                                .arg(o.component, o.pad)));
+                }
+                if (e->objects.size() > cap)
+                    ctx.info(QStringLiteral("    … %1 more object(s)")
+                                 .arg(int(e->objects.size() - cap)));
+                QJsonArray ids;
+                for (const pcb::NetObjectRef& o : e->objects)
+                    ids.append(qint64(o.id));
+                ctx.info(jsonLine(QJsonObject{
+                    {QStringLiteral("net"), e->name},
+                    {QStringLiteral("pads"), e->pads},
+                    {QStringLiteral("copper"), e->copper()},
+                    {QStringLiteral("padRefs"), QJsonArray::fromStringList(e->padRefs)},
+                    {QStringLiteral("components"), QJsonArray::fromStringList(e->components)},
+                    {QStringLiteral("ids"), ids},
+                }));
+                return Step::done();
+            }
+            if (what.startsWith(QLatin1String("C"))) {
+                const pcb::ComponentIndexEntry* c = index.component(arg);
+                if (!c) {
+                    ctx.info(QStringLiteral("PCBINDEX: no component '%1' — known: %2")
+                                 .arg(arg, index.componentDesignators().join(QLatin1String(", "))));
+                    return Step::cancelled();
+                }
+                ctx.info(QStringLiteral("component %1 — %2 pad(s) · %3 net(s)")
+                             .arg(c->designator).arg(c->pads.size()).arg(c->nets.size()));
+                ctx.info(QStringLiteral("  pads        %1")
+                             .arg(c->pads.isEmpty() ? QStringLiteral("—")
+                                                    : c->pads.join(QLatin1Char(' '))));
+                ctx.info(QStringLiteral("  nets        %1")
+                             .arg(c->nets.isEmpty() ? QStringLiteral("—")
+                                                    : c->nets.join(QLatin1String(", "))));
+                ctx.info(QStringLiteral("  objects     %1 tagged entit(ies)").arg(c->ids.size()));
+                QJsonArray ids;
+                for (const EntityId id : c->ids)
+                    ids.append(qint64(id));
+                ctx.info(jsonLine(QJsonObject{
+                    {QStringLiteral("component"), c->designator},
+                    {QStringLiteral("pads"), QJsonArray::fromStringList(c->pads)},
+                    {QStringLiteral("nets"), QJsonArray::fromStringList(c->nets)},
+                    {QStringLiteral("ids"), ids},
+                }));
+                return Step::done();
+            }
+        }
+
+        // The whole index: the counters NETLIST PCB reports, the tree's size, the
+        // digest a harness compares, and the cost of the update that produced it.
+        ctx.info(QStringLiteral("PCBINDEX: %1 net(s) · %2 component(s) · %3 tagged "
+                                "entit(ies)")
+                     .arg(index.nets().size())
+                     .arg(index.components().size())
+                     .arg(index.entities));
+        ctx.info(QStringLiteral("  pads        %1 (%2 without a net)")
+                     .arg(index.pads)
+                     .arg(index.padsWithoutNet));
+        ctx.info(QStringLiteral("  copper      %1 object(s) (%2 without a net)")
+                     .arg(index.copperObjects)
+                     .arg(index.copperWithoutNet));
+        // The LAST UPDATE that moved something (a no-op call would print `0 us`
+        // and hide the number the card asks for), then this call's own cost.
+        ctx.info(QStringLiteral("  live        %1 at revision %2 — %3 us for %4 entit(ies)")
+                     .arg(index.lastUpdateRescan
+                              ? QStringLiteral("rebuilt (the journal could not answer)")
+                              : QStringLiteral("patched (no rescan)"))
+                     .arg(qlonglong(index.revision()))
+                     .arg(qlonglong(index.lastUpdateMicros))
+                     .arg(index.lastUpdateTouched));
+        ctx.info(QStringLiteral("  call        %1 us%2")
+                     .arg(qlonglong(index.lastSyncMicros))
+                     .arg(patched ? QStringLiteral(" (no work: the document did not move)")
+                                  : QStringLiteral("")));
+        ctx.info(QStringLiteral("  rebuild     %1 us (a full build of this board)")
+                     .arg(qlonglong(index.lastRebuildMicros)));
+        ctx.info(QStringLiteral("  digest      %1").arg(index.digest()));
+        const QJsonObject json = index.toJson();
+        ctx.info(jsonLine(QJsonObject{
+            {QStringLiteral("nets"), int(index.nets().size())},
+            {QStringLiteral("components"), int(index.components().size())},
+            {QStringLiteral("entities"), index.entities},
+            {QStringLiteral("pads"), index.pads},
+            {QStringLiteral("padsWithoutNet"), index.padsWithoutNet},
+            {QStringLiteral("copperObjects"), index.copperObjects},
+            {QStringLiteral("copperWithoutNet"), index.copperWithoutNet},
+            {QStringLiteral("digest"), index.digest()},
+            {QStringLiteral("live"), json.value(QStringLiteral("live"))},
+        }));
+        return Step::done();
+    }
+};
+
 } // namespace
 
 void registerPcbInspectCommands(CommandProcessor& p)
 {
     p.registerCommand([] { return std::unique_ptr<Command>(new PcbPickCommand()); });
     p.registerCommand([] { return std::unique_ptr<Command>(new PcbInspectCommand()); });
+    p.registerCommand([] { return std::unique_ptr<Command>(new PcbIndexCommand()); });
 }
 
 } // namespace viki

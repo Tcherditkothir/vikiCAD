@@ -45,6 +45,13 @@ namespace pcb {
 
 struct DrcViolation {
     QString check; // "width" | "clearance"
+    // PCB-B2 (M10) — WHICH objects the violation is about. A list of violations
+    // that cannot point at the copper is a list you read and then go hunting;
+    // with the ids the panel selects and centres the offending object, which is
+    // half of what the practitioner asked for. `idB` is the second object of a
+    // clearance pair, invalid for a width violation.
+    EntityId idA = kInvalidEntityId;
+    EntityId idB = kInvalidEntityId;
     QString rule;  // the rule that was applied (empty when the matrix answered)
     QString ruleSet; // the set that rule came from, empty on the S6 overload
     QString netA;

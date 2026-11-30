@@ -8,6 +8,8 @@ add_executable(vikicad
     panels/LayerPanel.cpp
     panels/BoardSetupPanel.cpp
     panels/RuleInspectorPanel.cpp
+    panels/NetPanel.cpp
+    panels/DrcPanel.cpp
     panels/PropertiesPanel.cpp
     panels/AssemblyPanel.cpp
     panels/TimelinePanel.cpp

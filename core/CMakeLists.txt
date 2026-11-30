@@ -89,6 +89,7 @@ add_library(vikicore STATIC
     pcb/EffectiveRules.cpp
     pcb/CrossSelect.cpp
     pcb/Inspect.cpp
+    pcb/NetIndex.cpp
     pcb/Drc.cpp
     pcb/LayerTable.cpp
     pcb/Route.cpp

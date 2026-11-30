@@ -2242,7 +2242,54 @@ $CLI connect exec "PCBINSPECT NET GND"
 
 Les chiffres sont ceux que `NETLIST PCB` imprime (même `pcb::buildConnectivity`), et « objets sur le net »
 exclut les anneaux de perçage et la soie comme le fait `InNet` — sinon l'inspecteur et le filtre répondraient
-deux choses différentes. Le dock Propriétés montre, pour un objet : `pcb rôle`, `pcb couche` (nom, numéro
+deux choses différentes.
+
+**L'index de connectivité VIF et ses deux faces (`PCBINDEX`, dock Nets, dock DRC).** `pcb/NetIndex` est
+l'arbre nets→objets/pastilles/composants et son inverse, construit depuis les mêmes tags que ci-dessus (le
+test compare les deux **exhaustivement**, net par net, sur les deux cartes de référence). Il est **vif** :
+`Document` tient un journal borné des entités touchées (`revision()` + `entityChangesSince`), donc une
+requête après une mutation ne relit que ce qui a bougé ; quand le journal ne peut pas répondre (révision
+trop ancienne), l'index se reconstruit **et le dit**.
+
+```
+PCBINDEX                      l'index entier : compteurs, digest sha256, coût de la dernière mise à jour
+PCBINDEX NET <nom>            un net : compteurs, pastilles, composants, objets (id + rôle + couche)
+PCBINDEX COMPONENT <ref>      un designator : pastilles, nets, entités taguées
+```
+
+Mesuré sur `S5M0PCBA1` (32 nets, 202 pastilles, 528 objets cuivre) : reconstruction complète **3,7 ms**,
+delta après un `PCBROUTE` de 3 segments **19–27 µs sur 5 entités**, et l'index patché a **le même digest**
+qu'une reconstruction complète. Il n'y a **aucune commande de reconstruction** : demander est ce qui met à
+jour.
+
+Côté fenêtre, deux docks de plus dans la même colonne :
+
+* **Nets** — l'arbre `Nets (N)` / `Components (M)` ; chaque net porte ses objets (`pad D10.1`, `track
+  PCB_Cu_Top  id 874`), chaque composant ses nets. La recherche filtre en tapant (`NetD` → 17 lignes sur
+  32) et ouvre les branches qui matchent. **Double-clic = cross-probe** : le net est sélectionné et surligné
+  des deux côtés du lien (E5), la vue PCB est cadrée sur sa boîte, la ligne reste sélectionnée dans l'arbre ;
+  un composant passe par `applyCrossSelection` (le même funnel que le lien schéma) ; un objet sélectionne et
+  cadre cet objet. L'autre sens existe aussi : un clic dans le canevas dont tous les objets partagent un net
+  sélectionne la ligne de ce net (sans jamais réémettre, donc sans boucle).
+* **DRC** — `PCBDRC` publie désormais son rapport dans le contexte de session **avec les `EntityId` de
+  chaque violation** (un objet pour une largeur, la paire pour une clearance). Le dock liste
+  `Check | Nets | Rule | Mesuré/requis | Objects` ; **double-clic sur une ligne = sélection + cadrage des
+  objets fautifs**, net surligné. Le texte de `PCBDRC` est inchangé : les ids sont pour la liste.
+
+Harnais headless (`query ui` publie `nets` et `drc`, et deux verbes pilotent les panneaux comme `anim`
+pilote la Timeline) :
+
+```sh
+$CLI connect nets show expand                 # lève le dock et ouvre l'arbre
+$CLI connect nets filter NetD                 # tape dans l'entrée de recherche
+$CLI connect nets activate net NetD10_1       # le slot que le DOUBLE-CLIC appelle
+$CLI connect drc show                         # lève le dock DRC
+$CLI connect drc row 0                        # clique la première violation
+$CLI connect query ui                         # result.nets / result.drc : sélection, filtre, lignes,
+                                              # digest, coût de la dernière mise à jour
+```
+
+`scripts/pcb-b2-netindex-gui.sh` enchaîne les six preuves (30 vérifications) et produit quatre captures. Le dock Propriétés montre, pour un objet : `pcb rôle`, `pcb couche` (nom, numéro
 Altium, rang), `pcb net`, `pcb pastille`, `pcb composant`, puis le cumul du net (`net membres`, `net
 pastilles`) et du composant (`composant empreinte`, `composant couche`, `composant pastilles`). **L'empreinte
 n'est pas dans les tags** : le lecteur `.PcbDoc` écrit désormais la table `Components6` sur le document (méta
