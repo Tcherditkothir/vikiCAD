@@ -83,6 +83,7 @@ add_executable(vikicad-tests
     test_crossselect.cpp
     test_pcb_gloss.cpp
     test_pcb_inspect.cpp
+    test_pcb_ratsnest.cpp
     test_pcb_route.cpp
     test_keymap.cpp
     test_iges_import.cpp

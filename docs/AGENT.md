@@ -2071,6 +2071,48 @@ n'est pas dans les tags** : le lecteur `.PcbDoc` écrit désormais la table `Com
 `pcb_components`, `{"designator","pattern","layer","altiumLayer","x","y","rotation"}`), et un document plus
 ancien répond « inconnue » plutôt que de deviner une empreinte à partir des pastilles.
 
+**Le ratsnest (`PCBRATSNEST`) — ce que le board rate encore.** Le calcul est dans `pcb/Ratsnest` : par net,
+union-find sur le cuivre déjà électriquement connecté (pastilles, pistes, arcs, vias, fills, contours de
+polygone), puis **une arête par paire d'îlots à relier** (arbre couvrant minimal). Le canevas peint ces
+arêtes en traits fins d'un pixel, une couleur par net (hachage FNV-1a du nom, jamais `qHash` qui est
+randomisé par processus) ; elles ne sont **pas des entités**, donc `PCBPICK`, `query pick` et `pickTopmost`
+ne peuvent pas les prendre, et elles n'entrent pas dans `contentImage()` (une capture propre reste de la
+géométrie seule, ce dont le diff gerber a besoin). Un net surligné (E5) garde ses arêtes et fait disparaître
+celles des autres.
+
+```
+PCBRATSNEST [NET <nom>] [FILE <board.PcbDoc>]   [vide = le board ouvert]
+```
+
+La règle de connexion est celle du DRC (un quantum de fichier, 2,54e-5 mm) mais **la géométrie est traitée
+comme une surface quand le lecteur a dessiné une surface** : une pastille rectangulaire est un polygone
+PLEIN, donc une piste qui se termine à l'intérieur d'une pastille est connectée (une distance de contour
+seule dirait le contraire — c'est la limitation que le DRC nomme pour la clearance, le ratsnest ne doit pas
+en hériter). Un via et une pastille multicouche (couche 74) occupent toutes les couches cuivre du board, une
+piste seulement la sienne : deux îlots qui ne partagent aucune couche sont **quand même** reliés par une
+arête (c'est le via qui manque), avec `layer 0` = traversant.
+
+Un **polygone (pour)** vaut son contourage : ses trous sont dessinés comme des anneaux séparés, mais une
+liaison thermique fait partie de la géométrie du pour dans Altium et non d'une piste — honorer les trous
+déclarerait donc non routées toutes les pastilles thermiquement reliées. Les trous ne sont pas des
+exclusions, le nombre de pastilles qui ne tiennent au net QUE par un pour est compté (`padsThroughPour`) et
+la sortie porte l'avertissement : approximation nommée, jamais silencieuse.
+
+L'ordre fait partie du contrat : les objets sont triés par une clé canonique (rôle, libellé, coordonnées —
+jamais l'id d'entité), l'arbre départage sur ce même ordre, et le digest hache la liste d'arêtes à six
+décimales. Deux demandes successives, ou le même board reconstruit dans un autre ordre, donnent le même
+digest.
+
+```sh
+$CLI open ~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc --exec "PCBRATSNEST"
+# 32 net(s) · 0 incomplete · 32 island(s) · 0 edge(s) · 685 copper object(s) · 38 multi-layer pad(s)
+# digest sha256:e3b0c442…b855
+$CLI connect exec "PCBRATSNEST NET NetD10_1"
+# NET NetD10_1  objects=2 islands=2 edges=1
+#   pad D10.1 (137.794997,56.199987) -> pad R114.1 (137.300002,52.150007)  4.080117 mm  layer 1
+```
+
+
 **Le filtre (F12), dans l'interface.** Une entrée de requête au-dessus du canevas (`Filtre`), trois gestes,
 tous routés par le `CommandProcessor` unique :
 

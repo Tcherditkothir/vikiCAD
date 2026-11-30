@@ -57,6 +57,7 @@ add_library(vikicore STATIC
     cmd/CommandsSchGateways.cpp
     cmd/CommandsPcb.cpp
     cmd/CommandsPcbInspect.cpp
+    cmd/CommandsPcbRatsnest.cpp
     cmd/Keymap.cpp
     cmd/CommandsKeys.cpp
     cmd/CommandsConstraints.cpp
@@ -75,6 +76,7 @@ add_library(vikicore STATIC
     cmd/CommandsSymbol.cpp
     cmd/CommandsSchProps.cpp
     pcb/Connectivity.cpp
+    pcb/Ratsnest.cpp
     pcb/NetClass.cpp
     pcb/DesignRules.cpp
     pcb/RuleSets.cpp
