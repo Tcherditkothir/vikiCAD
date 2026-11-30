@@ -146,6 +146,8 @@ void registerKeymapCommands(CommandProcessor& processor);
 // M3 — cross-select between the schematic and the board (SELECTPCB, SELECTSCH)
 // and the placement it drives (REPOSITION, ARRANGE, CLASSPCB).
 void registerCrossSelectCommands(CommandProcessor& processor);
+// M2 (PCB-B3) — ALIGN / DISTRIBUTE on the selection (edit/Arrange.h).
+void registerArrangeCommands(CommandProcessor& processor);
 // M4 — the filter language (QUERY / FILTER) and its mask (query/Query.h).
 void registerQueryCommands(CommandProcessor& processor);
 // E2 — board selection priority (PCBPICK) and inspection (PCBINSPECT).

@@ -4,6 +4,68 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-B3 / M2 : aligner et distribuer la sélection SANS casser le câblage ✅
+
+**Périmètre.** Carte `t_29f8cb5a`. Verdict praticien du 2026-11-29 : **M2 classe n°2** — « 4 colonnes
+d'aplomb : 2 frappes vs ~20 repositionnements », 10-20×/semaine — avec la nuance qui commande tout :
+« l'alignement doit préserver les fils connectés, sinon contre-gain ». KiCad 9 ne l'a pas (issue #6769
+encore ouverte) : un des rares points où être supérieur ne demande pas de rattraper un concurrent.
+
+**Ce qui est livré.**
+
+* `core/edit/Arrange.{h,cpp}` — le plan et l'écriture, sans GUI et sans souris : `ALIGN
+  LEFT|RIGHT|TOP|BOTTOM|CENTER-H|CENTER-V` et `DISTRIBUTE H|V [CENTERS|EDGES] [GAP mm]`. Le sujet est
+  la sélection résolue en **composants** (`sch.comp`, `pcb.comp`, ou l'attribut `DESIGNATOR` d'un INSERT
+  pour un symbole `SYMBOL`) : cliquer une broche déplace la pièce. Référence = l'**extrême** dans la
+  direction (ou le centre de la boîte de la sélection pour les deux modes `CENTER-*`), et le mode de
+  distribution employé est **toujours imprimé** — rien n'est implicite.
+* `core/cmd/CommandsArrange.cpp` — les deux verbes dans le `CommandProcessor` unique (CLI `--exec`, IPC
+  `connect exec`, barre de commande de la fenêtre) ; `REFS <ref> …` pour un appelant headless, la
+  sélection croisée de M3 quand le canevas n'a rien sélectionné, une seule transaction donc **un undo**.
+* **La préservation du câblage est une mesure, pas une intention** : (1) les sommets de fil qui tombent
+  exactement sur la pointe d'une broche déplacée **suivent** (tolérance `sch::kCoincidentTol`, celle du
+  netlist) — le fil s'étire ; (2) le déplacement est écrit **dans la transaction**, puis la signature
+  `ref.broche → net` est **recalculée** (`sch/buildNetlist`) ; (3) si elle a changé, **ROLLBACK** et
+  refus qui **nomme** les broches, l'ancien net et le nouveau. Il n'y a donc pas de « je crois que ça
+  casse » : égalité de signature (écrit) ou différence nommée (rien n'est écrit).
+* **Carte** : les nets y sont des étiquettes, le juge est la **topologie du ratsnest** (`pcb/Ratsnest`,
+  PCB-A1) — par net : objets / îlots / connexions manquantes, **jamais les coordonnées** (un ratsnest
+  qui suit la pièce n'est pas une rupture). L'origine `Components6` suit la pièce (même règle que
+  `REPOSITION`). Limite nommée : le cuivre attaché ne suit pas — déplacer une pièce avec son cuivre,
+  c'est `PCBDRAG` puis re-routage.
+* `Keymap` — les **six** combinaisons d'Altium, lues sur la page du **schéma**
+  (`shortcut-keys/schematic-editors`, page distincte de celle du PCB, désormais citée comme seconde
+  source) : `Shift+Ctrl+L/R/T/B` (aligner par bord) et `Shift+Ctrl+H/V` (espacer). Elles sortent des
+  écarts ; `CENTER-H`/`CENTER-V` n'ont **pas** de combinaison Altium (la page en imprime six et aucune
+  ne centre) et restent des commandes. `KEYS` : **39 actions · 30 liées · 9 écarts · 0 problème**.
+
+**Preuves.**
+
+| Mesure | Valeur |
+|---|---|
+| Suite complète (`build/debug`) | **743 cas · 734 verts · 9 sautés · 18 568 assertions · 0 échec** (baseline `1a86297` : 733 / 724 / 9 / 18 406) |
+| `tests/test_sch_align.cpp` | **12 cas**, 144 assertions : arêtes gauches à 1e-9, Y intacts, `CENTER-H` = centre de la sélection, écarts de centres à **1e-6**, `EDGES` sur des corps de **deux largeurs différentes**, `GAP 5` ancré au premier, netlist comparée avant/après, refus nommé (`R1/2`, `R2/1`, `NetC1`) sans rien écrire, carte : cuivre attaché → refus nommé / rien de routé → écrit avec topologie identique, **un undo par commande**, et un second `ALIGN` sans effet n'ouvre aucune étape |
+| Gestes (`scripts/sch-align-gestures.sh`) | 4 pièces + 2 fils : **18 lignes / 151 caractères tapés** à la main (4 `MOVE` + 3 `STRETCH` d'extrémités de fil) contre **2 lignes / 24 caractères** (`SELECT …` + `ALIGN LEFT`) — même état final, netlist identique ; **sans** les `STRETCH`, la netlist casse : le contre-gain est mesuré |
+| Carte de référence `S5M0PCBA1` (32 nets, 685 objets de cuivre, 0 net incomplet) | `ALIGN LEFT` sur D9+D10 **refusé** en nommant `+5V_reg` et `NetD8_4` (1 → 2 îlots, 1 connexion manquante) |
+
+**Pièges.**
+
+* **Le chiffre de la carte (SA, « ~20 → 2 ») n'est pas mesurable sur vikicad** : `SPEC-ergonomie-schema.md`
+  §6 le dit — la pose au clavier y est encore « non mesurée ». Mesurer les **lignes soumises et les
+  caractères tapés** (règle §1 de la même spec) est ce qui existe, et ça donne 18 → 2 ; prétendre avoir
+  mesuré des gestes de souris qu'on ne sait pas piloter aurait été un chiffre inventé.
+* **Une pointe de broche n'est pas un sommet de fil ordinaire** : sans le suivi des sommets, `ALIGN`
+  détache les fils et la netlist change — c'est exactement le contre-gain nommé par le praticien, et le
+  harnais le prouve en retirant les `STRETCH` (netlist cassée).
+* **Le digest du ratsnest n'est pas la bonne signature** : il contient les coordonnées, donc déplacer
+  une pièce **non routée** le fait bouger sans rien casser. La signature retenue est la topologie
+  (objets / îlots / arêtes par net) ; c'est ce qui distingue « ça a bougé » de « ça s'est détaché ».
+* **`ok:true` ne dit rien** : une commande annulée répond `ok:true` (le contrat d'`issue #12` ne
+  transforme en erreur qu'une annulation **muette**), donc les tests prouvent un refus par sa phrase
+  **et** par le dessin inchangé, jamais par le drapeau.
+
+---
+
 ## 2026-11-30 — PCB-B2 / M10 : l'index de connectivité VIF, l'arbre Nets, le cross-probe, la liste DRC cliquable ✅
 
 **Périmètre.** Carte `t_bbb60fdb`. Le verdict praticien du 2026-11-29 classait M10 **n°1 des sept manques
