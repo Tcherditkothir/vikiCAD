@@ -81,6 +81,9 @@ writes an Altium board back, `export OUT.<ext>` writes STEP/DXF/STL/Gerber.
   `.VKD` accepté, succès portant `format:"vkd"`). Les **4 lignes sautées** sont les mêmes qu'avant cette
   carte : boards de référence `~/computer/pcbdoc-ref/` et `.SchDoc` absents sur Vivi (phases pcb, pcb2,
   e4, link).
+- ⚠️ Le lanceur `~/.local/bin/vikicad` résout ici vers `build/debug/gui/vikicad` (reconstruit, 11:44).
+  Une fenêtre ouverte AVANT la reconstruction garde l'inode d'avant (`/proc/<pid>/exe` → « (deleted) ») :
+  la fermer et la relancer, sinon le correctif n'y est pas (même piège que LESSONS 2026-11-29).
 
 **Reste ouvert.** Rien sur ce contrat. `EXPORTPCBDOC` reste la seule écriture `.PcbDoc`, avec son propre
 contrat de refus nommés ; un `save` vers un autre format que `.vkd` est désormais impossible, et le
