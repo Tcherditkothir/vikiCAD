@@ -220,6 +220,17 @@ public:
     // nearest-first (render/HitTest.h).
     bool hasPcbTags() const;
 
+    // --- the file this board was imported FROM (the .PcbDoc path). A board is
+    // read out of an Altium container and the editor's way back out
+    // (EXPORTPCBDOC) rewrites that container; without this the document knows
+    // what it looks like but not what it came from. Persisted in the .vkd as
+    // "pcb_source"; never part of the digest (it is provenance, not geometry),
+    // and never the save target — a .vkd saved next to a board must not make
+    // "save" overwrite the board.
+    const QString& pcbSource() const { return m_pcbSource; }
+    void setPcbSource(const QString& path) { m_pcbSource = path; }
+    bool hasPcbSource() const { return !m_pcbSource.isEmpty(); }
+
     const QJsonObject& pcbComponents() const { return m_pcbComponents; }
     void setPcbComponents(const QJsonObject& c) { m_pcbComponents = c; }
     bool hasPcbComponents() const { return !m_pcbComponents.isEmpty(); }
@@ -292,6 +303,7 @@ private:
     ParamTable m_params;
     QJsonObject m_pcbDesign; // net classes + design rules of an imported board
     QJsonObject m_pcbComponents; // Components6: designator -> footprint/layer/origin
+    QString m_pcbSource; // the .PcbDoc this board was imported from (EXPORTPCBDOC's default)
     SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)
     QJsonObject m_savedQueries; // named filters carried by the .vkd (M4)
     LayerId m_currentLayer = 0;

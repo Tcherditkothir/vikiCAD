@@ -209,6 +209,10 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
         putMeta("pcb_components",
                 QString::fromUtf8(
                     QJsonDocument(doc.pcbComponents()).toJson(QJsonDocument::Compact)));
+    // The .PcbDoc this board was imported from: provenance for EXPORTPCBDOC,
+    // which has to rewrite the container the document came out of.
+    if (doc.hasPcbSource())
+        putMeta("pcb_source", doc.pcbSource());
     // The title block of a schematic sheet: five strings + sheet n/N + page size.
     if (doc.hasSheetInfo())
         putMeta("sheet_info",
@@ -454,6 +458,8 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
                     doc->setPcbDesign(jd.object());
+            } else if (key == QLatin1String("pcb_source")) {
+                doc->setPcbSource(value);
             } else if (key == QLatin1String("pcb_components")) {
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
