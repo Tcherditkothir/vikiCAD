@@ -2225,6 +2225,9 @@ Le contrat a trois étages :
 3. **Les records sont créés et supprimés.** Un record et un objet sont appariés **par ce qu'ils
    décrivent**, plus par leur rang dans le fichier : `PCBROUTE` (records ajoutés), `PCBTRACKDEL`
    (records retirés) et `PCBGLOSS` (les deux) passent. Le `Header` du storage suit le compte de records.
+   Quand un record et son objet ne se reconnaissent plus (un objet déplacé), les restes se marient **dans
+   un même net, dans l'ordre** — un gloss supprime des dizaines de records *et* en réécrit quelques-uns,
+   et les apparier dans l'ordre du fichier mélangerait deux nets.
    Un record neuf est **cloné** d'un record du même stream (de la même couche quand il en existe un) et
    seuls les champs documentés par `PcbDocIo.h` sont réécrits : les octets que cet écrivain ne sait pas
    interpréter restent ceux du board, pas des zéros inventés — conséquence dite à voix haute, un objet
@@ -2280,7 +2283,8 @@ la grille revient avec le **même digest** que le document édité. Puis, sur PC
 segments crée trois records (`PCBDRC` 0 violation), le board réimporté tient les mêmes entités **sur la
 grille du fichier** et chaque `Header` dit le compte de ses records ; `PCBTRACKDEL NET NetD10_1` retire
 deux records, le réimport a le **même content digest** et le net revient dans `PCBRATSNEST` avec la même
-arête ; `REPOSITION` de R104 d'un mil déplace le `X` de `Components6` **dans le fichier** de exactement
+arête ; `PCBGLOSS` réécrit 85 records et en supprime 126 dans le même export, et le board réimporté tient les
+mêmes entités ; `REPOSITION` de R104 d'un mil déplace le `X` de `Components6` **dans le fichier** de exactement
 1,0000 mil. Les refus (autre version, écriture sur la source) sont exercés. `gerber-ref-diff.sh` est rejoué
 dans la même passe.
 
