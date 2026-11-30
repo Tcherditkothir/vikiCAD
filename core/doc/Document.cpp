@@ -172,6 +172,7 @@ QString Document::redo()
 // commands, the journal and the test spell it the same).
 namespace {
 constexpr const char* kPcbDesignKey = "pcb_design";
+constexpr const char* kPcbComponentsKey = "pcb_components";
 } // namespace
 
 void Document::setPcbDesign(const QJsonObject& d)
@@ -188,6 +189,24 @@ void Document::setPcbDesign(const QJsonObject& d)
         m_openTransaction->changes.push_back(std::move(c));
     }
     m_pcbDesign = d;
+}
+
+// Same shape as setPcbDesign, for the component table. The reader and the
+// .PcbDoc writer both need the ORIGIN to be the one the pads agree with.
+void Document::setPcbComponents(const QJsonObject& c)
+{
+    if (c == m_pcbComponents)
+        return;
+    if (m_openTransaction) {
+        Change change;
+        change.kind = Change::Kind::Design;
+        change.id = 0;
+        change.metaKey = QString::fromLatin1(kPcbComponentsKey);
+        change.before = m_pcbComponents;
+        change.after = c;
+        m_openTransaction->changes.push_back(std::move(change));
+    }
+    m_pcbComponents = c;
 }
 
 void Document::applyInverse(const Change& change)
@@ -223,6 +242,8 @@ void Document::applyInverse(const Change& change)
         // One document-level object, one slot: the whole blob goes back.
         if (change.metaKey == QLatin1String(kPcbDesignKey))
             m_pcbDesign = change.before;
+        else if (change.metaKey == QLatin1String(kPcbComponentsKey))
+            m_pcbComponents = change.before;
         break;
     }
     }
@@ -258,6 +279,8 @@ void Document::applyForward(const Change& change)
     case Change::Kind::Design: {
         if (change.metaKey == QLatin1String(kPcbDesignKey))
             m_pcbDesign = change.after;
+        else if (change.metaKey == QLatin1String(kPcbComponentsKey))
+            m_pcbComponents = change.after;
         break;
     }
     }

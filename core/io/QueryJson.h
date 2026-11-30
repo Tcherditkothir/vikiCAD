@@ -27,6 +27,20 @@ QJsonArray layoutsJson(const Document& doc);
 // (docs/SPEC-ergonomie-schema.md, scénario SC).
 QString documentDigest(const Document& doc);
 
+// The document's CONTENT, as a string: sha256 over every entity's typeName + full
+// JSON, SORTED and WITHOUT the entity id. Two documents with the same content
+// digest hold the same objects — whichever order they sit in, and whatever ids
+// they were given.
+//
+// WHY IT EXISTS, and why it does not replace documentDigest. `documentDigest`
+// answers "is this the same state, slot for slot" — which is what an undo and a
+// byte-faithful round trip must prove. But a board that GAINED three tracks (a
+// PCBROUTE) can never come back with the same ids: the re-import draws the new
+// records where they sit in the stream, so every later entity shifts. Comparing
+// ids there would fail on a board that is in fact identical copper for copper.
+// This is the instrument for create/delete: "aucune entité perdue, aucun doublon".
+QString contentDigest(const Document& doc);
+
 // The machine half of "understand the model": a COMPUTED summary of the
 // whole document with numbers as numbers and NO brep blobs anywhere.
 //   units/entityCount/layerCount,

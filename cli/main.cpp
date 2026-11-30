@@ -84,9 +84,12 @@ int printUsage(FILE* out)
         "               several Gerber/Excellon paths = one kit, a layer each)\n"
         "  vikicad-cli query FILE.vkd [--entities] [--layers] [--bounds]\n"
         "              [--notes] [--blocks] [--layouts] [--describe] [--digest]\n"
-        "              [--filter \"<query>\"]\n"
+        "              [--content-digest] [--filter \"<query>\"]\n"
         "              (--digest = sha256 of the document's canonical state, the\n"
-        "               identity a save/undo round-trip is judged on; --filter =\n"
+        "               identity a save/undo round-trip is judged on; --content-digest\n"
+        "               = the same over the entities' content only, sorted and without\n"
+        "               their ids — the instrument for an added or deleted object,\n"
+        "               which legitimately renumbers every later entity; --filter =\n"
         "               the M4 query language, answered as JSON, a bad expression\n"
         "               being an error with its position and token)\n"
         "  vikicad-cli import IN.dxf|IN.dwg --save-as OUT.vkd\n"
@@ -140,6 +143,7 @@ int cmdQuery(const QStringList& args)
     const bool wantLayouts = args.contains(QLatin1String("--layouts"));
     const bool wantDescribe = args.contains(QLatin1String("--describe"));
     const bool wantDigest = args.contains(QLatin1String("--digest"));
+    const bool wantContentDigest = args.contains(QLatin1String("--content-digest"));
 
     // M4 — the filter language, offline: `query FILE --filter "<expr>"`
     // answers with the objects in JSON, and a BAD expression is an ERROR with a
@@ -157,7 +161,7 @@ int cmdQuery(const QStringList& args)
 
     const bool anyFlag = wantEntities || wantLayers || wantBounds || wantNotes ||
                          wantBlocks || wantLayouts || wantDescribe || wantDigest ||
-                         !filter.isEmpty();
+                         wantContentDigest || !filter.isEmpty();
 
     QJsonObject result;
     result[QStringLiteral("file")] = path;
@@ -177,6 +181,8 @@ int cmdQuery(const QStringList& args)
         result[QStringLiteral("entities")] = queryjson::entitiesJson(*doc);
     if (wantDigest)
         result[QStringLiteral("digest")] = queryjson::documentDigest(*doc);
+    if (wantContentDigest)
+        result[QStringLiteral("contentDigest")] = queryjson::contentDigest(*doc);
     if (wantLayers)
         result[QStringLiteral("layers")] = queryjson::layersJson(*doc);
     if (wantBounds)
