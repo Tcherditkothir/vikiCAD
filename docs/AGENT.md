@@ -1262,6 +1262,49 @@ an assembly exploded across the scene).
   last link, not a first one, so it never overrides a rule; the scope subset is
   still S6's; pours are still outlines only.
 
+- **Constraints are stated on the SCHEMATIC and carried by the project document
+  (step M5c, the third and last gap R1 named against KiCad 9).**
+  `core/pcb/Constraints.{h,cpp}` makes an Altium-style Constraint Manager real on
+  the schematic side: a directive is an ordinary `TextEntity` whose `extra()` bag
+  carries `sch.constraint` (`width`|`clearance`), `sch.constraint.target`
+  (`net`|`class`|`component`), `sch.constraint.name` and `sch.constraint.mm` —
+  the same tag-bag discipline as the `sch.role` / `sch.comp` tags the importer
+  already writes, and **nothing is ever written into a `.SchDoc`**. The `.vkd` IS
+  the project: save/open carries the directive to the board side with no ECO and
+  no second copy of the constraint anywhere. Resolution is a ladder with a NAMED
+  disagreement at every step: rank 3 = one net (or a pcb rule scoped
+  `InNet(...)`), 2 = a net class (`InNetClass(...)`), 1 = a component
+  (`InComponent(...)`), 0 = a board-wide rule (`All`); the higher rank wins; at
+  equal rank the schematic wins and the reason says it is the project's stated
+  intent against the board's implementation; two values that differ are a
+  CONFLICT carrying both values, both origins and the winner; two directives at
+  the same rank that differ are a TIE — both named, neither applied, and the
+  board rule (if any) keeps applying. `runDrc` harvests the directives once per
+  run, and when the schematic wins the lower bound comes from the directive:
+  `DrcReport` adds `widthFromSchema` and `constraintConflicts`, `DrcViolation`
+  adds `fromSchema` + `schemaOrigin`, and a violation reads `too narrow width
+  0.299999 mm < 5.0000 mm required by schematic directive on net +3V3_reg (entity
+  1471)`. A board with no directive keeps the S6 numbers exactly. Two commands on
+  all three channels: `SCHCONSTRAINT ADD <WIDTH|CLEARANCE> <NET|CLASS|COMPONENT>
+  <target> <mm>` / `LIST` / `REMOVE <entity id>` / `CLEAR`, and `PCBCONSTRAINT
+  SHOW [NET <net> | CLASS <class> | COMPONENT <ref> | ALL] | LIST | CONFLICTS` —
+  the headless Constraint Manager, which prints for a subject what is in force
+  and WHERE IT COMES FROM. Measured (`tests/test_pcb_constraints.cpp`,
+  `[pcb][constraints]`): the same 0.15 mm track passes against the board's 0.10 mm
+  rule, is REFUSED once the schematic states 0.30 mm, and a 0.30 mm track passes
+  again; 0.30 against a 0.20 mm board rule names the conflict with both origins,
+  both values and the winner; an `InNet` board rule outranks a CLASS directive
+  (the ladder is not "the schematic always wins"); two disagreeing directives
+  pick nobody; and the reference `.SchDoc` is byte-identical after a directive is
+  placed on the imported document (sha256 `33e772b9…f2bb`). Suite after the
+  change: **579 cases · 570 passed · 9 skipped · 11 075 assertions · 0 failure**
+  (M5b baseline 572 · 563 · 9 · 10 931), no existing assertion touched. Not done,
+  and named: v1 APPLIES `width` in the DRC; a `clearance` directive is resolved
+  and reported but the clearance check still answers pair by pair (S6/M5b); via
+  style and plane connect stay outside the directive model; and there is no
+  cross-document ECO — the transport is the project document, so a `.PcbDoc`
+  opened alone cannot receive a directive from a separate `.vkd`.
+
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable

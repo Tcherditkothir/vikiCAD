@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- **Constraints are stated on the schematic and carried by the project document
+  (step M5c, the third and last gap R1 named against KiCad 9).**
+  `core/pcb/Constraints.{h,cpp}`: a directive is an ordinary `TextEntity` whose
+  `extra()` bag carries `sch.constraint` (`width`|`clearance`),
+  `sch.constraint.target` (`net`|`class`|`component`), `sch.constraint.name` and
+  `sch.constraint.mm` — the same tag-bag discipline as the `sch.role` /
+  `sch.comp` tags the importers already write — so it is visible, selectable,
+  undoable, and nothing is ever written into a `.SchDoc`. The `.vkd` IS the
+  project: save/open carries the directive to the board side with no ECO and no
+  second copy anywhere. Resolution is a specificity ladder, with the
+  disagreement always named: rank 3 = one net (or a pcb rule scoped
+  `InNet(...)`), 2 = a net class, 1 = a component, 0 = a board-wide rule; the
+  higher rank wins, so an `InNet` board rule outranks a CLASS directive and this
+  is not "the schematic always wins"; at equal rank the schematic wins with the
+  reason written down (stated intent vs current implementation); two values that
+  differ are a CONFLICT carrying both values, both origins and the winner; two
+  directives of the same rank that differ are a TIE — both named, neither
+  applied, the board rule keeps applying. `runDrc` harvests the directives once
+  per run and, when the schematic wins, takes the lower bound from the directive:
+  `DrcReport` adds `widthFromSchema` and `constraintConflicts`, `DrcViolation`
+  adds `fromSchema` + `schemaOrigin`, and a violation reads `too narrow width
+  0.299999 mm < 5.0000 mm required by schematic directive on net +3V3_reg (entity
+  1471)`. A board with no directive keeps the S6 numbers exactly. New commands
+  `SCHCONSTRAINT ADD <WIDTH|CLEARANCE> <NET|CLASS|COMPONENT> <target> <mm> |
+  LIST | REMOVE <entity id> | CLEAR` and `PCBCONSTRAINT SHOW [NET <net> | CLASS
+  <class> | COMPONENT <ref> | ALL] | LIST | CONFLICTS` (the headless Constraint
+  Manager) on all three channels. Measured: the same 0.15 mm track passes against
+  the board's 0.10 mm rule, is refused once the schematic states 0.30 mm, and a
+  0.30 mm track passes again; 76 of the 400 tracks of board PCBA1 are refused by
+  a 5.00 mm directive and none by a 0.05 mm one; the reference `.SchDoc` is
+  byte-identical after a directive is placed on the imported document (sha256
+  `33e772b9…f2bb`); suite 579 cases · 570 passed · 9 skipped · 11 075 assertions
+  · 0 failure (M5b baseline 572 · 563 · 9 · 10 931), no existing assertion
+  touched. v1 applies `width` in the DRC; a `clearance` directive is resolved and
+  reported but not yet fed to the clearance check, and the transport being the
+  project document means there is no cross-document ECO.
 - **The clearance matrix by pair of object types, and clearance per layer, as the
   DRC's last link (step M5b, the second of the three gaps R1 named against KiCad
   9).** `core/pcb/ClearanceMatrix.{h,cpp}` adds one distance per PAIR of object

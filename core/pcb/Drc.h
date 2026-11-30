@@ -59,6 +59,10 @@ struct DrcViolation {
     // distance came from ("matrix" when no rule answered).
     QString pair;
     bool fromMatrix = false;
+    // width only: the lower bound was stated on the SCHEMATIC side (a directive
+    // carried by the project document, pcb/Constraints.h), not by a board rule.
+    bool fromSchema = false;
+    QString schemaOrigin; // "schematic directive on net +3V3 (entity 42)"
     QString detail;
 };
 
@@ -87,6 +91,12 @@ struct DrcReport {
     int matrixPairs = 0;   // pairs whose required distance came from the matrix
     int matrixConflicts = 0; // pairs the matrix could not decide (two entries tied)
     QString minClearancePair; // "pad/track", the pair of the closest measured pair
+
+    // Schematic-stated constraints (pcb/Constraints.h): how many objects were
+    // measured against a value that came from the SCHEMATIC side, and how many
+    // subjects the schematic and the board disagreed about (each named once).
+    int widthFromSchema = 0;
+    int constraintConflicts = 0;
 
     // rule resolution health — a rule that could not be applied is named
     int ambiguousRules = 0;

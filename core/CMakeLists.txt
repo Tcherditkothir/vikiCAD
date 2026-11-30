@@ -55,6 +55,7 @@ add_library(vikicore STATIC
     cmd/CommandsHierarchy.cpp
     cmd/CommandsSchGateways.cpp
     cmd/CommandsPcb.cpp
+    cmd/CommandsConstraints.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
@@ -73,6 +74,7 @@ add_library(vikicore STATIC
     pcb/DesignRules.cpp
     pcb/RuleSets.cpp
     pcb/ClearanceMatrix.cpp
+    pcb/Constraints.cpp
     pcb/Drc.cpp
     cmd/CommandsFeatEdit.cpp
     cmd/CommandsSubShapeOps.cpp

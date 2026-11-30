@@ -8,6 +8,7 @@
 
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "pcb/Constraints.h"
 
 namespace viki {
 namespace pcb {
@@ -226,6 +227,12 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
         layersOf[i] = layerSetFor(objects[i].layer, boardLayers);
 
     // ------------------------------------------------------------------ width
+    // Constraints stated on the SCHEMATIC side travel with the project document
+    // (pcb/Constraints.h). They are harvested once per run; a board that states
+    // none pays nothing and takes the S6 path byte for byte.
+    const SchConstraintSet schConstraints = harvestSchConstraints(doc);
+    QHash<QString, bool> conflictsNamed;
+
     for (size_t i = 0; i < objects.size(); ++i) {
         const Obj& o = objects[i];
         if (o.role != QLatin1String("track") && o.role != QLatin1String("arc"))
@@ -245,18 +252,46 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
         const RuleResolution res = rules.resolve(QStringLiteral("Width"), s);
         if (!res.found) {
             rep.excludedRules = std::max(rep.excludedRules, int(res.excluded.size()));
-            continue;
+        } else {
+            if (res.conflict)
+                rep.ambiguousRules += 1;
+            rep.widthChecked += 1;
+            rep.widthRule = res.ruleName;
+            rep.widthRuleSet = res.ruleSet;
         }
-        if (res.conflict)
-            rep.ambiguousRules += 1;
-        rep.widthChecked += 1;
-        rep.widthRule = res.ruleName;
-        rep.widthRuleSet = res.ruleSet;
-        const DesignRule* rule = ruleOf(res);
-        if (!rule)
+        const DesignRule* rule = res.found ? ruleOf(res) : nullptr;
+        double minWidth = rule ? rule->mm(QStringLiteral("MINLIMIT"), -1.0) : -1.0;
+        const double maxWidth = rule ? rule->mm(QStringLiteral("MAXLIMIT"), -1.0) : -1.0;
+
+        // The schematic side can give the object a lower bound the board never
+        // states — and when the two DISAGREE the conflict is named, once per
+        // subject, with both values, both origins and the winner.
+        QString schemaOrigin;
+        if (!schConstraints.empty()) {
+            const EffectiveConstraint ec =
+                resolveConstraint(schConstraints, rules, classes, QStringLiteral("width"), s);
+            if (ec.conflict) {
+                const QString key = o.net;
+                if (!conflictsNamed.contains(key)) {
+                    conflictsNamed.insert(key, true);
+                    rep.constraintConflicts += 1;
+                    rep.warnings << QStringLiteral("constraint conflict on net %1: %2")
+                                        .arg(o.net, effectiveToText(ec, QString())
+                                                       .join(QStringLiteral(" | ")));
+                }
+            }
+            if (ec.found && ec.origin == ConstraintOrigin::Schema) {
+                // No board rule answered: the schematic side is what checked this
+                // object, and the counter says so.
+                if (!res.found)
+                    rep.widthChecked += 1;
+                minWidth = ec.mm;
+                schemaOrigin = ec.originText;
+                rep.widthFromSchema += 1;
+            }
+        }
+        if (minWidth <= 0.0 && maxWidth <= 0.0)
             continue;
-        const double minWidth = rule->mm(QStringLiteral("MINLIMIT"), -1.0);
-        const double maxWidth = rule->mm(QStringLiteral("MAXLIMIT"), -1.0);
         if (minWidth > 0.0 && width < minWidth - kEps) {
             rep.widthViolations += 1;
             if (int(rep.violations.size()) < 20) {
@@ -267,6 +302,8 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                 v.layer = o.layer;
                 v.measured = width;
                 v.required = minWidth;
+                v.fromSchema = !schemaOrigin.isEmpty();
+                v.schemaOrigin = schemaOrigin;
                 v.detail = QStringLiteral("%1 on layer %2").arg(o.label).arg(o.layer);
                 rep.violations.push_back(v);
             } else {
@@ -460,11 +497,15 @@ QString drcToText(const DrcReport& r, const QString& source)
     QStringList out;
     out << QStringLiteral("Design rule check of %1 (rules from the board)").arg(source);
     out << QStringLiteral("  width      %1 object(s) checked with rule '%2', %3 violation(s); "
-                          "narrowest track %4 mm")
+                          "narrowest track %4 mm%5")
                .arg(r.widthChecked)
                .arg(named(r.widthRule, r.widthRuleSet))
                .arg(r.widthViolations)
-               .arg(r.narrowestTrack, 0, 'f', 4);
+               .arg(r.narrowestTrack, 0, 'f', 4)
+               .arg(r.widthFromSchema > 0
+                        ? QStringLiteral(", %1 of them against a schematic directive")
+                              .arg(r.widthFromSchema)
+                        : QString());
     out << QStringLiteral("  clearance  %1 object(s), %2 pair(s) of different nets, %3 violation(s); "
                           "rule '%4'%5")
                .arg(r.clearanceObjects)
@@ -481,12 +522,17 @@ QString drcToText(const DrcReport& r, const QString& source)
                .arg(r.minClearanceLayer);
     for (const DrcViolation& v : r.violations) {
         if (v.check == QLatin1String("width")) {
-            out << QStringLiteral("  %1  width %2 mm %3 rule '%4' (%5) on net %6")
+            // The bound is attributed to where it came from: a board rule named
+            // with its set, or the schematic directive the project carries.
+            const QString by = v.fromSchema
+                                   ? v.schemaOrigin
+                                   : QStringLiteral("rule '%1'").arg(named(v.rule, v.ruleSet));
+            out << QStringLiteral("  %1 width %2 mm %3 %4 mm required by %5 (%6) on net %7")
                        .arg(v.upper ? QStringLiteral("too wide ") : QStringLiteral("too narrow"))
                        .arg(v.measured, 0, 'f', 6)
                        .arg(v.upper ? QStringLiteral(">") : QStringLiteral("<"))
                        .arg(v.upper ? v.limit : v.required, 0, 'f', 4)
-                       .arg(v.detail, v.netA);
+                       .arg(by, v.detail, v.netA);
         } else {
             // A clearance violation names WHICH PAIR it came from and where the
             // required distance came from — a distance alone is not a diagnosis.
