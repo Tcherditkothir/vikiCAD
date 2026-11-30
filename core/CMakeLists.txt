@@ -31,6 +31,7 @@ add_library(vikicore STATIC
     cmd/Input.cpp
     cmd/CommandProcessor.cpp
     cmd/Commands2D.cpp
+    cmd/CommandsArrange.cpp
     cmd/CommandsCrossSelect.cpp
     cmd/CommandsDraw2.cpp
     cmd/CommandsLayer.cpp
@@ -101,6 +102,7 @@ add_library(vikicore STATIC
     cmd/CommandsQuery.cpp
     cmd/CommandsFeatEdit.cpp
     cmd/CommandsSubShapeOps.cpp
+    edit/Arrange.cpp
     edit/EditOps.cpp
     edit/MinDist.cpp
     io/NativeStore.cpp

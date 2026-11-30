@@ -834,6 +834,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerPcbCommands(p);
     registerKeymapCommands(p);
     registerCrossSelectCommands(p);
+    registerArrangeCommands(p);
     registerQueryCommands(p);
     registerPcbInspectCommands(p);
     registerPcbRatsnestCommands(p);

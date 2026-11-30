@@ -21,6 +21,12 @@ const char* kUrlKeys =
     "https://www.altium.com/documentation/altium-designer/shortcut-keys/pcb-editors";
 const char* kUrlRouting =
     "https://www.altium.com/documentation/altium-designer/pcb/routing/interactive";
+// M2 (PCB-B3) — the SCHEMATIC editor's shortcut table, read 2026-11-30. It is the
+// page that prints the six alignment chords (Shift+Ctrl+L/R/T/B/H/V) and it is a
+// DIFFERENT page from the PCB one: a chord quoted from the wrong editor would be
+// a combination Altium never showed.
+const char* kUrlSch =
+    "https://www.altium.com/documentation/altium-designer/shortcut-keys/schematic-editors";
 
 QString up(const QString& s) { return s.trimmed().toUpper(); }
 
@@ -314,6 +320,29 @@ Keymap Keymap::builtin()
     add(gap("pcb.flip.side", "Flip the object being placed to the other side", "L", kUrlKeys,
             "same bare-letter conflict, and there is no 'placing' mode outside a "
             "command"));
+    // ------------------------------------------------ schematic: arrange (M2 / PCB-B3)
+    // ALIGN and DISTRIBUTE. The six chords are Altium's own, quoted from the
+    // schematic shortcut table: Shift+Ctrl+L/R/T/B align the selection by that
+    // edge, Shift+Ctrl+H/V make the spacing equal (Altium's word: the CLEARANCE
+    // between objects, which is why the bound command asks for EDGES — CENTERS
+    // stays available by typing it).
+    add(row("arrange.align.left", "Align the selection by its left edges", "Ctrl+Shift+L",
+            "ALIGN LEFT", KeyScope::Global, "Arrange", "Shift+Ctrl+L", kUrlSch));
+    add(row("arrange.align.right", "Align the selection by its right edges", "Ctrl+Shift+R",
+            "ALIGN RIGHT", KeyScope::Global, "Arrange", "Shift+Ctrl+R", kUrlSch));
+    add(row("arrange.align.top", "Align the selection by its top edges", "Ctrl+Shift+T",
+            "ALIGN TOP", KeyScope::Global, "Arrange", "Shift+Ctrl+T", kUrlSch));
+    add(row("arrange.align.bottom", "Align the selection by its bottom edges", "Ctrl+Shift+B",
+            "ALIGN BOTTOM", KeyScope::Global, "Arrange", "Shift+Ctrl+B", kUrlSch));
+    add(row("arrange.distribute.h", "Make the horizontal spacing of the selection equal",
+            "Ctrl+Shift+H", "DISTRIBUTE H EDGES", KeyScope::Global, "Arrange", "Shift+Ctrl+H",
+            kUrlSch));
+    add(row("arrange.distribute.v", "Make the vertical spacing of the selection equal",
+            "Ctrl+Shift+V", "DISTRIBUTE V EDGES", KeyScope::Global, "Arrange", "Shift+Ctrl+V",
+            kUrlSch));
+    // CENTER-H / CENTER-V have NO Altium chord (the schematic page prints six
+    // alignment combinations and none of them centres). They are commands, not
+    // keys: inventing a chord and calling it Altium's would be a lie in the table.
     add(gap("sch.rotate.placing", "Rotate the object being placed", "Space", kUrlKeys,
             "Space repeats the last command / accepts the step on this canvas; "
             "rotation is the ROTATE command. S3.3's in-place editing and Ctrl+Z are "
