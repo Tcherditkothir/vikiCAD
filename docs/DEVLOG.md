@@ -81,6 +81,10 @@ voies indépendantes étant exactement l'échec que R1 décrit) — chacun deman
 **queues** (pastille → corridor) sont droites : la rivière est la forme, les queues ne font que la
 rejoindre.
 
+**État final.** Branche `bigb/pcb-activeroute` (`9cc393d` le code et les tests, `8dbfad5` la doc et le
+script de preuve), fusionnée dans `main` sans conflit : `origin/main` = **`d939170`**. Suite verte en
+debug **et** en release sur l'arbre fusionné (mêmes compteurs : 768 · 759 · 9 · 19 125 · 0).
+
 ---
 
 ## 2026-11-30 — PCB-B5 / M9 : les dimensions de pad par couche, et un DRC qui mesure la couche ✅
