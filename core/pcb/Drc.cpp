@@ -290,6 +290,53 @@ GapAnswer requiredGap(const Obj& oa, const Obj& ob, int layer, const NetClassSet
 
 } // namespace
 
+ClearanceRequirement requiredClearance(const NetClassSet& classes, const RuleLibrary& rules,
+                                       const ClearanceMatrix& matrix, const QString& netA,
+                                       const QString& roleA, const QString& netB,
+                                       const QString& roleB, int layer)
+{
+    ClearanceRequirement out;
+    Obj a;
+    a.net = netA;
+    a.role = roleA;
+    a.layer = layer;
+    Obj b;
+    b.net = netB;
+    b.role = roleB;
+    b.layer = layer;
+    const GapAnswer g = requiredGap(a, b, layer, classes, rules, matrix);
+    out.pair = g.pair;
+    out.fromMatrix = g.fromMatrix;
+    out.conflict = g.matrixConflict || g.res.conflict;
+    out.answered = g.answered;
+    out.mm = g.gap;
+    if (g.res.found) {
+        out.rule = g.res.ruleName;
+        out.ruleSet = g.res.ruleSet;
+    }
+    return out;
+}
+
+QString clearanceRequirementText(const ClearanceRequirement& r)
+{
+    if (r.conflict)
+        return QStringLiteral("%1: the clearance matrix is AMBIGUOUS (two entries tied) — "
+                              "PCBCLEARANCE names them")
+            .arg(r.pair.isEmpty() ? QStringLiteral("pair") : r.pair);
+    if (!r.answered)
+        return QStringLiteral("%1: no Clearance rule and no matrix entry answered")
+            .arg(r.pair.isEmpty() ? QStringLiteral("pair") : r.pair);
+    if (r.fromMatrix)
+        return QStringLiteral("%1 mm by the clearance matrix (%2)")
+            .arg(r.mm, 0, 'f', 4)
+            .arg(r.pair);
+    return QStringLiteral("%1 mm by rule '%2'%3 (%4)")
+        .arg(r.mm, 0, 'f', 4)
+        .arg(r.rule)
+        .arg(r.ruleSet.isEmpty() ? QString() : QStringLiteral(" of set '%1'").arg(r.ruleSet))
+        .arg(r.pair);
+}
+
 DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules)
 {
     return runDrc(doc, classes, rules, ClearanceMatrix());

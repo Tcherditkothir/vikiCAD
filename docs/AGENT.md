@@ -1744,6 +1744,54 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2
   pistes qui le touchaient (le DRC le dit) ; les arcs et vias ne suivent pas un
   glissement de segment (ils le refusent) ; pas de push-and-shove.
 
+- **Copper zones: create, edit the contour, rebuild the fill against the clearances
+  (step PCB-A4).** `core/pcb/Polygon.{h,cpp}` — a poured zone IS what the .PcbDoc
+  importer already writes for `Regions6`: a closed `PolylineEntity` of width 0 tagged
+  `pcb.role=region` (plus `region_hole` per cut-out), so hit-testing from the interior,
+  `PCBINSPECT NET` (`r14` on GND of S5M0PCBA1), the ratsnest, the connectivity union and
+  the painter all treat it as copper without learning anything new. What the entity did
+  not carry is the **contour**, and that is where a pour's fill and its outline differ:
+  it rides in the entity's own tag bag (`pcb.zone.contour`, an array of `[x,y]`), which
+  is journaled with the entity (one UNDO takes contour *and* fill back), persisted in
+  the .vkd, and invisible to the Gerber exporter — a contour is not copper.
+  `PCBPOLY` is the verb:
+
+  ```sh
+  $CLI open board.PcbDoc --exec "PCBPOLY GND 1 165,44 168,44 168,47 165,47"
+  #   PCBPOLY created: zone Z1 on net GND (TOP (layer 1)) — 4 contour vertex/vertices
+  #   4.0000 mm², fill 4.0000 mm² · 1 island(s), 0 hole(s), 0 orphan(s) — written, one undo
+  #   net GND digest 6feed2222386c532 → a888fa0ec03d3b5d
+  $CLI open board.PcbDoc --exec "PCBPOLY MOVE Z1 2 169,48"     # one vertex, fill rebuilt
+  $CLI open board.PcbDoc --exec "PCBPOLY INSERT Z1 0 165,43"   # -1 = at the end
+  $CLI open board.PcbDoc --exec "PCBPOLY REMOVE Z1 1"
+  $CLI open board.PcbDoc --exec "PCBPOLY REBUILD [<net>]"      # every zone, or one net
+  $CLI open board.PcbDoc --exec "PCBPOLY LIST | SHOW <zone>"
+  ```
+
+  `<layer>` is an Altium copper number (1…32) or `TOP` / `BOTTOM`. Without a point,
+  `MOVE` / `INSERT` **arm a gesture**: they ask for one and paint the contour being
+  edited (`previewAt`, colour `0x00E5FF`) — the same "the edited zone stands out"
+  the canvas shows, with no mouse. The FILL is `contour − copper of every other net,
+  grown by the clearance the board's own chain states` (`Drc.h requiredClearance`:
+  Clearance rule → set priority → clearance matrix; a pair nobody answers is measured
+  with 0 mm **and named**). Growing is done by ADDING shapes — a disc becomes a bigger
+  disc, a stroke a fatter capsule, a filled ring itself plus a capsule of the clearance
+  along each edge — which IS the Minkowski sum with a disc and needs no polygon-offset
+  pass that could fold on a concave pour; the subtraction is OCCT (`BRepAlgoAPI_Cut`),
+  and every result is quantized to a nanometre and canonically ordered so that the same
+  question asked twice answers the same digits. Refusals are NAMES: a layer that is not
+  copper, a net the document does not have, a contour that encloses no area or crosses
+  itself, and a contour that COVERS another net's copper (measured, on S5M0PCBA1:
+  `the contour covers pad C118.1 of net +5V_reg — refused`, digest unchanged) — a pour
+  is never quietly corrected. An island that touches no copper of its own net is named
+  as an orphan and **kept**. `REBUILD` is idempotent: a zone already exactly right
+  writes nothing at all (no entity ids churn, no undo step). **Imported
+  pours are not rebuilt**, and that is said: their outline lives in the file's
+  `Polygons6` record, which this document does not carry, so replaying a fill from an
+  outline we do not have would be a guess AND would move a board the CAM reference
+  already agrees with — `REBUILD` on S5M0PCBA1 reports **293 imported pour(s) kept** and
+  every one of the 32 nets' digests unchanged.
+
 - **Keyboard: one declarative keymap, aligned on Altium 18, and no combination in a
   widget (step E6).** `core/cmd/Keymap.{h,cpp}` is the ONLY place a chord is written.
   It is seeded on first run to `~/.config/VikiCAD/keymap.json` (or `$VIKICAD_KEYMAP`),

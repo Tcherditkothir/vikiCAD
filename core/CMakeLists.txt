@@ -57,6 +57,7 @@ add_library(vikicore STATIC
     cmd/CommandsSchGateways.cpp
     cmd/CommandsPcb.cpp
     cmd/CommandsPcbDrag.cpp
+    cmd/CommandsPcbPoly.cpp
     cmd/CommandsPcbInspect.cpp
     cmd/CommandsPcbRatsnest.cpp
     cmd/CommandsPcbExport.cpp
@@ -92,6 +93,7 @@ add_library(vikicore STATIC
     pcb/LayerTable.cpp
     pcb/Route.cpp
     pcb/Drag.cpp
+    pcb/Polygon.cpp
     pcb/Gloss.cpp
     query/Query.cpp
     query/Mask.cpp

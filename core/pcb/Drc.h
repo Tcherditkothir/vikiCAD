@@ -157,5 +157,33 @@ ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b,
                             const QString& net, int layer, const NetClassSet& classes,
                             const RuleLibrary& rules, const ClearanceMatrix& matrix);
 
+// THE CLEARANCE CHAIN, ASKED FOR ONE PAIR — the same resolution PCBDRC performs
+// (Clearance rule → set priority → clearance matrix), returned as a value so a
+// caller that has to DRAW copper against that distance (PCB-A4's polygon fill)
+// consults the chain instead of re-deriving it. `answered` is false when neither
+// a rule nor the matrix states a distance for the pair: that is NOT a zero, it is
+// "nobody answered", and the caller must say so rather than measure with 0.
+struct ClearanceRequirement {
+    bool answered = false;
+    bool fromMatrix = false;
+    bool conflict = false; // two matrix entries tied: no distance, and it is named
+    double mm = 0.0;
+    QString rule;    // the Clearance rule that won (empty when the matrix answered)
+    QString ruleSet; // the set that rule came from
+    QString pair;    // "region/pad": which pair of object types was asked about
+};
+
+// `roleA` / `roleB` are the pcb.role tokens of the two objects ("pad", "track",
+// "via", "fill", "region", "arc"); `layer` is the layer the pair would be
+// measured on (an Altium layer number).
+ClearanceRequirement requiredClearance(const NetClassSet& classes, const RuleLibrary& rules,
+                                       const ClearanceMatrix& matrix, const QString& netA,
+                                       const QString& roleA, const QString& netB,
+                                       const QString& roleB, int layer);
+
+// One line for a report: "0.2032 mm by rule 'Clearance 1' of set 'altium-import'"
+// or "no Clearance rule and no matrix entry answered".
+QString clearanceRequirementText(const ClearanceRequirement& r);
+
 } // namespace pcb
 } // namespace viki
