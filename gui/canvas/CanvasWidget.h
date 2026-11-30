@@ -208,6 +208,11 @@ public:
 
 protected:
     void paintEvent(QPaintEvent* event) override;
+    // QWidget::event() hands Tab to the FOCUS CHAIN before keyPressEvent ever runs,
+    // so a routing key that IS Tab — Altium's properties panel, and the gloss scope
+    // after Ctrl+Shift+G — would never reach the canvas. While a route runs the
+    // keymap is asked first; outside a route Tab keeps navigating focus as usual.
+    bool event(QEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;

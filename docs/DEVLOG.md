@@ -4,6 +4,67 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-C2 : `Ctrl+Shift+G` glosse EN DIRECT pendant le routage, et `Tab` élargit le scope ✅
+
+**Périmètre.** Carte `t_b7449f3d`. `PCBGLOSS` existait (M7 : retracing d'une **sélection**), mais
+`docs/KEYMAP.md` portait `Ctrl+Shift+G` comme **écart assumé** — « le glossing existe comme commande
+sur du cuivre posé, pas comme réglage du routeur en cours ». Or c'est le geste Altium que Lex
+utilise en sortant d'un virage : on route, on glosse, on continue. La carte supprime l'écart.
+
+**Ce qui est livré.** `Ctrl+Shift+G` **pendant** un `PCBROUTE` envoie le mot-clé `GLOSS` au geste
+en cours ; le canevas ne connaît toujours aucune combinaison (il lit la table), et la ligne de
+`core/cmd/Keymap.cpp` passe de `gap` à `implemented` (portée « geste », comme `Shift+R`). Le gloss
+appelle l'algorithme de M7 (`pcb/Gloss.h`) sur **le cuivre que ce geste a posé** : la route n'est
+pas interrompue — net, couche, largeur, mode d'angle, mode de conflit et point atteint inchangés,
+le clic suivant pose le segment suivant — et l'écart, lui, est mesuré. `Tab`, **tant que le gloss
+est la dernière chose faite**, élargit le scope dans l'ordre d'Altium et reboucle :
+`ROUTE` (le cuivre du geste) → `NET` (tout le net sur la couche du routage) → `LAYERS` (toutes ses
+couches) → `ROUTE`. Le scope est écrit dans le prompt (`… · gloss NET (Tab widens)`), donc lisible
+par `query ui`. `PROPERTIES` rouvre le panneau des propriétés pendant la route : la surcharge de
+`Tab` est échappable, et poser un segment rend `Tab` à son métier d'avant.
+
+**Le journal, coupé exprès.** Le cuivre posé jusqu'ici est **validé avant** le gloss, qui tourne
+dans sa propre transaction : **un seul `UNDO` ramène le tracé tel qu'il a été dessiné** (digest
+identique), un second enlève la route. C'est le seul cas où un `PCBROUTE` coûte plus d'un `Ctrl+Z`,
+et c'est écrit dans le rapport. `Échap` reste ce qu'il était — il abandonne la **route entière** —
+via un `Command::onCancel` ajouté au processeur : `cancelActive()` ne traversait pas `onInput`, et
+sans ce crochet la carte aurait laissé du cuivre derrière un geste annulé (mesuré, puis corrigé).
+
+**Piège corrigé au passage.** `QWidget::event()` donne `Tab` à la **chaîne de focus** avant
+`keyPressEvent` : la touche n'arrivait jamais au canevas, donc le `Tab` d'Altium (propriétés *et*
+scope de gloss) était mort dans la fenêtre alors qu'il marchait dans le code. `CanvasWidget::event`
+demande d'abord la table, **seulement** quand une route tourne ; hors geste, `Tab` navigue comme
+avant. La preuve est une touche réellement enfoncée sous Xvfb.
+
+**Preuves.** `tests/test_pcb_gloss_live.cpp` — **7 cas / 136 assertions**. Corridor de synthèse :
+4 segments / 2 coins / 10,600 mm → **1 / 0 / 10,018 mm**, la route continue et pose le segment
+suivant (largeur et couche vérifiées sur l'entité), un `UNDO` ramène le tracé dessiné, un second
+l'enlève. `Tab` : le nombre de pistes de **chaque couche** prouve l'ordre `ROUTE → NET → LAYERS`
+(la couche 32 d'un même net n'est touchée qu'au 2ᵉ `Tab`), `PROPERTIES` rouvre le panneau, et
+`Échap` après un gloss ramène le digest d'avant le premier segment. Refus nommés : gloss sans
+segment posé, mot de scope inconnu (digest inchangé, route vivante). Ligne de table `Implemented`
+avec `Ctrl+Shift+G`, `KEYS pcb.route.gloss` qui dit `status : implemented` (et plus `gap`), et
+l'entrée `{"status":"gap","key":""}` d'un `keymap.json` semé avant la carte **n'éteint plus la
+touche**. Sur **`S5M0PCBA1`** : route réelle dans le couloir prouvé par E3 (pad D10.1 →
+R114.1, deux virages en angle) puis `Ctrl+Shift+G` → **4 → 1 segment, 2 → 0 coin,
+4,545 → 4,080 mm (−0,465 mm), `PCBDRC` 0 → 0**, ancres préservées, un `UNDO` ramène le tracé
+dessiné, un second l'enlève. Côté fenêtre : `scripts/pcb-c2-gloss-gui.sh` (Xvfb, socket et keymap
+privés, unité systemd par exécution) — `ctrl+shift+g` **réellement tapé** dans la fenêtre :
+4 segments / 2 coins / 4,533 mm → **1 / 0 / 4,085 mm** mesurés sur `query entities`, `PCBDRC`
+0 violation (399 objets largeur), `Tab` ×3 lu dans le prompt, `UNDO` ramenant le digest d'avant le
+gloss, `KEYS` à `0 issue(s)`, menu Route avec l'entrée active. **41 vérifications, 0 échec.**
+Suite complète : **728 cas · 719 verts · 9 sautés · 14 857 assertions · 0 échec** (avant :
+721 / 712 / 9 / 14 721 — les 7 cas neufs ajoutent 136 assertions, rien d'existant n'a été
+affaibli). Fusionné et poussé.
+
+**Limites nommées** (dans le code, pas seulement ici) : le gloss d'un geste ne voit que le cuivre
+du geste tant qu'on n'a pas élargi le scope ; `Tab` n'est le scope de gloss que tant que le gloss
+est la dernière action (ensuite il redevient `PROPERTIES`) ; hors geste la touche ne fait rien et
+`PCBGLOSS` reste la commande de sélection ; un geste glossé coûte plus d'un `Ctrl+Z`, et les
+étapes annulées par `Échap` restent **refaisables** par `REDO` jusqu'à la commande suivante.
+
+---
+
 ## 2026-11-30 — PCB-C1 : `Shift+R` cesse d'être un écart — quatre modes de conflit, un vrai push ✅
 
 **Périmètre.** Carte `t_6574d75e`. `docs/KEYMAP.md` portait `Shift+R` comme **écart assumé**

@@ -83,6 +83,7 @@ de `LINE` et à la saisie de ne jamais être cassée.
 | `3` | Source de la largeur | passe à Rule Minimum : 0,1016 mm (la valeur de la règle) | `3` | implémenté |
 | `Tab` | Propriétés sans quitter le geste | largeur / angle / couche / net réglables, la route continue | `Tab` | implémenté |
 | `Shift+R` | Mode de résolution de conflit | cycle `STOP → WALKAROUND → PUSHSHOVE → IGNORE` ; le mode courant est dans le prompt | `Shift+R` | implémenté (PCB-C1) |
+| `Ctrl+Shift+G` | Gloss de la route **en cours** | le cuivre du geste est retracé sur place (4 → 1 segment, 2 → 0 coin mesurés sur `S5M0PCBA1`) et la route CONTINUE ; `Tab` élargit le scope au net, puis à ses autres couches | `Ctrl+Shift+G` | implémenté (PCB-C2) |
 | `Shift+E` | Snap électrique | bascule le collage aux objets | `Shift+E` | implémenté |
 | `Shift+F1` | Liste des touches valides à cette étape | lit la table chargée, donc un rebind s'y voit | `Shift+F1` | implémenté |
 
@@ -113,6 +114,38 @@ un suivi de contour, et au-delà de 25 mm il est refusé plutôt que dessiné.
 ligne : sans ça, la touche serait morte dans l'application alors qu'elle marche dans le code —
 c'est précisément l'écart que la carte devait supprimer. Un `"unbind"` explicite (ou une
 entrée sans champ `status`) reste la façon de refuser la touche.
+
+### `Ctrl+Shift+G` — le gloss en direct (PCB-C2)
+
+Altium retrace au passage : « après le routage manuel d'un bus, un geste remet les traces au
+propre ». En vikiCAD, `Ctrl+Shift+G` **pendant** un `PCBROUTE` glosse le cuivre du geste **sans
+quitter la route** — le net, la couche, la largeur, le mode d'angle, le mode de conflit et le
+point atteint sont inchangés, et le clic suivant pose le segment suivant. L'algorithme est celui
+de `PCBGLOSS` (`pcb/Gloss.h`, carte M7) : chaque corde est sondée par la chaîne de règles du
+tableau avant d'être écrite, les nœuds ancrés (pad, via, arc, fill, autre piste) ne bougent pas.
+
+Le **scope** est celui du geste, puis s'élargit avec `Tab` — l'ordre d'Altium, qui boucle :
+
+| Scope | Ce qui est glossé | Comment y aller |
+|---|---|---|
+| `ROUTE` (défaut) | le cuivre que **ce** geste a posé | `Ctrl+Shift+G` |
+| `NET` | tout le net sur la couche du routage | `Tab` |
+| `LAYERS` | tout le net, toutes couches | `Tab` (2ᵉ) |
+| puis retour à `ROUTE` | — | `Tab` (3ᵉ) |
+
+Le scope courant est écrit dans le prompt (`Next point on … · gloss NET (Tab widens)`), donc
+lisible par `query ui` sans capture. `Tab` ne joue ce rôle que **tant que le gloss est la
+dernière chose faite** : poser un segment, changer de largeur ou de couche rend `Tab` au panneau
+des propriétés, exactement comme avant. Pour l'ouvrir tout de suite, taper `PROPERTIES`.
+
+**Le journal.** Le cuivre posé jusqu'ici est **validé avant** le gloss, qui tourne dans sa propre
+transaction : **un seul `UNDO` ramène donc le tracé tel qu'il a été dessiné** (digest identique),
+et un second enlève la route. C'est le seul cas où un `PCBROUTE` coûte plus d'un `Ctrl+Z` — et
+`Échap` reste ce qu'il était : il **abandonne la route entière**, y compris le cuivre déjà
+validé par le gloss (mesuré : le digest revient à celui d'avant le premier segment).
+
+Hors geste, la touche ne fait rien (c'est une touche de geste, comme `Shift+R`) et le menu Route
+le dit ; `PCBGLOSS` sur la sélection est inchangé.
 
 ### Partout dans la fenêtre
 
@@ -154,7 +187,6 @@ Ces combinaisons existent dans Altium et **ne sont pas** reprises ici. Chacune e
 | `Espace` | Basculer le sens de l'épaulement | sur ce canevas `Espace` = « accepter / terminer l'étape » (le contrat AutoCAD que S3.3 et E3 testent) ; le retirer casserait la saisie et la fin de commande. Cliquer le point suivant du côté voulu |
 | `1` | Mode « look-ahead » | le routeur engage un point par clic et dessine son aperçu dans une autre couleur ; il n'y a pas de second segment sous le curseur à regarder |
 | `Shift+D` | Suppression automatique des boucles | aucune passe de suppression de boucles |
-| `Ctrl+Shift+G` | Effort de glossing en direct | le glossing existe comme commande `PCBGLOSS` sur du cuivre posé, pas comme réglage du routeur en cours |
 | `L` | Panneau View Configuration | une **lettre seule** appartient à la barre de commande : `L` est l'alias de `LINE`. Le lier volerait `L` à la saisie. Le même panneau est le dock Couches (menu View) |
 | `L` | Retourner l'objet en cours de pose | même conflit de lettre seule, et il n'y a pas de « mode pose » hors commande |
 | `Espace` (schéma) | Faire tourner l'objet en cours de pose | `Espace` répète la dernière commande / accepte l'étape ; la rotation est la commande `ROTATE`. L'édition en place de S3.3 et `Ctrl+Z` sont inchangés |
@@ -209,3 +241,22 @@ Les combinaisons ont été **lues** (2026-11-30), pas récitées :
   `query ui`, et vérifie qu'un `UNDO` ramène le digest. `Shift+R` **n'y est pas tapé** : sans
   gestionnaire de fenêtres sous Xvfb, aucun raccourci Qt ne reçoit de touche synthétique —
   la chaîne touche → action → mot-clé est prouvée par les tests unitaires, pas par une capture.
+- **Gloss en direct (`Ctrl+Shift+G`)** : `tests/test_pcb_gloss_live.cpp` — 7 cas. Sur un
+  corridor de synthèse, le geste glosse **son** cuivre (4 segments / 2 coins / 10,600 mm →
+  1 / 0 / 10,018 mm), la route continue et pose le segment suivant, et le journal se relit :
+  un `UNDO` ramène le tracé tel qu'il a été dessiné, un second enlève la route. `Tab` fait
+  passer le scope `ROUTE → NET → LAYERS → ROUTE` (mesuré sur le nombre de pistes de chaque
+  couche : la couche 32 d'un même net n'est touchée qu'au 2ᵉ `Tab`), `PROPERTIES` rouvre le
+  panneau, et `Échap` après un gloss **abandonne la route entière** (digest d'avant le premier
+  segment). Les refus sont nommés (rien de posé, mot de scope inconnu). La ligne de table est
+  `Implemented`, `KEYS pcb.route.gloss` dit `status : implemented` et ne la classe plus en
+  écart, et l'entrée `{"status":"gap","key":""}` d'un `keymap.json` ancien ne tue pas la touche.
+  Sur **`S5M0PCBA1`** : route réelle à deux virages en angle, `Ctrl+Shift+G` →
+  **4 → 1 segment, 2 → 0 coin, 4,545 → 4,080 mm, `PCBDRC` 0 → 0**, un `UNDO` ramène le tracé
+  dessiné, un second l'enlève. Côté fenêtre : `scripts/pcb-c2-gloss-gui.sh` (Xvfb + IPC,
+  socket et keymap privés) **tape réellement `ctrl+shift+g`** dans la fenêtre et lit le
+  résultat sur le document (4 segments/2 coins/4,533 mm → 1/0/4,085 mm), `PCBDRC` 0, puis
+  `Tab` trois fois en lisant le scope dans le prompt, `UNDO` ramenant le digest d'avant le
+  gloss, et `KEYS` à `0 issue(s)`. `Tab` y est tapé aussi : c'est le seul endroit où la
+  chaîne clavier complète (touche → keymap → geste) est exercée sur une touche que Qt donne
+  d'ordinaire à la navigation de focus.

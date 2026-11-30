@@ -769,6 +769,17 @@ l'avant/après (segments, coins, longueur, refus nommés, nœuds d'ancrage, pair
 verdict `PCBDRC` des deux côtés. Mesuré sur S5M0PCBA1 : 400 → 274 segments, 247 → 120 coins,
 1456,304 → 1439,227 mm, DRC 0 → 0, ancres 126 → 126.
 
+**Le même algorithme, EN DIRECT dans le geste (PCB-C2).** Altium ne glosse pas seulement une
+sélection : le geste est un réflexe *pendant* le routage. `Ctrl+Shift+G` pendant un `PCBROUTE`
+envoie le mot-clé `GLOSS` au geste en cours ; le scope par défaut est **le cuivre que ce geste a
+posé**, `Tab` l'élargit au net sur la couche courante puis à toutes ses couches (et reboucle),
+`PROPERTIES` rouvre le panneau pendant que la route tourne. La route n'est pas interrompue : net,
+couche, largeur, mode d'angle et point atteint sont inchangés, et le clic suivant pose le segment
+suivant. Le journal, lui, est **coupé exprès** : le cuivre posé est validé avant le gloss, donc
+**un seul `UNDO` ramène le tracé tel qu'il a été dessiné** (un second enlève la route) ; `Échap`
+abandonne la route entière via `Command::onCancel`. Refus nommés : rien de posé, mot de scope
+inconnu, route sans net. Détail dans `docs/KEYMAP.md` § « Ctrl+Shift+G — le gloss en direct ».
+
 
 ## 3. Sub-shape addressing: INSPECT indices + the parity commands
 
@@ -1676,6 +1687,20 @@ an assembly exploded across the scene).
   `pcb/Route.h`: the shove moves straight two-vertex tracks only (a pad, a via, a
   pour or a bend cannot be pushed) and an obstacle running ACROSS the candidate is
   refused rather than faked; the detour is a dogleg, capped at 25 mm.
+  **`GLOSS` (Altium's `Ctrl+Shift+G`) retraces the copper inside the running
+  gesture**, through `pcb/Gloss.h`, without leaving the route: the default scope is
+  the copper THIS gesture has laid, and `Tab` — while the gloss is the last thing
+  the gesture did — widens it to the whole net on the route's layer, then to its
+  other layers, then back round (Altium's gloss-scope Tab; `PROPERTIES` opens the
+  properties panel at that moment, so the overload is escapable). The gesture does
+  not interrupt: net, layer, width, angle mode, conflict mode and the point reached
+  are unchanged and the next click lays the next hop. The JOURNAL is split on
+  purpose — the copper laid so far is committed first, the gloss runs in a
+  transaction of its own — so ONE undo brings back precisely the copper the hand had
+  drawn, and a second undo removes the route; `Escape` still abandons the whole
+  route (`Command::onCancel`), proved on the digest. Every refusal is named (nothing
+  laid yet, a scope word that is not a scope, a route with no net), and the
+  before/after pair plus the DRC verdict are printed around each gloss.
 
 ```sh
 # a net between two pads of S5M0PCBA1, in one transaction (headless)
@@ -1697,7 +1722,11 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   point, a point per click, `Enter` (or a double-click) to end, `Escape` to abandon,
   `VIA <layer>` to change layer (a via goes down at the point reached) and `BACK` to
   take back the last segment; the whole gesture stays inside ONE open transaction, so
-  Escape rolls it all back. The net is **adopted from the copper under the first
+  Escape rolls it all back. A `GLOSS` mid-gesture is the one exception and it is
+  deliberate: it validates the copper laid so far as a step of its own, so ONE undo
+  brings back that copper as drawn (see the paragraph above and
+  `docs/KEYMAP.md`), and `Escape` still abandons everything through `Command::onCancel`.
+  The net is **adopted from the copper under the first
   point** when the caller does not name it: clicking a pad IS naming its net. The
   first click also answers the options prompt ("no option, pick points"), so the
   route starts on the click that lands on the pad. Editing is two more commands on

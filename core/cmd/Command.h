@@ -41,6 +41,12 @@ public:
         (void)ctx; (void)cursor; (void)out;
         return false;
     }
+    // Called by the processor when the USER abandons the command (Escape, or a
+    // cancel from another channel), BEFORE it rolls back the open transaction. The
+    // default does nothing. A command whose gesture journals MORE THAN ONE step —
+    // PCBROUTE once a live gloss has split its journal — uses it to unwind what it
+    // pushed, so "Escape abandons the gesture" stays true whatever the step count.
+    virtual void onCancel(CommandContext&) {}
 };
 
 using CommandFactory = std::unique_ptr<Command> (*)();

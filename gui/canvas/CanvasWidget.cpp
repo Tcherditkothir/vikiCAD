@@ -1659,9 +1659,9 @@ void CanvasWidget::keyPressEvent(QKeyEvent* event)
 {
     // E6: while the routing gesture runs, the keymap owns the keys it names for that
     // stage (Backspace, Shift+W, Shift+Space, Tab, numpad + - *, Ctrl+L, Shift+E,
-    // Shift+F1). Tried BEFORE the printable-character hand-off, so 'Tab' or '3'
-    // reach the route instead of the command bar — and ONLY while a route is
-    // running, which is what keeps them from stealing ordinary typing.
+    // Shift+F1, Shift+R, Ctrl+Shift+G). Tried BEFORE the printable-character hand-off,
+    // so 'Tab' or '3' reach the route instead of the command bar — and ONLY while a
+    // route is running, which is what keeps them from stealing ordinary typing.
     if (handleKeymapKey(event))
         return;
     if (event->key() == Qt::Key_Escape) {
@@ -1754,6 +1754,22 @@ QString CanvasWidget::eventChord(const QKeyEvent* event) const
     return out;
 }
 
+// QWidget::event() gives Tab to the focus chain before keyPressEvent is reached, so
+// a routing key that IS Tab — Altium's properties panel, and the gloss scope after
+// Ctrl+Shift+G — would never arrive. The keymap is asked first, and ONLY while a
+// route runs (handleKeymapKey refuses otherwise), so Tab still moves focus normally
+// everywhere else.
+bool CanvasWidget::event(QEvent* event)
+{
+    if (event->type() == QEvent::KeyPress) {
+        auto* key = static_cast<QKeyEvent*>(event);
+        if (key->key() == Qt::Key_Tab || key->key() == Qt::Key_Backtab)
+            if (handleKeymapKey(key))
+                return true;
+    }
+    return QWidget::event(event);
+}
+
 bool CanvasWidget::handleKeymapKey(QKeyEvent* event)
 {
     if (!m_processor || !m_processor->hasActiveCommand())
@@ -1825,6 +1841,8 @@ bool CanvasWidget::routeGestureAction(const QString& action)
         feed(QStringLiteral("WIDTH"), QStringLiteral("NEXT")); // Altium's `3`
     else if (action == QLatin1String("pcb.route.conflict"))
         feed(QStringLiteral("CONFLICT"), QStringLiteral("NEXT")); // Altium's Shift+R cycle
+    else if (action == QLatin1String("pcb.route.gloss"))
+        feed(QStringLiteral("GLOSS"), QStringLiteral("NEXT")); // Altium's Ctrl+Shift+G, live
     else if (action == QLatin1String("pcb.route.props"))
         feed(QStringLiteral("PROPS"));
     else if (action == QLatin1String("pcb.route.hotkeys"))

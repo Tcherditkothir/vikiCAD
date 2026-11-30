@@ -295,6 +295,9 @@ void CommandProcessor::cancelActive()
 {
     if (!m_active)
         return;
+    // The command gets a chance to unwind a multi-step gesture (PCB-C2) BEFORE the
+    // processor rolls back the open transaction.
+    m_active->onCancel(m_ctx);
     finishCommand(true);
 }
 
