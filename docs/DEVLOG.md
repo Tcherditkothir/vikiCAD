@@ -81,8 +81,10 @@ contrat « au plus proche » (cibles de TRIM/ERASE) ; `pickTopmost()` est la rè
   `composant empreinte` = `SAMTEC_DW-03-08-T-S-225`), point de priorité (134.0934, 47.6043 : soie rang 40 à
   0,186 mm choisie devant une région de cuivre à 0,000 mm, réponse stable sur trois demandes), filtre tapé
   au clavier dans l'entrée (47 pads GND sélectionnés, 1472 objets atténués, digest `524508e4…` →
-  `90aa9e8c…` puis **retour identique**), captures `e2_board.png`, `e2_pad.png`, `e2_priority.png`,
-  `e2_filter.png`, `e2_unmasked.png` (dhash **0** entre l'état initial et l'état après levée du masque).
+  `90aa9e8c…` puis **retour identique**), captures conservées dans `/home/lex/computer/captures/e2-pcb-select/` —
+  `e2_board.png` (état initial), `e2_pad.png` (pad 99 sélectionné, dock Propriétés), `e2_priority.png`
+  (point de priorité, soie sélectionnée), `e2_filter.png` (filtre appliqué : 47 pads GND en surbrillance,
+  reste atténué), `e2_unmasked.png` (masque levé ; dhash **0** avec `e2_board.png`).
 - La phase E5 (lien schéma↔PCB, carte déjà close) **reste verte** : son clic de pad se fait désormais avec
   les deux couches d'overlay éteintes et le point **choisi** (un pad dont le clic prend bien le pad), au lieu
   d'un point fixe qui, sous la nouvelle règle, tombait sur un arc de soie de 0,4 mm.

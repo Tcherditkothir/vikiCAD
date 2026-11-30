@@ -91,6 +91,13 @@ cleanup() {
     if [[ -d "$TMP" ]]; then
         local keep="/tmp/vikicad-smoke-logs-$(date +%Y%m%d-%H%M%S)"
         mkdir -p "$keep" && cp -f "$TMP"/*.log "$keep"/ 2>/dev/null
+        # VIKICAD_KEEP_CAPTURES=<dir> copies the captures too: a card that must
+        # cite screenshots by path cannot cite a directory the trap erased.
+        if [[ -n "${VIKICAD_KEEP_CAPTURES:-}" ]]; then
+            mkdir -p "$VIKICAD_KEEP_CAPTURES" &&
+                cp -f "$TMP"/*.png "$VIKICAD_KEEP_CAPTURES"/ 2>/dev/null
+            echo "gui-smoke: captures kept in $VIKICAD_KEEP_CAPTURES"
+        fi
         echo "gui-smoke: logs kept in $keep"
     fi
     rm -rf "$TMP"
