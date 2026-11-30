@@ -716,7 +716,8 @@ mode employé est toujours imprimé : rien n'est implicite.
 
 ```
 ALIGN RIGHT REFS R1 R3   (R1 et R2 se touchent broche à broche, sans fil)
-  ALIGN RIGHT REFUSED — it would break the wiring. Nothing was written…
+  ALIGN RIGHT REFUSED — it would CHANGE the wiring (a connection lost or one made by
+  contact). Nothing was written…
   R1/2: 'NetC1' → '(no net)'
   R2/1: 'NetC1' → '(no net)'
 ```
