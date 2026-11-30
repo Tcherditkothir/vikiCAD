@@ -75,5 +75,96 @@ private:
 // no component and inventing one would be a guess.
 QStringList designatorsOf(const Document& doc, const std::vector<EntityId>& ids);
 
+// ------------------------------------------------- E5 — the two sides, linked
+//
+// What a VIEW needs in order to show the link, and nothing more: which side a
+// document is, which entities of it a designator owns, which designators it
+// draws, which nets meet where. Every one of these is a pure function over a
+// Document, so the GUI holds no second copy of the matching rules: a click in
+// either canvas calls these, and the canvas never decides anything itself.
+//
+// "Which side" is read from the tags the importers write (S5 / sch), never from
+// the file name: a `.vkd` saved from a sheet is a sheet.
+enum class DocSide { None, Sheet, Board };
+DocSide sideOf(const Document& doc);
+const char* sideName(DocSide side); // "none" | "sheet" | "board"
+
+// The entities a designator owns on `doc`: everything carrying that designator
+// in `sch.comp` or `pcb.comp`, in document draw order (a board component is its
+// pads AND its silkscreen, exactly as M3 defines it).
+std::vector<EntityId> entitiesOfComponent(const Document& doc, const QString& ref);
+
+// The designator an entity belongs to: `sch.comp`, else `pcb.comp`, else "".
+QString componentOfEntity(const Document& doc, EntityId id);
+
+// Every distinct designator `doc` draws, sorted (case-insensitive first).
+QStringList drawingRefs(const Document& doc);
+
+// The visible diagnostic of card E5: what the two drawings do not share.
+struct LinkGapPair {
+    QString sheet; // the sheet's spelling
+    QString board; // the board's spelling
+};
+struct LinkGap {
+    int sheetRefs = 0;
+    int boardRefs = 0;
+    int matched = 0;              // identical designator on both sides
+    QStringList sheetOnly;        // sorted; named, never averaged
+    QStringList boardOnly;        // sorted
+    // The pairs that are the SAME part written differently (hyphen vs
+    // underscore, case). They stay in the two "only" lists — the gap is real
+    // until someone fixes one side — but the reason is stated instead of being
+    // left to the reader. This is VREG-5V / VREG_5V of the S5M0 boards.
+    std::vector<LinkGapPair> nearMisses;
+};
+LinkGap linkGap(const Document& sheet, const Document& board);
+
+// One net as a view can highlight it. Counts are the ones the side's own report
+// prints: on a board, `pads` and `copper` are exactly NETLIST PCB's pad count
+// and copper-object count for that net (same builder, same rules), so a
+// highlight and the netlist can never disagree.
+struct NetHit {
+    QString name;                  // the name as the document spells it
+    bool found = false;
+    std::vector<EntityId> entities; // what the canvas highlights, draw order
+    int pins = 0;                  // sheet: pin entities
+    int wires = 0;                 // sheet: wire entities
+    int pads = 0;                  // board: pads on the net
+    int copper = 0;                // board: track/arc/via/fill/region
+    int objects() const { return pins + wires + pads + copper; }
+};
+// Lookup is EXACT first; a case-insensitive match is accepted only when it is
+// unique, and `name` then reports the document's spelling.
+NetHit netOnSheet(const Document& sheet, const QString& name);
+NetHit netOnBoard(const Document& board, const QString& name);
+
+// The net ONE object stands for, from the object's own tags first: a board pad
+// or copper object reads `pcb.net`; a net label / power port / port / sheet
+// entry names its net in `sch.name`; a wire or a junction is looked up in the
+// netlist (the union-find is the only thing that knows which conductor is on
+// which node). "" when the object stands for no net.
+QString netOfEntity(const Document& doc, EntityId id);
+
+// What a CLICK on one object means for the link — the gesture rule, decided
+// here so both canvases and the headless tests read the same answer:
+//   * a pin, a designator or a caption belongs to its COMPONENT. The pin is the
+//     only part of an Altium symbol the importer tags with `sch.comp`, and a
+//     draughtsman clicking a symbol means the part — the one net under his
+//     finger is one click away on its wire;
+//   * every other conductor (wire, net label, power port, port, sheet entry, and
+//     on a board every pad/track/via/fill/region) belongs to its NET: clicking a
+//     pad to light the whole net is the everyday gesture of the card;
+//   * anything else (a symbol body stroke, a free text) means nothing.
+enum class LinkTarget { None, Net, Component };
+struct LinkPick {
+    LinkTarget target = LinkTarget::None;
+    QString net; // set when target == Net
+    QString ref; // set when target == Component
+};
+LinkPick linkPick(const Document& doc, EntityId id);
+
+// Union of the bounds of `ids` (invalid when the list is empty).
+BBox2d boundsOfEntities(const Document& doc, const std::vector<EntityId>& ids);
+
 } // namespace pcb
 } // namespace viki
