@@ -621,6 +621,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerDescribeCommands(p);
     registerSchCommands(p);
     registerPcbCommands(p);
+    registerCrossSelectCommands(p);
     registerQueryCommands(p);
     registerConstraintCommands(p);
     registerFeatEditCommands(p);

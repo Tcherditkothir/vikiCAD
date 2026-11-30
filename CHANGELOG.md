@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **A cross-selection shared by the schematic and the board, with placement in
+  selection order (step M3, the second item of R1's top five; the continuous
+  cross-select and schematic-driven placement Altium has and KiCad 9 does not).**
+  `core/pcb/CrossSelect.{h,cpp}`: a board component is the SET of entities
+  carrying `pcb.comp` (pads plus the designator text — a `.PcbDoc` writes no
+  footprint entity), and its anchor is DEFINED as the centre of the pad bounds
+  and published in every report, so the definition is checkable against the
+  drawing. `CrossSelection` is an ORDERED, de-duplicated list of designators
+  whose digest is a sha256 over the order (the same members in another order
+  place differently, so they do not hash alike); the sorted set is published
+  beside it for set comparisons. Five commands, all through the one
+  `CommandProcessor`: `SELECTPCB <sch> WHERE <query>` (and `REFS …`),
+  `SELECTSCH <sch> WHERE <query>` for the reciprocal direction, `REPOSITION
+  <x>,<y>…` (one target per component, IN SELECTION ORDER), `ARRANGE
+  <x1>,<y1> <x2>,<y2>` (row-major grid from the top-left corner, every centre
+  inside, distances printed) and `CLASSPCB <name>` (a net class whose members
+  are exactly the selection's nets). Sets are built with M4's query language, so
+  "select that block" is a replayable expression; no schematic is ever mutated;
+  `REPOSITION`/`ARRANGE` run in one transaction, so a single undo restores the
+  document (proven by comparing `documentDigest()` before and after); a
+  component with any masked entity is refused whole rather than half-moved.
+  Measured on S5M0PCBA1: 42 GND pins name 29 designators, 28 on the board, the
+  gap named (`VREG-5V` on the sheet against `VREG_5V` on the board); `C3 C1 C2`
+  placed in that order lands at (20,20), (40,20), (60,20); `CLASSPCB` changes no
+  `PCBDRC` verdict (400/0 width, 709 objects / 131075 pairs / 0 clearance).
+  Tests: 608 cases, 599 passed, 9 skipped, 11501 assertions, 0 failed.
 - **A query language over the objects the kernel models, with a reversible mask
   (step M4, the third item of R1's top five; the filter Altium opens with F12,
   which KiCad 9 does not have).** `core/query/Query.{h,cpp}`: a real lexer and

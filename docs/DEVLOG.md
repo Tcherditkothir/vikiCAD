@@ -4,6 +4,82 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — M3 : cross-select schéma↔PCB et placement piloté depuis le schéma ✅
+
+**Périmètre.** Carte `t_5ddafaf5`, branche `bigb/sch-pcb-crossselect`. Deuxième voie de l'ordre M4 → M3 → M7,
+item **M3** du top 5 de R1 (`docs/manques-altium-vs-kicad9-2026-11-29.md`) : le **cross-select continu** et le
+**placement conduit par le schéma**. Altium : Shift+Ctrl+X (sélection bidirectionnelle dynamique multi-objets),
+`Tools » Select PCB Components`, `Reposition Selected Components` qui place **dans l'ordre de sélection**,
+`Arrange Within Rectangle`, classe PCB créée depuis une sélection de schéma. KiCad 9 : cross-probing ponctuel,
+rien de tout cela. Aucun `.SchDoc` ni `.PcbDoc` écrit, rien de CAM.
+
+**Le problème réel, dit avant le code.** vikiCAD ouvre **un document par fenêtre** : il n'y a pas « deux
+documents ouverts » entre lesquels un mode GUI continu circulerait. L'état partagé est donc rendu **explicite**
+au lieu d'être implicite — une liste **ordonnée** de désignateurs, construite d'un côté (une requête sur la
+feuille), appliquée de l'autre (la carte ouverte), hachable et lisible en CLI/IPC. C'est la contrepartie
+headless d'un mode, et elle est plus vérifiable qu'un surlignage.
+
+**Un composant de carte n'est pas une entité, et son ancre est une définition.** S5 importe un `.PcbDoc` comme
+un dessin 2D plat : `pcb.comp` sur chaque pad et sur le texte de désignateur, aucune entité « footprint ».
+`core/pcb/CrossSelect.{h,cpp}` définit donc le composant comme l'**ensemble** des entités qui portent
+`pcb.comp`, et son **ancre** comme le centre de la bbox des **pads** (le texte ne déplace pas le centre, sinon
+la largeur du texte décalerait le composant). Toutes les sorties publient l'ancre : la définition est
+vérifiable sur le dessin, pas à croire.
+
+**L'ordre est l'état.** `CrossSelection` est une liste ordonnée, dédoublonnée, dont le digest est un sha256 sur
+`ref\n` **dans l'ordre**. Deux sélections des mêmes membres dans un ordre différent n'ont pas le même digest —
+et c'est correct, elles placent différemment. La liste triée est publiée à côté (`as a set (sorted)`) pour les
+comparaisons d'ensembles, sans jamais servir au placement.
+
+**Les ensembles se construisent avec M4, pas à la main.** `SELECTPCB <sch> WHERE <requête>` passe par
+`query::parse` + `query::run` sur la feuille chargée par le dispatch `openFileAny` (le même que le CLI et la
+GUI) : « sélectionner le bloc U3+C* » est une expression reproductible, et une faute de syntaxe est signalée
+avec sa position au lieu de sélectionner zéro objet. `REFS r1 r2…` couvre le cas « je sais déjà quoi ».
+
+**Commandes livrées** (`core/cmd/CommandsCrossSelect.cpp`, enregistrées auprès du `CommandProcessor` unique) :
+`SELECTPCB` (feuille → carte ; sans argument = rapport de l'état : ordre, ensemble trié, digest, ancres),
+`SELECTSCH` (le **sens inverse** : une requête sur la carte ouverte → les entités de la feuille, par
+désignateur), `REPOSITION` (un point par composant, **dans l'ordre de sélection**), `ARRANGE` (rectangle,
+grille rangée-major depuis le coin haut-gauche), `CLASSPCB` (classe de nets dont les membres sont
+**exactement** les nets des composants sélectionnés). Les ids d'entités côté carte sont recopiés dans le
+`SelectionSet` ordinaire, donc le canevas GUI surligne réellement ce que le cross-select nomme.
+
+**Preuves, sorties brutes.**
+
+1. `SELECTPCB S5M0PCBA1.SchDoc WHERE IsPin And InNet('GND')` : **42 broches** → **29 désignateurs** nommés,
+   **28 présents sur la carte**. Les deux listes triées sont dans la sortie. L'écart est **nommé** :
+   `VREG-5V` côté feuille, `VREG_5V` côté carte (tiret contre souligné). Le digest de la sélection est
+   `83358f3bda92adb005c301a8d5f6446b441b34b9c7d13fe02c61b08158276084` sur 28 composants / 180 entités carte.
+   Deux écarts de **comptage** sont aussi nommés : la feuille dessine 43 désignateurs distincts, la carte 48 ;
+   et `PCBINFO` compte **49** composants dans le fichier pour **48** désignateurs dessinés — mesuré :
+   `QUERY OBJECTS IsBoardText` rend 49 textes et **C118 deux fois** (le schéma le dit aussi : « designator
+   C118 is used by 2 component records »). Le dessin ne peut pas les distinguer, et le rapport le dit.
+2. `SELECTPCB … REFS C3 C1 C2` puis `REPOSITION 20,20 40,20 60,20` : ordre `C3 C1 C2`, ancres d'origine
+   (146.800,39.200) (142.500,46.900) (146.700,37.300), **mesurées après le commit** à (20,20) (40,20) (60,20).
+   L'ordre est donc prouvé par les positions, pas déclaré. Refus nommés : 3 composants / 2 points →
+   `3 component(s) selected, 2 point(s) given`, rien de déplacé ; composant masqué → refus du lot entier.
+3. `ARRANGE 0,0 100,60` sur les 28 composants GND : grille **6 × 5**, chaque centre `inside yes · (= target)`,
+   distances consécutives publiées (16.667 mm dans une rangée, 84.193 mm au retour à la ligne), plus petite /
+   plus grande distance de centres **12.000 / 96.169 mm**, et la limite honnête : le rectangle borne les
+   **centres**, le plus gros footprint mesure 80.400 mm.
+4. `CLASSPCB GND_SEL` : **29 membres** = exactement les nets des 28 composants (151 pads). `PCBRULES NET GND`
+   répond `class: 'GND_SEL' (user net class)`. `PCBDRC` **identique** avant/après : 400 objets / 0 violation
+   (largeur), 709 objets / 131 075 paires / 0 violation (clearance), plus proche 0.1016 mm.
+5. **Un seul undo** : digest du document `78678575cce42a9d…` avant = après `REPOSITION` + `UNDO`
+   (deux `.vkd` produits par le même chemin `open` + `save-as`, comparés par `query --digest`).
+6. Suite complète : **608 cas · 599 verts · 9 sautés · 11 501 assertions · 0 échec** (base 600/591/9/11335),
+   build debug rc=0. Aucune assertion existante affaiblie ; `tests/test_crossselect.cpp` ajoute 8 cas, dont
+   un sur la carte et la feuille réelles (SKIP si les références privées de Lex sont absentes).
+
+**Limites nommées.** Le mode continu **GUI** bidirectionnel demanderait deux documents ouverts dans une même
+fenêtre — hors périmètre, et l'état explicite + le surlignage par `SelectionSet` en sont la moitié utile.
+`CLASSPCB` écrit le **modèle de design**, non journalisé (même choix v1 que les calques et les rule sets) : il
+ne change ni géométrie ni verdict DRC. `ARRANGE` ne tourne pas les composants et ne tient pas compte de leurs
+corps. `SELECTSCH` lit la feuille par le dispatch commun : un `.SchDoc` importé ne crée pas de `BlockRef`, donc
+`IsSymbol` y rend 0 objet — c'est l'import S1/S2 qui veut ça, et la sélection passe par `IsPin` / `InNet`.
+
+---
+
 ## 2026-11-29 (nuit) — M4 : filtre par langage de requête (schéma + PCB) et masque réversible ✅
 
 **Périmètre.** Carte `t_8f6fa9f2`, branche `bigb/pcb-query`. Troisième tranche du top 5 de R1

@@ -5,6 +5,7 @@
 
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
+#include "pcb/CrossSelect.h"
 #include "query/Query.h"
 
 namespace viki {
@@ -52,6 +53,15 @@ public:
     const query::MaskState& mask() const { return m_queryState.mask; }
     query::QueryUiState& queryState() { return m_queryState; }
     const query::QueryUiState& queryState() const { return m_queryState; }
+
+    // M3 — the component-level selection shared by the schematic and the board
+    // (SELECTPCB / SELECTSCH). SESSION state on purpose, like the mask: it is
+    // the headless counterpart of a cross-select mode, it dies with the run,
+    // and nothing about it belongs in the .vkd. The board-side ENTITY ids are
+    // mirrored into selection() by the same commands, so the canvas highlights
+    // what the cross-selection names.
+    pcb::CrossSelection& crossSelection() { return m_crossSelection; }
+    const pcb::CrossSelection& crossSelection() const { return m_crossSelection; }
 
     // mm per display unit — input parsing multiplies bare numbers by this.
     double unitFactor() const
@@ -115,6 +125,7 @@ private:
     double m_pickTolerance = 0.0;
     std::vector<QString> m_messages;
     query::QueryUiState m_queryState; // M4: mask + favourites/history
+    pcb::CrossSelection m_crossSelection; // M3: the ordered schematic↔board selection
 };
 
 } // namespace viki

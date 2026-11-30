@@ -130,6 +130,9 @@ void registerHierarchyCommands(CommandProcessor& processor);
 // S4 — schematic gateways (EXPORTNET, SCHPLOT).
 void registerSchGatewayCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
+// M3 — cross-select between the schematic and the board (SELECTPCB, SELECTSCH)
+// and the placement it drives (REPOSITION, ARRANGE, CLASSPCB).
+void registerCrossSelectCommands(CommandProcessor& processor);
 // M4 — the filter language (QUERY / FILTER) and its mask (query/Query.h).
 void registerQueryCommands(CommandProcessor& processor);
 // M5c — constraints stated on the schematic and the headless Constraint
