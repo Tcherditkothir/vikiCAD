@@ -31,9 +31,9 @@
   37 rules in force, 15 classes, 1 applied set — the same numbers `PCBRULES`
   prints; the inspector's winner equals `PCBRULES NET`'s; setting the Width rule
   to 5 mm turns `PCBDRC` from 0 into 400 violations and one undo restores both
-  the digest and the verdict. `gui-smoke.sh` is green (451/451 checks, 34 of them
-  the new `e4:` block). Suite: 643 cases / 639 passed / 4 skipped / 12 604
-  assertions.
+  the digest and the verdict. `gui-smoke.sh` is green (483/483 checks on the
+  merged base, 34 of them the new `e4:` block). Suite: 651 cases / 647 passed /
+  4 skipped / 12 714 assertions.
 =======
 - **Schematic↔PCB link, visible (E5).** The engine of M3 (`core/pcb/CrossSelect`)
   reported the link to a terminal; it is now a thing you SEE. The central area

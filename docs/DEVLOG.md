@@ -81,19 +81,21 @@ membres** listés), `board-setup-rules.png` (le set `altium-import`, priorité 1
    `UNDO` (`undid PCBRULE SET`) et les deux reviennent : digest
    `7c0422d9332fca64f882614578a594d4838859368fe1c9385449fd78dbc52c06` et `0 violation(s)`. Même contrat pour
    la matrice (`PCBCLEARANCE SET pad/track 0.20` → `undid PCBCLEARANCE SET` → digest initial).
-5. **`gui-smoke.sh` : ALL GREEN, 451 vérifications sur 451**, dont un bloc `e4:` de **34 vérifications**. Il
+5. **`gui-smoke.sh` : ALL GREEN, 483 vérifications sur 483** (base fusionnée complète), dont un bloc `e4:` de
+   **34 vérifications**. Il
    vérifie, dans cet ordre : compteurs écran == `PCBRULES` (calculés des deux côtés, jamais écrits en dur),
    captures des onglets, largeur de capture ≥ 800 px, inspecteur ≥ 2 lignes, **le gagnant de l'inspecteur
    cherché dans la sortie de `PCBRULES NET`**, le conflit (deux origines, gagnant schéma), la cellule de
    matrice `0.200`, le digest après `UNDO`, l'édition de `Width` → DRC en échec → `UNDO` → DRC d'avant.
    Sur la branche seule le `refdiff` échouait encore sur `S5M0PCBB1.GBL`/`GTL` (le défaut d'E1, carte
-   `t_d8d506b1`) ; la fusion d'`origin/main` apporte le correctif de B2 (comparaison d'encre sur une grille
-   commune, 32/32 couches) et le harnais passe alors **de 450/1 à 451/451**.
+   `t_d8d506b1`) : 450 PASS / 1 FAIL sur 451. La fusion d'`origin/main` apporte le correctif de B2 (comparaison
+   d'encre sur une grille commune, 32/32 couches) **et** les blocs E3/E5, et le harnais passe alors à
+   **483/483, zéro échec**.
 
-**Suite complète, sur la base fusionnée** (`origin/main` 722792e + E4) : **643 cas · 639 verts · 4 sautés ·
-12 604 assertions · 0 échec** (témoin de la base, avant E4 : 636 · 632 · 4 · 12 451 ; les 7 cas neufs portent
-153 assertions), aucune assertion existante affaiblie. Sur la branche seule, avant fusion, la même suite
-donnait 628 · 624 · 4 · 12 427. Le seul contrat **mis à jour** est `ui: right docks tabified`, qui liste maintenant les cinq
+**Suite complète, sur la base fusionnée** (`origin/main` 03da4ab — E3 et E5 compris — + E4) :
+**651 cas · 647 verts · 4 sautés · 12 714 assertions · 0 échec**. Les 7 cas neufs portent 153 assertions ;
+aucune assertion existante n'est affaiblie. Sur la branche seule, avant fusion, la même suite donnait
+628 · 624 · 4 · 12 427 (base E1). Le seul contrat **mis à jour** est `ui: right docks tabified`, qui liste maintenant les cinq
 onglets du dock de droite (`Assembly,Board Setup,Effective rules,Layers,Properties`) : c'est la réalité
 nouvelle, pas un relâchement.
 
