@@ -4,6 +4,130 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-J1 / Jalon : « l'éditeur PCB productif » est clos — 13 cartes, vérif fraîche, release du lanceur, ménage ✅
+
+**Mandat.** Carte `t_74b93377`. Aucune ligne de code de fonctionnalité : cette entrée **vérifie l'état
+fusionné** de `main`, rend le jalon lisible, et prouve que le binaire que le lanceur du bureau exécute
+sert les mêmes chiffres que le debug. Treize cartes sont arrivées là : A1, A2, A2b, A3, A4, B1, C1, C2,
+B2, B3, B4, B5, B6 — soit l'éditeur qui *mesure*, *dessine*, *édite*, *route* et **réécrit le fichier**.
+
+**Mesure fraîche, aujourd'hui, sur `main`** — pas une reprise des chiffres des cartes :
+
+- `git fetch` + `git status -sb` : arbre propre, `main` = `origin/main` = **`151fb46`**.
+- `cmake --build build/debug -j12` : **rc=0** (`ninja: no work to do` — l'arbre est déjà bâti sur ce commit).
+- suite complète sous `xvfb-run -a` : **768 cas · 764 verts · 4 sautés · 19 405 assertions · 0 échec**,
+  rc=0. Le **même binaire, sans aucun affichage** (`env -u DISPLAY`) rend **768 · 759 · 9 · 19 125** —
+  c'est-à-dire exactement le chiffre du B6 : l'écart est entièrement localisé, ce sont les **5 cas de
+  `test_offscreen_render.cpp`** (contexte GL) qui tournent sous Xvfb et sautent sans lui. Les **4 sautés**
+  restants sont nommés par la sortie et ne viennent d'aucune carte du jalon : kit Gerber **Aki3**,
+  **bibliothèque Eagle** du vault, **échantillons Eagle** du vault, **`.igs` réel**.
+- `scripts/gui-smoke.sh` sous `xvfb-run -a env QT_QPA_PLATFORM=xcb`, socket `vikicad-smoke-$$` et unité
+  `vikicad-gui-$$` (une par exécution) : **ALL GREEN, 537 vérifications sur 537, rc=0, 0 sauté**, refdiff
+  32/32 couches et expdiff 31/31 compris. **Un** FAIL a été rencontré, nommé, et il n'était pas dans le
+  produit : `ui: right docks tabified` attendait la liste des docks d'E4 alors que M10 a livré **deux
+  docks de plus** (`Nets`, `DRC`). L'assertion est l'instrument, pas le livrable : elle est recalibrée
+  sur les **7** docks (liste toujours épinglée exactement, donc **plus stricte**, rien de relâché) et le
+  harnais repasse à 537/537. Piège du même run, à retenir : lancé **sans** `xvfb-run`, le harnais démarre
+  la fenêtre sur `:0` (l'environnement systemd de la session de Lex) alors que `xdotool` n'a pas de
+  `$DISPLAY` — 25 FAIL fantômes dans le bloc `pcb2` (survol, clic, filtre tapé), tous disparus au run
+  suivant. **Toujours** `xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/gui-smoke.sh`.
+
+**Le binaire que le lanceur exécute.** Le raccourci du bureau lance `build/release/gui/vikicad` : un
+release périmé est un jalon non livré. `build/release` a été **reconstruit** (2026-11-30 10:47) et ses
+trois binaires ont été identifiés par leur sha256 ; sa suite rend les **mêmes** chiffres que le debug
+(768 · 764 · 4 · 19 405 · 0).
+
+| binaire | sha256 |
+|---|---|
+| `build/release/gui/vikicad` | `7e1652a860ba647fc4b2f22f007e690cf6662f55210cb7f88295491afeb0b521` |
+| `build/release/cli/vikicad-cli` | `31c5708f18d5132fc2c154843a0348d5b0ddeb6ace3244436cb5ba364ec27895` |
+| `build/release/tests/vikicad-tests` | `4dc880dd2b304e0e0e18d34df7791158c04ce99ab7c03c7766b19608f912f48c` |
+
+Ce n'est pas `--version` qui le prouve : le **CLI release** répond chaque commande du jalon sur une
+**copie** de `S5M0PCBA1.PcbDoc` (sha du fichier de référence `54c49d8b…`, jamais l'original du vault) :
+
+| commande | réponse du binaire release |
+|---|---|
+| `PCBRATSNEST` | 32 net(s) · 0 incomplete · 32 island(s) · **0 edge(s)** · 685 copper object(s) · 38 multi-layer pad(s), digest `sha256:e3b0c442…b855` |
+| `PCBPOLY LIST` | **0 zone(s) this editor owns**, 293 imported pour(s) (Regions6 : remplissage tel que le fichier l'énonce, aucun contour) |
+| `ALIGN LEFT` (sans sélection) | refus nommé : « nothing to arrange — select the components … or name them with REFS » |
+| `ALIGN LEFT REFS R104 R114` | **REFUSED — it would CHANGE the wiring** ; rien écrit, 2 nets changeraient (`NetD10_1`, `NetPIC24F_25`), chacun nommé avec son avant/après d'îlots |
+| `DISTRIBUTE H` | refus nommé, même règle |
+| `ECODIFF S5M0PCBA1.SchDoc` | 43 composants sur la feuille / 48 sur la carte · 36 nets vs 32 · **46 entrées** (9 net ajouté, 5 retiré, 22 renommé, 3 changé, 1 composant ajouté, 6 retiré) · **26 applicables**, 0 appliquée / 0 refusée / 0 écartée |
+| `KEYS` | 39 action(s) · 30 bound · 9 gap(s) · **0 issue(s)** |
+| `PCBDRC` | width 400 objet(s) / **0 violation** (piste la plus fine 0,2000 mm) · clearance 709 objet(s), 131 075 paires / **0 violation** · plus proche **0,1016 mm** (`+3V3_reg`/`NetPIC24F_12`) |
+| `ACTIVEROUTE` (sonde documentée) | `scripts/pcb-activeroute-proof.sh` rejoué **par le binaire release** : **15/15 PASS** ; 3 voies `0.2000 mm PREFEREDWIDTH`, `connected` (ratsnest `edges=0`), 4,0834 + 4,0573 + 4,0619 = **12,2026 mm** après gloss contre les 12,5731 mm de la route Altium, `PCBDRC` **0 avant → 0 après**, document `491536dd… → bffdecbe…`, **un** `UNDO` (journal 4 → 5) |
+
+**Les 13 cartes, ce que chacune rend possible, et sous quel sha de fusion.**
+
+| Carte | Ce que ça rend possible | Preuve chiffrée (celle de la carte) | Fusion |
+|---|---|---|---|
+| **A1** `t_a903b35b` | le board cesse d'être à l'aveugle : il **dessine** les connexions qu'il rate | 32 nets, 0 incomplet, 32 îlots, 0 arête, digest canonique ; rendu 1 px, couleur hachée FNV-1a | `9de360f` |
+| **A2** `t_2d0bb60f` | **écrire** un `.PcbDoc` : le board ressort de l'éditeur (round trip + modifications) | stream inchangé réémis à l'octet près dans un conteneur CFB neuf, même digest, mêmes gerbers ; 7 cas / 143 assertions | `f6096bc` |
+| **A2b** `t_4d31b0e8` | **créer et supprimer** des records : un routage, une suppression, une origine de part | 107/107 et 109/109 streams intacts sur un board non touché ; `PCBROUTE` 3 segments → 3 records ; `PCBTRACKDEL` 2 records ; `PCBGLOSS` 85 réécrits + 126 supprimés ; `REPOSITION R104` → X du fichier **+1,0000 mil** exactement | `baa910d` (+ `b5bec59`) |
+| **A3** `t_879e64d5` | **glisser à la souris** : composant, segment (la route plie au lieu de se déchirer), extrémité — un seul undo | 50 vérifications sous Xvfb, vraie souris ; delta **2,540 mm** lu dans l'entité ; 1519 entités avant/après ; `PCBDRC` 0 ; un `UNDO` rend le digest `6d380550…` ; un refus nomme le pad et le net | `f23d26e` |
+| **A4** `t_fea013ec` | **zones de cuivre** : créer, déplacer/insérer/retirer un sommet, reconstruire avec les clearances | 14 régions GND lues sur la carte ; `fill = contour − cuivre des autres nets, gonflé par la clearance de la paire` ; aucune bibliothèque d'offset (un pour concave ne se replie pas) | `3575b15` |
+| **B1** `t_6ffe1189` | **un geste = un Ctrl+Z** (le manque signalé par le praticien) | 5 cas / 155 assertions ; table de 14 commandes mesurée, toutes à une entrée de journal | `92fe91e` |
+| **C1** `t_6574d75e` | `Shift+R` cesse d'être un écart : **STOP, WALKAROUND, PUSHSHOVE, IGNORE** réels | quatre modes traversés par le router ; le mode est dans le rapport de route et dans `query ui` | `2d7c5f8` |
+| **C2** `t_b7449f3d` | **gloss en direct** pendant le routage (`Ctrl+Shift+G`), `Tab` élargit le scope au net | 41 vérifications, 0 échec ; suite 728/719/9/14 857 ; `KEYS` 0 issue ; le `status: gap` du fichier de keymap cesse de tuer une ligne implémentée | `efe032a` |
+| **B2** `t_bbb60fdb` | **index de connectivité vif**, arbre Nets, cross-probe, **liste DRC cliquable** | rebuild 1,1 ms en release, delta de 3 segments **7 µs** sur 5 entités ; digest du delta **égal** à celui d'une reconstruction complète | `6245e9c` |
+| **B3** `t_29f8cb5a` | **aligner / distribuer** une sélection sans casser le câblage | transaction annulée et refus nommant broches/nets dès que la signature électrique change | `2bc5c92` |
+| **B4** `t_993bdced` | **ECO schéma→PCB** : statut par entrée, application partielle, refus calculé avant tout apply | 46 entrées, 26 applicables, `ECO APPLY ALL` = **26 appliquées / 20 refusées**, `PCBDRC` 0 avant/après | `77f403a` |
+| **B5** `t_252cd35b` | **dimensions de pad par couche** (antipad, thermal) et un DRC qui mesure **la couche** | `Pads6` décodé (mode octet 62, table 29 couches) ; sur PCBA1 : 202 pads, dont 52 tables qui **répètent** le dessin (rien n'est écrit) et 5 pads qui diffèrent en **forme** (comptés, jamais appliqués) | `7c01ff5` |
+| **B6** `t_3ee03b8c` | **ACTIVEROUTE** : un paquet de nets routé sur un guide, mesuré **avant** d'écrire | 12,2026 mm contre 12,5731 mm d'Altium, 9 tronçons mesurés / 0 refusé, `edges=0` par net, DRC 0 → 0, un `UNDO` | `d939170` |
+
+**Ménage.** Deux worktrees résiduels de cartes `done` (`/home/lex/wt/t_4d31b0e8`,
+`/home/lex/wt/t_b7449f3d`) ont été vérifiés **propres** (aucun fichier modifié, aucun non suivi) puis
+retirés ; `git worktree list` ne rend plus que le checkout principal. Les **13 branches `bigb/*`** du
+jalon ont été supprimées, en local **et** sur `origin`, après le contrôle `git rev-list --count
+main..origin/<branche>` = **0** pour chacune (toutes étaient pleinement fusionnées). Aucune branche
+`vivi/*` n'existe dans ce clone et aucune n'a été touchée : elle appartient à l'autre clone.
+
+**Limites nommées**, déjà écrites par les cartes, rassemblées ici pour que le jalon ne les enterre pas :
+
+- **Les pours importés ne sont pas reconstruits.** 293 régions (Regions6) sont lues comme des contours ;
+  `REBUILD` ne les touche pas et `PCBDRC` les **écarte en le disant** (293 objets sautés) ; le ratsnest
+  compte les 47 pastilles qui ne tiennent à leur net que par un pour (`padsThroughPour`) au lieu de les
+  déclarer non routées.
+- **`.PcbDoc` en écriture : ce qui est refusé l'est par son nom.** Un arc ou un fill *édité* est refusé
+  (le lecteur n'a que son contour), une pastille ou un texte *ajouté/supprimé* aussi (une empreinte n'est
+  pas une route), et un record neuf a besoin d'un record du même stream à cloner ; `Classes6`,
+  `Polygons6` et la table des nets ne sont pas écrites.
+- **ECO : `comp.add` et `fp.chg` sont refusés** faute d'empreinte (`.PcbLib`), et une entrée qui
+  toucherait un net ou une pièce **routés** est refusée avec son compte d'objets de cuivre.
+- **ACTIVEROUTE** : le guide est une **polyligne de coordonnées** (le tracé à la souris dans le canevas
+  n'est pas branché sur ce moteur), **pas de via** (une voie ne change pas de couche), **une connexion par
+  net** (un net à trois îlots est refusé, jamais routé à moitié) ; pin swapping, méandre et paires
+  différentielles hors carte.
+- **C1/C2** : le shove ne déplace que des **pistes droites** à deux sommets (ni pad, ni via, ni zone, ni
+  coude), et le contournement est un chien de fusil ; un geste glossé coûte plus d'un `Ctrl+Z`.
+- **B1** : l'API de geste composite n'a **aucun consommateur GUI** — elle est prouvée par tests, pas par
+  une action de l'interface.
+- **Keymap** : **9 lignes `gap`** nommées avec leur raison (via stay/size/type, corner direction,
+  look-ahead, loop removal, view config, flip side, rotate in place) — `KEYS` les imprime.
+- **M12 (xNets / xSignals) n'est pas traité** et l'inventaire le dit sans objet pour S5M0 (DDR/SI de
+  S5M1+, effort L).
+- **M6 est partiel** : la matrice de clearance **par paire et par couche** est livrée par M5b (`7dea55a`)
+  et c'est elle que `PCBDRC`, `PCBPOLY` et `ACTIVEROUTE` interrogent ; le reste de l'item M6 de
+  l'inventaire n'est pas dans ce jalon.
+- **Côté Vivi** (l'autre clone, pas mesuré ici) les cartes rapportent **52 tests + 4 phases gui-smoke
+  sautés** faute de kits : c'est une absence de fixtures, pas un échec — sur BigB la même suite rend
+  **4** sautés, et `gui-smoke` **0**.
+
+**Ce qui reste ouvert.**
+
+1. **V1 / V2 — la vérification praticien** (l'éditeur et le routeur en main sur S5M0) : bloquées sur un
+   worker mort côté `vivi`, traitées séparément ; **ce jalon ne les débloque pas** et ne prétend donc pas
+   que l'éditeur est *validé par l'usage*, seulement qu'il est **livré et mesuré**.
+2. **Le tracé du guide à la souris** pour ACTIVEROUTE, le **via** dans une voie, et le **multi-îlots** —
+   trois cartes filles naturelles, aucune n'est ouverte ici.
+3. **Les pours** : reconstruction/nidification d'une zone importée, et la mesure DRC des régions.
+4. **`Classes6` / `Polygons6` / origine de part** dans l'écriture `.PcbDoc`, et `comp.add`/`fp.chg` dans
+   l'ECO (il manque un porteur de `.PcbLib`).
+5. **M12**, et le reste de **M6**, restent hors jalon par décision de l'inventaire.
+
+---
+
 ## 2026-11-30 — PCB-B6 / M8 : ActiveRoute — un paquet de nets routé sur un guide, mesuré avant d'écrire ✅
 
 **Périmètre.** Carte `t_3ee03b8c`, branche `bigb/pcb-activeroute`. Dernière carte de la file, volontairement :
