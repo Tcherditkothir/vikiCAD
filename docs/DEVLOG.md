@@ -4,6 +4,61 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — OUTILLAGE (3/3) : le GABARIT de la carte parente « PRÉALABLE » ✅
+
+**Ce qui manquait.** La passe `scripts/vikicad-maj.sh` existe et est prouvée, mais chaque test
+praticien réclamait encore une carte parente *improvisée* : trois passes le 2026-11-30, trois
+corps de carte différents, trois façons de lire le code de sortie. Le script était réutilisable,
+la carte ne l'était pas. C'est le dernier maillon : un MODÈLE de carte et la règle qui dit
+quand la fille peut partir.
+
+**Livré.** `docs/GABARIT-carte-prealable.md` (nouveau, ~180 lignes) et un pointeur
+`docs/AGENT.md` §1e. Aucune ligne de `core/`, `cli/`, `gui/` touchée.
+
+- **Corps de carte à copier** (§3) : état git attendu avec le SHA visé, l'invocation exacte,
+  la liste de ce qu'il faut citer dans le rapport (§0, §1, §3, §4, §5, §7, §8, `VERDICT`,
+  toutes les lignes `LIMITE:`), et l'interdiction explicite de toucher au code.
+- **Tableau de décision** (§4) : rc=0 → la fille peut démarrer ; 3 → un humain tranche l'état
+  git ; 4/5/6 → ROUGE produit, carte de correctif et pas de test praticien ; 7 → la preuve
+  métier est muette, donc la fonctionnalité jugée en aval n'existe pas dans ce binaire ; 8 →
+  arbre non compilé, relancer sans `--verify`. Ajout de 2 (usage) et 9 (verrou), qui ne disent
+  pas la même chose : rien n'a été prouvé.
+- **Choix de la preuve métier** (§5) : deux exemples copiés de runs réels — la géométrie
+  (`RECT 0,0 40,30` + `EXTRUDE 10 1` + `DESCRIBE` → `volume=12000.0 mm3`) et `PCBRATSNEST`
+  sur `P0005P.PcbDoc`. Aucune commande inventée : pour un autre geste, le gabarit renvoie aux
+  bancs qui l'exercent déjà.
+- **Ce que la parente NE prouve pas** (§6) : kits Altium absents = 34–36 cas et 4 phases
+  SAUTÉS (nommés, jamais verts) ; `--verify` ne rejoue ni suite ni gui-smoke ; `--version`
+  ne prouve rien ; la relance de GUI n'est exercée que si une GUI tournait.
+
+**Deux pièges mesurés en écrivant le gabarit** (et corrigés dans le modèle) :
+
+1. La regex `net\(s\)` de l'exemple d'origine est satisfaite par le seul message d'import du
+   `.PcbDoc` : elle ne prouve pas que `PCBRATSNEST` a tourné. Vérifié le 2026-11-30 13:35 sur
+   `P0005P` : `ok:true`, `1 net(s) · 1 incomplete · 3 island(s) · 2 edge(s) · 3 copper
+   object(s) · 2 multi-layer pad(s)`, `digest sha256:8254ba6c…` — `net\(s\)`, `edge\(s\)` et
+   `digest sha256:` correspondent tous les trois, mais seule `edge\(s\)` exige la ligne de
+   synthèse. Le gabarit prescrit `edge\(s\)`.
+2. Le rapport n'imprime que la PREMIÈRE ligne de `messages` (`json_proof_check` renvoie
+   `msgs[0]`), alors que la regex est cherchée dans toutes : la preuve lisible est le
+   `proof-<n>.json` du `logs_dir`. Écrit dans §5 et dans le corps de carte.
+
+**L'emplacement, tranché.** Source de vérité versionnée : `docs/GABARIT-carte-prealable.md`
+(les deux programmeurs, Vivi et BigB, lisent le dépôt). Copie vault
+`_2_Dossiers/_AGENTS/vivi-agents/gabarits/` pour les demandeurs distants et `fleetd` — qui ne
+peuvent pas lire ce dépôt et n'ont que le corps qu'on leur donne ; le §3 est écrit pour être
+collé tel quel dans `kanban_create --body`.
+
+**Le gabarit a servi le jour où il a été écrit** : carte **`t_45ff5b0c`** créée sur le board
+de Vivi, parent `t_84c86f43` (le correctif `--version`), fille = la vérification praticien V3
+à venir, invocation `--proof "PCBRATSNEST => edge\(s\)" --doc …/P0005P.PcbDoc`. Elle reste
+`todo` jusqu'à ce que le correctif produit atterrisse : c'est la doctrine appliquée, pas une
+démonstration hors-sol.
+
+**Fichiers.** `docs/GABARIT-carte-prealable.md` (nouveau), `docs/AGENT.md` §1e, cette entrée.
+
+---
+
 ## 2026-11-30 — OUTILLAGE : la passe de mise à jour entre dans le dépôt (`scripts/`) ✅
 
 **Ce qui manquait.** La passe reproductible (`pull` → build → suite → gui-smoke → fraîcheur des

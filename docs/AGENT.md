@@ -244,6 +244,29 @@ build it just made), so a change that breaks a failure path shows up in the norm
 
 ---
 
+### 1e. The parent card that wraps this pass: `docs/GABARIT-carte-prealable.md`
+
+Doctrine (Lex, 2026-11-30): **every practitioner test card has this update pass as its
+parent**. The body used to be re-improvised each time (three passes in one day, three
+different reports); it is now a template, versioned next to the script:
+
+- `docs/GABARIT-carte-prealable.md` — the card body to copy, the title convention, the
+  **exit-code decision table** (rc=0 → the child card may start; 3 → a human decides the git
+  state; 4/5/6 → product RED, do not start the child, open a fix card; 7 → the business
+  proof is silent, so the feature the child judges is not in this binary; 8 → not compiled,
+  re-run without `--verify`; 2/9 → nothing was proved), how to pick `--proof "CMD => REGEX"`
+  from the feature under test, and what the pass does **not** prove.
+- Vault copy for remote requesters and `fleetd` (which cannot read this repo):
+  `_2_Dossiers/_AGENTS/vivi-agents/gabarits/` in the LSB vault — paste the body into
+  `kanban_create --body`.
+
+Two traps the template records, both measured: a regex wide enough to match the import
+message (`net\(s\)`) does not prove the command ran — on `P0005P`, `edge\(s\)` does; and the
+report prints only the FIRST `messages` line, so the full proof is the `proof-<n>.json` in
+the run's `logs_dir`. Never quote `--version` as build evidence (§1d).
+
+---
+
 ## 2. Command grammar
 
 Commands are state machines fed by whitespace-separated tokens. The rules:
