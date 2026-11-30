@@ -87,7 +87,17 @@ peint en magenta (**239 pixels** magenta comptés dans la capture) et **Échap l
 Captures dans `/home/lex/computer/captures/e3-pcb-routing/` : `e3-01-avant.png`, `e3-02-pendant.png` (bande de
 routage), `e3-03-apres.png` (la piste), `e3-04-undo.png` (identique à 01), `e3-05-refus-magenta.png`. Les
 captures debug et release sont **bit-identiques** (md5 `607ec861…` pour `e3-03`), et la release a été
-reconstruite (`build/release/gui/vikicad` 23h59) : c'est le binaire que lance le lanceur.
+reconstruite dans le worktree E3 (`build/release/gui/vikicad`, 23h59) **et c'est avec elle que les 24
+vérifications ont tourné**.
+
+**Réserve nommée, et elle compte.** Le lanceur du bureau exécute
+`/home/lex/projects/vikiCAD/build/release/gui/vikicad` — la release du **checkout partagé**, qui est en ce
+moment sur une AUTRE branche (`bigb/sch-pcb-link`, E5 en cours, arbre non commité) : ce binaire ne contient donc
+pas encore E3. Le reconstruire là-bas maintenant compilerait le travail non fusionné de E5, ou déposerait un
+binaire E3 que ninja croirait à jour pour leurs sources (le pire des deux : Lex lancerait un binaire qui n'est
+ni le leur ni le mien). Il n'a donc pas été touché : il prendra E3 à la première reconstruction depuis `main`,
+que `main` contient déjà (`4e5c5d0`, vérifié sur `origin/main`). Cinq workers sur un seul checkout, c'est la
+cause ; c'est aussi la raison du worktree privé de cette carte.
 
 *Suite* : **636 cas · 632 verts · 4 sautés · 12 451 assertions · 0 échec** (avant : 621/617/4/12 274 ; les 15 cas
 neufs de `tests/test_pcb_route.cpp` en ajoutent 169, le reste vient du test du tableau d'alias, qui compte les
