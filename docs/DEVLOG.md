@@ -58,8 +58,8 @@ AVEC décors pendant le glissement (`a3-02-pendant.png`, 205 103 octets) et la m
 (seuil exigé 500) — le composant peint là où il allait atterrir, à caméra et réticule identiques. Un dhash 8×8 valait 0 pour ces deux images : trop grossier pour un fantôme de composant,
 d'où le comptage de pixels au seuil de 12 niveaux.
 
-**Compteurs.** Sur l'arbre fusionné (cette carte + la carte sœur PCB-A2b, `origin/main` `baa910d`) :
-**697 cas · 688 verts · 9 sautés · 14 243 assertions · 0 échec**, à l'identique en debug et en
+**Compteurs.** Sur l'arbre fusionné (cette carte + les cartes sœurs PCB-A2b de `origin/main`) :
+**698 cas · 689 verts · 9 sautés · 14 254 assertions · 0 échec**, à l'identique en debug et en
 release. Ce que cette carte y ajoute : **8 cas / 95 assertions** (`tests/test_pcb_drag.cpp`) et
 4 assertions de la table d'alias qui parcourt le registre (`PCBDRAG`, `GRIDSNAP`) ; le reste vient de
 PCB-A2b. Avant les deux : 682 / 673 / 9 / 13 120.
