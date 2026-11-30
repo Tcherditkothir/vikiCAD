@@ -26,8 +26,8 @@
   0.2000 mm, `PCBDRC` 0 violation, one undo back to the digest of before the route;
   the same gesture driven by real X11 clicks (`scripts/pcb-route-bench.sh`, 24/24
   green in debug and release) changes 1249 canvas pixels and one undo restores the
-  capture to 0 changed pixels. Suite 636 cases / 632 passed / 4 skipped / 12 449
-  assertions.
+  capture to 0 changed pixels; `gui-smoke.sh` is 417/417 green. Suite 636 cases /
+  632 passed / 4 skipped / 12 451 assertions.
 - **PCB canvas (E1): the board opens as a board.**
   A `.PcbDoc` now lands in the 2D canvas with a layer stack that means
   something: colours and paint ranks come from the CAM palette of
