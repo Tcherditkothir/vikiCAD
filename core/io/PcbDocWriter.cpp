@@ -926,6 +926,30 @@ void patchPad(Stream& s, int i, const Entity& e, Ctx& ctx)
     }
     if (patchPoint(sub, 13, centre))
         s.updated += 1;
+    // A pad's NET is an index into Nets6 (sub-record 5, u16 at 3 — the same
+    // offset every copper record uses), and the document can MOVE it: `ECO APPLY
+    // net.add:<net>` assigns a net to the pads that carried none, and `net.ren`
+    // rewrites it. Carrying the old index would ship a pad wired to the wrong
+    // net — measured: before this line, the export of that gesture wrote the
+    // original file back and said nothing. An index the table does not have is
+    // refused by name instead of becoming 0xFFFF (a disconnected pad).
+    if (sub.size() >= 5) {
+        bool unknown = false;
+        const int net = netIndexOf(e, ctx, &unknown);
+        if (unknown) {
+            ctx.fail(QStringLiteral("%1 record %2 (pad '%3'): the document puts it on net '%4', "
+                                    "which Nets6 does not have and this export did not create — "
+                                    "writing 0xFFFF would silently disconnect it; REFUSED")
+                         .arg(s.path)
+                         .arg(i)
+                         .arg(padName, extraString(e, "pcb.net")));
+            return;
+        }
+        if (int(rd16(sub, 3)) != net) {
+            putU16(sub, 3, quint16(net));
+            s.updated += 1;
+        }
+    }
 }
 
 void patchText(Stream& s, int i, const Entity& e, Ctx& ctx)
@@ -1069,6 +1093,304 @@ void patchRules(Stream& s, const Document& doc, Ctx& ctx)
         if (changed)
             s.updated += 1;
     }
+}
+
+// --------------------------------------------------- Nets6: the net table
+//
+// A net exists in the file only if `Nets6` has a record for it: every copper
+// record and every pad names its net by INDEX into that stream, and an object
+// that names a net the table does not have is refused by `netIndexOf` (writing
+// 0xFFFF there would silently disconnect it).
+//
+// That refusal used to be reachable, and MEASURED so: `ECO APPLY
+// net.add:STOF_AvC` on S5M0PCBA1 puts a net on 2 pads the file never heard of,
+// and the export of that board reported 107/107 streams unchanged and wrote the
+// ORIGINAL FILE back — the assignment was lost in silence, because a pad's net
+// index was not written either. Two halves fix it, and they are inseparable:
+//
+//   * here: a record is APPENDED to Nets6 for a net the document names and the
+//     file lacks. Appended, never inserted, so every existing index keeps its
+//     meaning and no record has to be renumbered;
+//   * `patchPad`: the pad's own net index (Pads6 sub-record 5, u16 at 3) follows
+//     the document instead of being carried.
+//
+// WHAT THE NEW RECORD IS. Not a cloned donor: that would copy the donor's
+// UNIQUEID (two records, one id) and its per-net manual width table (the donor's
+// widths, not this net's). It is the SKELETON the stream already uses — the keys
+// EVERY net record agrees on, in the order the stream writes them, measured on
+// both S5M0 boards — plus this net's NAME and a DERIVED UNIQUEID. A net with no
+// `*_MRWIDTH` table is not an invention: 14 of the 32 records of S5M0PCBA1 are
+// exactly that.
+//
+// The UNIQUEID is folded out of sha256(source digest + net name + salt), so the
+// same board exported twice is the same file, and the export NAMES it as derived
+// rather than passing it off as a byte the board wrote.
+//
+// REFUSED BY NAME: a net that only an ARC or a REGION carries — an arc is never
+// patched and Regions6 is carried unchanged, so that copper would come back on
+// the wrong net; a net name that is not 8-bit Latin-1 or carries `|` (it cannot
+// go into a |KEY=VALUE| record); a stream that is not framed.
+
+QString derivedNetUniqueId(const QByteArray& seed, const QString& net, const QStringList& taken)
+{
+    for (int salt = 0; salt < 64; ++salt) {
+        QByteArray in = seed;
+        in += '\n';
+        in += net.toLatin1();
+        in += '/';
+        in += QByteArray::number(salt);
+        const QByteArray h = QCryptographicHash::hash(in, QCryptographicHash::Sha256);
+        QString id;
+        for (int i = 0; i < 8; ++i)
+            id.append(QLatin1Char(char('A' + (quint8(h.at(i)) % 26))));
+        if (!taken.contains(id))
+            return id;
+    }
+    return QString();
+}
+
+// The keys every record of the stream agrees on, as `|KEY=VALUE` in the order
+// the FIRST record writes them, terminator stripped. NAME and UNIQUEID are part
+// of it (their POSITION is the stream's) and the caller overwrites their values.
+// `hasName` says whether the intersection even carries a NAME key — without it no
+// record can be built. Empty when the stream has no record at all.
+QByteArray netSkeleton(const Stream& s, bool* hasName)
+{
+    static const QByteArray empty;
+    *hasName = false;
+    if (s.bodies.isEmpty())
+        return empty;
+    QByteArray first = s.bodies.at(0);
+    while (first.endsWith('\0'))
+        first.chop(1);
+    QByteArray out;
+    for (const QByteArray& kv : first.split('|')) {
+        const int eq = int(kv.indexOf('='));
+        if (eq <= 0)
+            continue;
+        const QByteArray key = kv.left(eq);
+        bool inAll = true;
+        for (int i = 1; i < s.bodies.size() && inAll; ++i)
+            inAll = hasField(s.bodies.at(i), key.constData());
+        if (!inAll)
+            continue;
+        if (key == "NAME")
+            *hasName = true;
+        out += '|';
+        out += kv;
+    }
+    return out;
+}
+
+int createNets(Stream& s, const QByteArray& seed, Ctx& ctx,
+               const QVector<const Entity*>& writable, int fileNets)
+{
+    QStringList missing;
+    for (const Entity* e : writable) {
+        const QString net = extraString(*e, "pcb.net");
+        if (net.isEmpty() || ctx.netIndex.contains(net) || missing.contains(net))
+            continue;
+        missing.append(net);
+    }
+    if (missing.isEmpty())
+        return 0;
+    if (s.source.isEmpty() || !s.framed) {
+        ctx.fail(QStringLiteral("Nets6/Data: the document names net(s) '%1' that the file does not "
+                                "have, and this stream is not framed — a record cannot be appended "
+                                "to it; REFUSED rather than exporting a board that loses the net")
+                     .arg(missing.join(QLatin1String("', '"))));
+        return 0;
+    }
+    missing.sort();
+    for (const QString& net : missing) {
+        if (net.contains(QLatin1Char('|'))) {
+            ctx.fail(QStringLiteral("Nets6/Data: the document's net '%1' carries '|' and cannot be "
+                                    "written into a |KEY=VALUE| record; REFUSED")
+                         .arg(net));
+            return 0;
+        }
+        if (net.toLatin1() != net.toUtf8()) {
+            ctx.fail(QStringLiteral("Nets6/Data: the document's net '%1' is not 8-bit Latin-1 and "
+                                    "this record holds 8-bit names; REFUSED")
+                         .arg(net));
+            return 0;
+        }
+    }
+    bool hasName = false;
+    const QByteArray skeleton = netSkeleton(s, &hasName);
+    if (skeleton.isEmpty() || !hasName) {
+        ctx.fail(QStringLiteral("Nets6/Data: the stream carries no record to take the skeleton of — "
+                                "a net record this writer cannot build; REFUSED"));
+        return 0;
+    }
+    QStringList taken;
+    for (const QByteArray& body : s.bodies)
+        taken.append(QString::fromLatin1(field(body, "UNIQUEID")));
+    int created = 0;
+    for (const QString& net : missing) {
+        const QString id = derivedNetUniqueId(seed, net, taken);
+        if (id.isEmpty()) {
+            ctx.fail(QStringLiteral("Nets6/Data: no free UNIQUEID could be derived for net '%1' — "
+                                    "REFUSED rather than duplicating another record's id")
+                         .arg(net));
+            return 0;
+        }
+        QByteArray body = skeleton + '\0';
+        setField(body, "NAME", net.toLatin1());
+        setField(body, "UNIQUEID", id.toLatin1());
+        ctx.netIndex.insert(net, fileNets + created);
+        s.bodies.append(body);
+        taken.append(id);
+        created += 1;
+    }
+    return created;
+}
+
+// ------------------------------------------------------------- Classes6
+//
+// The MEMBERSHIP of a net class is written back. A Classes6 record is a header
+// (NAME, KIND, SUPERCLASS, AUTOGENERATEDCLASS…) followed by the member list
+// `M0`, `M1`, … in file order; the document's `pcb_design` model holds the same
+// list (pcb/NetClass.h), and PCBCLASS ADD / REMOVE edit it inside a transaction
+// (core/pcb/RuleEdit.cpp). So an "S5M0PCBA1 now holds C119" gesture is a
+// document edit like any other, and this is what makes it survive the disk.
+//
+// WHERE THE BLOCK GOES. Measured on the 15 records of both S5M0 boards: the M
+// keys are contiguous and end immediately before `|SELECTED=`, which every
+// record carries. That anchor is what lets a class gain its FIRST member or lose
+// its last without this writer choosing a position Altium never wrote — and a
+// record with no `SELECTED` is REFUSED rather than guessed at.
+//
+// WHAT IS REFUSED, by name. A class ADDED or REMOVED (the counts disagree): no
+// gesture creates one, and a record the file does not have has no skeleton to
+// clone. A class whose NAME is not the one at its index (the two are not in the
+// same order — the same refusal Rules6 makes). A member whose name is not 8-bit
+// Latin-1 or carries `|` / `=`: it cannot go into a `|KEY=VALUE|` record.
+//
+// A record whose membership already matches the model is left BYTE-IDENTICAL,
+// which is why an untouched board still exports 107/107 streams unchanged.
+int memberBlockStart(const QByteArray& body, int anchor)
+{
+    for (int at = int(body.indexOf('|')); at >= 0 && at < anchor;
+         at = int(body.indexOf('|', at + 1))) {
+        if (at + 1 >= body.size() || body.at(at + 1) != 'M')
+            continue;
+        int d = at + 2;
+        while (d < body.size() && body.at(d) >= '0' && body.at(d) <= '9')
+            ++d;
+        if (d > at + 2 && d < body.size() && body.at(d) == '=')
+            return at;
+    }
+    return anchor;
+}
+
+// True when every key in [from, to) is a member key — the shape the file uses.
+bool onlyMemberKeys(const QByteArray& body, int from, int to)
+{
+    for (int at = from; at < to;) {
+        if (body.at(at) != '|')
+            return false;
+        int d = at + 2;
+        if (d >= to || body.at(at + 1) != 'M')
+            return false;
+        while (d < to && body.at(d) >= '0' && body.at(d) <= '9')
+            ++d;
+        if (d == at + 2 || d >= to || body.at(d) != '=')
+            return false;
+        const int end = int(body.indexOf('|', d));
+        if (end < 0 || end > to)
+            return false;
+        at = end;
+    }
+    return true;
+}
+
+int patchClasses(Stream& s, const Document& doc, Ctx& ctx)
+{
+    if (s.source.isEmpty() || !s.framed) {
+        ctx.name(QStringLiteral("Classes6/Data: not framed — carried unchanged, a class membership "
+                                "edit is NOT carried"));
+        return 0;
+    }
+    if (!doc.hasPcbDesign()) {
+        ctx.name(QStringLiteral("Classes6/Data: the document carries no design model — the %1 "
+                                "record(s) are carried unchanged")
+                     .arg(s.bodies.size()));
+        return 0;
+    }
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+    if (classes.size() != s.bodies.size()) {
+        ctx.fail(QStringLiteral("Classes6/Data: the file has %1 class(es) and the document's model "
+                                "holds %2 — a class was ADDED or REMOVED, and this writer does not "
+                                "create or delete Classes6 records (a record the file does not have "
+                                "has no skeleton to clone); REFUSED rather than writing a board whose "
+                                "class table disagrees with the document")
+                     .arg(s.bodies.size())
+                     .arg(classes.size()));
+        return 0;
+    }
+    const QByteArray selected = QByteArrayLiteral("|SELECTED=");
+    int updated = 0;
+    for (int i = 0; i < s.bodies.size(); ++i) {
+        QByteArray& body = s.bodies[i];
+        const pcb::NetClass& c = classes.classes[size_t(i)];
+        const QByteArray name = field(body, "NAME");
+        if (name != c.name.toLatin1()) {
+            ctx.fail(QStringLiteral("Classes6/Data record %1: the file calls it '%2' and the "
+                                    "document calls it '%3' — the two are not in the same order; "
+                                    "REFUSED")
+                         .arg(i)
+                         .arg(QString::fromLatin1(name), c.name));
+            return 0;
+        }
+        const int anchor = int(body.indexOf(selected));
+        if (anchor < 0) {
+            ctx.fail(QStringLiteral("Classes6/Data record %1 (class '%2'): the record carries no "
+                                    "'|SELECTED=' key, so its member block has no anchor this writer "
+                                    "has MEASURED — REFUSED rather than inserting the M keys at a "
+                                    "position Altium never wrote")
+                         .arg(i)
+                         .arg(c.name));
+            return 0;
+        }
+        QByteArray block;
+        for (int k = 0; k < c.members.size(); ++k) {
+            const QString& m = c.members.at(k);
+            if (m.isEmpty() || m.contains(QLatin1Char('|')) || m.contains(QLatin1Char('='))) {
+                ctx.fail(QStringLiteral("Classes6/Data record %1 (class '%2'): member '%3' cannot "
+                                        "be written into a |KEY=VALUE| record (empty, or carries "
+                                        "'|' or '='); REFUSED")
+                             .arg(i)
+                             .arg(c.name, m));
+                return 0;
+            }
+            if (m.toLatin1() != m.toUtf8()) {
+                ctx.fail(QStringLiteral("Classes6/Data record %1 (class '%2'): member '%3' is not "
+                                        "8-bit Latin-1 and this record holds 8-bit names; REFUSED")
+                             .arg(i)
+                             .arg(c.name, m));
+                return 0;
+            }
+            block += "|M" + QByteArray::number(k) + "=" + m.toLatin1();
+        }
+        const int start = memberBlockStart(body, anchor);
+        if (!onlyMemberKeys(body, start, anchor)) {
+            ctx.fail(QStringLiteral("Classes6/Data record %1 (class '%2'): the keys between the "
+                                    "first M key and '|SELECTED=' are not all member keys — this "
+                                    "record is not the shape this writer measured; REFUSED")
+                         .arg(i)
+                         .arg(c.name));
+            return 0;
+        }
+        if (body.mid(start, anchor - start) == block)
+            continue;
+        body.replace(start, anchor - start, block);
+        updated += 1;
+    }
+    return updated;
 }
 
 // ------------------------------------------------------------- components
@@ -1217,6 +1539,10 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     }
     const QByteArray raw = in.readAll();
     in.close();
+    // The source's own identity, used as the seed of anything this writer has to
+    // DERIVE (a created net record's UNIQUEID): seeded from the board, so the
+    // same board exported twice is the same file.
+    const QByteArray sourceDigest = QCryptographicHash::hash(raw, QCryptographicHash::Sha256);
 
     altium::Cfb cfb;
     QString cfbError;
@@ -1298,6 +1624,45 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     const QVector<const Entity*> arcObjs = groups.value(QStringLiteral("arc"));
     const QVector<const Entity*> fillObjs = groups.value(QStringLiteral("fill"));
     const QVector<const Entity*> padObjs = groups.value(QStringLiteral("pad"));
+
+    // ---------------------------------------------------- the net table (Nets6)
+    // Before anything is paired: a net the document names and the file does not
+    // have gets its record APPENDED, so every existing index keeps its meaning
+    // and the copper below can be written against a complete table. A net only
+    // an ARC or a REGION carries is refused here, because neither stream's net
+    // index is rewritten.
+    const int fileNets = int(nets6.bodies.size());
+    QVector<const Entity*> netWritable = trackObjs;
+    netWritable += viaObjs;
+    netWritable += fillObjs;
+    netWritable += padObjs;
+    for (const Entity* e : arcObjs) {
+        const QString net = extraString(*e, "pcb.net");
+        if (net.isEmpty() || ctx.netIndex.contains(net))
+            continue;
+        ctx.fail(QStringLiteral("Arcs6/Data: the document's arc names net '%1', which Nets6 does "
+                                "not have, and an arc's record is never rewritten (an arc is never "
+                                "patched) — the copper would come back on the wrong net; REFUSED")
+                     .arg(net));
+        break;
+    }
+    if (!ctx.failed())
+        for (const Entity* e : groups.value(QStringLiteral("region"))) {
+            const QString net = extraString(*e, "pcb.net");
+            if (net.isEmpty() || ctx.netIndex.contains(net))
+                continue;
+            ctx.fail(QStringLiteral("Regions6/Data: the document's region names net '%1', which "
+                                    "Nets6 does not have, and Regions6 is carried unchanged — the "
+                                    "pour would come back on the wrong net; REFUSED")
+                         .arg(net));
+            break;
+        }
+    const int netsCreated =
+        ctx.failed() ? 0 : createNets(nets6, sourceDigest, ctx, netWritable, fileNets);
+    if (ctx.failed()) {
+        res.error = ctx.error;
+        return res;
+    }
 
     const Plan trackPlan = planRecords(tracks6, trackObjs, Rec::Track, ctx);
     const Plan viaPlan = planRecords(vias6, viaObjs, Rec::Via, ctx);
@@ -1533,6 +1898,12 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
         res.error = ctx.error;
         return res;
     }
+    const int classesUpdated = patchClasses(classes6, doc, ctx);
+    classes6.updated = classesUpdated;
+    if (ctx.failed()) {
+        res.error = ctx.error;
+        return res;
+    }
 
     // ------------------------------------------------ the storage Headers
     // Every storage repeats its record count in `Header`. A stream whose count
@@ -1561,19 +1932,40 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     fixHeader(vias6, viaPlan);
     fixHeader(arcs6, arcPlan);
     fixHeader(fills6, fillPlan);
+    // Nets6 has no Plan: its records are appended, never paired, so its count is
+    // stated directly.
+    if (netsCreated > 0) {
+        const QString header = QStringLiteral("Nets6/Header");
+        if (!cfb.contains(header)) {
+            ctx.fail(QStringLiteral("%1: the container carries no %1 to state the new net count "
+                                    "(%2) — REFUSED rather than writing a stream whose count "
+                                    "nothing declares")
+                         .arg(header)
+                         .arg(nets6.bodies.size()));
+        } else {
+            QByteArray data(4, '\0');
+            putU32(data, 0, quint32(nets6.bodies.size()));
+            overrides.insert(header, data);
+        }
+    }
     if (ctx.failed()) {
         res.error = ctx.error;
         return res;
     }
 
     // ------------------------------------------- the streams carried unchanged
-    if (classes6.framed)
-        ctx.name(QStringLiteral("Classes6/Data: %1 record(s) carried unchanged — a net-class "
-                                "membership edit is not written back yet; named gap")
+    if (classes6.framed && classesUpdated == 0)
+        ctx.name(QStringLiteral("Classes6/Data: %1 record(s) carried unchanged — the class "
+                                "membership already matches the document (a changed one IS "
+                                "written: the M keys are rebuilt in place before '|SELECTED=')")
                      .arg(classes6.count()));
     if (polygons6.framed)
-        ctx.name(QStringLiteral("Polygons6/Data: %1 record(s) carried unchanged — a pour "
-                                "definition is not written back yet; named gap")
+        ctx.name(QStringLiteral("Polygons6/Data: %1 record(s) carried unchanged — the document "
+                                "holds no polygon DEFINITION (an imported pour's outline lives only "
+                                "in this record; the editor edits the Regions6 copper, not the "
+                                "polygon), so there is nothing to write from. Their NET indices are "
+                                "carried: a net RENAME keeps them true (the file refers to nets by "
+                                "index) and a CREATED net is appended after them")
                      .arg(polygons6.count()));
     if (!arcs6.source.isEmpty())
         ctx.name(QStringLiteral("Arcs6/Data: an arc is never PATCHED — an edited one is refused "
@@ -1604,6 +1996,18 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     if (netsRenamed > 0)
         ctx.name(QStringLiteral("%1 net(s) RENAMED in Nets6 from the objects that sit on them")
                      .arg(netsRenamed));
+    if (netsCreated > 0)
+        ctx.name(QStringLiteral("%1 net record(s) CREATED in Nets6 for a net the document names and "
+                                "the file did not have — APPENDED, so no existing index moved; the "
+                                "record is the key skeleton every net record of this stream agrees "
+                                "on (no *_MRWIDTH table: those are the donor's widths) and its "
+                                "UNIQUEID is DERIVED from the source's sha256 and the net name, "
+                                "because a cloned id would collide")
+                     .arg(netsCreated));
+    if (classesUpdated > 0)
+        ctx.name(QStringLiteral("%1 Classes6 record(s) REWRITTEN: the class membership follows the "
+                                "document (the M keys in place, every other key byte-identical)")
+                     .arg(classesUpdated));
 
     // ------------------------------------------------------- the new container
     std::vector<altium::CfbStreamBytes> outStreams;
@@ -1669,8 +2073,8 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
         QCryptographicHash::hash(written, QCryptographicHash::Sha256).toHex());
     res.named = ctx.named;
     res.recordsUpdated = tracks6.updated + vias6.updated + pads6.updated + texts6.updated
-                         + rules6.updated + components6.updated;
-    res.recordsCreated = createdRecords;
+                         + rules6.updated + components6.updated + classes6.updated;
+    res.recordsCreated = createdRecords + netsCreated;
     res.recordsDeleted = deletedRecords;
     const auto line = [&res](const Stream& s, const char* what) {
         if (s.updated > 0)
@@ -1686,6 +2090,7 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     line(texts6, "text position/height/rotation/string");
     line(rules6, "design rule fields and parameters");
     line(components6, "component origin X/Y and rotation");
+    line(classes6, "class membership (the M keys)");
     if (createdRecords > 0)
         res.carried.append(QStringLiteral("%1 record(s) created (cloned from the board's own "
                                           "records)")

@@ -33,6 +33,18 @@
 #   4. REFUS NOM MÉ. A board claiming another version ("PCB 5.1 Binary File")
 #      is refused by name and writes no file; an export onto its own source is
 #      refused.
+#   5. CLASSES6 (PCB-WDOC2). `PCBCLASS ADD "All Nets" GND` — the built-in net
+#      class carries NO member in the file, so the M block must be INSERTED
+#      before the '|SELECTED=' anchor Altium writes. Judged on the FILE: exactly
+#      one record moved, its member keys are the only difference, 106 of 107
+#      streams unchanged; then the design sha256 is compared before/after the
+#      disk.
+#   6. NETS6 ET L'INDEX DE NET DES PASTILLES (PCB-WDOC2). The sheet has 36 nets,
+#      the board 32: `ECO APPLY net.add:…` assigns nets the FILE never had. The
+#      export must APPEND their records (Header follows, no existing record
+#      moves, no donor's width table) AND rewrite the pad's own index — judged
+#      on the FILE's bytes and on the re-import (same pads on the same nets,
+#      same content digest). SKIPPED when the schematic kit is absent.
 #
 # Then `gerber-ref-diff.sh` is replayed (VIKICAD_SKIP_REFDIFF=1 to skip): the
 # visual reference diff of the kits against gerbv must stay green.
@@ -50,6 +62,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 REF="${VIKICAD_PCB_REF:-$HOME/computer/pcbdoc-ref}"
+SCH="${VIKICAD_SCH_REF:-$HOME/computer/sch-ref}"
 BOARDS=(S5M0PCBA1 S5M0PCBB1)
 TMP="$(mktemp -d /tmp/vikicad-pcbdoc-write.XXXXXX)"
 
@@ -221,6 +234,101 @@ if found is None: sys.exit(1)
 x = re.search(rb"\|X=([-0-9.E+]+)mil\|", found)
 y = re.search(rb"\|Y=([-0-9.E+]+)mil\|", found)
 print(x.group(1).decode(), y.group(1).decode())
+PY
+
+# Classes6, in the FILE: exactly ONE record moved, it is the class named, its
+# member keys are the only thing that changed, and the class's own UNIQUEID and
+# every other key are byte-identical.
+cat > "$TMP/class_record.py" <<'PY'
+import struct, sys
+def recs(p):
+    blob = open(p, "rb").read(); off = 0; out = []
+    while off < len(blob):
+        n = struct.unpack("<I", blob[off:off+4])[0]; off += 4
+        out.append(blob[off:off+n]); off += n
+    return out
+a, b, name = recs(sys.argv[1]), recs(sys.argv[2]), sys.argv[3].encode()
+if len(a) != len(b):
+    print("the record count moved %d -> %d" % (len(a), len(b))); sys.exit(1)
+diff = [i for i in range(len(a)) if a[i] != b[i]]
+if len(diff) != 1:
+    print("%d record(s) differ, exactly 1 may" % len(diff)); sys.exit(1)
+i = diff[0]
+keys = lambda r: [x for x in r.rstrip(b"\0").split(b"|") if x]
+ka, kb = keys(a[i]), keys(b[i])
+if b"NAME=" + name not in kb:
+    print("record %d is not class '%s'" % (i, name.decode())); sys.exit(1)
+mem = lambda ks: [k for k in ks if k[:1] == b"M" and k[1:2].isdigit()]
+ma, mb = mem(ka), mem(kb)
+rest = lambda ks, m: [k for k in ks if k not in m]
+if rest(ka, ma) != rest(kb, mb):
+    print("a non-member key changed: %r vs %r" % (rest(ka, ma), rest(kb, mb))); sys.exit(1)
+print("record %d (%s): %d -> %d member key(s), every other key byte-identical; M keys: %s"
+      % (i, name.decode(), len(ma), len(mb), b",".join(mb).decode()[:120]))
+PY
+
+# Nets6 + Pads6, in the FILE: the table is APPEND-ONLY, its Header states the new
+# count, no new record carries another net's width table, and the pads of the
+# created net(s) really carry its index.
+cat > "$TMP/net_table.py" <<'PY'
+import struct, sys
+def recs(p):
+    blob = open(p, "rb").read(); off = 0; out = []
+    while off < len(blob):
+        n = struct.unpack("<I", blob[off:off+4])[0]; off += 4
+        out.append(blob[off:off+n]); off += n
+    return out
+def frames(blob, nsubs):
+    off, out = 0, []
+    while off < len(blob):
+        t = blob[off]; off += 1
+        subs = []
+        for _ in range(nsubs):
+            n = struct.unpack("<I", blob[off:off+4])[0]; off += 4
+            subs.append(blob[off:off+n]); off += n
+        out.append((t, subs))
+    return out
+name_of = lambda r: next((x[5:].decode() for x in r.rstrip(b"\0").split(b"|")
+                          if x.startswith(b"NAME=")), "")
+src, out = sys.argv[1], sys.argv[2]
+a, b = recs(src + "/Nets6/Data"), recs(out + "/Nets6/Data")
+stated = struct.unpack("<I", open(out + "/Nets6/Header", "rb").read()[:4])[0]
+if stated != len(b):
+    print("Header says %d, the stream holds %d" % (stated, len(b))); sys.exit(1)
+if b[:len(a)] != a:
+    print("an EXISTING net record moved or changed — the table is not append-only"); sys.exit(1)
+new = b[len(a):]
+ids = [x for r in a for x in r.split(b"|") if x.startswith(b"UNIQUEID=")]
+for r in new:
+    if b"MRWIDTH" in r:
+        print("a created record carries another net's width table"); sys.exit(1)
+    nid = [x for x in r.split(b"|") if x.startswith(b"UNIQUEID=")]
+    if not nid or nid[0] in ids:
+        print("a created record repeats a UNIQUEID: %r" % nid); sys.exit(1)
+names = [name_of(r) for r in new]
+print("%d record(s) APPENDED (Header states %d, %d before): %s"
+      % (len(new), stated, len(a), ", ".join(names)))
+pads = frames(open(out + "/Pads6/Data", "rb").read(), 6)
+hit = sorted({name_of(b[struct.unpack("<H", s[4][3:5])[0]])
+              for t, s in pads if struct.unpack("<H", s[4][3:5])[0] < len(b)})
+found = sorted(set(names) & set(hit))
+print("nets the pads now sit on that the file did not have: %s" % ", ".join(found))
+if not found:
+    print("no pad carries a created net — the assignment did not reach the file"); sys.exit(1)
+PY
+
+# comp.pad -> net, on both sides: what the ECO assigned has to come back.
+cat > "$TMP/pad_nets.py" <<'PY'
+import json, sys
+def pads(p):
+    ents = json.load(open(p))["result"]["entities"]
+    return {"%s.%s" % (e.get("pcb.comp", ""), e.get("pcb.pad", "")): e.get("pcb.net", "")
+            for e in ents if e.get("pcb.role") == "pad"}
+a, b = pads(sys.argv[1]), pads(sys.argv[2])
+diff = {k: (a[k], b.get(k)) for k in a if a[k] != b.get(k)}
+if diff:
+    print("pad net(s) moved: %r" % list(diff.items())[:4]); sys.exit(1)
+print("%d pad(s), same net on both sides" % len(a))
 PY
 
 
@@ -536,6 +644,97 @@ sys.exit(0 if abs(b-a-1.0) < 5e-5 and abs(d-c) < 5e-5 else 1)' "$X0" "$X1" "$Y0"
         else
             fail "$b: the moved part does not re-import identically"
             sed -n '1,4p' "$TMP/part-eq.log"
+        fi
+
+        # ---- 6. Classes6: the class MEMBERSHIP is written ---------------
+        # The gesture is `PCBCLASS ADD "All Nets" GND` — the built-in net class
+        # carries NO member in the file, so this is the hardest shape: the M
+        # block has to be INSERTED before the '|SELECTED=' anchor Altium itself
+        # writes. Judged on the file's own bytes (exactly one record moved, its
+        # member keys are the only difference), on the source's streams (106 of
+        # 107 unchanged), and on the design sha256 surviving the disk.
+        "$CLI" open "$BOARD" \
+            --exec 'PCBCLASS ADD "All Nets" GND' \
+            --exec "EXPORTPCBDOC $TMP/class.PcbDoc" \
+            --save-as "$TMP/class.vkd" > "$TMP/class.log" 2>&1
+        d_a="$(sed -n 's/.*design sha256 \([a-f0-9]*\) →.*/\1/p' "$TMP/class.log" | head -1)"
+        d_b="$(sed -n 's/.*design sha256 [a-f0-9]* → \([a-f0-9]*\).*/\1/p' "$TMP/class.log" | head -1)"
+        if [[ -s "$TMP/class.PcbDoc" ]] && grep -q '1 Classes6 record(s) REWRITTEN' "$TMP/class.log"; then
+            pass "$b: PCBCLASS ADD \"All Nets\" GND → 1 Classes6 record REWRITTEN"
+        else
+            fail "$b: the class edit did not reach the writer"
+        fi
+        read -r n_streams n_same < <(sed -n 's/.*streams       \([0-9]*\) (\([0-9]*\) carry.*/\1 \2/p' "$TMP/class.log")
+        if [[ -n "${n_streams:-}" && "$n_same" -eq $((n_streams - 1)) ]]; then
+            pass "$b: $n_same/$n_streams streams unchanged — only Classes6 moved"
+        else
+            fail "$b: the class export touched more than one stream (${n_same:-?}/${n_streams:-?})"
+        fi
+        if command -v 7z >/dev/null 2>&1; then
+            rm -rf "$TMP/xcl-$b"
+            7z x -y -o"$TMP/xcl-$b" "$TMP/class.PcbDoc" >/dev/null 2>&1
+            if python3 "$TMP/class_record.py" "$TMP/xa-$b/Classes6/Data" \
+                    "$TMP/xcl-$b/Classes6/Data" "All Nets" > "$TMP/class-bytes.log" 2>&1; then
+                pass "$b: the FILE's Classes6 — $(cat "$TMP/class-bytes.log")"
+            else
+                fail "$b: the Classes6 bytes are not what the model says ($(cat "$TMP/class-bytes.log"))"
+            fi
+        fi
+        "$CLI" open "$TMP/class.PcbDoc" --exec "PCBCLASS LIST" --save-as "$TMP/class-back.vkd" \
+            > "$TMP/class-back.log" 2>&1
+        d_back="$(sed -n 's/.*class(es) · design sha256 \([a-f0-9]*\).*/\1/p' "$TMP/class-back.log" | head -1)"
+        if [[ -n "$d_b" && "$d_back" == "$d_b" ]]; then
+            pass "$b: the class membership survives the disk — design sha256 $d_b on both sides ($d_a before)"
+        else
+            fail "$b: the class model moved across the round trip ($d_b vs ${d_back:-?})"
+        fi
+
+        # ---- 7. Nets6 and the pad's net index ---------------------------
+        # `ECO APPLY net.add:…` puts nets on pads the FILE never heard of (the
+        # sheet has 36 nets, the board 32). Before this card the export of that
+        # gesture reported 107/107 streams unchanged and handed the ORIGINAL FILE
+        # back: the assignment was lost in silence. Now the net record is
+        # APPENDED to Nets6 and the pad's index follows the document — judged on
+        # the file's bytes (append-only, Header follows, no foreign width table)
+        # and on the re-import (same pads on the same nets, same content digest).
+        if [[ -f "$SCH/$b.SchDoc" ]]; then
+            "$CLI" open "$BOARD" \
+                --exec "ECODIFF $SCH/$b.SchDoc" \
+                --exec "ECO APPLY net.add:STOF_AvC net.add:+3V3_esp" \
+                --exec "EXPORTPCBDOC $TMP/nets.PcbDoc" \
+                --save-as "$TMP/nets.vkd" > "$TMP/nets.log" 2>&1
+            if grep -q '2 applied' "$TMP/nets.log" \
+               && grep -q '2 net record(s) CREATED in Nets6' "$TMP/nets.log"; then
+                pass "$b: ECO net.add ×2 → 2 Nets6 records CREATED (the table follows the document)"
+            else
+                fail "$b: the ECO net.add gesture did not reach Nets6 ($(grep -o 'ECO APPLY: [^"]*' "$TMP/nets.log" | head -1))"
+            fi
+            if command -v 7z >/dev/null 2>&1; then
+                rm -rf "$TMP/xnt-$b"
+                7z x -y -o"$TMP/xnt-$b" "$TMP/nets.PcbDoc" >/dev/null 2>&1
+                if python3 "$TMP/net_table.py" "$TMP/xa-$b" "$TMP/xnt-$b" > "$TMP/nets-bytes.log" 2>&1; then
+                    pass "$b: the FILE's Nets6 — $(tr '\n' '; ' < "$TMP/nets-bytes.log" | sed 's/; $//')"
+                else
+                    fail "$b: the Nets6 bytes are not what the model says ($(cat "$TMP/nets-bytes.log"))"
+                fi
+            fi
+            "$CLI" open "$TMP/nets.PcbDoc" --save-as "$TMP/nets-back.vkd" > "$TMP/nets-back.log" 2>&1
+            "$CLI" query "$TMP/nets.vkd" --entities > "$TMP/nets-a.json" 2>/dev/null
+            "$CLI" query "$TMP/nets-back.vkd" --entities > "$TMP/nets-b.json" 2>/dev/null
+            if python3 "$TMP/pad_nets.py" "$TMP/nets-a.json" "$TMP/nets-b.json" > "$TMP/nets-eq.log" 2>&1; then
+                pass "$b: the assigned nets come back from the file — $(cat "$TMP/nets-eq.log")"
+            else
+                fail "$b: the pad nets do not survive the round trip ($(cat "$TMP/nets-eq.log"))"
+            fi
+            d_na="$(cdigest "$TMP/nets.vkd")"
+            d_nb="$(cdigest "$TMP/nets-back.vkd")"
+            if [[ -n "$d_na" && "$d_na" == "$d_nb" ]]; then
+                pass "$b: the board with the created nets re-imports with the SAME content digest (${d_na:0:16}…)"
+            else
+                fail "$b: the created nets moved the content digest ($d_na → $d_nb)"
+            fi
+        else
+            echo "SKIP  $b: no $SCH/$b.SchDoc — the ECO net.add stage was not run"
         fi
     fi
 done
