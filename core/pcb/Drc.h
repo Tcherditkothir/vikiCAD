@@ -130,5 +130,32 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
 // Human report (counters first, then every violation by name).
 QString drcToText(const DrcReport& r, const QString& source);
 
+// --------------------------------------------------------------- guardrail
+//
+// The gloss (pcb/Gloss.h) is allowed to move copper only if PCBDRC would still
+// pass. `probeSegment` answers the ONE question that guardrail needs — how much
+// clearance a CANDIDATE straight segment would have against the rest of the
+// board — and it answers it with the same chain as PCBDRC (Clearance rule →
+// set priority → clearance matrix) and the same distance measure (boundaries at
+// the drawn width, layer sets with multi-layer pads expanded). A candidate the
+// probe passes therefore cannot create a violation `runDrc` would report.
+//
+// Nothing is mutated: the candidate is a shape, not an entity. `measured` is
+// false when the probe had nothing to compare against (no other copper object
+// on a shared layer), which is NOT a pass — the caller decides.
+struct ClearanceProbe {
+    bool measured = false;
+    double margin = 0.0;   // mm: smallest (distance - required); negative = violation
+    QString netB;        // the copper object the margin came from
+    QString pair;        // "track/pad": which pair of object types
+    double distance = 0.0; // mm, boundary to boundary
+    double required = 0.0; // mm
+    int layer = 0;
+};
+
+ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b, double width,
+                            const QString& net, int layer, const NetClassSet& classes,
+                            const RuleLibrary& rules, const ClearanceMatrix& matrix);
+
 } // namespace pcb
 } // namespace viki

@@ -4,6 +4,97 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — M7 : gloss / retracing d'une sélection de routes, sans violation DRC ✅
+
+**Périmètre.** Carte `t_b87d2f2e`, branche `bigb/pcb-gloss`. Troisième et dernière voie de l'ordre
+M4 → M3 → M7, item **M7** du top 5 de R1 (`docs/manques-altium-vs-kicad9-2026-11-29.md`) : le
+**gloss/retracing** qu'Altium fait avec Ctrl+Alt+G et que KiCad 9 n'a pas du tout (« Cleanup Tracks &
+Vias » est un traitement par lot grossier, la 9.0 n'ajoute que le drag multi-traces). La carte ferme le
+top 5. Aucun `.PcbDoc` écrit, rien de CAM, aucune zone retouchée.
+
+**Une seule opération, deux effets, et une longueur qui ne peut pas augmenter.** Un coude est un nœud où
+exactement deux segments du même net, de la même couche et de la même largeur se rencontrent. Le gloss
+remplace la paire par la **corde** entre leurs extrémités lointaines. Par l'inégalité triangulaire
+`|P1−P2| ≤ |P1−N| + |N−P2|`, la longueur **ne peut pas croître** — ce n'est donc pas une vérification,
+c'est une propriété — et un nœud colinéaire (angle à 180°) perd un **faux coin** et un segment sans
+déplacer un seul atome de cuivre. Les deux moitiés du gloss sortent de la même évaluation ;
+`GlossOptions::straightenCorners = false` ne fait que restreindre aux nœuds colinéaires (l'option `MERGE`
+de la commande).
+
+**Ce qu'il refuse, chaque refus compté et nommé** (`core/pcb/Gloss.{h,cpp}`) :
+1. **Nœuds ancrés.** Un nœud qui touche un pad, un via, un arc, un fill ou **une autre piste** est
+   intouchable : couper là détacherait la route (une piste qui finit au centre d'un pad et repart en
+   diagonale cesserait de toucher le pad). Ces nœuds **sont** la topologie : ils sont comptés avant et
+   après, et les deux ensembles doivent être égaux — c'est la preuve, pas une affirmation.
+2. **Contact intérieur.** Du cuivre *autre* que les deux segments qui les touche ailleurs qu'aux deux
+   bouts de la corde (un via du même net traversé par la piste, un pad du même net posé sur le chemin) :
+   refusé. Mesuré sur PCBA1 : 27 refus de ce type, dont le via `+3V3_reg` à 0,05 mm du rail qu'il alimente.
+3. **Pours.** Le DRC existant dessine les régions en **contours** et ne les mesure pas : « aucune nouvelle
+   violation DRC » est donc *aveugle* aux plans. Le gloss ajoute sa propre interdiction — une corde ne
+   traverse pas le contour d'une région d'un autre net sur la même couche — sinon un « gloss » couperait
+   le plan GND en silence. 98 refus sur PCBA1, 91 sur PCBB1.
+4. **Clearance.** Chaque corde candidate est mesurée par `pcb::probeSegment` (`core/pcb/Drc.{h,cpp}`), qui
+   emprunte **exactement** la même chaîne que `PCBDRC` (règle Clearance → priorité de jeu → matrice de
+   clearance) et la même distance. La sonde ne mute rien : une candidate refusée laisse le document
+   identique au bit près (prouvé par le digest). 168 refus sur PCBA1.
+5. **Corridor.** Une corde ne s'écarte pas de plus de **1 mm** du coin qu'elle remplace
+   (`DEV <mm>`, 0 = pas de plafond). Sans ce plafond, le plus court chemin entre les extrémités de deux
+   longs segments est une diagonale en travers de la carte : c'est un **re-routage**, pas un gloss.
+   137 refus sur PCBA1 — et c'est ce plafond qui fait que les 121 retouches acceptées sont des
+   découpes locales, pas des diagonales de 50 mm.
+6. **Paires différentielles.** Un net déclaré dans une paire (Classes6 KIND=6, S5/S6) est **laissé
+   intact** et nommé : retoucher un seul net d'une paire est précisément le « dépareillage
+   silencieux » que R1 reproche, et maintenir le couplage est un autre travail (M7b). Les deux cartes de
+   référence ne déclarent qu'une classe intégrée vide, donc aucun net n'est concerné — le cas est prouvé
+   par un banc synthétique.
+
+**Preuves, chiffres bruts** (CLI, `PCBGLOSS WHERE IsTrack`, 4 s) :
+
+| Carte | segments | coins (libres) | longueur | DRC | ancres |
+|---|---|---|---|---|---|
+| S5M0PCBA1 (400 pistes nettées) | 400 → **274** (−126) | 247 → **120** (libres 215 → 88) | 1456,304 → **1439,227 mm** (−17,076) | **0 → 0** (width 0/0, clearance 0/0, plus proche 0,1016 mm) | 126 → 126 ✅ |
+| S5M0PCBB1 (361 pistes nettées) | 361 → **299** (−62) | 210 → **148** (libres 189 → 126) | 1874,900 → **1863,352 mm** (−11,548) | **0 → 0** | 96 → 96 ✅ |
+
+PCBA1 : 5 fusions de colinéaires + 121 cordes en 5 passes ; refus 168 clearance · 98 pour · 27 contact
+intérieur · 137 hors corridor. PCBB1 : 1 fusion + 61 cordes ; 103 · 91 · 0 · 171.
+
+**Topologie — et une nuance qu'il faut dire.** `NETLIST PCB` avant/après : **32 nets, 202 pads (44 sans
+net), les mêmes `designator.pad` net par net** (le rapport est identique ligne à ligne sur les pads). Ce
+qui change est le **nombre d'objets de cuivre par net** (+3V3_reg : 79 → 59 objets) — c'est le but même du
+gloss, et le remplacer par une égalité serait mentir. La préservation de la connectivité est donc portée
+par deux mesures distinctes : les pads par net (identiques) et les **nœuds d'ancrage** (126 → 126,
+ensemble identique), c'est-à-dire les points où le cuivre de la sélection rencontre quelque chose qu'il
+ne possède pas.
+
+**Un seul undo ramène le document à son hash initial.** `78678575cce42a9d…` (import) →
+`837424dcda2f6492…` (après gloss) → **`78678575cce42a9d…`** (après `UNDO`), sha256 complet du document
+canonique. Ce n'était pas gratuit : le journal d'undo réinsérait une entité supprimée **à la fin** de
+l'ordre de dessin (`core/doc/Document.cpp`), donc le digest différait après undo de toute commande qui
+supprime (`ERASE` compris). `Change` porte maintenant l'index d'ordre de dessin et le journal le restaure
+des deux côtés (undo et redo) ; c'est ce qui rend la phrase « un seul undo » vraie au lieu de presque
+vraie.
+
+**Commande** (`core/cmd/CommandsPcb.cpp`, `CommandProcessor` unique, donc CLI + IPC + barre de commandes
+de la GUI) : `PCBGLOSS [MERGE] [DEV <mm>] [WHERE <requête>]` — sans argument, elle travaille sur la
+sélection courante ; `WHERE` utilise le langage de requête de M4 ; `DEV` règle le corridor ; `MERGE`
+restreint aux jonctions colinéaires. Les objets **masqués** (M4) sont non éditables et refusés par
+compte. Elle publie l'avant/après complet (segments, coins, longueur, refus nommés, ancres, paires) **et**
+le verdict DRC des deux côtés, puis les deux digests.
+
+**Piège vécu.** Le premier passage a « amélioré » 160 pistes de 615 mm en une seule commande : le scope
+`IsTrack And InNet('')` avait attrapé les **390 pistes d'artwork sans net** (sérigraphie mécanique), que
+le gloss traitait comme des routes. Deux corrections : une piste sans net n'est jamais glossable (elle
+reste un ancrage), et le contrôle d'ancrage/contact filtre désormais par **couche** (`74` = pad
+traversant) — sans ça, une ligne de sérigraphie croisant une piste en 2D comptait comme un contact et
+faisait refuser 481 candidats au lieu de 27.
+
+**Suite** : 617 cas · **608 verts** · 9 sautés · **11 622 assertions** · 0 échec (base 608/599/9/11501).
+Aucun test existant n'a été affaibli ; `Drc.cpp` a été refactoré (collecte des objets et résolution de la
+chaîne extraites en fonctions partagées) et la suite comme les deux cartes rendent exactement les mêmes
+chiffres qu'avant.
+
+---
+
 ## 2026-11-29 (nuit) — M3 : cross-select schéma↔PCB et placement piloté depuis le schéma ✅
 
 **Périmètre.** Carte `t_5ddafaf5`, branche `bigb/sch-pcb-crossselect`. Deuxième voie de l'ordre M4 → M3 → M7,

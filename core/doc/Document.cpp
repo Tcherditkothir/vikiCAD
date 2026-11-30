@@ -50,6 +50,7 @@ EntityId Document::addEntity(std::unique_ptr<Entity> entity)
     change.kind = Change::Kind::Added;
     change.id = id;
     change.after = entity->toJson();
+    change.index = int(m_drawOrder.size()); // where it lands in the draw order
     m_openTransaction->changes.push_back(std::move(change));
 
     m_entities.emplace(id, std::move(entity));
@@ -72,6 +73,9 @@ bool Document::removeEntity(EntityId id)
     change.kind = Change::Kind::Removed;
     change.id = id;
     change.before = it->second->toJson();
+    // Remember the slot so undo can put it back exactly where it was.
+    const auto slot = std::find(m_drawOrder.begin(), m_drawOrder.end(), id);
+    change.index = slot == m_drawOrder.end() ? -1 : int(slot - m_drawOrder.begin());
     m_openTransaction->changes.push_back(std::move(change));
 
     m_entities.erase(it);
@@ -178,7 +182,12 @@ void Document::applyInverse(const Change& change)
         if (e) {
             e->m_id = change.id;
             m_entities.emplace(change.id, std::move(e));
-            m_drawOrder.push_back(change.id);
+            // Back to its own slot, not to the end: the drawing must look the
+            // same after an undo, and the digest measures exactly that.
+            if (change.index >= 0 && change.index <= int(m_drawOrder.size()))
+                m_drawOrder.insert(m_drawOrder.begin() + change.index, change.id);
+            else
+                m_drawOrder.push_back(change.id);
         }
         break;
     }
@@ -199,7 +208,10 @@ void Document::applyForward(const Change& change)
         if (e) {
             e->m_id = change.id;
             m_entities.emplace(change.id, std::move(e));
-            m_drawOrder.push_back(change.id);
+            if (change.index >= 0 && change.index <= int(m_drawOrder.size()))
+                m_drawOrder.insert(m_drawOrder.begin() + change.index, change.id);
+            else
+                m_drawOrder.push_back(change.id);
         }
         break;
     }

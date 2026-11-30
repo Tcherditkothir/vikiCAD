@@ -132,31 +132,22 @@ QString pairName(ClearanceObject a, ClearanceObject b)
     return e.pair();
 }
 
-} // namespace
-
-DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules)
-{
-    return runDrc(doc, classes, rules, ClearanceMatrix());
-}
-
-DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules,
-                 const ClearanceMatrix& matrix)
-{
-    DrcReport rep;
-
-    // The rule a resolution names, found in the set that resolved it. A library
-    // resolves by (set, rule); the S6 flat set had no set axis.
-    const auto ruleOf = [&rules](const RuleResolution& res) -> const DesignRule* {
-        if (const RuleSet* s = rules.byName(res.ruleSet))
-            return s->rules.byName(res.ruleName);
-        return nullptr;
-    };
-
-    // ---------------------------------------------------------------- collect
+// ---------------------------------------------------------- the object table
+//
+// Everything the two checks measure, collected ONCE from the `pcb.*` tags. This
+// is the single place that decides what a copper object is; `runDrc` and the
+// gloss guardrail (`probeSegment`, same file) both read it, so the candidate a
+// gloss probes is measured by exactly the same rules as the board it joins.
+struct Collected {
     std::vector<Obj> objects;
-    std::vector<int> boardLayers;
+    std::vector<int> boardLayers;      // copper layers the board actually uses
+    std::vector<std::vector<int>> layersOf; // per object, multi-layer pads expanded
     int multiPads = 0;
+    int poursSkipped = 0;
+};
 
+void collectObjects(const Document& doc, Collected& c)
+{
     for (EntityId id : doc.drawOrder()) {
         const Entity* e = doc.entity(id);
         if (!e)
@@ -169,7 +160,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
         const int layer = x.value(QStringLiteral("pcb.layer")).toInt(0);
 
         if (role == QLatin1String("region") || role == QLatin1String("region_hole")) {
-            rep.poursSkipped += 1;
+            c.poursSkipped += 1;
             continue;
         }
         if (role == QLatin1String("designator"))
@@ -182,10 +173,10 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
         o.layer = layer;
         o.role = role;
 
-        if (const auto* c = dynamic_cast<const CircleEntity*>(e)) {
+        if (const auto* circ = dynamic_cast<const CircleEntity*>(e)) {
             o.circle = true;
-            o.radius = c->radius();
-            o.points.push_back(c->center());
+            o.radius = circ->radius();
+            o.points.push_back(circ->center());
             o.label = role == QLatin1String("via")
                           ? QStringLiteral("via@%1").arg(net)
                           : padLabel(*e);
@@ -204,27 +195,123 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
             continue;
         }
         o.build();
-        objects.push_back(std::move(o));
+        c.objects.push_back(std::move(o));
 
         if (layer == 74)
-            multiPads += 1;
+            c.multiPads += 1;
     }
 
     // The copper layers a pad on the multi-layer code lives on: the ones the
     // board actually uses.
-    for (const Obj& o : objects) {
-        if (copper(o.layer) && std::find(boardLayers.begin(), boardLayers.end(), o.layer)
-                                   == boardLayers.end())
-            boardLayers.push_back(o.layer);
+    for (const Obj& o : c.objects) {
+        if (copper(o.layer) && std::find(c.boardLayers.begin(), c.boardLayers.end(), o.layer)
+                                   == c.boardLayers.end())
+            c.boardLayers.push_back(o.layer);
     }
-    std::sort(boardLayers.begin(), boardLayers.end());
-    if (boardLayers.empty())
-        boardLayers = {1};
+    std::sort(c.boardLayers.begin(), c.boardLayers.end());
+    if (c.boardLayers.empty())
+        c.boardLayers = {1};
 
-    // Per-object layer list, multi-layer pads expanded.
-    std::vector<std::vector<int>> layersOf(objects.size());
-    for (size_t i = 0; i < objects.size(); ++i)
-        layersOf[i] = layerSetFor(objects[i].layer, boardLayers);
+    c.layersOf.assign(c.objects.size(), {});
+    for (size_t i = 0; i < c.objects.size(); ++i)
+        c.layersOf[i] = layerSetFor(c.objects[i].layer, c.boardLayers);
+}
+
+// The rule a resolution names, found in the set that resolved it. A library
+// resolves by (set, rule); the S6 flat set had no set axis.
+const DesignRule* resolvedRule(const RuleLibrary& rules, const RuleResolution& res)
+{
+    if (const RuleSet* s = rules.byName(res.ruleSet))
+        return s->rules.byName(res.ruleName);
+    return nullptr;
+}
+
+// What the clearance chain answers for ONE pair: the rule that wins (with the
+// set it came from), else the clearance matrix. `answered` is false when
+// neither states a distance, in which case there is nothing to measure.
+struct GapAnswer {
+    bool answered = false;
+    bool fromMatrix = false;
+    bool matrixConflict = false;
+    double gap = 0.0;
+    QString pair;
+    RuleResolution res;
+};
+
+GapAnswer requiredGap(const Obj& oa, const Obj& ob, int layer, const NetClassSet& classes,
+                      const RuleLibrary& rules, const ClearanceMatrix& matrix)
+{
+    GapAnswer ans;
+    ScopeSubject sa;
+    sa.net = oa.net;
+    sa.netClass = classes.resolveNet(oa.net).className;
+    sa.isPad = oa.role == QLatin1String("pad");
+    sa.isVia = oa.role == QLatin1String("via");
+    sa.isTrack = oa.role == QLatin1String("track") || oa.role == QLatin1String("arc");
+    sa.isFill = oa.role == QLatin1String("fill");
+    sa.layer = layer;
+    ScopeSubject sb = sa;
+    sb.net = ob.net;
+    sb.netClass = classes.resolveNet(ob.net).className;
+    sb.isPad = ob.role == QLatin1String("pad");
+    sb.isVia = ob.role == QLatin1String("via");
+    sb.isTrack = ob.role == QLatin1String("track") || ob.role == QLatin1String("arc");
+    sb.isFill = ob.role == QLatin1String("fill");
+
+    ans.pair = pairName(typeOfRole(oa.role), typeOfRole(ob.role));
+    ans.res = rules.resolve(QStringLiteral("Clearance"), sa, sb);
+    if (ans.res.found) {
+        if (const DesignRule* rule = resolvedRule(rules, ans.res)) {
+            ans.gap = rule->mm(QStringLiteral("GAP"), -1.0);
+            if (ans.gap < 0.0)
+                ans.gap = rule->mm(QStringLiteral("GENERICCLEARANCE"), 0.0);
+        }
+    }
+
+    // THE LAST LINK: a pair no rule answered is measured against the clearance
+    // matrix (pair of object types, optionally per layer). A pair a rule DID
+    // answer is never re-answered here, so a matrix cannot move a measurement
+    // the board's own rules already made.
+    if (ans.gap <= 0.0) {
+        const ClearanceMatrix::Match m =
+            matrix.resolve(typeOfRole(oa.role), typeOfRole(ob.role), layer);
+        if (m.conflict) {
+            ans.matrixConflict = true;
+            return ans;
+        }
+        if (!m.found || m.mm <= 0.0)
+            return ans;
+        ans.gap = m.mm;
+        ans.fromMatrix = true;
+    }
+    ans.answered = true;
+    return ans;
+}
+
+} // namespace
+
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules)
+{
+    return runDrc(doc, classes, rules, ClearanceMatrix());
+}
+
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules,
+                 const ClearanceMatrix& matrix)
+{
+    DrcReport rep;
+
+    // The rule a resolution names, found in the set that resolved it.
+    const auto ruleOf = [&rules](const RuleResolution& res) -> const DesignRule* {
+        return resolvedRule(rules, res);
+    };
+
+    // ---------------------------------------------------------------- collect
+    Collected col;
+    collectObjects(doc, col);
+    rep.poursSkipped = col.poursSkipped;
+    const std::vector<Obj>& objects = col.objects;
+    const std::vector<std::vector<int>>& layersOf = col.layersOf;
+    const int multiPads = col.multiPads;
 
     // ------------------------------------------------------------------ width
     // Constraints stated on the SCHEMATIC side travel with the project document
@@ -355,57 +442,33 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                     continue;
                 rep.clearancePairs += 1;
 
-                ScopeSubject sa;
-                sa.net = oa.net;
-                sa.netClass = classes.resolveNet(oa.net).className;
-                sa.isPad = oa.role == QLatin1String("pad");
-                sa.isVia = oa.role == QLatin1String("via");
-                sa.isTrack = oa.role == QLatin1String("track") || oa.role == QLatin1String("arc");
-                sa.isFill = oa.role == QLatin1String("fill");
-                sa.layer = it.key();
-                ScopeSubject sb = sa;
-                sb.net = ob.net;
-                sb.netClass = classes.resolveNet(ob.net).className;
-                sb.isPad = ob.role == QLatin1String("pad");
-                sb.isVia = ob.role == QLatin1String("via");
-                sb.isTrack = ob.role == QLatin1String("track") || ob.role == QLatin1String("arc");
-                sb.isFill = ob.role == QLatin1String("fill");
-
-                const RuleResolution res = rules.resolve(QStringLiteral("Clearance"), sa, sb);
-                double gap = -1.0;
-                bool fromMatrix = false;
+                // The chain for this pair: the Clearance rule that wins (and
+                // the set it came from), else the clearance matrix. `requiredGap`
+                // is the ONE place that decides, so the gloss guardrail
+                // (`probeSegment`) cannot disagree with this loop.
+                const GapAnswer g = requiredGap(oa, ob, it.key(), classes, rules, matrix);
+                const RuleResolution& res = g.res;
                 if (res.found) {
                     if (res.conflict)
                         rep.ambiguousRules += 1;
                     rep.clearanceRule = res.ruleName;
                     rep.clearanceRuleSet = res.ruleSet;
-                    if (const DesignRule* rule = ruleOf(res)) {
-                        gap = rule->mm(QStringLiteral("GAP"), -1.0);
-                        if (gap < 0.0)
-                            gap = rule->mm(QStringLiteral("GENERICCLEARANCE"), 0.0);
-                    }
                 } else {
                     rep.excludedRules = std::max(rep.excludedRules, int(res.excluded.size()));
                 }
+                if (g.matrixConflict) {
+                    rep.matrixConflicts += 1;
+                    rep.ambiguousRules += 1;
+                }
+                if (!g.answered)
+                    continue;
+                const double gap = g.gap;
+                const bool fromMatrix = g.fromMatrix;
+                if (fromMatrix)
+                    rep.matrixPairs += 1;
 
-                // THE LAST LINK: a pair no rule answered is measured against the
-                // clearance matrix (pair of object types, optionally per layer).
-                // A pair a rule DID answer is never re-answered here, so a matrix
-                // cannot move a measurement the board's own rules already made.
                 const ClearanceObject ta = typeOfRole(oa.role);
                 const ClearanceObject tb = typeOfRole(ob.role);
-                if (gap <= 0.0) {
-                    const ClearanceMatrix::Match m = matrix.resolve(ta, tb, it.key());
-                    if (m.conflict) {
-                        rep.matrixConflicts += 1;
-                        rep.ambiguousRules += 1;
-                    }
-                    if (!m.found || m.conflict || m.mm <= 0.0)
-                        continue;
-                    gap = m.mm;
-                    fromMatrix = true;
-                    rep.matrixPairs += 1;
-                }
 
                 const double d = objDistance(oa, ob);
                 if (d < bestClearance) {
@@ -485,6 +548,57 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
     rep.widthRuleSet.clear();
     rep.clearanceRuleSet.clear();
     return rep;
+}
+
+// ---------------------------------------------------------------- guardrail
+
+ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b, double width,
+                            const QString& net, int layer, const NetClassSet& classes,
+                            const RuleLibrary& rules, const ClearanceMatrix& matrix)
+{
+    ClearanceProbe out;
+    out.layer = layer;
+    // The DRC only measures copper; a candidate on any other layer is not a
+    // clearance question and the probe says so by staying unmeasured.
+    if (!copper(layer))
+        return out;
+
+    Collected col;
+    collectObjects(doc, col);
+
+    Obj candidate;
+    candidate.net = net;
+    candidate.layer = layer;
+    candidate.role = QStringLiteral("track");
+    candidate.label = QStringLiteral("gloss candidate");
+    candidate.radius = width / 2.0;
+    candidate.points = {a, b};
+    candidate.build();
+
+    double best = std::numeric_limits<double>::max();
+    for (size_t i = 0; i < col.objects.size(); ++i) {
+        const Obj& o = col.objects[i];
+        if (o.net == net)
+            continue;
+        if (std::find(col.layersOf[i].begin(), col.layersOf[i].end(), layer)
+            == col.layersOf[i].end())
+            continue;
+        const GapAnswer g = requiredGap(candidate, o, layer, classes, rules, matrix);
+        if (!g.answered)
+            continue;
+        const double d = objDistance(candidate, o);
+        const double margin = d - g.gap;
+        if (margin < best) {
+            best = margin;
+            out.measured = true;
+            out.margin = margin;
+            out.netB = o.net;
+            out.pair = g.pair;
+            out.distance = d;
+            out.required = g.gap;
+        }
+    }
+    return out;
 }
 
 QString drcToText(const DrcReport& r, const QString& source)

@@ -677,6 +677,26 @@ et la taille du plus gros footprint — car le rectangle borne les centres, pas 
 `CLASSPCB` écrit le **modèle de design** (comme `RULESET`, non journalisé : choix v1) — il ne change ni
 géométrie ni verdict de `PCBDRC`.
 
+### M7 — gloss / retracing d'une sélection de routes
+
+Altium : Ctrl+Alt+G sur une sélection réduit les coins, raccourcit la route et répare les entrées de
+pad ; KiCad 9 n'a pas de gloss. `pcb/Gloss.{h,cpp}` remplace un nœud où deux segments du même net, de la
+même couche et de la même largeur se rencontrent par la **corde** entre leurs extrémités lointaines : par
+l'inégalité triangulaire la longueur **ne peut pas augmenter**, et un nœud colinéaire perd un faux coin
+sans déplacer le cuivre. Tout refus est compté et nommé (voir §6, « gloss », pour le détail des
+garde-fous : nœuds ancrés, contact intérieur, pours, clearance, corridor, paires différentielles).
+
+```
+PCBGLOSS [MERGE] [DEV <mm>] [WHERE <requête>]    sans argument = la sélection courante
+```
+
+`MERGE` ne traite que les jonctions colinéaires (longueur préservée) ; `DEV` est le corridor en mm qu'une
+corde ne peut pas quitter (1 mm par défaut, 0 = pas de plafond) ; `WHERE` prend le langage de M4. Une
+seule transaction : un seul `UNDO` ramène le document à son digest initial. La sortie publie
+l'avant/après (segments, coins, longueur, refus nommés, nœuds d'ancrage, paires différentielles) **et** le
+verdict `PCBDRC` des deux côtés. Mesuré sur S5M0PCBA1 : 400 → 274 segments, 247 → 120 coins,
+1456,304 → 1439,227 mm, DRC 0 → 0, ancres 126 → 126.
+
 
 ## 3. Sub-shape addressing: INSPECT indices + the parity commands
 
@@ -1414,6 +1434,57 @@ an assembly exploded across the scene).
   style and plane connect stay outside the directive model; and there is no
   cross-document ECO — the transport is the project document, so a `.PcbDoc`
   opened alone cannot receive a directive from a separate `.vkd`.
+
+- **Gloss / retracing of a route selection, with a guardrail that cannot be talked
+  out of (step M7, the last of R1's top five).** `core/pcb/Gloss.{h,cpp}`:
+  `pcb::glossBoard(doc, ids, classes, rules, matrix, options)` replaces a node
+  where exactly two segments of the SAME net, layer and width meet by the CHORD
+  between their far ends. By the triangle inequality `|P1-P2| <= |P1-N|+|N-P2|`
+  the total length cannot grow — a property of the operation, not a check — and a
+  collinear node (180°) loses a fake corner and a segment while the copper stays
+  exactly where it was. Both halves of a gloss come out of the same evaluation;
+  `GlossOptions::straightenCorners = false` (the `MERGE` option of the command)
+  restricts it to the collinear half. **Every refusal is counted and named**, and
+  the reasons are the model, not an afterthought: ANCHORED nodes (a pad, via, arc,
+  fill or another track within 1 µm of the node, or of the two segments being
+  replaced anywhere but at the chord's ends) — cutting there would detach the
+  route, so those nodes ARE the topology and their set is compared before/after;
+  POURS (the DRC draws regions as outlines and never measures them, so the gloss
+  refuses a chord that crosses a pour of another net itself — otherwise "no new
+  DRC violation" would be blind to a plane being cut); CLEARANCE via
+  `pcb::probeSegment` (`core/pcb/Drc.h`), which borrows PCBDRC's exact chain
+  (Clearance rule → set priority → clearance matrix) and mutates nothing, so a
+  refused candidate leaves the document byte-identical; a 1 mm CORRIDOR
+  (`DEV <mm>`, 0 = none) because the shortest path between two long segments is a
+  diagonal across the board — a re-route, not a gloss; and nets of a DECLARED
+  DIFFERENTIAL PAIR (Classes6 KIND=6), left INTACT and named rather than unpaired
+  in silence (keeping the coupling is M7b's work). `PCBGLOSS [MERGE] [DEV <mm>]
+  [WHERE <query>]` — no argument means the current selection, `WHERE` is M4's
+  query language, masked objects are non-editable (M4) and refused by count; the
+  whole gloss runs in ONE `TransactionScope`, so a single undo restores the
+  document, and the command prints segments / corners / length / refusals /
+  anchors / pairs AND the DRC verdict on both sides. **Measured** on S5M0PCBA1
+  (`[pcb][m7][board]`): segments 400 → 274, corners 247 → 120 (free 215 → 88),
+  length 1456.304 → 1439.227 mm (−17.076 mm), 5 collinear merges + 121 chords in
+  5 passes, refusals 168 clearance / 98 pour / 27 interior contact / 137 beyond
+  the corridor, **PCBDRC 0 → 0** (closest 0.1016 mm = the 4 mil rule), anchor
+  nodes 126 → 126, pads per net identical (32 nets, 202 pads), and one undo
+  returns the canonical digest to its import value (`78678575…` → `837424dc…` →
+  `78678575…`). On S5M0PCBB1: 361 → 299 segments, 1874.900 → 1863.352 mm,
+  DRC 0 → 0, anchors 96 → 96. Suite after the change: **617 cases · 608 passed ·
+  9 skipped · 11 622 assertions · 0 failure** (M3 baseline 608 · 599 · 9 · 11 501),
+  no existing assertion touched — `Drc.cpp` was refactored (object collection and
+  the gap chain extracted as shared functions) and both boards plus the whole
+  suite return exactly the numbers they returned before. The undo journal now
+  restores a deleted entity to its own draw-order slot (`Change::index`,
+  `core/doc/Document.cpp`), which is what makes "one undo restores the document"
+  true for commands that DELETE and not only for in-place edits. Not done, and
+  named: vias are ANCHORS and are never moved (the card's scope says "tracks and
+  vias"; moving a via is a different operation with its own guardrails),
+  differential pairs are left intact rather than retraced as a pair, the corridor
+  is a single number for the whole run (not per net class), and every measurement
+  inherits the DRC's declared limits — pours are outlines, pad holes are not
+  modelled, arcs are 16-segment polylines.
 
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in

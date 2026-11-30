@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **Gloss / retracing of a route selection, with a guardrail that cannot be talked
+  out of (step M7, the last item of R1's top five; the Ctrl+Alt+G gesture Altium
+  has and KiCad 9 does not have at all).** `core/pcb/Gloss.{h,cpp}` replaces a
+  node where two segments of the same net, layer and width meet by the chord
+  between their far ends. By the triangle inequality the length can never grow —
+  a property, not a check — and a collinear node loses a fake corner and a
+  segment while the copper does not move. Every refusal is counted and named:
+  ANCHORED nodes (a pad, via, arc, fill or another track touches the node or the
+  segments being removed — that is the topology, and the two anchor sets must be
+  identical before and after); POURS (the DRC draws regions as outlines and never
+  measures them, so the gloss refuses a chord that crosses a pour of another net
+  itself); CLEARANCE (every candidate is measured by `pcb::probeSegment`, which
+  borrows PCBDRC's exact chain — Clearance rule, set priority, clearance matrix —
+  without mutating anything); a 1 mm CORRIDOR (`DEV <mm>`), without which the
+  shortest path between two long segments is a diagonal across the board, i.e. a
+  re-route and not a gloss; and DECLARED DIFFERENTIAL PAIRS, left intact and
+  named rather than unpaired in silence. `PCBGLOSS [MERGE] [DEV <mm>] [WHERE
+  <query>]` runs over the current selection or an M4 query, refuses masked
+  objects, journals the whole gloss as ONE transaction and publishes the
+  before/after pair plus the DRC verdict on both sides. Measured on S5M0PCBA1:
+  segments 400 → 274, corners 247 → 120, length 1456.304 → 1439.227 mm
+  (−17.076 mm), DRC 0 → 0 (closest 0.1016 mm), anchor nodes 126 → 126, pads per
+  net identical; one undo returns the document to its import digest
+  (`78678575…` → `837424dc…` → `78678575…`). On S5M0PCBB1: 361 → 299 segments,
+  1874.900 → 1863.352 mm, DRC 0 → 0. The undo journal now restores a deleted
+  entity to its own draw-order slot (`core/doc/Document.cpp`), so "one undo
+  restores the document" holds for every command that deletes, not only for
+  in-place edits. Tests: 617 cases, 608 passed, 9 skipped, 11622 assertions,
+  0 failed.
 - **A cross-selection shared by the schematic and the board, with placement in
   selection order (step M3, the second item of R1's top five; the continuous
   cross-select and schematic-driven placement Altium has and KiCad 9 does not).**

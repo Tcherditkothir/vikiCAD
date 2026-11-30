@@ -28,6 +28,11 @@ struct Change {
     EntityId id;
     QJsonObject before; // Removed / Modified
     QJsonObject after;  // Added / Modified
+    // Draw-order slot the entity occupied (Added / Removed). The journal restores
+    // it, so undo puts a deleted entity back WHERE IT WAS instead of at the end:
+    // "one undo restores the document" has to mean the same drawing, not the same
+    // set of entities in another order (measured on the document digest).
+    int index = -1;
 };
 
 struct Transaction {
