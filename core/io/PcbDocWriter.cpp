@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QJsonValue>
 #include <QVector>
 
@@ -194,7 +197,351 @@ void frameBinary(Stream& s, int nsubs)
     s.framed = off == s.source.size() && !s.subs.isEmpty();
 }
 
-// ------------------------------------------------------------------ ASCII
+// ------------------------------------------------------- records and objects
+//
+// A2 paired a record and an object by their SLOT ("one record per entity, in
+// import order") and refused the moment the counts disagreed — which is exactly
+// what closed PCBROUTE (records added), PCBTRACKDEL (records removed) and
+// PCBGLOSS (both). Pairing by MEANING is what makes create and delete possible
+// without guessing: a record and an object pair when they describe the same
+// copper, whatever their slot in the file.
+//
+// The key is the record's own geometry on the READER's terms (PcbDocIo.cpp), as
+// little-endian int32s of Altium units, so the two sides compare exactly and a
+// value that went units -> mm -> units lands back on the same integer.
+//
+// The NET is deliberately NOT in the key: a renamed net must still pair with its
+// own record — that pairing is how a rename is discovered at all (see
+// `netRenames`). Nets are compared per pair, afterwards.
+//
+// A record the READER never drew (a sub-record too short, an arc with radius 0 —
+// `addArc` returns before creating an entity) has no key: it is CARRIED, never
+// deleted, because "no object" is not evidence that the user deleted something.
+enum class Rec { Track, Via, Arc, Fill };
+
+QString extraString(const Entity& e, const char* key); // defined below
+
+void keyI32(QByteArray& k, qint32 v)
+{
+    const int at = k.size();
+    k.resize(at + 4);
+    putU32(k, at, quint32(v));
+}
+
+// An arc is a 16-segment polyline in the document (PcbDocIo.cpp addArc), so the
+// key is that same polyline: the expansion is repeated here, segment for
+// segment, because there is no other way to tell one drawn arc from another.
+// Same formula, same inputs, same doubles -> the same units.
+bool arcOutline(const QByteArray& sub, std::vector<Vec2d>& pts)
+{
+    pts.clear();
+    const Vec2d center{rd32(sub, 13) * kUnitMm, rd32(sub, 17) * kUnitMm};
+    const double radius = rd32(sub, 21) * kUnitMm;
+    if (radius <= 0.0)
+        return false;
+    const double a0 = getF64(sub, 25) * M_PI / 180.0;
+    const double a1 = getF64(sub, 33) * M_PI / 180.0;
+    double sweep = a1 - a0;
+    while (sweep <= 0.0)
+        sweep += 2.0 * M_PI;
+    constexpr int kSegments = 16;
+    for (int i = 0; i <= kSegments; ++i) {
+        const double a = a0 + sweep * double(i) / double(kSegments);
+        pts.push_back(Vec2d{center.x + radius * std::cos(a), center.y + radius * std::sin(a)});
+    }
+    return true;
+}
+
+bool recordKey(Rec kind, const QByteArray& sub, QByteArray& key)
+{
+    key.clear();
+    switch (kind) {
+    case Rec::Track:
+        if (sub.size() < 33)
+            return false;
+        keyI32(key, int(quint8(sub.at(0))));
+        keyI32(key, qint32(rd32(sub, 13)));
+        keyI32(key, qint32(rd32(sub, 17)));
+        keyI32(key, qint32(rd32(sub, 21)));
+        keyI32(key, qint32(rd32(sub, 25)));
+        keyI32(key, qint32(rd32(sub, 29)));
+        return true;
+    case Rec::Via:
+        if (sub.size() < 31)
+            return false;
+        keyI32(key, qint32(rd32(sub, 13)));
+        keyI32(key, qint32(rd32(sub, 17)));
+        keyI32(key, qint32(rd32(sub, 21)));
+        keyI32(key, int(quint8(sub.at(29))));
+        keyI32(key, int(quint8(sub.at(30))));
+        return true;
+    case Rec::Fill: {
+        if (sub.size() < 29)
+            return false;
+        // The reader draws a fill as the rectangle between its two corners
+        // (min/max on each axis), so the key is that rectangle.
+        const qint32 ax = qint32(rd32(sub, 13)), ay = qint32(rd32(sub, 17));
+        const qint32 bx = qint32(rd32(sub, 21)), by = qint32(rd32(sub, 25));
+        keyI32(key, int(quint8(sub.at(0))));
+        keyI32(key, std::min(ax, bx));
+        keyI32(key, std::min(ay, by));
+        keyI32(key, std::max(ax, bx));
+        keyI32(key, std::max(ay, by));
+        return true;
+    }
+    case Rec::Arc: {
+        if (sub.size() < 45)
+            return false;
+        std::vector<Vec2d> pts;
+        if (!arcOutline(sub, pts))
+            return false;
+        keyI32(key, int(quint8(sub.at(0))));
+        keyI32(key, qint32(rd32(sub, 41)));
+        for (const Vec2d& p : pts) {
+            keyI32(key, units(p.x));
+            keyI32(key, units(p.y));
+        }
+        return true;
+    }
+    }
+    return false;
+}
+
+bool objectKey(Rec kind, const Entity& e, QByteArray& key)
+{
+    key.clear();
+    const QJsonValue lv = e.extra().value(QStringLiteral("pcb.layer"));
+    if (!lv.isDouble())
+        return false;
+    const int layer = lv.toInt();
+    switch (kind) {
+    case Rec::Track: {
+        const auto* pl = dynamic_cast<const PolylineEntity*>(&e);
+        if (!pl || pl->vertices().size() != 2 || pl->isClosed())
+            return false;
+        keyI32(key, layer);
+        keyI32(key, units(pl->vertices()[0].pos.x));
+        keyI32(key, units(pl->vertices()[0].pos.y));
+        keyI32(key, units(pl->vertices()[1].pos.x));
+        keyI32(key, units(pl->vertices()[1].pos.y));
+        keyI32(key, units(pl->width()));
+        return true;
+    }
+    case Rec::Via: {
+        const auto* c = dynamic_cast<const CircleEntity*>(&e);
+        if (!c)
+            return false;
+        const QStringList lr = extraString(e, "pcb.via_layers").split(QLatin1Char('-'));
+        if (lr.size() != 2)
+            return false;
+        keyI32(key, units(c->center().x));
+        keyI32(key, units(c->center().y));
+        keyI32(key, units(2.0 * c->radius()));
+        keyI32(key, lr.at(0).toInt());
+        keyI32(key, lr.at(1).toInt());
+        return true;
+    }
+    case Rec::Fill: {
+        const auto* pl = dynamic_cast<const PolylineEntity*>(&e);
+        if (!pl || pl->vertices().size() != 4)
+            return false;
+        const BBox2d box = e.bounds();
+        keyI32(key, layer);
+        keyI32(key, units(box.min.x));
+        keyI32(key, units(box.min.y));
+        keyI32(key, units(box.max.x));
+        keyI32(key, units(box.max.y));
+        return true;
+    }
+    case Rec::Arc: {
+        const auto* pl = dynamic_cast<const PolylineEntity*>(&e);
+        if (!pl || pl->isClosed() || pl->vertices().size() != 17)
+            return false;
+        keyI32(key, layer);
+        keyI32(key, units(pl->width()));
+        for (const PolyVertex& v : pl->vertices()) {
+            keyI32(key, units(v.pos.x));
+            keyI32(key, units(v.pos.y));
+        }
+        return true;
+    }
+    }
+    return false;
+}
+
+// One output slot of a stream: the source record it reuses (-1 = a record the
+// document created) and the object that patches it (null = carried as it is).
+struct RecordSlot {
+    int src = -1;
+    const Entity* obj = nullptr;
+};
+
+struct Plan {
+    QVector<RecordSlot> records;
+    QVector<int> entityOf; // source record -> object index, or -1
+    int deleted = 0;
+    int created = 0;
+    int carriedBlind = 0; // records the reader never drew: carried, named
+};
+
+// Pairs `s`'s records with `objs`, in this order of confidence:
+//   1. same slot, same meaning — an untouched board stays byte-identical;
+//   2. same meaning, another slot — a record moved in the file order;
+//   3. leftovers, in order, for the kinds whose fields are invertible
+//      (track / via): an object that was edited keeps its record and is
+//      rewritten in place;
+//   4. what is left: records deleted, objects created.
+// Step 3 is why a MOVE is still a rewrite and not a delete+create: the board it
+// writes is the same either way, but the document digest (which carries the
+// entity ids and the draw order) is not.
+Plan planRecords(const Stream& s, const QVector<const Entity*>& objs, Rec kind, Ctx& ctx)
+{
+    Plan plan;
+    const int nrec = s.count();
+    const int nobj = int(objs.size());
+    QVector<bool> usable(nrec, false);
+    QVector<QByteArray> rkey(nrec);
+    for (int i = 0; i < nrec; ++i) {
+        if (i < s.subs.size() && !s.subs.at(i).isEmpty())
+            usable[i] = recordKey(kind, s.subs.at(i).at(0), rkey[i]);
+    }
+    QVector<bool> ousable(nobj, false);
+    QVector<QByteArray> okey(nobj);
+    for (int j = 0; j < nobj; ++j)
+        ousable[j] = objectKey(kind, *objs.at(j), okey[j]);
+
+    QVector<int> entityOf(nrec, -1);
+    QVector<int> recordOf(nobj, -1);
+    for (int i = 0; i < nrec && i < nobj; ++i)
+        if (usable[i] && ousable[i] && rkey[i] == okey[i]) {
+            entityOf[i] = i;
+            recordOf[i] = i;
+        }
+    QHash<QByteArray, QVector<int>> byKey;
+    for (int j = 0; j < nobj; ++j)
+        if (ousable[j] && recordOf[j] < 0)
+            byKey[okey[j]].append(j);
+    for (int i = 0; i < nrec; ++i) {
+        if (!usable[i] || entityOf[i] >= 0)
+            continue;
+        auto it = byKey.find(rkey[i]);
+        if (it == byKey.end() || it->isEmpty())
+            continue;
+        const int j = it->takeFirst();
+        entityOf[i] = j;
+        recordOf[j] = i;
+    }
+
+    QVector<int> freeRecords;
+    QVector<int> freeObjects;
+    for (int i = 0; i < nrec; ++i) {
+        if (entityOf[i] >= 0)
+            continue;
+        if (usable[i])
+            freeRecords.append(i);
+        else
+            plan.carriedBlind += 1; // carried with no object, never deleted
+    }
+    for (int j = 0; j < nobj; ++j)
+        if (recordOf[j] < 0)
+            freeObjects.append(j);
+
+    const bool invertible = kind == Rec::Track || kind == Rec::Via;
+    if (invertible) {
+        const int pair = std::min(int(freeRecords.size()), int(freeObjects.size()));
+        for (int k = 0; k < pair; ++k) {
+            const int i = freeRecords.at(k), j = freeObjects.at(k);
+            entityOf[i] = j;
+            recordOf[j] = i;
+        }
+        freeRecords = freeRecords.mid(pair);
+        freeObjects = freeObjects.mid(pair);
+    } else if (kind == Rec::Fill) {
+        // A fill can be BUILT from a clone (a new record), and a deleted one takes
+        // its record away. An EDITED one is refused: the reader keeps only the
+        // axis-aligned rectangle, so rewriting the record from the object would
+        // drop the rotation the file carries — and with a free record and a free
+        // object at the same time, an edit cannot be told from a delete+create.
+        if (!freeRecords.isEmpty() && !freeObjects.isEmpty()) {
+            ctx.fail(QStringLiteral("%1: %2 fill record(s) and %3 fill object(s) have no partner — an "
+                                    "edited fill (or a delete and an add in one gesture), and this "
+                                    "writer does not rebuild a fill from the reader's rectangle "
+                                    "(its rotation lives in the record only); REFUSED rather than "
+                                    "writing a board with the fill moved or half-written")
+                         .arg(s.path)
+                         .arg(freeRecords.size())
+                         .arg(freeObjects.size()));
+            return plan;
+        }
+    } else { // Arc: never built from the reader's outline
+        if (!freeObjects.isEmpty()) {
+            ctx.fail(QStringLiteral("%1: the document holds %2 arc(s) the file has no record for (an "
+                                    "added or edited arc), and this writer does not build an arc "
+                                    "record from the reader's 16-segment outline; REFUSED rather "
+                                    "than writing a board with the arc missing")
+                         .arg(s.path)
+                         .arg(freeObjects.size()));
+            return plan;
+        }
+    }
+
+    plan.entityOf = entityOf;
+    plan.deleted = int(freeRecords.size());
+    plan.created = int(freeObjects.size());
+    for (int i = 0; i < nrec; ++i) {
+        if (entityOf[i] >= 0) {
+            plan.records.append(RecordSlot{i, objs.at(entityOf[i])});
+        } else if (!usable[i]) {
+            plan.records.append(RecordSlot{i, nullptr}); // carried blind
+        }
+        // else: the object is gone from the document — the record is deleted
+    }
+    for (int j : freeObjects)
+        plan.records.append(RecordSlot{-1, objs.at(j)});
+    return plan;
+}
+
+// ------------------------------------------------------------ new records
+
+// A brand-new record is built by CLONING a record of the same stream and
+// overwriting only the fields `PcbDocIo.h` documents. Everything this writer
+// cannot interpret (flags, keepout bits, the per-layer size table of a via, the
+// unique ids Altium keeps elsewhere) stays a byte the BOARD wrote, instead of a
+// zero this writer invented. A donor of the same layer is preferred where the
+// stream has one, because the layer-dependent flags live in those bytes too.
+const QByteArray& donorRecord(const Stream& s, const char* what, int layer, Ctx& ctx, int& donor)
+{
+    static const QByteArray empty;
+    donor = -1;
+    if (s.subs.isEmpty()) {
+        ctx.fail(QStringLiteral("%1: the document has a new %2 but the file carries no %2 record "
+                                "to build one from — the export REFUSES rather than inventing the "
+                                "bytes this writer does not model")
+                     .arg(s.path)
+                     .arg(QString::fromLatin1(what)));
+        return empty;
+    }
+    for (int i = 0; i < s.subs.size(); ++i) {
+        if (s.subs.at(i).isEmpty() || s.subs.at(i).at(0).isEmpty())
+            continue;
+        if (layer >= 0 && int(quint8(s.subs.at(i).at(0).at(0))) == layer) {
+            donor = i;
+            return s.subs.at(i).at(0);
+        }
+    }
+    for (int i = 0; i < s.subs.size(); ++i) {
+        if (s.subs.at(i).isEmpty() || s.subs.at(i).at(0).isEmpty())
+            continue;
+        donor = i;
+        return s.subs.at(i).at(0);
+    }
+    ctx.fail(QStringLiteral("%1: the document has a new %2 but no readable %2 record to build one "
+                            "from — REFUSED")
+                 .arg(s.path)
+                 .arg(QString::fromLatin1(what)));
+    return empty;
+}
+
 
 // "|KEY=VALUE|..." — the value of one key, or an empty array when absent.
 QByteArray field(const QByteArray& body, const char* key)
@@ -310,16 +657,23 @@ int netIndexOf(const Entity& e, const Ctx& ctx, bool* unknown)
 
 // ------------------------------------------------------------------ patches
 
-void patchTrack(Stream& s, int i, const Entity& e, Ctx& ctx)
+// Returns true when the record's bytes moved. `required` is set for a record the
+// document CREATED: there is no source byte to fall back on, so an object this
+// function cannot write is a refusal, not a note.
+bool patchTrack(QByteArray& sub, const QString& path, int i, const Entity& e, Ctx& ctx,
+                bool required = false)
 {
-    QByteArray& sub = s.subs[i][0];
     const auto* pl = dynamic_cast<const PolylineEntity*>(&e);
     if (!pl || pl->vertices().size() != 2 || sub.size() < 33) {
-        ctx.name(QStringLiteral("%1: object %2 is not a 2-point track in the document — "
-                                "carried unchanged, its edit is NOT carried")
-                     .arg(s.path)
-                     .arg(i));
-        return;
+        const QString line = QStringLiteral("%1: object %2 is not a 2-point track in the document — "
+                                            "carried unchanged, its edit is NOT carried")
+                                 .arg(path)
+                                 .arg(i);
+        if (required)
+            ctx.fail(line);
+        else
+            ctx.name(line);
+        return false;
     }
     bool changed = false;
     const QJsonValue lv = e.extra().value(QStringLiteral("pcb.layer"));
@@ -336,10 +690,10 @@ void patchTrack(Stream& s, int i, const Entity& e, Ctx& ctx)
         ctx.fail(QStringLiteral("%1 record %2: the document puts this track on net '%3', "
                                 "which Nets6 does not list — the export REFUSES rather than "
                                 "writing it as \"no net\"")
-                     .arg(s.path)
+                     .arg(path)
                      .arg(i)
                      .arg(extraString(e, "pcb.net")));
-        return;
+        return false;
     }
     if (int(rd16(sub, 3)) != net) {
         putU16(sub, 3, quint16(net));
@@ -348,20 +702,23 @@ void patchTrack(Stream& s, int i, const Entity& e, Ctx& ctx)
     changed |= patchPoint(sub, 13, pl->vertices()[0].pos);
     changed |= patchPoint(sub, 21, pl->vertices()[1].pos);
     changed |= patchI32(sub, 29, units(pl->width()));
-    if (changed)
-        s.updated += 1;
+    return changed;
 }
 
-void patchVia(Stream& s, int i, const Entity& e, Ctx& ctx)
+bool patchVia(QByteArray& sub, const QString& path, int i, const Entity& e, Ctx& ctx,
+              bool required = false)
 {
-    QByteArray& sub = s.subs[i][0];
     const auto* c = dynamic_cast<const CircleEntity*>(&e);
     if (!c || sub.size() < 31) {
-        ctx.name(QStringLiteral("%1: object %2 is not a circular via in the document — "
-                                "carried unchanged, its edit is NOT carried")
-                     .arg(s.path)
-                     .arg(i));
-        return;
+        const QString line = QStringLiteral("%1: object %2 is not a circular via in the document — "
+                                            "carried unchanged, its edit is NOT carried")
+                                 .arg(path)
+                                 .arg(i);
+        if (required)
+            ctx.fail(line);
+        else
+            ctx.name(line);
+        return false;
     }
     bool changed = false;
     bool unknown = false;
@@ -369,10 +726,10 @@ void patchVia(Stream& s, int i, const Entity& e, Ctx& ctx)
     if (unknown) {
         ctx.fail(QStringLiteral("%1 record %2: the document puts this via on net '%3', which "
                                 "Nets6 does not list — REFUSED")
-                     .arg(s.path)
+                     .arg(path)
                      .arg(i)
                      .arg(extraString(e, "pcb.net")));
-        return;
+        return false;
     }
     if (int(rd16(sub, 3)) != net) {
         putU16(sub, 3, quint16(net));
@@ -395,8 +752,67 @@ void patchVia(Stream& s, int i, const Entity& e, Ctx& ctx)
             }
         }
     }
-    if (changed)
-        s.updated += 1;
+    return changed;
+}
+
+// A FILL created in the editor. The reader draws a fill as the rectangle between
+// its two corners, so that rectangle is what a new record carries; the record's
+// own rotation stays 0 (a rotated fill would not read back as the rectangle the
+// writer claims), and the clone above keeps every byte this writer does not model.
+bool writeFill(QByteArray& sub, const QString& path, int i, const Entity& e, Ctx& ctx,
+               bool required)
+{
+    const auto* pl = dynamic_cast<const PolylineEntity*>(&e);
+    if (!pl || pl->vertices().size() != 4 || sub.size() < 29) {
+        const QString line = QStringLiteral("%1: object %2 is not a 4-corner fill in the document — "
+                                            "its edit is NOT carried")
+                                 .arg(path)
+                                 .arg(i);
+        if (required)
+            ctx.fail(line);
+        else
+            ctx.name(line);
+        return false;
+    }
+    const QJsonValue lv = e.extra().value(QStringLiteral("pcb.layer"));
+    if (!lv.isDouble()) {
+        ctx.fail(QStringLiteral("%1 record %2: the fill names no layer (pcb.layer) — REFUSED")
+                     .arg(path)
+                     .arg(i));
+        return false;
+    }
+    bool changed = false;
+    const int layer = lv.toInt();
+    if (layer >= 1 && layer <= 32 && int(quint8(sub.at(0))) != layer) {
+        putU8(sub, 0, quint8(layer));
+        changed = true;
+    }
+    bool unknown = false;
+    const int net = netIndexOf(e, ctx, &unknown);
+    if (unknown) {
+        ctx.fail(QStringLiteral("%1 record %2: the document puts this fill on net '%3', which Nets6 "
+                                "does not list — REFUSED")
+                     .arg(path)
+                     .arg(i)
+                     .arg(extraString(e, "pcb.net")));
+        return false;
+    }
+    if (int(rd16(sub, 3)) != net) {
+        putU16(sub, 3, quint16(net));
+        changed = true;
+    }
+    const BBox2d box = e.bounds();
+    changed |= patchPoint(sub, 13, box.min);
+    changed |= patchPoint(sub, 21, box.max);
+    if (sub.size() >= 37) {
+        // the clone's rotation is the donor's; a fill this writer writes is
+        // axis-aligned, which is what the reader reconstructs.
+        if (std::abs(getF64(sub, 29)) > 1e-12) {
+            putF64(sub, 29, 0.0);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 void patchPad(Stream& s, int i, const Entity& e, Ctx& ctx)
@@ -589,6 +1005,115 @@ void patchRules(Stream& s, const Document& doc, Ctx& ctx)
     }
 }
 
+// ------------------------------------------------------------- components
+//
+// Components6 names the part's ORIGIN ("X=5657.4803mil") and its rotation
+// ("ROTATION= 2.70000000000000E+002"). A moved part moves its copper, and the
+// editor keeps the table's x/y with it (Document::setPcbComponents is journaled
+// for exactly that reason), so the record is rewritten when - and only when -
+// the document's value no longer parses equal to the text the file carries.
+// Untouched parts keep the file's own digits byte for byte.
+constexpr double kMilMmC = 0.0254;
+
+// The reader's `lengthMm`: a length with an optional "mil" / "mm" suffix.
+double parseLengthMm(const QString& text)
+{
+    QString t = text.trimmed();
+    if (t.endsWith(QLatin1String("mil"), Qt::CaseInsensitive)) {
+        t.chop(3);
+        return t.trimmed().toDouble() * kMilMmC;
+    }
+    if (t.endsWith(QLatin1String("mm"), Qt::CaseInsensitive)) {
+        t.chop(2);
+        return t.trimmed().toDouble();
+    }
+    return t.toDouble() * kMilMmC; // Altium's bare number is mils
+}
+
+QByteArray milText(double mm)
+{
+    return QByteArray::number(mm / kMilMmC, 'f', 4) + "mil";
+}
+
+// Altium writes degrees as " 2.70000000000000E+002": a sign column (a space for
+// +), fourteen decimals, and a THREE-digit exponent. Reproduced exactly, so a
+// rotation this writer changes reads back as the same number in the same form.
+QByteArray altiumDegrees(double deg)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "% .14E", deg);
+    QByteArray out(buf);
+    const int e = out.lastIndexOf('E');
+    if (e < 0)
+        return out;
+    QByteArray exp = out.mid(e + 1);
+    while (exp.size() < 4)
+        exp.insert(1, '0');
+    return out.left(e + 1) + exp;
+}
+
+int patchComponents(Stream& s, const Document& doc, Ctx& ctx)
+{
+    if (s.source.isEmpty() || !s.framed)
+        return 0; // nothing to patch: named below
+    if (!doc.hasPcbComponents()) {
+        ctx.name(QStringLiteral("Components6/Data: %1 record(s) carried unchanged — the document "
+                                "carries no component table")
+                     .arg(s.count()));
+        return 0;
+    }
+    const QJsonArray rows = doc.pcbComponents().value(QStringLiteral("components")).toArray();
+    if (rows.size() != s.count()) {
+        ctx.fail(QStringLiteral("Components6/Data: the file has %1 component record(s) and the "
+                                "document's table holds %2 — a component was added or deleted, and "
+                                "this writer does not create or delete components; REFUSED")
+                     .arg(s.count())
+                     .arg(rows.size()));
+        return 0;
+    }
+    int updated = 0;
+    for (int i = 0; i < s.bodies.size(); ++i) {
+        QByteArray& body = s.bodies[i];
+        // By SLOT, because a designator is not unique on a real board: S5M0PCBA1
+        // carries TWO records named C118 (measured). The importer appends one table
+        // row per record, in record order, and nothing reorders them — so the slot
+        // is the identity, and the designator is the cross-check that says the two
+        // sides are still the same board.
+        const QJsonObject row = rows.at(i).toObject();
+        const QString fileDesignator = QString::fromLatin1(field(body, "SOURCEDESIGNATOR"));
+        const QString rowDesignator = row.value(QStringLiteral("designator")).toString();
+        if (!rowDesignator.isEmpty() && fileDesignator != rowDesignator) {
+            ctx.fail(QStringLiteral("Components6/Data record %1: the file names '%2' and the "
+                                    "document's table names '%3' at that slot — the two are not "
+                                    "the same board; REFUSED")
+                         .arg(i)
+                         .arg(fileDesignator, rowDesignator));
+            return updated;
+        }
+        bool changed = false;
+        const auto putLength = [&](const char* key, const char* rowKey) {
+            if (!row.contains(QString::fromLatin1(rowKey)))
+                return;
+            const double mm = row.value(QString::fromLatin1(rowKey)).toDouble();
+            const double old = parseLengthMm(QString::fromLatin1(field(body, key)));
+            if (std::abs(old - mm) <= 1e-9)
+                return;
+            changed |= setField(body, key, milText(mm));
+        };
+        putLength("X", "x");
+        putLength("Y", "y");
+        if (row.contains(QStringLiteral("rotation"))) {
+            const double deg = row.value(QStringLiteral("rotation")).toDouble();
+            const double old = QString::fromLatin1(field(body, "ROTATION")).trimmed().toDouble();
+            if (std::abs(old - deg) > 1e-6)
+                changed |= setField(body, "ROTATION", altiumDegrees(deg));
+        }
+        if (changed)
+            updated += 1;
+    }
+    return updated;
+}
+
 } // namespace
 
 PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
@@ -701,28 +1226,43 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
             groups[role].append(e);
     }
 
-    // Records and objects pair in FILE ORDER: the importer creates one entity
-    // per record, in file order, and nothing reorders them. A disagreement is a
-    // refusal — guessing which record an object came from would be worse.
-    struct Slot {
+    // ------------------------------------------------- records <-> objects
+    const QVector<const Entity*> trackObjs = groups.value(QStringLiteral("track"));
+    const QVector<const Entity*> viaObjs = groups.value(QStringLiteral("via"));
+    const QVector<const Entity*> arcObjs = groups.value(QStringLiteral("arc"));
+    const QVector<const Entity*> fillObjs = groups.value(QStringLiteral("fill"));
+    const QVector<const Entity*> padObjs = groups.value(QStringLiteral("pad"));
+
+    const Plan trackPlan = planRecords(tracks6, trackObjs, Rec::Track, ctx);
+    const Plan viaPlan = planRecords(vias6, viaObjs, Rec::Via, ctx);
+    const Plan arcPlan = planRecords(arcs6, arcObjs, Rec::Arc, ctx);
+    const Plan fillPlan = planRecords(fills6, fillObjs, Rec::Fill, ctx);
+    if (ctx.failed()) {
+        res.error = ctx.error;
+        return res;
+    }
+
+    // A footprint is not a route: pads and texts keep the SLOT pairing they always
+    // had, and a count that disagrees is still a refusal — named, never a board
+    // that quietly lost or invented a pad.
+    struct StrictSlot {
         const Stream* stream;
         const char* what;
         int objects;
     };
-    const QVector<Slot> counts{
-        {&tracks6, "track(s)", groups.value(QStringLiteral("track")).size()},
-        {&vias6, "via(s)", groups.value(QStringLiteral("via")).size()},
-        {&pads6, "pad(s)", groups.value(QStringLiteral("pad")).size()},
-        {&texts6, "text(s)", texts.size()},
+    const QVector<StrictSlot> strict{
+        {&pads6, "pad(s)", int(padObjs.size())},
+        {&texts6, "text(s)", int(texts.size())},
     };
-    for (const Slot& slot : counts) {
+    for (const StrictSlot& slot : strict) {
         if (slot.stream->source.isEmpty() || !slot.stream->framed)
             continue; // carried unchanged, already named below
         if (slot.stream->count() != slot.objects) {
-            ctx.fail(QStringLiteral("%1: the file has %2 %3 and the document holds %4 — an "
-                                    "object was added or deleted since the import, and this "
-                                    "writer does not create or delete records yet; the export "
-                                    "REFUSES rather than silently losing or resurrecting one")
+            ctx.fail(QStringLiteral("%1: the file has %2 %3 and the document holds %4 — a "
+                                    "footprint or a text was added or deleted, and this writer "
+                                    "creates and deletes COPPER records only (track / via / arc / "
+                                    "fill); REFUSED rather than writing a board with a %3 missing "
+                                    "or invented")
                          .arg(slot.stream->path)
                          .arg(slot.stream->count())
                          .arg(QString::fromLatin1(slot.what))
@@ -734,22 +1274,175 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
         return res;
     }
 
-    // --------------------------------------------------------------- patches
-    const QVector<const Entity*> trackObjs = groups.value(QStringLiteral("track"));
-    for (int i = 0; i < trackObjs.size(); ++i)
-        patchTrack(tracks6, i, *trackObjs.at(i), ctx);
+    // -------------------------------------------------------- net renames
+    // A net is referred to by INDEX everywhere in the file, so a rename is not
+    // "write the name somewhere": it is read off the objects that already sat on
+    // that net. If every object of net 7 now names "VCC_3V3", the Nets6 record at
+    // index 7 takes that name and the index keeps its meaning.
+    QHash<int, QStringList> namesOfNet;
+    const auto noteNet = [&namesOfNet](int net, const QString& name) {
+        if (net == kNoNet || name.isEmpty())
+            return;
+        namesOfNet[net].append(name);
+    };
+    const auto observePairs = [&](const Stream& s, const Plan& plan) {
+        for (const RecordSlot& sl : plan.records) {
+            if (sl.src < 0 || !sl.obj)
+                continue;
+            const QByteArray& sub = s.subs.at(sl.src).at(0);
+            if (sub.size() < 5)
+                continue;
+            noteNet(int(rd16(sub, 3)), extraString(*sl.obj, "pcb.net"));
+        }
+    };
+    observePairs(tracks6, trackPlan);
+    observePairs(vias6, viaPlan);
+    observePairs(arcs6, arcPlan);
+    observePairs(fills6, fillPlan);
+    if (pads6.framed && int(padObjs.size()) == pads6.count())
+        for (int i = 0; i < padObjs.size(); ++i) {
+            const QVector<QByteArray>& rec = pads6.subs.at(i);
+            if (rec.size() < 5 || rec.at(4).size() < 5)
+                continue;
+            noteNet(int(rd16(rec.at(4), 3)), extraString(*padObjs.at(i), "pcb.net"));
+        }
+
+    QHash<int, QString> renames;
+    for (auto it = namesOfNet.constBegin(); it != namesOfNet.constEnd(); ++it) {
+        QStringList names = it.value();
+        names.removeDuplicates();
+        const QByteArray fileName = field(nets6.bodies.value(it.key()), "NAME");
+        if (names.isEmpty())
+            continue;
+        if (names.size() > 1) {
+            names.sort();
+            ctx.fail(QStringLiteral("Nets6/Data: the objects that sit on net %1 (file name '%2') "
+                                    "name %3 different nets in the document ('%4') — which one is "
+                                    "the rename is not knowable; REFUSED")
+                         .arg(it.key())
+                         .arg(QString::fromLatin1(fileName))
+                         .arg(names.size())
+                         .arg(names.join(QLatin1String("', '"))));
+            continue;
+        }
+        if (names.first() == QString::fromLatin1(fileName))
+            continue;
+        const auto clash = ctx.netIndex.constFind(names.first());
+        if (clash != ctx.netIndex.constEnd() && *clash != it.key()) {
+            ctx.fail(QStringLiteral("Nets6/Data: net %1 is named '%2' in the file and '%3' in the "
+                                    "document, but '%3' is already net %4 — renaming would merge "
+                                    "two nets; REFUSED")
+                         .arg(it.key())
+                         .arg(QString::fromLatin1(fileName), names.first())
+                         .arg(*clash));
+            continue;
+        }
+        renames.insert(it.key(), names.first());
+    }
     if (ctx.failed()) {
         res.error = ctx.error;
         return res;
     }
-    const QVector<const Entity*> viaObjs = groups.value(QStringLiteral("via"));
-    for (int i = 0; i < viaObjs.size(); ++i)
-        patchVia(vias6, i, *viaObjs.at(i), ctx);
+    // An object that STILL carries the old name would be silently renamed by
+    // index; say so instead.
+    for (auto it = renames.constBegin(); it != renames.constEnd(); ++it) {
+        const QString old = QString::fromLatin1(field(nets6.bodies.at(it.key()), "NAME"));
+        QVector<const Entity*> all = trackObjs;
+        all += viaObjs;
+        all += arcObjs;
+        all += fillObjs;
+        all += padObjs;
+        for (const Entity* e : all) {
+            if (extraString(*e, "pcb.net") != old)
+                continue;
+            ctx.fail(QStringLiteral("Nets6/Data: net %1 becomes '%2' in the document, but an object "
+                                    "of the document still names '%3' — two nets would collapse "
+                                    "into one index; REFUSED")
+                         .arg(it.key())
+                         .arg(it.value(), old));
+            break;
+        }
+    }
     if (ctx.failed()) {
         res.error = ctx.error;
         return res;
     }
-    const QVector<const Entity*> padObjs = groups.value(QStringLiteral("pad"));
+    int netsRenamed = 0;
+    for (auto it = renames.constBegin(); it != renames.constEnd(); ++it) {
+        if (setField(nets6.bodies[it.key()], "NAME", it.value().toLatin1())) {
+            ctx.netIndex.insert(it.value(), it.key());
+            netsRenamed += 1;
+        }
+    }
+
+    // ---------------------------------------- the copper streams, rebuilt
+    int createdRecords = 0;
+    int deletedRecords = 0;
+    const auto applyPlan = [&](Stream& s, const Plan& plan, Rec kind, int& updated) -> bool {
+        const char* what = kind == Rec::Track ? "track" : kind == Rec::Via ? "via"
+                            : kind == Rec::Fill                     ? "fill"
+                                                                    : "arc";
+        QVector<QVector<QByteArray>> subs;
+        QVector<quint8> types;
+        subs.reserve(plan.records.size());
+        for (int k = 0; k < plan.records.size(); ++k) {
+            const RecordSlot& sl = plan.records.at(k);
+            if (sl.src >= 0) {
+                subs.append(s.subs.at(sl.src));
+                types.append(s.types.value(sl.src));
+            } else {
+                const QJsonValue lv = sl.obj->extra().value(QStringLiteral("pcb.layer"));
+                const int layer = kind == Rec::Via ? -1 : (lv.isDouble() ? lv.toInt() : -1);
+                int donor = -1;
+                const QByteArray& base = donorRecord(s, what, layer, ctx, donor);
+                if (ctx.failed())
+                    return false;
+                subs.append(QVector<QByteArray>{base});
+                types.append(s.types.value(donor));
+            }
+            if (!sl.obj)
+                continue;
+            QByteArray& sub = subs.last()[0];
+            const bool created = sl.src < 0;
+            bool changed = false;
+            switch (kind) {
+            case Rec::Track:
+                changed = patchTrack(sub, s.path, k, *sl.obj, ctx, created);
+                break;
+            case Rec::Via:
+                changed = patchVia(sub, s.path, k, *sl.obj, ctx, created);
+                break;
+            case Rec::Fill:
+                changed = writeFill(sub, s.path, k, *sl.obj, ctx, created);
+                break;
+            case Rec::Arc:
+                break; // an arc is never patched: an edited one is refused above
+            }
+            if (ctx.failed())
+                return false;
+            if (created)
+                createdRecords += 1;
+            else if (changed)
+                updated += 1;
+        }
+        s.subs = subs;
+        s.types = types;
+        return true;
+    };
+    int trackUpdated = 0, viaUpdated = 0, fillUpdated = 0;
+    if (!applyPlan(tracks6, trackPlan, Rec::Track, trackUpdated)
+        || !applyPlan(vias6, viaPlan, Rec::Via, viaUpdated)
+        || !applyPlan(arcs6, arcPlan, Rec::Arc, fillUpdated)
+        || !applyPlan(fills6, fillPlan, Rec::Fill, fillUpdated)) {
+        res.error = ctx.error;
+        return res;
+    }
+    tracks6.updated = trackUpdated;
+    vias6.updated = viaUpdated;
+    fills6.updated = fillUpdated;
+    deletedRecords = trackPlan.deleted + viaPlan.deleted + arcPlan.deleted + fillPlan.deleted;
+
+    // ------------------------------------------------------- pads and texts
     if (pads6.framed)
         for (int i = 0; i < padObjs.size(); ++i)
             patchPad(pads6, i, *padObjs.at(i), ctx);
@@ -769,49 +1462,95 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
         res.error = ctx.error;
         return res;
     }
+    components6.updated = patchComponents(components6, doc, ctx);
+    if (ctx.failed()) {
+        res.error = ctx.error;
+        return res;
+    }
+
+    // ------------------------------------------------ the storage Headers
+    // Every storage repeats its record count in `Header`. A stream whose count
+    // moved states the new one, or `7z l` and the reader would disagree.
+    QHash<QString, QByteArray> overrides;
+    const auto fixHeader = [&](const Stream& s, const Plan& plan) {
+        const int newCount = int(plan.records.size());
+        const int oldCount = newCount - plan.created + plan.deleted;
+        if (s.source.isEmpty() || newCount == oldCount)
+            return;
+        const QString header =
+            s.path.section(QLatin1Char('/'), 0, 0) + QStringLiteral("/Header");
+        if (!cfb.contains(header)) {
+            ctx.fail(QStringLiteral("%1: the container carries no %2 to state the new record count "
+                                    "(%3) — REFUSED rather than writing a stream whose count "
+                                    "nothing declares")
+                         .arg(s.path, header)
+                         .arg(newCount));
+            return;
+        }
+        QByteArray data(4, '\0');
+        putU32(data, 0, quint32(newCount));
+        overrides.insert(header, data);
+    };
+    fixHeader(tracks6, trackPlan);
+    fixHeader(vias6, viaPlan);
+    fixHeader(arcs6, arcPlan);
+    fixHeader(fills6, fillPlan);
+    if (ctx.failed()) {
+        res.error = ctx.error;
+        return res;
+    }
 
     // ------------------------------------------- the streams carried unchanged
-    if (components6.framed)
-        ctx.name(QStringLiteral("Components6/Data: %1 record(s) carried unchanged — the "
-                                "ORIGIN/rotation of a moved part is not written back yet (its "
-                                "pads and texts are); named gap")
-                     .arg(components6.count()));
     if (classes6.framed)
         ctx.name(QStringLiteral("Classes6/Data: %1 record(s) carried unchanged — a net-class "
-                                "edit is not written back yet; named gap")
+                                "membership edit is not written back yet; named gap")
                      .arg(classes6.count()));
-    if (nets6.framed)
-        ctx.name(QStringLiteral("Nets6/Data: %1 record(s) carried unchanged — a renamed net is "
-                                "not written back yet; named gap")
-                     .arg(nets6.count()));
     if (polygons6.framed)
         ctx.name(QStringLiteral("Polygons6/Data: %1 record(s) carried unchanged — a pour "
                                 "definition is not written back yet; named gap")
                      .arg(polygons6.count()));
-    for (const Stream* s : {&arcs6, &fills6, &regions6}) {
-        if (s->source.isEmpty())
-            continue;
-        if (!s->framed) {
-            ctx.name(QStringLiteral("%1: this writer cannot frame its records — carried "
-                                    "unchanged, and an edit to it is NOT carried")
-                         .arg(s->path));
-            continue;
-        }
-        ctx.name(QStringLiteral("%1: %2 record(s) carried unchanged — an arc / fill / pour is "
-                                "not rebuilt from the reader's outline, so an edit to one would "
-                                "NOT be carried (named gap; the round trip is exact)")
-                     .arg(s->path)
-                     .arg(s->count()));
-    }
+    if (!arcs6.source.isEmpty())
+        ctx.name(QStringLiteral("Arcs6/Data: an arc is never PATCHED — an edited one is refused "
+                                "(the reader keeps a 16-segment outline, not the record); a "
+                                "deleted one follows its net%1")
+                     .arg(arcPlan.deleted > 0 ? QStringLiteral(" (this export deleted %1)")
+                                                    .arg(arcPlan.deleted)
+                                              : QString()));
+    if (!fillPlan.created && !fillUpdated && !fills6.source.isEmpty())
+        ctx.name(QStringLiteral("Fills6/Data: %1 record(s) carried unchanged — a fill is written "
+                                "only when the document CREATES one, by cloning one of these "
+                                "records; an edited fill is refused")
+                     .arg(fills6.count()));
+    if (!regions6.source.isEmpty())
+        ctx.name(QStringLiteral("Regions6/Data: %1 record(s) carried unchanged — a region / pour "
+                                "outline edit is not carried (named gap; the round trip is "
+                                "exact)")
+                     .arg(regions6.framed ? regions6.count() : 0));
+    if (createdRecords > 0)
+        ctx.name(QStringLiteral("%1 record(s) CREATED by cloning a record of the same stream: the "
+                                "bytes this writer does not model come from the board, not from "
+                                "zeros — a created object therefore needs a record to clone")
+                     .arg(createdRecords));
+    if (deletedRecords > 0)
+        ctx.name(QStringLiteral("%1 record(s) DELETED because the document no longer holds their "
+                                "object (and their storage Header now states the new count)")
+                     .arg(deletedRecords));
+    if (netsRenamed > 0)
+        ctx.name(QStringLiteral("%1 net(s) RENAMED in Nets6 from the objects that sit on them")
+                     .arg(netsRenamed));
 
     // ------------------------------------------------------- the new container
     std::vector<altium::CfbStreamBytes> outStreams;
     const QStringList paths = cfb.paths();
     for (const QString& path : paths) {
         const auto it = streams.constFind(path);
+        const auto ov = overrides.constFind(path);
         altium::CfbStreamBytes entry;
         entry.path = path;
-        entry.data = it == streams.constEnd() ? cfb.stream(path) : it->bytes();
+        if (ov != overrides.constEnd())
+            entry.data = *ov;
+        else
+            entry.data = it == streams.constEnd() ? cfb.stream(path) : it->bytes();
         if (entry.data == cfb.stream(path))
             res.streamsIdentical += 1;
         outStreams.push_back(entry);
@@ -864,7 +1603,9 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
         QCryptographicHash::hash(written, QCryptographicHash::Sha256).toHex());
     res.named = ctx.named;
     res.recordsUpdated = tracks6.updated + vias6.updated + pads6.updated + texts6.updated
-                         + rules6.updated;
+                         + rules6.updated + components6.updated;
+    res.recordsCreated = createdRecords;
+    res.recordsDeleted = deletedRecords;
     const auto line = [&res](const Stream& s, const char* what) {
         if (s.updated > 0)
             res.carried.append(QStringLiteral("%1: %2 of %3 record(s) rewritten (%4)")
@@ -878,6 +1619,16 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     line(pads6, "pad position");
     line(texts6, "text position/height/rotation/string");
     line(rules6, "design rule fields and parameters");
+    line(components6, "component origin X/Y and rotation");
+    if (createdRecords > 0)
+        res.carried.append(QStringLiteral("%1 record(s) created (cloned from the board's own "
+                                          "records)")
+                               .arg(createdRecords));
+    if (deletedRecords > 0)
+        res.carried.append(QStringLiteral("%1 record(s) deleted with their object")
+                               .arg(deletedRecords));
+    if (netsRenamed > 0)
+        res.carried.append(QStringLiteral("%1 net(s) renamed in Nets6").arg(netsRenamed));
     return res;
 }
 

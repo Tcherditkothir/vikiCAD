@@ -16,7 +16,7 @@
 // the entity model would produce a different board. It rewrites the FILE
 // instead.
 //
-// THE CONTRACT, in two steps — the first is worth the card on its own:
+// THE CONTRACT, in three steps:
 //
 //  1. ROUND TRIP IDENTICAL. The source container is decompressed into its
 //     streams; every stream whose records the document did not change is
@@ -31,29 +31,45 @@
 //  2. EDITS ARE WRITTEN. For the record kinds whose fields are invertible, the
 //     record is patched in place from the document: a track's layer/net/ends/
 //     width, a via's net/position/diameter/layer range, a pad's POSITION, a
-//     text's position/height/rotation/string, and a design rule's parameters,
-//     scope, priority and enabled flag. A pad position is what a component move
-//     changes (`REPOSITION` moves every pad of the part), so a moved part is
-//     carried through Pads6 and Texts6 even though the Components6 origin is
-//     not rewritten yet.
+//     text's position/height/rotation/string, a component's X/Y ORIGIN and
+//     rotation, and a design rule's parameters, scope, priority and flag. A
+//     moved part moves its origin, because `pcb_components` carries the origin
+//     the record names and the editor keeps it with the copper.
+//
+//  3. RECORDS ARE CREATED AND DELETED. Records and objects are paired by what
+//     they MEAN, not by their position in the file: a record whose drawn object
+//     is gone from the document is deleted, an object the file has no record for
+//     gets a new record, and the storage's `Header` count follows. A created
+//     record is built by CLONING an existing record of the same stream (same
+//     layer where one exists) and overwriting only the fields `PcbDocIo.h`
+//     documents, so the bytes this writer cannot interpret stay the board's
+//     bytes instead of becoming zeros this writer invented. Consequence, stated
+//     out loud: a created object is only possible in a stream that already has a
+//     record to clone.
 //
 // WHAT IS REFUSED, BY NAME. Silence is the only failure this format does not
 // allow:
 //   * an object kind this writer cannot rebuild from the reader's model — an
-//     edited arc / fill / region: the export REFUSES and names the record,
-//     because writing the model back would change the board's shape;
-//   * an object the source file has no record for, or a record whose object was
-//     deleted (record and entity counts disagree): REFUSED by name — creating
-//     and deleting records is not carried yet, and a board that quietly lost or
-//     invented an object is worse than a failed export;
+//     edited arc / fill / region, or a new one in a stream with nothing to
+//     clone: the export REFUSES and names the record, because writing the model
+//     back would change the board's shape;
+//   * a pad or a text added or deleted (a footprint is not a route): REFUSED by
+//     name — only copper records (track / via / arc / fill) are created or
+//     deleted;
 //   * a file whose `FileHeaderSix` is not the measured PCB 6.0 frame: REFUSED
 //     (an older/newer frame is not guessed);
 //   * a document whose design model lost a rule parameter the file has (it
 //     would be dropped) — REFUSED naming the parameter.
 //
-// NOT CARRIED YET, and said out loud in every export: the Components6 origin of
-// a moved part, the Classes6 membership, and the Nets6/Polygons6 tables. They
-// ride along byte-identical with the source.
+// NET RENAMES. A net is not renamed by writing a name somewhere: every copper
+// record refers to it by INDEX. So the writer reads the rename off the objects
+// it already paired — if every object that sat on net 7 now names "VCC_3V3",
+// then net 7's Nets6 record is rewritten to that name and the index keeps its
+// meaning. Two different names claimed for one index (or one name for two
+// indices) is ambiguous and REFUSED.
+//
+// NOT CARRIED YET, and said out loud in every export: the Classes6 membership
+// and the Polygons6 pour definitions. They ride along byte-identical.
 //
 // SAFETY. The source path is opened READ-ONLY and is never written: an export
 // onto the source itself is refused (`the source is never written`). No `.bak`
@@ -68,8 +84,10 @@ struct PcbDocWriteResult {
     QString outPath;
     int streams = 0;          // streams written into the container
     int streamsIdentical = 0; // of which carry the source's bytes unchanged
-    int recordsUpdated = 0;   // records rewritten from the document
-    // One line per stream that had records rewritten: what was carried.
+    int recordsUpdated = 0;   // existing records rewritten from the document
+    int recordsCreated = 0;   // records the document added (no source record)
+    int recordsDeleted = 0;   // records whose object the document no longer has
+    // One line per stream that had records rewritten, created or deleted.
     QStringList carried;
     // What this export did NOT carry, and why — always populated (a named gap
     // that is always present is not a warning anybody learns to ignore).
@@ -79,7 +97,8 @@ struct PcbDocWriteResult {
 };
 
 // Rewrites `sourcePath` (the .PcbDoc `doc` was imported from) to `outPath`,
-// patching the records the document changed. `doc` is only READ.
+// patching, creating and deleting the records the document changed. `doc` is
+// only READ.
 PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
                                const QString& outPath);
 
