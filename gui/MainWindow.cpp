@@ -525,6 +525,10 @@ MainWindow::MainWindow()
     //   Ctrl+Enter   QUERY SELECT <expr>  — selection only, no mask
     //   Escape       QUERY UNMASK         — back to the initial state
     {
+        // Its OWN row: sharing the tool tab strip's line pushed the entry off
+        // the right edge of a 1400 px window (measured x=1506 on screen), and a
+        // filter field you cannot see is a filter you cannot type into.
+        addToolBarBreak(Qt::TopToolBarArea);
         auto* filterBar = addToolBar(QStringLiteral("Filter"));
         filterBar->setObjectName(QStringLiteral("filterBar"));
         filterBar->setMovable(false);
@@ -1281,6 +1285,39 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                 {QStringLiteral("text"), m_hoverLabel ? m_hoverLabel->text() : QString()},
             };
             result[QStringLiteral("maskLabel")] = m_maskLabel ? m_maskLabel->text() : QString();
+            // Which widget holds the Qt keyboard focus, and which window is
+            // active. A headless harness that types has to know whether its
+            // keystrokes can land at all (no window manager under Xvfb means no
+            // X focus and, in Qt, no active window).
+            result[QStringLiteral("focusWidget")] = [] {
+                if (const QWidget* w = QApplication::focusWidget())
+                    return w->objectName().isEmpty() ? QString::fromLatin1(w->metaObject()->className())
+                                                     : w->objectName();
+                return QStringLiteral("<none>");
+            }();
+            result[QStringLiteral("windowActive")] = isActiveWindow();
+            // Where the filter entry sits on screen, so a driver can CLICK it
+            // (and then type) instead of depending on a keyboard shortcut: under
+            // Xvfb with no window manager, Qt gets no activation and shortcuts
+            // never fire — the click still does.
+            if (m_filterEdit) {
+                const QPoint tl = m_filterEdit->mapToGlobal(QPoint(0, 0));
+                result[QStringLiteral("filterRect")] = QJsonObject{
+                    {QStringLiteral("x"), tl.x()},
+                    {QStringLiteral("y"), tl.y()},
+                    {QStringLiteral("w"), m_filterEdit->width()},
+                    {QStringLiteral("h"), m_filterEdit->height()},
+                };
+            }
+            if (m_filterClearBtn) {
+                const QPoint tl = m_filterClearBtn->mapToGlobal(QPoint(0, 0));
+                result[QStringLiteral("filterClearRect")] = QJsonObject{
+                    {QStringLiteral("x"), tl.x()},
+                    {QStringLiteral("y"), tl.y()},
+                    {QStringLiteral("w"), m_filterClearBtn->width()},
+                    {QStringLiteral("h"), m_filterClearBtn->height()},
+                };
+            }
         }
         return result;
     }

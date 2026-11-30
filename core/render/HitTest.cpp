@@ -84,14 +84,26 @@ bool isSolidArea(const Entity& e)
            role == QLatin1String("fill") || role == QLatin1String("region");
 }
 
-// Distance from `p` to `e`, in world units: 0 when `p` is inside a solid board
-// area, otherwise the distance to the nearest stroke.
-double hitDistance(const Document& doc, const Entity& e, const Vec2d& p, double tolerance)
+// How `e` claims the point `p`: the distance to its nearest stroke, and whether
+// `p` is merely INSIDE a solid board area. The two are different claims — a line
+// drawn exactly under the cursor is more specific than "somewhere inside this
+// pour" — and the priority order below ranks them separately.
+struct HitMeasure {
+    double distance = std::numeric_limits<double>::max();
+    bool contained = false;
+};
+
+HitMeasure measureHit(const Document& doc, const Entity& e, const Vec2d& p, double tolerance)
 {
     const PrimitiveList list = flatten(doc, e, tolerance * 0.1);
-    if (isSolidArea(e) && insideClosedStrokes(list, p))
-        return 0.0;
-    return distanceToPrimitives(list, p);
+    HitMeasure m;
+    if (isSolidArea(e) && insideClosedStrokes(list, p)) {
+        m.distance = 0.0;
+        m.contained = true;
+        return m;
+    }
+    m.distance = distanceToPrimitives(list, p);
+    return m;
 }
 
 bool segmentIntersectsBox(const Vec2d& a, const Vec2d& b, const BBox2d& box)
@@ -133,17 +145,27 @@ bool primitivesTouchBox(const PrimitiveList& list, const BBox2d& box)
 EntityId pick(const Document& doc, const Vec2d& point, double tolerance)
 {
     EntityId best = kInvalidEntityId;
+    bool bestContained = false;
     double bestDist = tolerance;
-    // Later in draw order wins ties (matches what the user sees on top).
+    // Later in draw order wins ties (matches what the user sees on top), and a
+    // stroke hit beats an area containment of the same layer — the same order
+    // pickStack applies, so the two functions can never disagree on a tie.
     for (const EntityId id : doc.drawOrder()) {
         const Entity* e = doc.entity(id);
         if (!e || !doc.entityBounds(*e).inflated(tolerance).contains(point))
             continue;
-        const double d = hitDistance(doc, *e, point, tolerance);
-        if (d <= bestDist) {
-            bestDist = d;
-            best = id;
+        const HitMeasure m = measureHit(doc, *e, point, tolerance);
+        if (m.distance > tolerance)
+            continue;
+        if (best != kInvalidEntityId) {
+            if (m.contained && !bestContained)
+                continue;
+            if (m.contained == bestContained && m.distance > bestDist)
+                continue;
         }
+        bestDist = m.distance;
+        bestContained = m.contained;
+        best = id;
     }
     return best;
 }
@@ -157,18 +179,24 @@ std::vector<PickHit> pickStack(const Document& doc, const Vec2d& point, double t
         const Entity* e = doc.entity(id);
         if (!e || !doc.entityBounds(*e).inflated(tolerance).contains(point))
             continue;
-        const double d = hitDistance(doc, *e, point, tolerance);
-        if (d > tolerance)
+        const HitMeasure m = measureHit(doc, *e, point, tolerance);
+        if (m.distance > tolerance)
             continue;
         const Layer* layer = doc.layer(e->layerId());
-        hits.push_back(PickHit{id, layer ? layer->rank : 0, d, index});
+        hits.push_back(PickHit{id, layer ? layer->rank : 0, m.distance, index, m.contained});
     }
     // The documented priority: layer rank (top of the stack) first, then the
     // nearest geometry, then the last drawn. Deterministic: two hits can never
     // tie on all three keys (drawIndex is unique).
+    //   1. layer rank DESC      — the layer painted last wins (top of the stack)
+    //   2. stroke before AREA   — inside a pour is a weaker claim than on a line
+    //   3. distance ASC         — within one layer, the nearest geometry wins
+    //   4. draw order DESC      — then the last drawn, exactly as before
     std::sort(hits.begin(), hits.end(), [](const PickHit& a, const PickHit& b) {
         if (a.layerRank != b.layerRank)
             return a.layerRank > b.layerRank;
+        if (a.contained != b.contained)
+            return !a.contained;
         if (a.distance != b.distance)
             return a.distance < b.distance;
         return a.drawIndex > b.drawIndex;

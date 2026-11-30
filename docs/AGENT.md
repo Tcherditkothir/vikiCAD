@@ -611,8 +611,11 @@ absent (`InNet('3V3_reg')` sur une feuille qui écrit `+3V3_reg`) donne 0 objet 
 `no net named '3V3_reg' in this schematic — did you mean +3V3_reg?`. Un prédicat de la mauvaise famille
 (`IsPad` sur un schéma) est une erreur, pas un 0 : « IsPad is a PCB predicate, but this document is a schematic ».
 
-**Le masque est un état, pas un effet.** `QUERY MASK` atténue le reste de 70 % et le rend **non éditable** :
-`SELECT`, `ERASE` et le clic sur le canevas refusent les objets masqués et le disent. `QUERY MASKSTATE` publie
+**Le masque est un état, pas un effet.** `QUERY MASK` atténue **le résultat** de 70 % et le rend **non
+éditable** (c'est la sémantique que `tests/test_query.cpp` fixe : après `QUERY MASK WithinRect(…)`, c'est
+l'objet *dans* le rectangle qui est masqué) ; `SELECT`, `ERASE` et le clic sur le canevas refusent les objets
+masqués et le disent. Pour le geste d'Altium — « garder ceci, atténuer tout le reste » — c'est
+`QUERY FILTER` (§7f), qui n'inverse rien dans M4 : il masque le complément. `QUERY MASKSTATE` publie
 son digest de visibilité (sha256 sur l'état du document : id · couche visible · masqué). Appliquer puis lever
 rend le **même** digest — c'est la preuve de réversibilité.
 
@@ -1750,6 +1753,96 @@ python3 scripts/pcb-canvas-fidelity.py S5M0PCBB1.PcbDoc S5M0PCBB1.GTO capture.pn
 phantom layer, current top copper, stack order, no duplicate silk ink, digest
 immovable under PCBVIS, 105-object silk isolation, GRID, ZOOM Object/Extents,
 restored render bit-identical).
+
+### 7f. Selection, inspection et filtre d'une carte (E2)
+
+Une carte se lit et se sélectionne comme dans un outil CAM : **ce que le rendu peint en dernier est ce que le
+clic ramasse**. La règle vit une seule fois, dans `render/HitTest.h`, et les trois façades — canevas, dock
+Propriétés, commandes — l'appellent.
+
+**Priorité de sélection (le choix, documenté).** L'ordre est celui du peintre, appliqué dans cet ordre :
+
+1. **rang de couche décroissant** — la couche peinte en dernier gagne (drill/contour 95‑96, overlay 40,
+   mask 35, paste 30, cuivre haut 20, cuivre bas 10…), donc la soie se clique au‑dessus d'une piste ;
+2. **distance croissante** — à rang égal, la géométrie la plus proche ;
+3. **ordre de dessin décroissant** — à égalité, le dernier dessiné (comportement historique).
+
+Sur un document dont toutes les couches partagent le rang par défaut (tout dessin 2D), la règle 1 est inerte :
+`pickTopmost` répond exactement comme `pick`. Un **pad, une via, un fill, une région sont des SURFACES
+pleines** : un clic au milieu d'un pad de 1,5 mm le sélectionne (test pair‑impair sur le contour fermé), alors
+que la distance aux traits ne trouvait rien. Une polyligne fermée SANS rôle `pcb.*` garde la sémantique de
+trait : la règle ne déborde pas du tableau.
+
+```
+PCBPICK [ADD|TOGGLE] <point>   ramasse au point monde et REMPLACE (ADD étend, TOGGLE bascule)
+                              et publie la pile entière : chaque candidat avec son rang,
+                              sa distance et son état (masqué / couche verrouillée)
+PCBPICK                        puis un clic : même chose, en interactif
+```
+
+```sh
+$CLI connect exec "PCBPICK 134.0934,47.6043"
+# pick at (134.0934, 47.6043) — tolerance 0.1029 mm · 2 candidate(s)
+#   #1 ← id 2 designator · PCB_Overlay_Top · no net · C106 · rank 40 · 0.1862mm
+#   #2 id 1234 region · PCB_Cu_Top · net GND · rank 20 · 0.0000mm
+# selected id 2 — designator · PCB_Overlay_Top · no net · C106 · "designator"
+```
+
+Le second candidat est **exactement sous le curseur** et le premier est à 0,19 mm : la règle de pile, pas la
+proximité, décide. `query pick X Y` rend la même pile en JSON (c'est le canevas qui répond, avec les mêmes
+drapeaux `hidden`/`locked`/`masked`/`reachable`), et `query ui` publie `selection`, `hover`, `filter`, `mask`
+(compte + digest), `focusWidget` et le rectangle de l'entrée de filtre.
+
+**Survol.** Le canevas nomme l'objet sous le curseur dans la barre d'état — `pad 1 · PCB_Multi · net GND ·
+C101.1` — et le surligne (blanc, distinct de la sélection cyan). Ce que le survol nomme est exactement ce que
+le clic prendrait.
+
+**Inspection (`PCBINSPECT`).** Une seule implémentation (`pcb/Inspect`), trois lecteurs : la barre d'état, le
+dock Propriétés et la commande.
+
+```
+PCBINSPECT                    la sélection : un objet en détail, ou N objets résumés + cumul
+PCBINSPECT OBJECT <id>        les champs bruts d'un objet
+PCBINSPECT NET <nom>          un net : ses pastilles, ses compteurs cuivre, ses membres
+PCBINSPECT COMPONENT <ref>    un designator : empreinte, couche, origine, pastilles, nets
+```
+
+```sh
+$CLI connect exec "PCBINSPECT NET GND"
+# net GND — 47 pad(s) · 63 copper object(s) (t0 a0 v49 f0 r14)
+#   pads        C1.1 C101.1 C102.2 … VREG_5V.2
+#   objects     110 on the net
+#   tagged      384 entit(ies) carry pcb.net=GND (the rest are region holes and
+#               silkscreen, not objects ON the net)
+```
+
+Les chiffres sont ceux que `NETLIST PCB` imprime (même `pcb::buildConnectivity`), et « objets sur le net »
+exclut les anneaux de perçage et la soie comme le fait `InNet` — sinon l'inspecteur et le filtre répondraient
+deux choses différentes. Le dock Propriétés montre, pour un objet : `pcb rôle`, `pcb couche` (nom, numéro
+Altium, rang), `pcb net`, `pcb pastille`, `pcb composant`, puis le cumul du net (`net membres`, `net
+pastilles`) et du composant (`composant empreinte`, `composant couche`, `composant pastilles`). **L'empreinte
+n'est pas dans les tags** : le lecteur `.PcbDoc` écrit désormais la table `Components6` sur le document (méta
+`pcb_components`, `{"designator","pattern","layer","altiumLayer","x","y","rotation"}`), et un document plus
+ancien répond « inconnue » plutôt que de deviner une empreinte à partir des pastilles.
+
+**Le filtre (F12), dans l'interface.** Une entrée de requête au-dessus du canevas (`Filtre`), trois gestes,
+tous routés par le `CommandProcessor` unique :
+
+| geste | commande | effet |
+|---|---|---|
+| Entrée | `QUERY FILTER <expr>` | les objets trouvés sont **sélectionnés**, tout le reste est atténué **et verrouillé** |
+| Ctrl+Entrée | `QUERY SELECT <expr>` | sélection seulement, aucun masque |
+| Échap (dans l'entrée) | `QUERY UNMASK` | retour à l'état initial |
+
+`QUERY FILTER` est le geste d'Altium posé sur le moteur M4 sans rien inverser dans M4 (`QUERY MASK` continue
+d'atténuer **le résultat**, sémantique que `tests/test_query.cpp` fixe) : il masque le **complément** du
+résultat sur la table d'entités entière. Le retour est exact — `QUERY UNMASK` rend le **même** digest de
+visibilité — et c'est ce que mesure `gui-smoke.sh` (`pcb2:` bloc : clics réels sur trois objets nommés,
+survol, dock, point de priorité, filtre tapé dans l'entrée, digest restauré, captures citées).
+
+Sous Xvfb **sans gestionnaire de fenêtres**, Qt ne devient jamais « actif » : les raccourcis clavier ne
+partent pas. Le harnais active la fenêtre (`xdotool windowfocus`) puis **clique** l'entrée (dont `query ui`
+publie le rectangle) avant de taper — un clic et une frappe, les gestes qu'une personne fait de toute façon.
 
 ### 7b. Measuring on gerbers (G2): MINDIST + DIM, CAM semantics
 

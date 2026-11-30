@@ -854,8 +854,15 @@ int cmdConnect(const QStringList& args)
     QJsonObject params;
     if (method == QLatin1String("exec") && rest.size() > 1)
         params[QStringLiteral("line")] = QStringList(rest.mid(1)).join(QLatin1Char(' '));
-    else if (method == QLatin1String("query") && rest.size() > 1)
+    else if (method == QLatin1String("query") && rest.size() > 1) {
         params[QStringLiteral("kind")] = rest[1];
+        // `query pick X Y` — the pick stack at a WORLD point, answered by the
+        // canvas itself (E2). Two numbers, so no key=value syntax is needed.
+        if (rest.size() > 3) {
+            params[QStringLiteral("x")] = rest[2].toDouble();
+            params[QStringLiteral("y")] = rest[3].toDouble();
+        }
+    }
     else if (method == QLatin1String("open") && rest.size() > 2) {
         // Several paths = a fab SELECTION: one layer per Gerber/Excellon file
         // (File>Open multi-select parity). The reply and the command-bar

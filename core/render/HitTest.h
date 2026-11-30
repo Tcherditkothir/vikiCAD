@@ -26,8 +26,12 @@ EntityId pick(const Document& doc, const Vec2d& point, double tolerance);
 //
 // The full order, applied in this order:
 //   1. layer rank DESC          — the layer painted last wins (top of the stack)
-//   2. distance ASC             — within one layer, the nearest geometry wins
-//   3. draw order DESC          — then the last drawn, exactly as before
+//   2. stroke before AREA       — a line drawn exactly here beats "inside this
+//                                 pour": on a board with a ground pour covering
+//                                 most of the layer, containment would otherwise
+//                                 take every click away from the tracks
+//   3. distance ASC             — within one layer, the nearest geometry wins
+//   4. draw order DESC          — then the last drawn, exactly as before
 //
 // On a document whose layers all share the default rank (any 2D sketch) rule 1
 // is inert and the answer is identical to pick(): the change is confined to
@@ -37,6 +41,10 @@ struct PickHit {
     int layerRank = 0;
     double distance = 0.0; // mm, point -> nearest primitive of the entity
     int drawIndex = 0;     // position in Document::drawOrder()
+    // true when the point is INSIDE a solid area (pad/via/fill/region) rather
+    // than on one of its strokes. Such a candidate loses to a stroke hit of the
+    // same layer — see the order above.
+    bool contained = false;
 };
 
 // Every entity within `tolerance` of `point`, sorted by the priority above

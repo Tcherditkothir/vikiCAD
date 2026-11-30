@@ -52,7 +52,12 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
-UNIT=vikicad-gui
+# The systemd unit that runs the GUI. Overridable because several checkouts of
+# this repository may run the harness at the same time on one machine (two
+# programmers, two worktrees): they share the user bus, so a fixed unit name
+# meant that whoever stopped the unit last killed the other run mid-scenario —
+# measured 2026-11-29, a sibling run turned a green harness into 249 failures.
+UNIT="${VIKICAD_SMOKE_UNIT:-vikicad-gui}"
 # Instance-scoped IPC. The GUI and this client both honour VIKICAD_SOCKET, so
 # the run talks to ITS OWN window: a user's open VikiCAD (which is not this
 # systemd unit and owns the default "vikicad" socket) is never attached to.
@@ -1610,6 +1615,253 @@ if [[ -f "$PCBDOC" ]]; then
     gexec "pcb: ZOOM Extents refits the board" "ZOOM E"
 else
     record SKIP "pcb: canvas phase" "reference board absent: $PCBDOC"
+fi
+
+# ---- (4b) PCB SELECTION / INSPECTION / FILTER (E2) --------------------------
+# E2 opens the OTHER S5M0 board — the one whose nets have names — and drives the
+# editor the way a person does:
+#   * REAL X11 clicks (xdotool) on world points read back from the canvas, not
+#     IPC commands standing in for gestures;
+#   * the object under the cursor named in the status bar (type, layer, net,
+#     component), which is what makes a CAM-style editor readable;
+#   * the Properties dock fed by the board model, including the net's members
+#     and the component's footprint — the field no entity tag carries;
+#   * a priority point where the LOWER layer is nearer and the top of the stack
+#     is still what a click takes (the documented CAM rule);
+#   * the M4 query as a filter: matches selected, the rest dimmed and locked,
+#     then lifted back to the exact visibility digest it started from.
+# SKIPs (not FAILs) when the reference board or xdotool is absent.
+PCBA=/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+if [[ -f "$PCBA" ]] && command -v xdotool >/dev/null 2>&1; then
+    out="$(rpc open "$PCBA")"
+    assert_eq "pcb2: open S5M0PCBA1 (IPC)" True "$(jget "$out" "d['result'].get('ok')")"
+    assert_eq "pcb2: 1519 objects on the board" 1519 "$(count)"
+    gexec "pcb2: ZOOM E frames the board" "ZOOM E"
+
+    # The filter entry is a real widget: empty, and maskless, on arrival.
+    assert_eq "pcb2: the filter entry starts empty" "" \
+        "$(jget "$(rpc query ui)" "d['result']['filter']")"
+    assert_eq "pcb2: no mask at the start" 0 \
+        "$(jget "$(rpc query ui)" "d['result']['mask']['count']")"
+    digest_before="$(jget "$(rpc query ui)" "d['result']['mask']['digest']")"
+
+    # world -> ROOT pixel, from the mapping the canvas itself publishes
+    # (query view: canvas rect, world centre, pixels per mm). A driver that
+    # guesses pixels is only measuring its own guess.
+    view="$(rpc query view)"
+    PARK_Y="$(printf '%s' "$view" | python3 -c "
+import json, sys
+c = json.load(sys.stdin)['result']['view']['canvas']
+print(int(c['y'] + c['h'] - 10))
+")"
+    read -r VCX VCY VPPM VX VY VW VH <<<"$(printf '%s' "$view" | python3 -c "
+import json, sys
+v = json.load(sys.stdin)['result']['view']
+c = v['canvas']
+print(v['center']['x'], v['center']['y'], v['pixels_per_mm'], c['x'], c['y'], c['w'], c['h'])
+")"
+    # Park the pointer on one fixed spot for every "state" capture: the crosshair
+    # and the hover highlight follow the mouse, and a picture comparison must not
+    # measure where the driver happened to leave it.
+    xdotool mousemove -- 20 "$PARK_Y"
+    sleep 0.3
+    shot "pcb2: initial board capture" "$TMP/e2_board.png"
+    w2px() {
+        python3 -c "
+import sys
+x, y = float(sys.argv[1]), float(sys.argv[2])
+cx, cy, ppm, vx, vy, w, h = [float(v) for v in sys.argv[3:10]]
+print(round(vx + w / 2 + (x - cx) * ppm), round(vy + h / 2 - (y - cy) * ppm))
+" "$1" "$2" "$VCX" "$VCY" "$VPPM" "$VX" "$VY" "$VW" "$VH"
+    }
+    click_world() {
+        local px py
+        read -r px py <<<"$(w2px "$1" "$2")"
+        xdotool mousemove -- "$px" "$py"
+        sleep 0.15
+        xdotool click 1
+        sleep 0.45
+    }
+    hover_world() {
+        local px py
+        read -r px py <<<"$(w2px "$1" "$2")"
+        xdotool mousemove -- "$px" "$py"
+        sleep 0.40
+    }
+    rowval() { # <query-ui json> <row key> -> the row's value ('<absent>' when no row)
+        printf '%s' "$1" | python3 -c \
+            "import json,sys; d=json.load(sys.stdin); rows=dict((r[0],r[1]) for r in d['result']['propRows']); print(rows.get(sys.argv[1],'<absent>'))" \
+            "$2"
+    }
+
+    # The three objects and the overlap point come from the board itself (the
+    # probe asks the canvas where a click takes what), never from hard-coded ids.
+    if ! plan="$(python3 "$ROOT/scripts/pcb-e2-probe.py" --cli "$CLI" 2>"$TMP/e2-probe.err")"; then
+        record FAIL "pcb2: probe clickable targets" "$(head -1 "$TMP/e2-probe.err")"
+    else
+        eval "$plan"
+        record PASS "pcb2: probe found pad/track/text/overlap" \
+            "pad $PAD_ID · track $TRACK_ID · text $TEXT_ID · overlap $OVER_X,$OVER_Y"
+
+        # --- (1) a PAD: hover names it, the click selects it ---------------
+        hover_world "$PAD_X" "$PAD_Y"
+        ui="$(rpc query ui)"
+        assert_eq "pcb2: hover names the pad under the cursor" "$PAD_ID" \
+            "$(jget "$ui" "d['result']['hover']['id']")"
+        assert_eq "pcb2: the status bar says pad + layer + net" True \
+            "$(jget "$ui" "'pad' in d['result']['hover']['text'] and '$PAD_NET' in d['result']['hover']['text']")"
+        click_world "$PAD_X" "$PAD_Y"
+        ui="$(rpc query ui)"
+        assert_eq "pcb2: a real click selects the pad" "$PAD_ID" \
+            "$(jget "$ui" "' '.join(str(i) for i in d['result']['selection'])")"
+        assert_eq "pcb2: properties show pcb role=pad" "pad" "$(rowval "$ui" "pcb rôle")"
+        assert_eq "pcb2: properties show the pad's net" "$PAD_NET" "$(rowval "$ui" "pcb net")"
+        assert_eq "pcb2: properties show the pad's component" "$PAD_COMP" \
+            "$(rowval "$ui" "pcb composant")"
+        assert_ne "pcb2: properties resolve the component's footprint" "<absent>" \
+            "$(rowval "$ui" "composant empreinte")"
+        assert_ne "pcb2: properties resolve the component's layer" "—" \
+            "$(rowval "$ui" "composant couche")"
+        net_members="$(rowval "$ui" "net membres" | grep -o '^[0-9]*' | head -1)"
+        assert_ge "pcb2: the net roll-up counts its members" "${net_members:-0}" 1
+        out="$(rpc exec "PCBINSPECT")"
+        assert_eq "pcb2: PCBINSPECT reports the selected pad" True \
+            "$(jget "$out" "any(m.startswith('object $PAD_ID') for m in d['result']['messages'])")"
+        assert_eq "pcb2: PCBINSPECT names the layer and the net" True \
+            "$(jget "$out" "'PCB_' in ' '.join(d['result']['messages']) and '$PAD_NET' in ' '.join(d['result']['messages'])")"
+        shot "pcb2: pad selected (Properties dock)" "$TMP/e2_pad.png"
+
+        # --- (2) a TRACK, and why it needs the silk out of the way ----------
+        # At fit zoom the pick tolerance is 6 px (0.72 mm on this board) and the
+        # layer rule puts the silk designators above the copper: on a dense board
+        # a click at the track's own midpoint legitimately takes the designator
+        # printed over it. That IS the rule, so the proof hides the text family
+        # (PCBVIS, E1) and measures both halves: the point is taken before, the
+        # track is taken after.
+        gexec "pcb2: hide the texts family for the track click" "PCBVIS texts OFF"
+        probe="$(python3 "$ROOT/scripts/pcb-e2-probe.py" --cli "$CLI" --only track)" \
+            || probe=""
+        if [[ -z "$probe" ]]; then
+            record FAIL "pcb2: probe a clickable track (silk hidden)" "no track point"
+        else
+            eval "$probe"
+            assert_eq "pcb2: the track is what a click takes now" "$TRACK_ID" \
+                "$(jget "$(rpc query pick "$TRACK_X" "$TRACK_Y")" "str(d['result']['pick']['chosen'])")"
+            click_world "$TRACK_X" "$TRACK_Y"
+            ui="$(rpc query ui)"
+            assert_eq "pcb2: a real click selects the track" "$TRACK_ID" \
+                "$(jget "$ui" "' '.join(str(i) for i in d['result']['selection'])")"
+            assert_eq "pcb2: properties show pcb role=track" "track" "$(rowval "$ui" "pcb rôle")"
+            out="$(rpc exec "PCBINSPECT")"
+            assert_eq "pcb2: PCBINSPECT reports the selected track" True \
+                "$(jget "$out" "any(m.startswith('object $TRACK_ID') for m in d['result']['messages'])")"
+            gexec "pcb2: show the texts family again" "PCBVIS ALL ON"
+            # ... and with the silk back, the same point belongs to the silk designator
+            # again: the family filter is what made the track clickable, not luck.
+            assert_ne "pcb2: with the silk back, that point is no longer the track" \
+                "$TRACK_ID" "$(jget "$(rpc query pick "$TRACK_X" "$TRACK_Y")" "str(d['result']['pick']['chosen'])")"
+        fi
+
+        # --- (3) a silkscreen TEXT ----------------------------------------
+        click_world "$TEXT_X" "$TEXT_Y"
+        ui="$(rpc query ui)"
+        assert_eq "pcb2: a real click selects the silkscreen text" "$TEXT_ID" \
+            "$(jget "$ui" "' '.join(str(i) for i in d['result']['selection'])")"
+        assert_eq "pcb2: properties show pcb role=designator" "designator" \
+            "$(rowval "$ui" "pcb rôle")"
+        text_layer="$(rowval "$ui" "pcb couche")"
+        assert_eq "pcb2: the text sits on the top overlay" "PCB_Overlay_Top" \
+            "${text_layer%% *}"
+
+        # --- (4) the CAM priority: the TOP layer wins over the NEARER one --
+        pick1="$(rpc query pick "$OVER_X" "$OVER_Y")"
+        assert_eq "pcb2: the priority point stacks several objects" True \
+            "$(jget "$pick1" "d['result']['pick']['count'] >= 2")"
+        assert_eq "pcb2: the chosen object is the top of the stack" "$OVER_TOP" \
+            "$(jget "$pick1" "str(d['result']['pick']['chosen'])")"
+        assert_eq "pcb2: the chosen one is on the higher-ranked layer" True \
+            "$(jget "$pick1" "d['result']['pick']['candidates'][0]['layer_rank'] > d['result']['pick']['candidates'][1]['layer_rank']")"
+        assert_eq "pcb2: the object it beat is STRICTLY nearer (rank beats distance)" True \
+            "$(jget "$pick1" "d['result']['pick']['candidates'][1]['distance_mm'] < d['result']['pick']['candidates'][0]['distance_mm']")"
+        p2="$(jget "$(rpc query pick "$OVER_X" "$OVER_Y")" "str(d['result']['pick']['chosen'])")"
+        p3="$(jget "$(rpc query pick "$OVER_X" "$OVER_Y")" "str(d['result']['pick']['chosen'])")"
+        assert_eq "pcb2: the rule answers the same on three consecutive asks" \
+            "$OVER_TOP|$OVER_TOP|$OVER_TOP" \
+            "$(jget "$pick1" "str(d['result']['pick']['chosen'])")|$p2|$p3"
+        click_world "$OVER_X" "$OVER_Y"
+        assert_eq "pcb2: a real click takes the top-of-stack object" "$OVER_TOP" \
+            "$(jget "$(rpc query ui)" "' '.join(str(i) for i in d['result']['selection'])")"
+        shot "pcb2: priority point, top of the stack selected" "$TMP/e2_priority.png"
+
+        # --- (5) the M4 query as a FILTER (Altium F12), typed in the field --
+        # Under Xvfb there is no window manager, so Qt never becomes "active"
+        # and keyboard shortcuts do not fire: the driver activates the window,
+        # CLICKS the entry (the window publishes its rectangle) and types. A
+        # click and a keystroke are the gestures a person makes anyway.
+        WID="$(xdotool search --onlyvisible --name 'VikiCAD' | head -1)"
+        [[ -n "$WID" ]] && xdotool windowfocus --sync "$WID"
+        sleep 0.3
+        read -r FX FY FW FH <<<"$(jget "$(rpc query ui)" \
+            "' '.join(str(d['result']['filterRect'][k]) for k in ('x','y','w','h'))")"
+        xdotool mousemove -- $((FX + FW / 2)) $((FY + FH / 2))
+        sleep 0.2
+        xdotool click 1
+        sleep 0.3
+        assert_eq "pcb2: clicking the field focuses it" "filterEdit" \
+            "$(jget "$(rpc query ui)" "d['result']['focusWidget']")"
+        xdotool type --delay 25 "IsPad And InNet('GND')"
+        sleep 0.3
+        assert_eq "pcb2: the query typed into the entry lands there" \
+            "IsPad And InNet('GND')" "$(jget "$(rpc query ui)" "d['result']['filter']")"
+        xdotool key Return
+        sleep 0.6
+        ui="$(rpc query ui)"
+        assert_eq "pcb2: the filter selects the 47 GND pads" 47 \
+            "$(jget "$ui" "len(d['result']['selection'])")"
+        assert_eq "pcb2: everything else is masked (1519-47)" 1472 \
+            "$(jget "$ui" "d['result']['mask']['count']")"
+        assert_eq "pcb2: the mask label states the count" True \
+            "$(jget "$ui" "'1472' in d['result']['maskLabel']")"
+        assert_ne "pcb2: applying the filter moves the visibility digest" \
+            "$digest_before" "$(jget "$ui" "d['result']['mask']['digest']")"
+        shot "pcb2: filter applied (the rest is dimmed)" "$TMP/e2_filter.png"
+        assert_ge "pcb2: the dimmed drawing is visibly different" \
+            "$(img_px_changed "$TMP/e2_board.png" "$TMP/e2_filter.png")" 1000
+
+        # --- (6) lifting the mask restores the exact initial state ---------
+        # The BUTTON, not Escape: the gesture has to be one the harness can really
+        # make (keyboard shortcuts need an active window, which a WM-less Xvfb
+        # never gives Qt). Its rectangle is published by `query ui` like the
+        # field's.
+        read -r BX BY BW BH <<<"$(jget "$(rpc query ui)" \
+            "' '.join(str(d['result']['filterClearRect'][k]) for k in ('x','y','w','h'))")"
+        xdotool mousemove -- $((BX + BW / 2)) $((BY + BH / 2))
+        sleep 0.2
+        xdotool click 1
+        sleep 0.5
+        ui="$(rpc query ui)"
+        assert_eq "pcb2: Escape lifts the mask" 0 \
+            "$(jget "$ui" "d['result']['mask']['count']")"
+        assert_eq "pcb2: the visibility digest is back to its initial value" \
+            "$digest_before" "$(jget "$ui" "d['result']['mask']['digest']")"
+        # Clear the selection (Escape on the canvas) and park the pointer on the
+        # SAME spot as the initial capture before comparing pictures: the
+        # selection highlight and the crosshair are not part of "the filter left
+        # no trace".
+        xdotool mousemove -- 20 "$PARK_Y"
+        xdotool click 1
+        sleep 0.2
+        xdotool key Escape
+        sleep 0.4
+        assert_eq "pcb2: the mask-lifting button reports no mask" 0 \
+            "$(jget "$(rpc query ui)" "d['result']['mask']['count']")"
+        shot "pcb2: mask lifted, board back to the initial render" "$TMP/e2_unmasked.png"
+        assert_le "pcb2: the render is the initial render again" \
+            "$(img_hash_dist "$TMP/e2_board.png" "$TMP/e2_unmasked.png")" "$SAME_HASH_MAX"
+    fi
+else
+    record SKIP "pcb2: selection/inspection/filter phase" \
+        "S5M0PCBA1.PcbDoc or xdotool absent"
 fi
 
 # ---- (5) OPTIONAL final stage: pixel diff vs gerbv on the real kits ---------
