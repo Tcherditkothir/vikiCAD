@@ -63,20 +63,23 @@ dimensions, et l'écart est nommé dans un warning d'import, jamais silencieux.
   toutes sur ce pad et cette couche, détail « (the pad's per-layer copper is what was measured) »,
   `pad stack 1 pad(s) with a per-layer table; 393 pair(s) measured with the layer's own copper` ;
   `RESET` ramène le rapport et le digest à l'état initial.
-* Tests : 8 cas / 215 assertions (`tests/test_pcb_padstack.cpp`) — aller-retour `padGeometry`↔`padFrame`
+* Tests : 9 cas / 228 assertions (`tests/test_pcb_padstack.cpp`) — aller-retour `padGeometry`↔`padFrame`
   sur les 4 formes et plusieurs rotations, décodeur sur la table réelle (mode 0/1/2, forme comptée,
   longueur inconnue refusée), jouet à 3 couches (violation sur MID1 seulement, puis corrigée, puis
-  table jetée), refus nommés, un UNDO, aller-retour `.vkd`, et les deux cartes de référence (sautés si
-  les kits sont absents).
-* Suite complète : **759 cas · 750 verts · 9 sautés · 18 961 assertions · 0 échec** (avant : 751/742/9/
-  18 744) — +8 cas, +217 assertions.
+  table jetée), refus nommés, un UNDO, aller-retour `.vkd`, refus de l'export `.PcbDoc` d'une table que
+  le record n'énonce pas, et les deux cartes de référence (sautés si les kits sont absents).
+* Suite complète : **760 cas · 751 verts · 9 sautés · 18 982 assertions · 0 échec** (avant : 751/742/9/
+  18 744) — +9 cas, +238 assertions.
 
 **Écarts nommés.** (1) La table des **formes** par couche n'est pas appliquée (dimensions seulement) :
 2 pads sur A1, 3 sur B1 sont concernés et le warning le dit. (2) Le raccordement au plan (antipad /
 thermique) est du modèle, des commandes et du rapport, pas une mesure : le DRC ne lit pas le cuivre des
 plans (pours = enveloppes). (3) Rien n'a été mesuré sur une carte à plan interne : les deux références
 sont bicouches — le cas « dimension différente entre surface et plan » est prouvé sur un banc d'essai à
-trois couches, pas sur S5M0.
+trois couches, pas sur S5M0. (4) L'export `.PcbDoc` ne sait pas ÉCRIRE une table : la table venue du
+fichier est portée par ses propres octets (Pads6 sous-record 6, inchangés), mais une table que
+l'utilisateur a modifiée n'a pas de porteur — l'export **refuse en la nommant** (`EXPORTPCBDOC`,
+`patchPad`) plutôt que de livrer un fichier qui contredit la carte ; `RESET` est la sortie.
 
 **État final.** Branche `bigb/pcb-padstack` (`3bac35d` le code, `06e0d6f` le rapport et les docs),
 fusionnée dans `main` sans conflit : `origin/main` = **`7c01ff5`**. Suite verte en debug et en release

@@ -56,6 +56,11 @@
 //   * a pad or a text added or deleted (a footprint is not a route): REFUSED by
 //     name — only copper records (track / via / arc / fill) are created or
 //     deleted;
+//   * a pad that carries a PER-LAYER COPPER TABLE (M9, pcb/PadStack.h) the RECORD
+//     does not state: the Pads6 per-layer bytes are carried unchanged, so an
+//     export would ship a file contradicting the board — REFUSED naming the pad,
+//     with RESET as the way out. A table that arrived WITH the file matches its
+//     own record and rides along in it, byte for byte;
 //   * a file whose `FileHeaderSix` is not the measured PCB 6.0 frame: REFUSED
 //     (an older/newer frame is not guessed);
 //   * a document whose design model lost a rule parameter the file has (it

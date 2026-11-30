@@ -17,9 +17,11 @@
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "io/PcbDocPadStack.h"
 #include "io/altium/Cfb.h"
 #include "io/altium/CfbWriter.h"
 #include "pcb/ClearanceMatrix.h"
+#include "pcb/PadStack.h"
 #include "pcb/RuleSets.h"
 
 // The record offsets below are the ones PcbDocIo.cpp reads, mirrored field for
@@ -864,6 +866,30 @@ void patchPad(Stream& s, int i, const Entity& e, Ctx& ctx)
                      .arg(s.path)
                      .arg(i));
         return;
+    }
+    // A PER-LAYER TABLE (M9, pcb/PadStack.h) is a statement about this pad's
+    // copper on OTHER layers, and the record that carries it (Pads6 sub-record 6)
+    // rides along byte-identical — this writer never re-frames it. So the test is
+    // not "does the pad have a table" but "does the RECORD already say the same
+    // one": a table that arrived WITH the file is carried by that very stream,
+    // and a table the document changed has no carrier here at all.
+    if (rec.size() >= 6) {
+        const pcb::PadStack stack = pcb::padStackOf(e);
+        if (!stack.empty()) {
+            const io::PadStackRead fromFile = io::readPadStackTable(rec.at(4), rec.at(5), kUnitMm);
+            if (fromFile.stack.toJson() != stack.toJson()) {
+                ctx.fail(QStringLiteral("%1 record %2: the document gives this pad a per-layer "
+                                        "copper table (%3) that the record does not state, and this "
+                                        "writer carries the Pads6 per-layer bytes unchanged — "
+                                        "exporting now would ship a file that contradicts the "
+                                        "board. RESET the pad (PCBPADSTACK <pad> RESET) to export, "
+                                        "or keep the table in the .vkd; REFUSED")
+                             .arg(s.path)
+                             .arg(i)
+                             .arg(stack.tokens().join(QLatin1Char(','))));
+                return;
+            }
+        }
     }
     QByteArray& sub = rec[4];
     const auto* circle = dynamic_cast<const CircleEntity*>(&e);

@@ -19,6 +19,7 @@
 #include "io/NativeStore.h"
 #include "io/PcbDocIo.h"
 #include "io/PcbDocPadStack.h"
+#include "io/PcbDocWriter.h"
 #include "io/QueryJson.h"
 #include "pcb/ClearanceMatrix.h"
 #include "pcb/Drc.h"
@@ -629,7 +630,6 @@ TEST_CASE("pad stack: the .vkd keeps the table across save and reload", "[padsta
 }
 
 // ------------------------------------------------------ the reference boards
-
 TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[padstack][ref]")
 {
     if (!haveBoard("S5M0PCBA1"))
@@ -718,4 +718,48 @@ TEST_CASE("pad stack: a real board's pad can be given a table and keeps it", "[p
     CHECK(reset.minClearance == Catch::Approx(before.minClearance).margin(1e-9));
     CHECK(reset.padsWithStack == 0);
     CHECK(queryjson::documentDigest(doc) == digest0);
+}
+
+TEST_CASE("pad stack: the .PcbDoc writer refuses a table its record does not state",
+          "[padstack][ref][export]")
+{
+    if (!haveBoard("S5M0PCBA1"))
+        SKIP("the S5M0 board kit is not on this machine (/home/lex/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+
+    PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    REQUIRE(imp.document);
+    Document& doc = *imp.document;
+    const QString src = pcbRef("S5M0PCBA1");
+
+    // As imported, the board exports (nothing about the pads was said by the
+    // document that the file does not say).
+    const PcbDocWriteResult clean =
+        exportPcbDoc(doc, src, dir.filePath(QStringLiteral("clean.PcbDoc")));
+    CHECK(clean.ok);
+    CHECK(clean.error.isEmpty());
+
+    // Give one pad a table the Pads6 bytes cannot state: the export must REFUSE
+    // by name instead of shipping a file that contradicts the board.
+    SelectionSet selection;
+    CommandContext ctx(doc, selection);
+    CommandProcessor proc(ctx);
+    registerBuiltinCommands(proc);
+    REQUIRE(proc.submit(QStringLiteral("PCBPADSTACK VREG_5V.02 SIZE TOP=1.8x1.8"), true).ok);
+
+    const QString out = dir.filePath(QStringLiteral("edited.PcbDoc"));
+    const PcbDocWriteResult edited = exportPcbDoc(doc, src, out);
+    CHECK(!edited.ok);
+    CHECK(edited.error.contains(QStringLiteral("per-layer")));
+    CHECK(edited.error.contains(QStringLiteral("PCBPADSTACK")));
+    CHECK(!QFileInfo::exists(out)); // a refused export leaves no file behind
+
+    // RESET removes what had no carrier, and the export goes through again.
+    REQUIRE(proc.submit(QStringLiteral("PCBPADSTACK VREG_5V.02 RESET"), true).ok);
+    const PcbDocWriteResult again =
+        exportPcbDoc(doc, src, dir.filePath(QStringLiteral("again.PcbDoc")));
+    CHECK(again.ok);
+    CHECK(again.outDigest == clean.outDigest); // byte for byte the same board
 }
