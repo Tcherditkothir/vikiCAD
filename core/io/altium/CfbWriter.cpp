@@ -167,9 +167,13 @@ bool writeCfb(const std::vector<CfbStreamBytes>& streams, QByteArray& out, QStri
             for (int i = 0; i < count; ++i)
                 miniFat.append(i + 1 < count ? first + quint32(i) + 1 : kEnd);
             n.start = first;
-            QByteArray chunk = n.data;
-            chunk.resize(count * kMiniSec); // zero padding, as the format wants
-            miniData += chunk;
+            // The tail of the last 64-byte slot is padding: QByteArray::resize
+            // leaves new bytes UNDEFINED, so it is written out explicitly. Left
+            // alone, two exports of the same board differed byte for byte in the
+            // mini stream (uninitialised heap in the file) while every stream
+            // still extracted identically.
+            miniData += n.data;
+            miniData += QByteArray(count * kMiniSec - n.data.size(), '\0');
         } else {
             bigSectors += quint64(ceilDiv64(n.size, kSec));
         }

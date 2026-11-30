@@ -216,6 +216,17 @@ TEST_CASE("pcbdoc write: a board round-trips through the writer with the same di
     // The source is read-only for this writer.
     CHECK(sha256OfFile(src) == srcSha);
 
+    // The container is a FILE: exporting the same board twice must produce the
+    // same bytes. It did not, once — the tail of the last 64-byte mini-sector
+    // was QByteArray::resize'd and left uninitialised, so the mini stream
+    // carried heap garbage while every stream still extracted identically.
+    {
+        const QString out2 = dir.filePath(QStringLiteral("board-written-2.PcbDoc"));
+        const PcbDocWriteResult w2 = exportPcbDoc(*first.document, src, out2);
+        REQUIRE(w2.ok);
+        CHECK(w2.outDigest == w.outDigest);
+    }
+
     // The container is judged stream by stream, not by its own word.
     const StreamDiff diff = compareStreams(src, out);
     CHECK(diff.identical == 5);
