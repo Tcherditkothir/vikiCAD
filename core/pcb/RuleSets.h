@@ -7,6 +7,7 @@
 
 #include <vector>
 
+#include "pcb/ClearanceMatrix.h"
 #include "pcb/DesignRules.h"
 #include "pcb/NetClass.h"
 
@@ -116,6 +117,16 @@ bool ruleSetImportText(const QByteArray& text, RuleSet& out, QString* error);
 // gives one applied set named "board".
 QJsonObject pcbDesignToJson(const NetClassSet& classes, const RuleLibrary& lib);
 void pcbDesignFromJson(const QJsonObject& obj, NetClassSet& classes, RuleLibrary& lib);
+
+// The same document, carrying the CLEARANCE MATRIX (pcb/ClearanceMatrix.h) under
+// its own `clearanceMatrix` key — written only when the matrix is non-empty, so
+// a document that has none keeps the exact shape written before M5b. A build
+// that does not know the key ignores it, which is what keeps the .vkd readable
+// in both directions.
+QJsonObject pcbDesignToJson(const NetClassSet& classes, const RuleLibrary& lib,
+                            const ClearanceMatrix& matrix);
+void pcbDesignFromJson(const QJsonObject& obj, NetClassSet& classes, RuleLibrary& lib,
+                       ClearanceMatrix& matrix);
 
 // The name an imported Altium board files its rules under.
 extern const char* const kAltiumImportSetName;

@@ -7,6 +7,7 @@
 
 #include "doc/Document.h"
 #include "pcb/DesignRules.h"
+#include "pcb/ClearanceMatrix.h"
 #include "pcb/NetClass.h"
 #include "pcb/RuleSets.h"
 
@@ -44,7 +45,8 @@ namespace pcb {
 
 struct DrcViolation {
     QString check; // "width" | "clearance"
-    QString rule;  // the rule that was applied
+    QString rule;  // the rule that was applied (empty when the matrix answered)
+    QString ruleSet; // the set that rule came from, empty on the S6 overload
     QString netA;
     QString netB; // empty for a width violation
     int layer = 0;
@@ -52,6 +54,11 @@ struct DrcViolation {
     double required = 0.0; // mm (lower bound for width, gap for clearance)
     double limit = 0.0;    // width only: the MAXLIMIT when upper-bound
     bool upper = false;    // width only: the measured value is above MAXLIMIT
+    // clearance only: WHICH PAIR of object types triggered it ("pad/track"), so a
+    // violation names its cause and not just a distance, and where the required
+    // distance came from ("matrix" when no rule answered).
+    QString pair;
+    bool fromMatrix = false;
     QString detail;
 };
 
@@ -74,6 +81,12 @@ struct DrcReport {
     QString clearanceRule;
     QString clearanceRuleSet;
     int poursSkipped = 0; // regions/polygons: outline only, not measured
+    // The clearance matrix (pcb/ClearanceMatrix.h) is the LAST link of the
+    // resolution chain: these counters say how often it had to speak, so a
+    // matrix that never applies is visible as a zero and not as a silent pass.
+    int matrixPairs = 0;   // pairs whose required distance came from the matrix
+    int matrixConflicts = 0; // pairs the matrix could not decide (two entries tied)
+    QString minClearancePair; // "pad/track", the pair of the closest measured pair
 
     // rule resolution health — a rule that could not be applied is named
     int ambiguousRules = 0;
@@ -89,6 +102,15 @@ struct DrcReport {
 // two-phase one (pcb/RuleSets.h), so the set a rule comes from is reported
 // alongside the rule. Pure function: the document is only read.
 DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules);
+
+// The same run, with a CLEARANCE MATRIX as the last link of the chain: a pair
+// that no Clearance rule answers (either because no rule resolved, or because
+// the rule that did declares no distance) is measured against the matrix and
+// says so. A pair a rule answered is NEVER re-answered by the matrix, which is
+// why passing one cannot move a measurement on a board that carries its own
+// clearance rule.
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules,
+                 const ClearanceMatrix& matrix);
 
 // The S6 entry point, kept as it was: the flat set is lifted into one applied
 // rule set, and the report carries no set label (callers of this overload saw

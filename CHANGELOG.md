@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **The clearance matrix by pair of object types, and clearance per layer, as the
+  DRC's last link (step M5b, the second of the three gaps R1 named against KiCad
+  9).** `core/pcb/ClearanceMatrix.{h,cpp}` adds one distance per PAIR of object
+  types — `pad/pad`, `pad/track`, `pad/via`, `track/track`, `track/via`,
+  `via/via` (and `fill`, the reader's `pcb.role` vocabulary with `arc` folded
+  into `track`, exactly as the DRC already treats it). An entry may be restricted
+  to an exact copper layer (1..32) or to a KIND of layer — `surface` covers TOP
+  and BOTTOM in ONE entry, `inner` covers 2..31, `bottom` BOTTOM only — so a pair
+  whose answer does not depend on the layer is written once. Specificity is exact
+  layer > kind > unrestricted, a tie at the winning rung is reported with both
+  entries named and nothing averaged, and the default distance is explicit and
+  optional: a pair the matrix does not name is not answered rather than answered
+  with zero. `runDrc` gains an overload taking the matrix, and the matrix is
+  consulted ONLY for a pair no Clearance rule answered — the chain stays
+  specificity → set priority → matrix, so wiring a matrix onto a board that
+  declares its own rules cannot move a measurement (a 5 mm matrix on both
+  reference boards changes nothing: 0 violation, 0 pair from the matrix, closest
+  pair still 0.1016 mm). `DrcViolation` now carries the PAIR and whether the
+  matrix answered, so a violation reads `clearance pad/track 0.120000 mm <
+  0.200000 mm required by the clearance matrix`, and the closest pair is named by
+  its types too. The `.vkd` keeps the matrix under its own `clearanceMatrix` key,
+  written only when non-empty so a document without one keeps the shape written
+  before this change; a rules-only write carries it through untouched. New
+  command `PCBCLEARANCE SHOW|SET pad/track <mm> [LAYER <n>|KIND
+  surface|inner|bottom]|DEFAULT <mm>|CLEAR <pair>|ALL` on all three channels.
+  Each of the six pairs is detected at 0.12 mm against a 0.20 mm entry and spared
+  at 0.26 mm, with the same violating geometry producing nothing when there is no
+  matrix; the same pair gets two verdicts on two layers. Suite 572 cases / 563
+  passed / 9 skipped / 10 931 assertions / 0 failure, no existing assertion
+  touched.
+
 - **Rule sets are reusable, exportable objects, with a global priority between
   them (step M5a, the first of the three gaps R1 named against KiCad 9).**
   `core/pcb/RuleSets.{h,cpp}` adds `RuleSet` (name, global priority, applied /

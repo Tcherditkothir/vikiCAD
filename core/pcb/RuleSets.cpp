@@ -332,6 +332,12 @@ bool ruleSetImportText(const QByteArray& text, RuleSet& out, QString* error)
 
 QJsonObject pcbDesignToJson(const NetClassSet& classes, const RuleLibrary& lib)
 {
+    return pcbDesignToJson(classes, lib, ClearanceMatrix());
+}
+
+QJsonObject pcbDesignToJson(const NetClassSet& classes, const RuleLibrary& lib,
+                            const ClearanceMatrix& matrix)
+{
     QJsonObject out;
     out.insert(QStringLiteral("version"), 2);
     out.insert(QStringLiteral("classes"), netClassesToJson(classes).value(QStringLiteral("classes")));
@@ -341,14 +347,27 @@ QJsonObject pcbDesignToJson(const NetClassSet& classes, const RuleLibrary& lib)
                designRulesToJson(lib.flatten()).value(QStringLiteral("rules")));
     out.insert(QStringLiteral("ruleSets"),
                ruleLibraryToJson(lib).value(QStringLiteral("ruleSets")));
+    // Only when there is one: a document with no matrix keeps the exact shape an
+    // earlier build wrote, key for key.
+    if (!matrix.empty())
+        out.insert(QStringLiteral("clearanceMatrix"), matrix.toJson());
     return out;
 }
 
 void pcbDesignFromJson(const QJsonObject& obj, NetClassSet& classes, RuleLibrary& lib)
 {
+    ClearanceMatrix ignored;
+    pcbDesignFromJson(obj, classes, lib, ignored);
+}
+
+void pcbDesignFromJson(const QJsonObject& obj, NetClassSet& classes, RuleLibrary& lib,
+                       ClearanceMatrix& matrix)
+{
     QJsonObject c;
     c.insert(QStringLiteral("classes"), QJsonValue(obj.value(QStringLiteral("classes"))));
     classes = netClassesFromJson(c);
+
+    matrix = ClearanceMatrix::fromJson(obj.value(QStringLiteral("clearanceMatrix")).toObject());
 
     lib = RuleLibrary{};
     const QJsonArray setsJson = obj.value(QStringLiteral("ruleSets")).toArray();
