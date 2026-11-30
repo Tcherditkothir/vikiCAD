@@ -109,7 +109,9 @@ private:
         ctx.info(QStringLiteral("  net-less copper/artwork  %1 (mechanical + overlay: drawn, "
                                 "not copper)")
                      .arg(st.drawings));
-        ctx.info(QStringLiteral("  designators drawn     %1").arg(st.texts));
+        ctx.info(QStringLiteral("  silk texts            %1  (mirrored in file: %2)")
+                     .arg(st.texts)
+                     .arg(st.textsMirrored));
         ctx.info(QStringLiteral("  entities              %1  (skipped records: %2)")
                      .arg(st.entities)
                      .arg(st.skipped));

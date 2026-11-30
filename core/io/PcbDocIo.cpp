@@ -233,6 +233,7 @@ private:
 
     void nets(const QByteArray& data);
     void components(const QByteArray& data);
+    void texts(const QByteArray& data);
     void polygons(const QByteArray& data);
     void classes(const QByteArray& data);
     void rules(const QByteArray& data);
@@ -417,17 +418,20 @@ void Reader::addArc(const QByteArray& sub, int layer, int netIndex)
 {
     const Vec2d center = pointMm(sub, 13);
     const double radius = rd32(sub, 21) * kUnitMm;
-    const double a0 = f64(sub, 25);
-    const double a1 = f64(sub, 33);
+    // Angles are DEGREES in the file, counter-clockwise; a record whose end
+    // equals its start (0 .. 360) is a FULL circle. Proof, not convention: all
+    // 23 arcs of S5M0PCBA1 read (0, 360), and the .GTO/.GBO plot each of them as
+    // a complete round outline. Read as radians, a 0..360 record means 360 rad
+    // = 57 turns, which draws a star inside the circle instead of the circle.
+    const double a0 = f64(sub, 25) * M_PI / 180.0;
+    const double a1 = f64(sub, 33) * M_PI / 180.0;
     const double width = rd32(sub, 41) * kUnitMm;
     if (radius <= 0.0)
         return;
-    // Declared approximation: an arc becomes a 16-segment polyline.
     double sweep = a1 - a0;
-    while (sweep < 0.0)
+    while (sweep <= 0.0)
         sweep += 2.0 * M_PI;
-    if (sweep < 1e-9)
-        sweep = 2.0 * M_PI;
+    // Declared approximation: an arc becomes a 16-segment polyline.
     constexpr int kSegments = 16;
     std::vector<Vec2d> pts;
     pts.reserve(kSegments + 1);
@@ -472,16 +476,94 @@ void Reader::components(const QByteArray& data)
         const QString ly = kv.value(QStringLiteral("LAYER")).toUpper();
         c.layer = ly == QLatin1String("BOTTOM") ? 32 : 1;
         m_comps.append(c);
-
-        // The designator text is the only board text this reader draws; every
-        // other text of Texts6 stays out (declared in the header).
-        auto t = std::make_unique<TextEntity>(c.pos, 1.5, 0.0, c.designator);
-        const EntityId id = add(std::move(t), 33, "designator", -1);
-        if (Entity* e = m_doc->entity(id))
-            e->setExtraValue(QStringLiteral("pcb.comp"), c.designator);
-        m_res->stats.texts += 1;
     }
     m_res->stats.components = m_comps.size();
+}
+
+// Texts6: u8 record type 5, then TWO length-prefixed sub-records.
+//
+//   sub-record 1  layer (u8 at 0), component index (u16 at 7; 0xFFFF = free
+//                 text), absolute position (2 x int32 at 13), height (int32 at
+//                 21), stroke font (u16 at 25), rotation (double at 27),
+//                 mirrored (u8 at 35), stroke width (int32 at 36); from byte
+//                 40 in the 240-byte form used by both S5M0 boards: isComment
+//                 (40), isDesignator (41).
+//   sub-record 2  legacy 8-bit string: u8 length, then the characters.
+//
+// Every field below was measured on the two S5M0 boards (98 records on
+// PCBA1, 49 designators + 49 comments, all attached to a component):
+//   * X/Y are ABSOLUTE (x 85.6..174.6 mm, y 5.2..60.6 on a board that spans
+//     85..175 by 30..80) — NOT relative to the component;
+//   * they anchor the LOWER-LEFT corner of the ink block: on the 43 records
+//     whose ink the plotter draws clear of any neighbour, the ink's min corner
+//     lands on X/Y within 0.00 mm (median) and 0.79 mm (max, a glyph with a
+//     left side bearing);
+//   * `height` is the cap height in mm (0.7 / 0.8 / 1.524 on these boards) and
+//     `rotation` is in DEGREES counter-clockwise, which is what the earlier
+//     reader got wrong twice: it drew every designator at the component origin,
+//     at a fixed 1.5 mm, unrotated, on layer 33 whatever the record said.
+void Reader::texts(const QByteArray& data)
+{
+    int off = 0;
+    while (off < data.size()) {
+        const int type = uchar(data.at(off));
+        off += 1;
+        if (type != 5) {
+            warn(QStringLiteral("Texts6: unexpected record type %1 at offset %2 — texts "
+                                "after it are not read")
+                     .arg(type)
+                     .arg(off - 1));
+            m_res->stats.skipped += 1;
+            return;
+        }
+        QByteArray sub1, sub2;
+        if (!takeSub(data, off, sub1) || !takeSub(data, off, sub2)) {
+            warn(QStringLiteral("Texts6: truncated text record at offset %1").arg(off));
+            return;
+        }
+        if (sub1.size() < 40) {
+            warn(QStringLiteral("Texts6: text sub-record is %1 bytes (at least 40 needed) — "
+                                "text skipped")
+                     .arg(sub1.size()));
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        const int layer = uchar(sub1.at(0));
+        const int comp = rd16(sub1, 7);
+        const Vec2d pos = pointMm(sub1, 13);
+        const double height = std::abs(s32(sub1, 21)) * kUnitMm;
+        const double rotation = f64(sub1, 27) * M_PI / 180.0;
+        const bool mirrored = uchar(sub1.at(35)) != 0;
+
+        QString text;
+        if (!sub2.isEmpty()) {
+            const int n = std::min(int(uchar(sub2.at(0))), int(sub2.size()) - 1);
+            text = QString::fromLatin1(sub2.mid(1, std::max(0, n)));
+        }
+        if (text.isEmpty() || height <= 0.0) {
+            m_res->stats.skipped += 1;
+            continue;
+        }
+        const bool isDesignator = sub1.size() >= 123 && uchar(sub1.at(41)) != 0;
+        const bool isComment = sub1.size() >= 123 && uchar(sub1.at(40)) != 0;
+        const char* role = isDesignator ? "designator" : (isComment ? "comment" : "text");
+
+        auto t = std::make_unique<TextEntity>(pos, height, rotation, text);
+        const EntityId id = add(std::move(t), layer, role, -1);
+        if (Entity* e = m_doc->entity(id)) {
+            if (comp >= 0 && comp < m_comps.size())
+                e->setExtraValue(QStringLiteral("pcb.comp"), m_comps.at(comp).designator);
+            e->setExtraValue(QStringLiteral("pcb.text"),
+                             isDesignator ? QStringLiteral("designator")
+                                          : (isComment ? QStringLiteral("comment")
+                                                       : QStringLiteral("free")));
+            if (mirrored)
+                e->setExtraValue(QStringLiteral("pcb.mirrored"), true);
+        }
+        m_res->stats.texts += 1;
+        if (mirrored)
+            m_res->stats.textsMirrored += 1;
+    }
 }
 
 void Reader::polygons(const QByteArray& data)
@@ -926,6 +1008,7 @@ bool Reader::run(const altium::Cfb& cfb)
     rules(cfb.stream(QStringLiteral("Rules6/Data")));
     polygons(cfb.stream(QStringLiteral("Polygons6/Data")));
     components(cfb.stream(QStringLiteral("Components6/Data")));
+    texts(cfb.stream(QStringLiteral("Texts6/Data")));
     pads(cfb.stream(QStringLiteral("Pads6/Data")));
     tracks(cfb.stream(QStringLiteral("Tracks6/Data")));
     arcs(cfb.stream(QStringLiteral("Arcs6/Data")));
@@ -936,6 +1019,11 @@ bool Reader::run(const altium::Cfb& cfb)
     m_res->stats.copperObjects = m_res->stats.tracksWithNet + m_res->stats.arcsWithNet
                                  + m_res->stats.viasWithNet + m_res->stats.fillsWithNet
                                  + m_res->stats.regionsWithNet;
+    if (m_res->stats.textsMirrored > 0)
+        warn(QStringLiteral("Texts6: %1 text(s) are mirrored in the file (bottom-overlay "
+                            "artwork); position, rotation and height are applied, the mirror "
+                            "itself is not represented — TextEntity carries no mirror flag")
+                 .arg(m_res->stats.textsMirrored));
     m_doc->commitTransaction();
 
     // The design model rides with the drawing: the .vkd keeps it as the

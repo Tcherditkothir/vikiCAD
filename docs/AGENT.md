@@ -1200,19 +1200,27 @@ an assembly exploded across the scene).
   The drawing lands on per-layer layers named `PCB_<kind>_<n>` (`PCB_Cu_Top`,
   `PCB_Cu_Bottom`, `PCB_Cu_Mid<n>`, `PCB_Overlay_Top`, `PCB_Mech13`, …): pads in
   their size and shape, tracks and arcs at their width, vias as discs, region
-  outlines AND their holes as closed strokes, component designators as text.
+  outlines AND their holes as closed strokes, and the **whole silkscreen**
+  (`Texts6`: designators, comments and free texts) at each record's own absolute
+  position, height, rotation and layer.
+  Arc angles are **degrees** in this format, and a record whose end equals its
+  start (`0 … 360`) is a FULL circle — all 23 arcs of S5M0PCBA1 are of that kind,
+  and the plotter draws each of them as a complete round outline.
   Approximations are named in the warnings: arcs are 16-segment polylines, pad
-  holes and pad rotation beyond the top shape are not drawn, silkscreen texts
-  other than designators are not drawn, fills with a non-zero rotation are drawn
-  axis-aligned.
+  holes and pad rotation beyond the top shape are not drawn, a mirrored text
+  (bottom overlay) keeps position, rotation and height but not the mirroring
+  itself (`TextEntity` has no mirror flag — `pcb.mirrored=true` records it),
+  fills with a non-zero rotation are drawn axis-aligned.
   **Connectivity rides on tags, like the schematic's.** Every entity carries
   `pcb.role` (`pad`, `track`, `arc`, `via`, `fill`, `region`, `region_hole`,
-  `designator`), `pcb.net` (empty = the file's "no net" code 0xFFFF) and
-  `pcb.layer` (Altium layer number); pads also carry `pcb.comp` / `pcb.pad`.
+  `designator`, `comment`, `text`), `pcb.net` (empty = the file's "no net" code
+  0xFFFF) and `pcb.layer` (Altium layer number); pads also carry `pcb.comp` /
+  `pcb.pad`, and so do the texts that name a component.
   `PCBINFO` prints the raw counters of the open board (or of a path given as an
   argument) — named nets, components, pads, pads without net, tracks/arcs/vias/
   fills/regions with the count that carry a net, copper objects, net-less
-  artwork, copper extents, layers. `NETLIST PCB [file.PcbDoc]` prints the board's
+  artwork, silk texts (with the mirrored count), copper extents, layers.
+  `NETLIST PCB [file.PcbDoc]` prints the board's
   nets with their `designator.pad` members and a copper count per net.
   `NETLIST CROSS <sch.vkd|.SchDoc>` loads a schematic through the same
   `openFileAny()` dispatch and compares it with the open board as **sets of

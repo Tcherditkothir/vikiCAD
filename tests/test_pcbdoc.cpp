@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <cmath>
 #include <cstring>
 
 #include <QFile>
@@ -37,6 +38,9 @@
 using namespace viki;
 
 namespace {
+
+// 1 mil = 10 000 internal units.
+constexpr int mil(int v) { return v * 10000; }
 
 void put16(QByteArray& d, int o, quint16 v)
 {
@@ -260,10 +264,57 @@ QByteArray trackRecord(int layer, int net, int x1, int y1, int x2, int y2, int w
     return QByteArray(1, char(4)) + withLength(sub);
 }
 
+// Arcs6: type 1, one 60-byte sub-record. `a0`/`a1` are DEGREES in the file (a
+// record whose end equals its start is a full circle), whatever the earlier
+// reader assumed.
+QByteArray arcRecord(int layer, int net, int cx, int cy, int radius, double a0, double a1,
+                     int width)
+{
+    QByteArray sub(60, '\0');
+    sub[0] = char(layer);
+    put16(sub, 3, quint16(net));
+    put32(sub, 13, quint32(cx));
+    put32(sub, 17, quint32(cy));
+    put32(sub, 21, quint32(radius));
+    putDouble(sub, 25, a0);
+    putDouble(sub, 33, a1);
+    put32(sub, 41, quint32(width));
+    return QByteArray(1, char(1)) + withLength(sub);
+}
+
+// Texts6: type 5, then TWO sub-records — the text object (240 bytes, the length
+// both reference boards use) and the string (u8 length + characters).
+QByteArray textRecord(int layer, int component, int x, int y, int height, double rotationDeg,
+                      bool isDesignator, bool isComment, const QByteArray& text)
+{
+    QByteArray sub1(240, '\0');
+    sub1[0] = char(layer);
+    put16(sub1, 7, quint16(component));
+    put32(sub1, 13, quint32(x));
+    put32(sub1, 17, quint32(y));
+    put32(sub1, 21, quint32(height));
+    put16(sub1, 25, 1); // default stroke font
+    putDouble(sub1, 27, rotationDeg);
+    sub1[35] = 0;                          // not mirrored
+    put32(sub1, 36, quint32(mil(10)));    // stroke width
+    sub1[40] = char(isComment ? 1 : 0);
+    sub1[41] = char(isDesignator ? 1 : 0);
+    QByteArray sub2(1, char(text.size()));
+    sub2.append(text);
+    sub2.append('\0');
+    return QByteArray(1, char(5)) + withLength(sub1) + withLength(sub2);
+}
+
 QByteArray pcbHeader() { return QByteArray("\x13\x00\x00\x00\x13PCB 6.0 Binary File", 27); }
 
-// 1 mil = 10 000 internal units.
-constexpr int mil(int v) { return v * 10000; }
+// The fixture's one silkscreen text: the U1 designator, 2 mil above pad 1, on
+// the top overlay, 0.762 mm high and turned 90 degrees. Position, height and
+// rotation are the file's own — the point of the case below is that the reader
+// no longer invents them from the component.
+QByteArray fixtureDesignatorText()
+{
+    return textRecord(33, 0, mil(470), mil(740), mil(30), 90.0, true, false, "U1");
+}
 
 // The fixture board: two nets, one component, three pads (one without net) and
 // two tracks (one net-less, i.e. artwork rather than copper).
@@ -287,7 +338,7 @@ QVector<StreamSpec> fixtureSpecs()
               asciiRecord("|NAME=71,78,68|NET=0|LAYER=TOP|")});
     // Two storages whose stream is called "Data" but whose content differs: the
     // bare name cannot tell them apart, the full path can.
-    s.append({QStringLiteral("Texts6"), QStringLiteral("Data"), QByteArray("text", 4)});
+    s.append({QStringLiteral("Texts6"), QStringLiteral("Data"), fixtureDesignatorText()});
     return s;
 }
 
@@ -322,7 +373,7 @@ TEST_CASE("PcbDoc: the container is keyed by stream path, not by stream name", "
     REQUIRE(cfb.contains(QStringLiteral("Pads6/Data")));
     REQUIRE(cfb.contains(QStringLiteral("Texts6/Data")));
     REQUIRE(cfb.contains(QStringLiteral("FileHeaderSix")));
-    REQUIRE(cfb.stream(QStringLiteral("Texts6/Data")) == QByteArray("text", 4));
+    REQUIRE(cfb.stream(QStringLiteral("Texts6/Data")) == fixtureDesignatorText());
     REQUIRE(cfb.stream(QStringLiteral("FileHeaderSix")) == pcbHeader());
     REQUIRE(cfb.paths().size() == 7);
 }
@@ -380,6 +431,75 @@ TEST_CASE("PcbDoc: a board reads back net for net, pad for pad", "[pcbdoc]")
     }
     REQUIRE(pads == 3);
     REQUIRE(netted == 2);
+
+    // The silkscreen text carries the FILE's own geometry: position, height,
+    // rotation and layer come from Texts6. The earlier reader invented them —
+    // designator at the component origin, 1.5 mm high, unrotated, on layer 33 —
+    // which is what displaced every text on the S5M0 boards (4.7 mm on average
+    // against the plotted .GTO, 15.3 mm worst).
+    int textEntities = 0;
+    for (const EntityId id : r.document->drawOrder()) {
+        const Entity* e = r.document->entity(id);
+        const auto* t = dynamic_cast<const TextEntity*>(e);
+        if (!t)
+            continue;
+        ++textEntities;
+        REQUIRE(t->text() == QStringLiteral("U1"));
+        REQUIRE(t->position().x == Catch::Approx(470 * 0.0254).margin(1e-9));
+        REQUIRE(t->position().y == Catch::Approx(740 * 0.0254).margin(1e-9));
+        REQUIRE(t->height() == Catch::Approx(30 * 0.0254).margin(1e-9));
+        REQUIRE(t->rotation() == Catch::Approx(M_PI / 2.0).margin(1e-12));
+        const QJsonObject& x = e->extra();
+        REQUIRE(x.value(QStringLiteral("pcb.role")).toString() == QLatin1String("designator"));
+        REQUIRE(x.value(QStringLiteral("pcb.text")).toString() == QLatin1String("designator"));
+        REQUIRE(x.value(QStringLiteral("pcb.comp")).toString() == QLatin1String("U1"));
+        REQUIRE(x.value(QStringLiteral("pcb.layer")).toInt() == 33);
+        const Layer* layer = r.document->layer(t->layerId());
+        REQUIRE(layer != nullptr);
+        REQUIRE(layer->name == QStringLiteral("PCB_Overlay_Top"));
+    }
+    REQUIRE(textEntities == 1);
+}
+
+TEST_CASE("PcbDoc: arc angles are degrees, and 0..360 is a full circle", "[pcbdoc]")
+{
+    // Arcs6 stores its angles in DEGREES. Both S5M0 boards carry only full
+    // circles, written as (0, 360); read as radians that is 360 rad = 57 turns,
+    // and the 16-segment polyline then cuts chords across the circle instead of
+    // following it — a star, not a ring. The plotter is the judge: every one of
+    // those records is a complete round outline in the .GTO/.GBO.
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    QVector<StreamSpec> specs = fixtureSpecs();
+    specs.append({QStringLiteral("Arcs6"), QStringLiteral("Data"),
+                  arcRecord(33, 0xFFFF, mil(600), mil(700), mil(40), 0.0, 360.0, mil(8))});
+    const QString path = writeTemp(dir, "arcs.PcbDoc", buildCfb(specs));
+
+    const PcbDocImportResult r = importPcbDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.stats.arcs == 1);
+    REQUIRE(r.stats.arcsWithNet == 0);
+
+    const double cx = 600 * 0.0254, cy = 700 * 0.0254, radius = 40 * 0.0254;
+    int found = 0;
+    for (const EntityId id : r.document->drawOrder()) {
+        const Entity* e = r.document->entity(id);
+        if (!e || e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("arc"))
+            continue;
+        const auto* poly = dynamic_cast<const PolylineEntity*>(e);
+        REQUIRE(poly != nullptr);
+        REQUIRE(poly->vertices().size() == 17); // 16 segments + the closing point
+        REQUIRE(poly->width() == Catch::Approx(8 * 0.0254).margin(1e-9));
+        for (const PolyVertex& v : poly->vertices())
+            REQUIRE(std::hypot(v.pos.x - cx, v.pos.y - cy) == Catch::Approx(radius).margin(1e-9));
+        // A full turn closes on itself: the last point is the first one.
+        REQUIRE(poly->vertices().front().pos.x == Catch::Approx(poly->vertices().back().pos.x)
+                                                               .margin(1e-9));
+        REQUIRE(poly->vertices().front().pos.y == Catch::Approx(poly->vertices().back().pos.y)
+                                                               .margin(1e-9));
+        ++found;
+    }
+    REQUIRE(found == 1);
 }
 
 TEST_CASE("PcbDoc: refusals name what the file actually is", "[pcbdoc]")

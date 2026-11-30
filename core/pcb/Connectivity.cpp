@@ -77,8 +77,11 @@ Connectivity buildConnectivity(const Document& doc)
                                     x.value(QStringLiteral("pcb.pad")).toString()));
             continue;
         }
-        if (role == QLatin1String("designator"))
-            continue; // a board text, not a conductor
+        // Board text is not a conductor: the importer tags designators, comments
+        // and free texts alike (pcb.role = the kind), and none of them is copper.
+        if (role == QLatin1String("designator") || role == QLatin1String("comment")
+            || role == QLatin1String("text"))
+            continue;
 
         // A pour's holes are drawn as their own rings but belong to the region
         // that carries them: counting them would turn one copper object into

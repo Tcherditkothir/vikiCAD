@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Altium PCB silkscreen: the whole `Texts6` stream, at its own geometry (B1).**
+  The reader used to invent one text per component — at the component origin,
+  1.5 mm high, unrotated, always on layer 33 — and read no `Texts6` record at
+  all. Measured against the project's own Gerber (the judge), that displaced
+  every drawn designator by **4.985 mm on average on S5M0PCBA1** (15.250 mm
+  worst) and **6.509 mm on S5M0PCBB1** (30.176 mm worst), and left 49 + 34
+  comments and every bottom-overlay text out of the drawing. The reader now
+  takes each record's absolute position (the lower-left corner of the ink
+  block), cap height in mm and rotation in degrees, tags it
+  `pcb.role=designator|comment|text` + `pcb.comp`, and applies the record's own
+  layer (`Overlay_Top` / `Overlay_Bottom`). Residual against the Gerber, same
+  method: **0.037 mm mean / 0.000 median / 0.261 max** and **0.049 / 0.000 /
+  0.298**. A mirrored text keeps position, rotation and height but not the
+  mirroring (`pcb.mirrored=true`, declared in a warning). Arc angles are also
+  read as **degrees** now, so the 23 full circles of these boards are rings
+  instead of 57-turn stars. `scripts/pcb-silk-alignment.py` reproduces the
+  measurement from the `.PcbDoc` and its `.GTO`/`.GBO`. Counters that were
+  already proven do not move: nets, pads, copper objects and `PCBDRC`
+  (0 violations, closest pair 0.1016 mm on both boards) are identical; only
+  `silk texts` (49 → 98, 36 → 80) and `entities` change.
+
 - **Gloss / retracing of a route selection, with a guardrail that cannot be talked
   out of (step M7, the last item of R1's top five; the Ctrl+Alt+G gesture Altium
   has and KiCad 9 does not have at all).** `core/pcb/Gloss.{h,cpp}` replaces a

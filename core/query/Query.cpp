@@ -52,7 +52,7 @@ const std::vector<PredicateInfo>& catalogueStorage()
         {QStringLiteral("IsRegion"), 0, QStringLiteral("pcb"),
          QStringLiteral("a region / polygon pour (alias IsPolygon)")},
         {QStringLiteral("IsBoardText"), 0, QStringLiteral("pcb"),
-         QStringLiteral("a board text (designator, alias IsText)")},
+         QStringLiteral("a board text — designator, comment or free text (alias IsText)")},
         // ---- schematic objects (S1/S2: every one of these is a sch.role tag)
         {QStringLiteral("IsWire"), 0, QStringLiteral("sch"), QStringLiteral("a wire")},
         {QStringLiteral("IsBus"), 0, QStringLiteral("sch"), QStringLiteral("a bus")},
@@ -770,7 +770,9 @@ bool evalPredicate(EvalCtx& c, const Node& node, const Facts& f, QString& hardEr
     if (n == QLatin1String("IsVia")) return f.role == QLatin1String("via");
     if (n == QLatin1String("IsFill")) return f.role == QLatin1String("fill");
     if (n == QLatin1String("IsRegion")) return f.role == QLatin1String("region");
-    if (n == QLatin1String("IsBoardText")) return f.role == QLatin1String("designator");
+    if (n == QLatin1String("IsBoardText"))
+        return f.role == QLatin1String("designator") || f.role == QLatin1String("comment")
+               || f.role == QLatin1String("text");
 
     // ---- schematic object types (the sch.role tags of S1/S2)
     if (n == QLatin1String("IsWire")) return f.role == QLatin1String("wire");

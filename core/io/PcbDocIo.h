@@ -31,6 +31,8 @@
 //                                   sub-records (1 = pad designator,
 //                                   5 = size & shape, 6 = per-layer sizes)
 //   Tracks6 Arcs6 Vias6 Fills6      u8 record type, then one length-prefixed
+//   Texts6                          sub-record (11 = region); Texts6 is type 5
+//                                   with TWO sub-records (object, then string)
 //   Regions6                        sub-record (11 = region)
 //   Header / Data                   "Header" of every storage is the record
 //                                   count, "Data" the records themselves.
@@ -55,17 +57,32 @@
 // Entity tags written by this importer:
 //   pad     pcb.role="pad"      pcb.comp=<designator> pcb.pad=<pad designator>
 //   copper  pcb.role="track" | "arc" | "via" | "fill" | "region"
-//   text    pcb.role="designator" pcb.comp=<designator>
+//   text    pcb.role="designator" | "comment" | "text"  pcb.text=<the same word>
+//           pcb.comp=<designator, when the record names a component>
+//           pcb.mirrored=true on a bottom-overlay text the file mirrors
 // Every one of them carries pcb.net=<net name> (empty = the file's "no net"
 // code 0xFFFF) and pcb.layer=<Altium layer number>.
+//
+// Silkscreen text (Texts6) is read whole — designators, comments and free
+// texts — at the record's own position, height, rotation and layer. The
+// earlier reader drew only the designators, and drew each of them at its
+// component's origin, 1.5 mm high, unrotated, on layer 33: on S5M0PCBA1 that
+// displaced 49 of 49 drawn texts by 4.7 mm on average (15.3 mm worst) and put
+// the 8 bottom-overlay texts on the top overlay. Measured against the plotted
+// .GTO/.GBO, the records' own anchors are right to 0.00 mm (median).
+//
+// Arc angles are DEGREES in this format, and a record whose end equals its
+// start (0 .. 360) is a full circle: the plotter draws it as a complete round
+// outline. All 23 arcs of S5M0PCBA1 are of that kind.
 //
 // Limitations, each declared in warnings rather than silently dropped: arcs are
 // drawn as polylines (16 segments), pad holes are not drawn, pad rotation is
 // applied to the top-layer shape only, the per-layer size table (Pads6
 // sub-record 6) is not applied — a pad is drawn at its top-layer size on every
-// layer it sits on — silkscreen texts are not drawn (only the component
-// designators), and the board OUTLINE stream (Board6) is not read — the copper
-// pours in Regions6 already delimit the board.
+// layer it sits on — a mirrored text keeps its position, rotation and height
+// but the mirroring itself is not represented (TextEntity has no mirror flag),
+// and the board OUTLINE stream (Board6) is not read — the copper pours in
+// Regions6 already delimit the board.
 //
 // Pad shapes (sub-record 5 byte 49): 2 = rect, 3 = octagon, 1 = circle when both
 // sides are equal and an OVAL (a stadium — a capsule) when they are not. The
@@ -93,7 +110,8 @@ struct PcbDocStats {
     int fillsWithNet = 0;
     int regionsWithNet = 0;
     int drawings = 0;      // net-less tracks+arcs: mechanical/overlay artwork
-    int texts = 0;         // designators drawn
+    int texts = 0;         // Texts6 records drawn (designators, comments, free)
+    int textsMirrored = 0; // of which carry the file's mirror flag (bottom overlay)
     int entities = 0;      // entities added to the document
     int skipped = 0;       // records of a kind this reader does not draw
     // Classes6 / Rules6 — the design model (S6). Both are counted here and
