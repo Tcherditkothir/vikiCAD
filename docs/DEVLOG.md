@@ -4,6 +4,43 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — Réattribution de l'historique : 104 commits créditaient un tiers (spirosbax)
+
+**Le défaut.** La configuration git de la machine signait avec
+`18212456+Tcherditkothir@users.noreply.github.com`. Or GitHub n'attribue pas un commit d'après le nom porté dans
+l'adresse mais d'après **l'identifiant numérique** qui la précède : `18212456` est le compte **spirosbax**, un tiers
+sans rapport avec le projet. Résultat, l'API GitHub comptait **104 contributions sur 313** au nom de spirosbax, sur
+un dépôt public. Le compte réellement authentifié est `Tcherditkothir`, identifiant `17938622`.
+
+**Preuve, à la source.** `gh api repos/Tcherditkothir/vikiCAD/contributors` → `Tcherditkothir 193`,
+`spirosbax 104`. Et le détail par commit : `github_author=spirosbax` avec l'adresse fautive, y compris sur le merge
+de clôture. Ce n'était donc pas une déduction sur les fichiers, mais la réponse de GitHub.
+
+**Décision de Lex** (2026-11-30, en direct) : laisser spirosbax sur la page publique du projet n'était pas
+acceptable. La réattribution exige de réécrire l'historique — aucune autre voie n'existe, l'auteur fait partie de
+l'empreinte d'un commit.
+
+**Ce qui a été fait.** Sauvegarde complète d'abord : `git bundle --all` →
+`/home/lex/vikicad-backup-20261130-053638.bundle` (3,0 Mo, tout l'historique d'avant). Puis un clone miroir,
+`git filter-repo --email-callback` remplaçant `18212456+Tcherditkothir` par `17938622+Tcherditkothir` dans les
+auteurs **et** les committers, et push forcé sur `main` : `1bebc75 → e7a676b`.
+
+**Vérifications.** `0` commit porte encore l'adresse fautive, `104` portent la bonne, `313` au total. Côté GitHub,
+les commits récents répondent `author=Tcherditkothir`. Et surtout : l'arbre du nouveau HEAD est **le même objet
+git** que celui de l'ancien (`284e540c66ad57d30c928edab8fa849c3b13b6ac` avant et après). Le contenu du dépôt est donc
+rigoureusement identique — seules les métadonnées d'auteur ont changé. Rien n'a été perdu : tout a été réétiqueté.
+
+**Conséquence à connaître.** Les **313 empreintes ont changé**, pas seulement les 104. Les shas cités dans les
+entrées de ce journal, dans les comptes rendus de cartes et dans les rapports antérieurs au 2026-11-30 sont donc des
+références mortes. Pour les traduire, la sauvegarde
+`/home/lex/vikicad-backup-20261130-053638.bundle` contient l'ancienne histoire intacte.
+
+**Pour l'autre clone (Vivi).** Un `git fetch` puis `git reset --hard origin/main` est obligatoire avant tout
+nouveau commit ; dans le cas contraire, son prochain push réintroduit l'ancien historique et l'attribution fautive
+avec lui. Son travail local non poussé, s'il en existe, doit être exporté en patch avant le reset.
+
+---
+
 ## 2026-11-30 (nuit, 3) — INT : l'arbre joint du chantier PCB, inventorié et vérifié ✅
 
 **Mandat.** Carte `t_19433652`. Le dispatcher a *claim* **quatre cartes du même profil à la même seconde**
