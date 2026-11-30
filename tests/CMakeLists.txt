@@ -79,6 +79,7 @@ add_executable(vikicad-tests
     test_pcb_clearance.cpp
     test_pcb_constraints.cpp
     test_crossselect.cpp
+    test_pcb_gloss.cpp
     test_iges_import.cpp
     test_anim_chain.cpp
     test_anim_clip.cpp
