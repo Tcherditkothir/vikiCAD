@@ -55,7 +55,8 @@ privés, unité systemd par exécution) — `ctrl+shift+g` **réellement tapé**
 gloss, `KEYS` à `0 issue(s)`, menu Route avec l'entrée active. **41 vérifications, 0 échec.**
 Suite complète : **728 cas · 719 verts · 9 sautés · 14 857 assertions · 0 échec** (avant :
 721 / 712 / 9 / 14 721 — les 7 cas neufs ajoutent 136 assertions, rien d'existant n'a été
-affaibli). Fusionné et poussé.
+affaibli), en debug et en release ; rejouée sur `main` après fusion. Fusionné (`efe032a`) et
+poussé, `origin/main = efe032a`.
 
 **Limites nommées** (dans le code, pas seulement ici) : le gloss d'un geste ne voit que le cuivre
 du geste tant qu'on n'a pas élargi le scope ; `Tab` n'est le scope de gloss que tant que le gloss
