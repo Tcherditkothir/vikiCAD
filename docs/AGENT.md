@@ -682,6 +682,28 @@ et la taille du plus gros footprint — car le rectangle borne les centres, pas 
 `PCBDRC`. Depuis E4 ce modèle est **journalisé** quand une transaction est ouverte (voir la section
 « The rules are EDITABLE and INSPECTABLE from the screen ») : un geste, un undo.
 
+### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
+
+Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :
+
+- **Transaction** = l'unité d'UNE commande. Toute commande ouvre la sienne (`TransactionScope`), écrit
+  ce qu'elle veut — une entité ou mille, un objet de document ou trois — et la referme ; le journal
+  reçoit **une** entrée. C'est pour ça qu'un routage de dix segments, un placement de dix composants ou
+  une édition de règle se défont d'un seul `UNDO`, et la table mesurée de `tests/test_undo_gesture.cpp`
+  (14 commandes d'édition, `PCBROUTE` → `PCBPOLY`) le prouve ligne par ligne plutôt que de le supposer :
+  `undo 1 | redo 1` partout.
+- **Geste** = l'unité d'UNE action d'utilisateur, qui peut demander plusieurs commandes (coller puis
+  placer, router puis glosser, un script). `Document::beginGesture(nom)` / `endGesture()` **fusionnent**
+  en une seule entrée de journal toutes les transactions commitées entre les deux ; `abortGesture()`
+  applique les inverses en ordre inverse et ne laisse rien. Le nom du geste est celui que `UNDO`
+  imprime. Pendant un geste, `UNDO`/`REDO` **refusent** (un demi-geste n'est pas un état passé) et
+  `stateId()` bouge quand même — le document est modifié avant la fin du geste, le drapeau « non
+  enregistré » ne doit pas mentir. Un geste qui n'a rien écrit n'est **pas** une étape ; l'imbrication
+  est permise et le niveau interne remet ses changements au niveau externe.
+
+Une commande n'a donc jamais à connaître le groupement : elle ouvre une transaction, comme toujours.
+Qui veut une action composite d'un seul `Ctrl+Z` l'annonce au document, pas aux commandes.
+
 ### E5 — le lien schéma↔PCB, visible (vue compagne, sélection croisée, net, navigation)
 
 M3 savait dire le lien ; il ne le **montrait** pas. E5 ouvre l'autre côté **à côté** du document édité :

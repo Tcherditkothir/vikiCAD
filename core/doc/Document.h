@@ -89,8 +89,47 @@ public:
     void commitTransaction();
     void rollbackTransaction();
     bool inTransaction() const { return m_openTransaction != nullptr; }
-    bool canUndo() const { return !m_undoStack.empty(); }
-    bool canRedo() const { return !m_redoStack.empty(); }
+
+    // --- GESTURES: several transactions, ONE undo (PCB-B1)
+    //
+    // A transaction is the unit of ONE COMMAND. A gesture is the unit of one
+    // USER ACTION, which may take several commands: paste then place, route then
+    // gloss, a macro that runs a script of edits. Between beginGesture(name) and
+    // endGesture() every transaction committed in between is COALESCED into a
+    // single journal entry, so one Ctrl+Z takes the whole action back — whatever
+    // the number of commands, entities and document objects it touched.
+    //
+    // The API is deliberately on Document and not on the command layer: commands
+    // stay unaware of grouping (they open one transaction each, as always), and
+    // the journal is the single place that decides how many steps exist.
+    //
+    //  * nesting is allowed: an inner gesture hands its changes to the enclosing
+    //    one, and only the outermost end pushes a step;
+    //  * a gesture that wrote nothing is NOT a step (the same rule a transaction
+    //    that changed nothing follows — an empty Ctrl+Z is a bug, not a feature);
+    //  * endGesture() while a transaction is open is a programming error: the
+    //    transaction must be committed or rolled back first (asserted);
+    //  * undo()/redo() REFUSE while a gesture is open, exactly as they refuse
+    //    while a transaction is open: a half-built gesture is not a past state;
+    //  * abortGesture() applies the inverses of everything the gesture wrote, in
+    //    reverse — the whole action is dropped, not committed in pieces.
+    void beginGesture(const QString& name);
+    void endGesture();
+    void abortGesture();
+    bool inGesture() const { return !m_gestureStack.empty(); }
+    int gestureDepth() const { return int(m_gestureStack.size()); }
+    // Commands coalesced into the open (innermost) gesture so far.
+    int gestureTransactionCount() const
+    {
+        return m_gestureStack.empty() ? 0 : m_gestureStack.back().transactions;
+    }
+    // Journal depth: how many Ctrl+Z separate the current state from the state
+    // the document had as built/loaded. What the PCB-B1 table is measured with.
+    int undoDepth() const { return int(m_undoStack.size()); }
+    int redoDepth() const { return int(m_redoStack.size()); }
+
+    bool canUndo() const { return !m_undoStack.empty() && !inGesture(); }
+    bool canRedo() const { return !m_redoStack.empty() && !inGesture(); }
     // Return the name of the undone/redone transaction, empty if none.
     QString undo();
     QString redo();
@@ -99,10 +138,11 @@ public:
     // (an abandoned redo branch, or eviction by the capped undo stack,
     // retires them forever), so "same state as the one last saved" is a
     // plain id comparison — that is the GUI's unsaved-changes flag.
-    uint64_t stateId() const
-    {
-        return m_undoStack.empty() ? 0 : m_undoStack.back().stateId;
-    }
+    //
+    // Tracked explicitly rather than read off the undo stack: during a GESTURE the
+    // document changes while no step has been pushed yet, and a dirty flag that
+    // said "nothing to save" in the middle of a paste-then-place would be a lie.
+    uint64_t stateId() const { return m_currentStateId; }
 
     // --- layers
     const std::vector<Layer>& layers() const { return m_layers; }
@@ -287,10 +327,22 @@ private:
 
     std::unique_ptr<Transaction> m_openTransaction;
     uint64_t m_stateCounter = 0; // last assigned Transaction::stateId
+    // The state the document is IN (see stateId()): 0 = as built/loaded, else the
+    // id of the last applied transaction. Kept apart from m_undoStack.top() so a
+    // gesture in progress still reads as "modified".
+    uint64_t m_currentStateId = 0;
     QJsonObject m_modifyBefore;
     std::vector<Transaction> m_undoStack;
     std::vector<Transaction> m_redoStack;
     static constexpr size_t kMaxUndo = 100;
+
+    // One open gesture: the coalesced journal entry being built, and how many
+    // commands' transactions have been folded into it (the report says it).
+    struct GestureLevel {
+        Transaction tx;
+        int transactions = 0;
+    };
+    std::vector<GestureLevel> m_gestureStack;
 
     std::vector<SketchInfo> m_sketches;
     int64_t m_nextSketchId = 1;

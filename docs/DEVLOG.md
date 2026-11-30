@@ -4,6 +4,84 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-B1 : un geste = un Ctrl+Z — la table mesurée, et le groupement composite ✅
+
+**Périmètre.** Carte `t_6ffe1189`, née du verdict praticien du 2026-11-29 (« un routage défait en
+10 Ctrl+Z au lieu d'un : le premier manque que je ressentirais en passant d'Altium à vikiCAD »).
+La carte demandait de **mesurer avant d'écrire** : par commande d'édition, combien d'`UNDO` ramènent au
+digest initial.
+
+**Ce que la mesure dit.** Le journal de `Document` a **une transaction = une entrée**, et chaque
+commande d'édition ouvre déjà la sienne avec `TransactionScope`, quel que soit le nombre d'entités
+qu'elle touche. Le défaut nommé par le praticien **ne se reproduit pas au niveau des commandes** :
+14/14 lignes à `undo 1 | redo 1`. Table mesurée par `tests/test_undo_gesture.cpp` (le vrai
+`CommandProcessor`, digest avant → commande → `UNDO` → digest avant identique → `REDO` → digest après
+identique), sur des scènes construites dans le test :
+
+| Commande d'édition | UNDO pour revenir | REDO pour refaire |
+|---|---|---|
+| `PCBROUTE` une ligne, 2 hops | 1 | 1 |
+| `PCBROUTE` geste interactif, 3 hops + Entrée | 1 | 1 |
+| `PCBTRACKMOVE` (bout d'une route de 3 segments) | 1 | 1 |
+| `PCBTRACKDEL NET` (route entière d'un net) | 1 | 1 |
+| `PCBDRAG COMPONENT` (pads + designator) | 1 | 1 |
+| `REPOSITION` (2 composants, origines suivies) | 1 | 1 |
+| `ARRANGE` (2 composants dans un rectangle) | 1 | 1 |
+| `PCBGLOSS WHERE IsTrack` (fusion de 3 segments) | 1 | 1 |
+| `RULESET APPLY` (set stagé mis en force) | 1 | 1 |
+| `PCBRULE SET` (valeur d'une règle) | 1 | 1 |
+| `MOVE3D` (un solide) | 1 | 1 |
+| `MOVE` 2D (un jeu de deux lignes) | 1 | 1 |
+| `ERASE` 2D (un jeu de deux lignes) | 1 | 1 |
+| `PCBPOLY` (création d'une zone de cuivre) | 1 | 1 |
+
+Chaque ligne a aussi de quoi ne pas être vide : `verify` compte le cuivre écrit (3 pistes pour le
+routage interactif, 2 pour la ligne, 1 après la fusion de gloss), vérifie que les deux composants du
+placement ont bougé **et** que leur origine Components6 a suivi, etc. Un refus silencieux ne peut donc
+pas passer pour un succès.
+
+**Livré — l'unité qui manquait : le GESTE.** `Document::beginGesture(nom)` / `endGesture()` /
+`abortGesture()` : entre les deux, **chaque transaction commitée est fusionnée** dans une seule entrée
+de journal, donc une seule action d'utilisateur faite de plusieurs commandes (coller puis placer,
+router puis glosser, un script) se défait d'un `Ctrl+Z`. Règles, toutes prouvées : imbrication (le
+niveau interne remet ses changements au niveau externe), geste vide = pas d'étape, `UNDO`/`REDO`
+refusent pendant un geste ouvert (un demi-geste n'est pas un état passé), `abortGesture()` applique les
+inverses en ordre inverse et ne laisse rien. `stateId()` a dû être **découplé** de la pile d'undo
+(`m_currentStateId`) : pendant un geste le document est déjà modifié alors qu'aucune étape n'est encore
+poussée, et un drapeau « non enregistré » qui dirait le contraire mentirait. Nouveaux accesseurs de
+diagnostic : `undoDepth()`, `redoDepth()`, `gestureDepth()`, `gestureTransactionCount()`.
+
+**Aucune commande actuelle n'a besoin du groupement** — c'est la conclusion de la table, et je l'écris
+plutôt que d'inventer un client : les 14 commandes sont déjà à 1. L'API existe pour l'action composite
+qui **traverse plusieurs commandes** (le cas nommé : une action de panneau ou de macro qui enchaîne
+deux éditions), et le contrat qui la garde vivante est dans `tests/test_undo_gesture.cpp`
+(`[gesture]`, 5 cas) : deux commandes dans un geste → une étape ; `abort` → rien ; imbrication ;
+geste vide ; et **une édition du modèle de design + une édition d'entité dans le même geste → une
+étape** (les deux sortes de `Change` fusionnent ensemble).
+
+**Piège d'instrument, mesuré ici.** `queryjson::documentDigest` ne couvre que les **entités** (par
+contrat). Une édition de règle le laisse donc inchangé : avec ce seul digest, les lignes `RULESET
+APPLY` et `PCBRULE SET` rendaient `moved:false` et leur profondeur d'undo était **illisible** — un
+instrument qui ne peut pas échouer n'est pas une preuve. La mesure utilise donc `stateDigest` =
+`documentDigest` ⊕ `pcb::designHash(pcbDesign)` ⊕ `pcbComponents`, c'est-à-dire exactement ce que le
+journal sait restaurer. Le contrat public de `documentDigest` n'a pas été touché.
+
+**Preuves.** `tests/test_undo_gesture.cpp` : 5 cas / 155 assertions, tous verts. Suite complète :
+**713 cas · 704 verts · 9 sautés · 14 607 assertions · 0 échec** en debug **et** en release (avant :
+708/699/9/14 452 ; les 9 sautés = kits PCB absents de BigB). Aucun test existant modifié ni affaibli :
+M3 (`test_crossselect`), E3 (`test_pcb_route`), E4 (`test_pcb_rules_ui`), A3 (`test_pcb_drag`), A4
+(`test_pcb_polygon`) passent tels quels. Pas de code GUI touché, donc `gui-smoke.sh` non relancé.
+
+**Limites nommées.** (1) Aucun consommateur GUI du geste : l'API est livrée parce que la carte
+l'exige, prouvée par tests, mais aucune action de l'interface n'enchaîne encore deux commandes — le
+premier client naturel est le « coller puis placer », à câbler dans une carte d'interface. (2) Un
+`endGesture()` alors qu'une transaction est ouverte est une **erreur de programmation** (assert) ; en
+release elle est silencieuse, comme tout `assert`. (3) La table est mesurée sur des scènes construites
+dans le test, pas sur `S5M0PCBA1` : le routage y a déjà sa preuve E3 sur la vraie carte, et le
+groupement ne dépend pas de la géométrie.
+
+---
+
 ## 2026-11-30 — PCB-A4 : zones de cuivre — créer, éditer le contour, reconstruire avec les clearances ✅
 
 **Périmètre.** Carte `t_fea013ec`. `grep -i 'polygon|zone'` dans `core/cmd/CommandsPcb.cpp` ne rendait

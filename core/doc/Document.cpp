@@ -119,12 +119,81 @@ void Document::commitTransaction()
         return;
     if (!m_openTransaction->changes.empty()) {
         m_openTransaction->stateId = ++m_stateCounter;
-        m_undoStack.push_back(std::move(*m_openTransaction));
-        if (m_undoStack.size() > kMaxUndo)
-            m_undoStack.erase(m_undoStack.begin());
-        m_redoStack.clear();
+        m_currentStateId = m_openTransaction->stateId;
+        if (!m_gestureStack.empty()) {
+            // Inside a gesture the step is NOT pushed: it is folded into the
+            // gesture's entry, so the whole action is one Ctrl+Z (PCB-B1). The
+            // change list order is the write order, which is what the inverse
+            // walk needs.
+            GestureLevel& level = m_gestureStack.back();
+            for (Change& c : m_openTransaction->changes)
+                level.tx.changes.push_back(std::move(c));
+            ++level.transactions;
+        } else {
+            m_undoStack.push_back(std::move(*m_openTransaction));
+            if (m_undoStack.size() > kMaxUndo)
+                m_undoStack.erase(m_undoStack.begin());
+            m_redoStack.clear();
+        }
     }
     m_openTransaction.reset();
+    notifyChanged();
+}
+
+void Document::beginGesture(const QString& name)
+{
+    assert(!m_openTransaction && "beginGesture with an open transaction");
+    GestureLevel level;
+    level.tx.name = name;
+    m_gestureStack.push_back(std::move(level));
+}
+
+void Document::endGesture()
+{
+    if (m_gestureStack.empty())
+        return;
+    assert(!m_openTransaction && "endGesture with an open transaction — commit it first");
+    GestureLevel level = std::move(m_gestureStack.back());
+    m_gestureStack.pop_back();
+    // A gesture that wrote nothing is not a step in the journal: the same rule a
+    // transaction with no change follows, so an empty Ctrl+Z cannot appear.
+    if (level.transactions == 0 || level.tx.changes.empty()) {
+        notifyChanged();
+        return;
+    }
+    if (!m_gestureStack.empty()) {
+        GestureLevel& parent = m_gestureStack.back();
+        for (Change& c : level.tx.changes)
+            parent.tx.changes.push_back(std::move(c));
+        parent.transactions += level.transactions;
+        notifyChanged();
+        return;
+    }
+    // Outermost: the coalesced entry becomes ONE journal step, named after the
+    // gesture (that is the name the GUI's undo tooltip and the CLI print).
+    level.tx.stateId = ++m_stateCounter;
+    m_currentStateId = level.tx.stateId;
+    m_undoStack.push_back(std::move(level.tx));
+    if (m_undoStack.size() > kMaxUndo)
+        m_undoStack.erase(m_undoStack.begin());
+    m_redoStack.clear();
+    notifyChanged();
+}
+
+void Document::abortGesture()
+{
+    if (m_gestureStack.empty())
+        return;
+    assert(!m_openTransaction && "abortGesture with an open transaction — roll it back first");
+    // The whole action is dropped, in reverse write order — the same walk
+    // rollbackTransaction does, over every command the gesture folded in.
+    for (auto level = m_gestureStack.rbegin(); level != m_gestureStack.rend(); ++level)
+        for (auto it = level->tx.changes.rbegin(); it != level->tx.changes.rend(); ++it)
+            applyInverse(*it);
+    m_gestureStack.clear();
+    // The document is back to the state the last pushed step leads to (or to
+    // as-built when the gesture was the first action).
+    m_currentStateId = m_undoStack.empty() ? 0 : m_undoStack.back().stateId;
     notifyChanged();
 }
 
@@ -142,7 +211,9 @@ void Document::rollbackTransaction()
 
 QString Document::undo()
 {
-    if (m_undoStack.empty() || m_openTransaction)
+    // A half-built gesture is not a past state: refuse, exactly as an open
+    // transaction is refused (END GESTURE / ABORT GESTURE decide first).
+    if (m_undoStack.empty() || m_openTransaction || !m_gestureStack.empty())
         return {};
     Transaction tx = std::move(m_undoStack.back());
     m_undoStack.pop_back();
@@ -150,19 +221,21 @@ QString Document::undo()
         applyInverse(*it);
     const QString name = tx.name;
     m_redoStack.push_back(std::move(tx));
+    m_currentStateId = m_undoStack.empty() ? 0 : m_undoStack.back().stateId;
     notifyChanged();
     return name;
 }
 
 QString Document::redo()
 {
-    if (m_redoStack.empty() || m_openTransaction)
+    if (m_redoStack.empty() || m_openTransaction || !m_gestureStack.empty())
         return {};
     Transaction tx = std::move(m_redoStack.back());
     m_redoStack.pop_back();
     for (const Change& change : tx.changes)
         applyForward(change);
     const QString name = tx.name;
+    m_currentStateId = tx.stateId;
     m_undoStack.push_back(std::move(tx));
     notifyChanged();
     return name;
