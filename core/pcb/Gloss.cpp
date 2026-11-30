@@ -223,7 +223,6 @@ private:
     std::vector<Shape> m_pours;   // region outlines (the DRC cannot see them)
     QSet<QString> m_pairNets;
     QStringList m_pairNames;
-    bool m_haveModel = false;
 };
 
 void Glosser::collect()
@@ -681,7 +680,6 @@ GlossReport Glosser::run()
                                            "guardrail answers nothing, so every chord is accepted "
                                            "on geometry alone — PCBRULES FILE <board.PcbDoc> gives "
                                            "the model back"));
-    m_haveModel = !m_rules.empty() && !m_classes.empty();
 
     // Differential pairs first: they decide which tracks are out of reach, and
     // the report must say so even when nothing else changes.
