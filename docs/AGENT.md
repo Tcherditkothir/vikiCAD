@@ -2532,6 +2532,43 @@ $CLI connect exec "PCBRATSNEST NET NetD10_1"
 #   pad D10.1 (137.794997,56.199987) -> pad R114.1 (137.300002,52.150007)  4.080117 mm  layer 1
 ```
 
+**Le routage guidé d'un paquet de nets (`ACTIVEROUTE`, M8).** Altium's ActiveRoute, réduit à ce qui se
+prouve : un paquet de nets suit un **guide tracé à la main** (la « rivière »), chaque net dans sa voie,
+chaque voie sur **sa** largeur de règle et espacée de **la** clearance de règle. Le calcul est dans
+`pcb/ActiveRoute`.
+
+```
+ACTIVEROUTE NET <nom> NET <nom> … GUIDE <x,y> <x,y> … [LAYER <n>]
+            [MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] [GAP <mm>] [NOGLOSS]
+```
+
+| ce que le geste demande | ce qu'il répond |
+|---|---|
+| quels nets | au moins deux. Un net **déjà complet** est sauté et compté ; un net qui rate **deux** connexions ou plus est **refusé en le nommant** (le geste route UNE connexion par net) ; un net déclaré paire différentielle est refusé (le router à moitié est exactement l'échec que R1 décrit) |
+| d'où part chaque voie | le **ratsnest** (A1) : les deux ancres de la connexion manquante sont les centres de pastille à joindre |
+| l'ordre des voies | dérivé, jamais tapé : l'ordre des ancres sur la normale du **premier** segment du guide — c'est ce qui empêche les entrées et les sorties de se croiser |
+| à quelle distance du guide | la voie est **semée sur son propre ancrage** puis poussée vers l'extérieur seulement si le pas l'exige (`GAP` ajoute des mm) : un empilement centré ferait traverser la pastille du voisin à chaque entrée |
+| le pas entre deux voies | `largeur_i/2 + GAP de la règle + largeur_{i+1}/2`, demandés par `requiredClearance` (la même chaîne que `PCBDRC`). Un pas que personne ne répond est un **refus nommé**, jamais un zéro |
+| la largeur d'une voie | `PREFEREDWIDTH` (ou `MINLIMIT`) de la règle Width, via `resolveRouteStyle` — la même chaîne que `PCBROUTE` |
+| quand c'est mesuré | **avant d'écrire** : un passage de mesure sur chaque tronçon de chaque voie avec `probeSegment`. En `STOP`, un tronçon refusé annule **tout le paquet** (aucune écriture, aucun pas de journal) |
+| quand ça négocie | en `WALKAROUND`/`PUSHSHOVE`/`IGNORE` le passage de mesure est la référence et l'écriture négocie tronçon par tronçon avec les modes de C1 ; un refus y fait **annuler la transaction** par l'appelant, donc jamais de demi-paquet |
+| à l'arrivée | le cuivre écrit est **glossé** (C2) : soudures colinéaires fusionnées, coins remplacés par leur corde si la clearance tient. Compté : mm gagnés, refus par cause |
+| la preuve que ça relie | après écriture, le **ratsnest** est recalculé par net : `edges=0` est la seule réponse qui vaut « la voie joint ses deux pastilles » |
+| l'annulation | une seule `TransactionScope` : **un** `UNDO` ramène tout le paquet (`journal 1 → 2`) |
+
+```sh
+$CLI open board.PcbDoc --exec "PCBTRACKDEL NET NetD10_1" --exec "PCBTRACKDEL NET NetD10_2" \
+     --exec "ACTIVEROUTE NET NetD10_1 NET NetD10_2 GUIDE 139,55.8 139,52.5 LAYER 1"
+# corridor    3.3000 mm of guide · bundle 4.0100 mm wide · 9 hop(s) measured, 0 refused
+# lane 0 NetD10_1 offset -1.2050 mm · width 0.2000 mm from PREFEREDWIDTH of Width · 3 segment(s) · connected
+# DRC         0 violation(s) before → 0 after
+# document    491536dd… → bffdecbe…  (one transaction 'ACTIVEROUTE': a single UNDO …)
+```
+
+Deux limites sont **nommées dans l'en-tête** et pas cachées : le guide est une polyligne de coordonnées (le
+tracé à la souris dans le canevas n'est pas encore branché sur ce moteur), et une voie ne change pas de
+couche (pas de via : la décision de pile appartient à un autre geste).
+
 
 **Le filtre (F12), dans l'interface.** Une entrée de requête au-dessus du canevas (`Filtre`), trois gestes,
 tous routés par le `CommandProcessor` unique :

@@ -4,6 +4,85 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-B6 / M8 : ActiveRoute — un paquet de nets routé sur un guide, mesuré avant d'écrire ✅
+
+**Périmètre.** Carte `t_3ee03b8c`, branche `bigb/pcb-activeroute`. Dernière carte de la file, volontairement :
+le verdict praticien du 2026-11-29 (`t_9fec9cf5`) classe M8 **n°6** — « utile mais plus tard, c'est un
+multiplicateur au-dessus d'un routage mono-net push-and-shove solide + gloss (M7 livré), pas un fondement »
+— et la marque **[non jugé]** : « un moteur de routage ne se juge pas sur la doc — à essayer sur un paquet de
+nets de S5M0 ». Les prérequis étaient là (C1 `76b0461`, C2 `5b276b7`, A1, B2 `f34767a`) ; la carte a donc pu
+mesurer au lieu de promettre.
+
+**Ce qui est livré.** `core/pcb/ActiveRoute.{h,cpp}` + `ACTIVEROUTE` (`core/cmd/CommandsPcbActiveRoute.cpp`).
+
+```
+ACTIVEROUTE NET <nom> NET <nom> … GUIDE <x,y> <x,y> … [LAYER <n>]
+            [MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] [GAP <mm>] [NOGLOSS]
+```
+
+Quatre décisions portent tout le reste, et chacune est une réponse à un piège mesuré :
+
+1. **Les voies ne sont pas empilées au centre, elles sont SEMÉES sur leur propre ancrage** puis poussées
+   vers l'extérieur seulement si le pas l'exige. Un empilement centré (la première version) dessine chaque
+   entrée en travers de la pastille du voisin : mesuré sur le paquet réel, la voie 0 partait de
+   (137.795, 56.2) pour entrer à x = 139.19, c'est-à-dire à droite du centre de D10.2. Le semis supprime le
+   problème par construction, et `GAP` ne déplace que ce qui doit l'être.
+2. **Le pas est demandé, jamais supposé** : `largeur_i/2 + GAP + largeur_{i+1}/2`, la largeur par
+   `resolveRouteStyle` (la chaîne de `PCBROUTE`) et le GAP par `requiredClearance` (la chaîne de `PCBDRC`).
+   Un pas que ni règle ni matrice ne répond est un **refus nommé** — un paquet dont les voies n'ont aucune
+   distance à tenir n'est pas un paquet.
+3. **Mesurer avant d'écrire, puis négocier.** Un passage de mesure sur **chaque tronçon de chaque voie**
+   (`probeSegment`) précède toute écriture. En `STOP` un tronçon refusé annule **tout le paquet** : c'est
+   le critère d'arrêt de la carte, et il est prouvé (mur en travers → 3 tronçons refusés, digest
+   inchangé, aucun pas de journal). Avec un mode de C1 le passage de mesure est la référence et
+   l'écriture négocie tronçon par tronçon ; un refus y fait annuler la transaction par l'appelant, donc
+   jamais de demi-paquet.
+4. **La connexion se prouve, elle ne se suppose pas** : après écriture, le ratsnest (A1) est recalculé
+   **par net**. `edges=0` est la seule réponse qui vaille « la voie joint ses deux pastilles » — une piste
+   écrite n'est pas une piste qui relie.
+
+**Preuve 1 — le paquet réel de `S5M0PCBA1`** (les trois nets LED de D10 : `NetD10_1`, `NetD10_2`,
+`NetD10_4`, six pastilles, six pistes ; guide `139,55.8 → 139,52.5`, couche 1). Le **même instrument**
+mesure l'avant et l'après — c'est la ligne `before` de la commande, qui lit le cuivre de la carte avant de
+sauter les nets déjà routés :
+
+| | pistes | coins | longueur |
+|---|---|---|---|
+| route Altium d'origine | 6 | 3 | **12.5731 mm** |
+| `ACTIVEROUTE` (après gloss) | 6 | 3 | **12.2026 mm** |
+
+3 nets routés, 0 refusé, **9 tronçons mesurés / 0 refusé**, chaque voie à 0.2000 mm venant de
+`PREFEREDWIDTH` de la règle `Width`, chaque voie `connected` (ratsnest `edges=0`), `PCBDRC`
+**0 violation avant → 0 après** (plus proche paire 0.1016 mm, celle de la carte), **un** `UNDO` pour tout
+le paquet (`journal 4 → 5`, un seul pas). Le gloss a fait 3 redressements et gagné 0.3810 mm sans un seul
+refus. Rejouable : **`scripts/pcb-activeroute-proof.sh`** (15 vérifications, sortie brute à l'appui).
+
+**Preuve 2 — le banc jouet** (`tests/test_pcb_activeroute.cpp`, 8 cas / 141 assertions) : trois nets sur
+deux rangées de pastilles, chaque voie sur la largeur de la règle (0.2000 mm, vérifié sur l'entité), aucun
+chevauchement (DRC 0, plus proche 0.30 mm entre deux voies de 0.2), `edges=0` par net, **un** undo qui
+ramène le digest exactement ; `GAP 0.3` pousse la voie 1 de 0.0 à 0.2 mm et la voie 2 à 0.9 mm (le pas
+mesuré, pas deviné) avec la carte toujours à 0 violation ; un mur d'un autre net en travers → **rien
+d'écrit**, digest bit-à-bit identique, refus nommé avec les deux distances ; le même mur en `IGNORE` →
+écrit et `PCBDRC` nomme ≥ 3 violations (la preuve que le mode **descend** dans `pcb/Route.cpp` au lieu
+d'être lu puis jeté) ; un net à trois îlots → refusé en le nommant (« misses 2 connections »), un net déjà
+complet → sauté et compté ; et la géométrie seule : mitre exacte à 90° des deux côtés, guide qui revient
+sur lui-même ou tourne trop sec → refus nommant le sommet.
+
+**Compteurs.** Suite complète en debug : **768 cas · 759 verts · 9 sautés · 19 125 assertions · 0 échec**
+(avant : 760 / 751 / 9 / 18 982) — +8 cas, +143 assertions, aucun cas vert devenu rouge.
+
+**Écarts nommés.** (1) Le guide est une **polyligne de coordonnées** : le tracé à la souris dans le canevas
+n'est pas branché sur ce moteur (le geste interactif demanderait sa carte — la commande, elle, est
+pilotable, rejouable et prouvable). (2) **Pas de via** : un paquet est routé sur une seule couche ; changer
+de couche par voie est une décision de pile par voie, pas de clearance. (3) **Une connexion par net** : un
+net dont le cuivre est en trois îlots est refusé, jamais routé à moitié. (4) **Hors carte, et dit** : pin
+swapping, contrôle de méandre, paires différentielles (une paire déclarée est refusée, la router comme deux
+voies indépendantes étant exactement l'échec que R1 décrit) — chacun demanderait sa carte. (5) Les
+**queues** (pastille → corridor) sont droites : la rivière est la forme, les queues ne font que la
+rejoindre.
+
+---
+
 ## 2026-11-30 — PCB-B5 / M9 : les dimensions de pad par couche, et un DRC qui mesure la couche ✅
 
 **Périmètre.** Carte `t_252cd35b`, branche `bigb/pcb-padstack`. Verdict praticien du 2026-11-29

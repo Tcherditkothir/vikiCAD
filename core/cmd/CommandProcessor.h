@@ -154,6 +154,9 @@ void registerQueryCommands(CommandProcessor& processor);
 void registerPcbInspectCommands(CommandProcessor& processor);
 // PCB-A1 — the ratsnest: the connections a board still misses (PCBRATSNEST).
 void registerPcbRatsnestCommands(CommandProcessor& processor);
+// M8 (PCB-B6) — ACTIVEROUTE: a bundle of nets routed along a hand-drawn guide,
+// one lane per net (pcb/ActiveRoute.h).
+void registerPcbActiveRouteCommands(CommandProcessor& processor);
 // M5c — constraints stated on the schematic and the headless Constraint
 // Manager (SCHCONSTRAINT, PCBCONSTRAINT).
 void registerConstraintCommands(CommandProcessor& processor);

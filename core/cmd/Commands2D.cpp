@@ -838,6 +838,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerQueryCommands(p);
     registerPcbInspectCommands(p);
     registerPcbRatsnestCommands(p);
+    registerPcbActiveRouteCommands(p);
     registerConstraintCommands(p);
     registerFeatEditCommands(p);
     registerSubShapeOpCommands(p);
