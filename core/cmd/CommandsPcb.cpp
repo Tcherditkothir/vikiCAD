@@ -1140,6 +1140,9 @@ public:
                 }
                 const pcb::DrcReport rep =
                     pcb::runDrc(*imp.document, imp.classSet, imp.ruleLibrary);
+                // M10: the DRC panel lists THIS report, with the object ids it
+                // carries, so a violation is a row you can click.
+                ctx.setLastDrc(rep, QFileInfo(args.at(1)).fileName());
                 for (const QString& line :
                      pcb::drcToText(rep, QFileInfo(args.at(1)).fileName()).split(QLatin1Char('\n')))
                     ctx.info(line);
@@ -1158,6 +1161,7 @@ public:
         }
         pcb::pcbDesignFromJson(design, classes, lib, matrix);
         const pcb::DrcReport rep = pcb::runDrc(ctx.doc(), classes, lib, matrix);
+        ctx.setLastDrc(rep, QStringLiteral("the open board"));
         for (const QString& line : pcb::drcToText(rep, QStringLiteral("the open board")).split(QLatin1Char('\n')))
             ctx.info(line);
         return Step::done();

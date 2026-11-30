@@ -95,8 +95,9 @@ void NetIndex::rebuild(const Document& doc)
     m_built = true;
     lastRebuildMicros = timer.nsecsElapsed() / 1000;
     lastSyncMicros = lastRebuildMicros;
-    lastSyncRescan = true;
-    lastSyncTouched = int(m_members.size());
+    lastUpdateMicros = lastRebuildMicros;
+    lastUpdateRescan = true;
+    lastUpdateTouched = int(m_members.size());
 }
 
 bool NetIndex::sync(const Document& doc)
@@ -109,9 +110,9 @@ bool NetIndex::sync(const Document& doc)
     }
     const uint64_t now = doc.revision();
     if (now == m_revision) {
+        // Nothing moved: record the CALL's cost only. The last real update is
+        // still the one worth reporting.
         lastSyncMicros = timer.nsecsElapsed() / 1000;
-        lastSyncTouched = 0;
-        lastSyncRescan = false;
         return true;
     }
     std::vector<EntityId> changed;
@@ -127,8 +128,9 @@ bool NetIndex::sync(const Document& doc)
     }
     m_revision = now;
     lastSyncMicros = timer.nsecsElapsed() / 1000;
-    lastSyncTouched = int(changed.size());
-    lastSyncRescan = false;
+    lastUpdateMicros = lastSyncMicros;
+    lastUpdateTouched = int(changed.size());
+    lastUpdateRescan = false;
     return true;
 }
 
@@ -503,8 +505,9 @@ QJsonObject NetIndex::toJson() const
         {QStringLiteral("live"), QJsonObject{
              {QStringLiteral("revision"), qint64(m_revision)},
              {QStringLiteral("lastMicros"), double(lastSyncMicros)},
-             {QStringLiteral("lastTouched"), lastSyncTouched},
-             {QStringLiteral("lastRescan"), lastSyncRescan},
+             {QStringLiteral("updateMicros"), double(lastUpdateMicros)},
+             {QStringLiteral("lastTouched"), lastUpdateTouched},
+             {QStringLiteral("lastRescan"), lastUpdateRescan},
              {QStringLiteral("rebuildMicros"), double(lastRebuildMicros)},
          }},
     };

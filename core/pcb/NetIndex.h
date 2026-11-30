@@ -28,7 +28,7 @@
 // it what changed (Document::entityChangesSince) and patching only those
 // entities — no rescan. When the document cannot answer (a revision older than
 // its capped log, or a first build), `sync()` falls back to a full rebuild and
-// SAYS SO in `lastSyncRescan`. Both costs are measured in microseconds and
+// SAYS SO in `lastUpdateRescan`. Both costs are measured in microseconds and
 // kept, so the report about « le vif » is a number, not an opinion.
 namespace viki {
 namespace pcb {
@@ -104,10 +104,15 @@ public:
     QString digest() const;
     QJsonObject toJson() const;
 
-    // The last sync's cost. `lastSyncRescan` says which path answered.
+    // The last sync's cost. `lastUpdateRescan` says which path answered.
+    // `lastSyncMicros` is the cost of the last CALL (a no-op call is ~0), while
+    // the lastUpdate* trio describes the last call that actually MOVED something:
+    // a panel that repaints without a mutation must not overwrite the proof with
+    // a zero.
     qint64 lastSyncMicros = 0;
-    int lastSyncTouched = 0; // entities re-read by the delta path
-    bool lastSyncRescan = false;
+    qint64 lastUpdateMicros = 0;
+    int lastUpdateTouched = 0; // entities re-read by the delta path
+    bool lastUpdateRescan = false;
     qint64 lastRebuildMicros = 0; // the cost of a full build, for the report
 
 private:

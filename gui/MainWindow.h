@@ -28,6 +28,8 @@ class CommandBar;
 class OcctViewWidget;
 class BoardSetupPanel;
 class RuleInspectorPanel;
+class NetPanel;
+class DrcPanel;
 class LayerPanel;
 class PropertiesPanel;
 class AssemblyPanel;
@@ -149,6 +151,13 @@ private:
     bool linkFocusOn(const QString& ref);
     // Net highlight on both sides (counts computed in core, shown here).
     void applyLinkNet(const QString& net, int primaryObjects, int companionObjects);
+    // M10 — the cross-probe both ways: a row in the Nets tree selects and
+    // centres on the board (and on the sheet when the link is open); a click on
+    // the board selects the net's row in the tree.
+    void focusNet(const QString& net);
+    void focusComponent(const QString& designator);
+    void focusObjects(const std::vector<EntityId>& ids);
+    void followCanvasSelection(); // canvas -> tree
     // The captions + the link row of `query ui`.
     void refreshLinkBadges();
     QJsonObject linkJson() const;
@@ -165,6 +174,8 @@ private:
     LayerPanel* m_layerPanel = nullptr;
     BoardSetupPanel* m_boardSetupPanel = nullptr;   // E4: the design model, editable
     RuleInspectorPanel* m_ruleInspectorPanel = nullptr; // E4: the effective rules
+    NetPanel* m_netPanel = nullptr;  // M10: the nets/components tree (live index)
+    DrcPanel* m_drcPanel = nullptr;  // M10: the clickable DRC list
     PropertiesPanel* m_propsPanel = nullptr;
     AssemblyPanel* m_assemblyPanel = nullptr;
     TimelinePanel* m_timelinePanel = nullptr;

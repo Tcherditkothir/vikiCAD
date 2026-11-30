@@ -315,8 +315,8 @@ TEST_CASE("netindex: stays live across a real route, and the delta equals a rebu
     // touched and the index patches exactly that.
     const bool deltaPath = index.sync(doc);
     CHECK(deltaPath);
-    CHECK_FALSE(index.lastSyncRescan);
-    CHECK(index.lastSyncTouched <= 8); // the deleted copper + the three tracks
+    CHECK_FALSE(index.lastUpdateRescan);
+    CHECK(index.lastUpdateTouched <= 8); // the deleted copper + the three tracks
     CHECK(index.net(QStringLiteral("NetD10_1"))->tracks == 3);
     CHECK(index.net(QStringLiteral("NetD10_1"))->pads == 2);
     CHECK(int(index.net(QStringLiteral("NetD10_1"))->objects.size()) ==
@@ -334,15 +334,15 @@ TEST_CASE("netindex: stays live across a real route, and the delta equals a rebu
     WARN("S5M0PCBA1: " << int(index.nets().size()) << " nets, " << index.copperObjects
                        << " copper objects, " << index.pads << " pads; full rebuild "
                        << qint64(index.lastRebuildMicros) << " us; delta of " << rep.segments
-                       << " tracks " << qint64(index.lastSyncMicros) << " us touching "
-                       << index.lastSyncTouched << " entities");
-    CHECK(index.lastSyncMicros >= 0);
+                       << " tracks " << qint64(index.lastUpdateMicros) << " us touching "
+ << index.lastUpdateTouched << " entities");
+    CHECK(index.lastUpdateMicros >= 0);
     CHECK(index.lastRebuildMicros > 0);
 
     // An undo is a change too: the index follows the document backwards.
     REQUIRE_FALSE(doc.undo().isEmpty());
     CHECK(index.sync(doc));
-    CHECK_FALSE(index.lastSyncRescan);
+    CHECK_FALSE(index.lastUpdateRescan);
     pcb::NetIndex afterUndo;
     afterUndo.rebuild(doc);
     CHECK(index.digest() == afterUndo.digest());
@@ -387,7 +387,7 @@ TEST_CASE("netindex: the PCBROUTE command keeps the index live on a built board"
     // No "reindex" command anywhere: the panel's question, asked right after the
     // gesture, gets the patched answer.
     CHECK(index.sync(doc));
-    CHECK_FALSE(index.lastSyncRescan);
+    CHECK_FALSE(index.lastUpdateRescan);
     CHECK(index.net(QStringLiteral("SIG"))->tracks == 1);
     CHECK(index.net(QStringLiteral("SIG"))->copper() == 1);
     CHECK(index.digest() != digestBefore);
@@ -426,7 +426,7 @@ TEST_CASE("netindex: sync refuses a delta it cannot cover and says so",
     }
     const bool delta = index.sync(doc);
     CHECK_FALSE(delta); // the honest answer: rebuilt, not patched
-    CHECK(index.lastSyncRescan);
+    CHECK(index.lastUpdateRescan);
     CHECK(index.net(QStringLiteral("FLOOD"))->tracks == 9000);
 
     pcb::NetIndex fresh;
@@ -439,6 +439,57 @@ TEST_CASE("netindex: sync refuses a delta it cannot cover and says so",
         addTrack(doc, Vec2d{0, -1}, Vec2d{1, -1}, 0.2, 1, QStringLiteral("A"));
     }
     CHECK(index.sync(doc));
-    CHECK_FALSE(index.lastSyncRescan);
+    CHECK_FALSE(index.lastUpdateRescan);
     CHECK(index.net(QStringLiteral("A"))->tracks == 2);
+}
+
+// --------------------------------------------------- the clickable DRC list
+
+TEST_CASE("netindex: every listed DRC violation names the objects it is about",
+          "[pcbnetindex][pcb][drc]")
+{
+    Document doc;
+    EntityId thin = 0, nearA = 0, nearB = 0;
+    {
+        OpenTx tx(doc);
+        // A track under the minimum width: one object, one width violation.
+        thin = addTrack(doc, Vec2d{0.0, 0.0}, Vec2d{5.0, 0.0}, 0.05, 1, QStringLiteral("A"));
+        // Two tracks of different nets, 0.10 mm apart on the same layer: one
+        // clearance pair, two objects.
+        nearA = addTrack(doc, Vec2d{0.0, 2.0}, Vec2d{5.0, 2.0}, 0.25, 1, QStringLiteral("B"));
+        nearB = addTrack(doc, Vec2d{0.0, 2.35}, Vec2d{5.0, 2.35}, 0.25, 1, QStringLiteral("C"));
+    }
+    const pcb::DrcReport rep =
+        pcb::runDrc(doc, allNetsClassSet(), routingRules(/*widthMm=*/0.25, /*gapMm=*/0.2));
+    REQUIRE(rep.totalViolations() > 0);
+    REQUIRE(rep.violations.size() == size_t(rep.totalViolations()));
+
+    int widthRows = 0, clearanceRows = 0;
+    for (const pcb::DrcViolation& v : rep.violations) {
+        // M10: a row the DRC panel can turn into a gesture names its objects, and
+        // the ids are real entities of THIS document.
+        CHECK(v.idA != kInvalidEntityId);
+        CHECK(doc.entity(v.idA) != nullptr);
+        if (v.check == QLatin1String("width")) {
+            ++widthRows;
+            CHECK(v.idB == kInvalidEntityId); // one object: a width is one track
+            CHECK(v.idA == thin);
+        } else {
+            ++clearanceRows;
+            CHECK(v.idB != kInvalidEntityId);
+            CHECK(doc.entity(v.idB) != nullptr);
+            // The pair is the pair, in either order.
+            const bool pair = (v.idA == nearA && v.idB == nearB) ||
+                              (v.idA == nearB && v.idB == nearA);
+            CHECK(pair);
+        }
+    }
+    CHECK(widthRows >= 1);
+    CHECK(clearanceRows >= 1);
+
+    // The text report did not move: the ids are for the LIST, and `PCBDRC` still
+    // prints the lines it always printed.
+    const QString text = pcb::drcToText(rep, QStringLiteral("a board"));
+    CHECK(text.contains(QLatin1String("width")));
+    CHECK(text.contains(QLatin1String("clearance")));
 }

@@ -433,6 +433,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
             if (int(rep.violations.size()) < 20) {
                 DrcViolation v;
                 v.check = QStringLiteral("width");
+                v.idA = o.id; // the track itself: the panel can select and centre it
                 v.rule = res.ruleName;
                 v.netA = o.net;
                 v.layer = o.layer;
@@ -450,6 +451,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
             if (int(rep.violations.size()) < 20) {
                 DrcViolation v;
                 v.check = QStringLiteral("width");
+                v.idA = o.id;
                 v.rule = res.ruleName;
                 v.netA = o.net;
                 v.layer = o.layer;
@@ -532,6 +534,8 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                     if (int(rep.violations.size()) < 20) {
                         DrcViolation v;
                         v.check = QStringLiteral("clearance");
+                        v.idA = oa.id; // the PAIR, both ids: a clearance
+                        v.idB = ob.id; // violation is about two objects
                         v.rule = fromMatrix ? QString() : res.ruleName;
                         v.ruleSet = fromMatrix ? QString() : res.ruleSet;
                         v.pair = pairName(ta, tb);

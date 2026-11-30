@@ -815,7 +815,8 @@ int cmdConnect(const QStringList& args)
         return emitError(QStringLiteral("E_ARGS"),
                          QStringLiteral("connect needs a method: ping|exec|query|open|"
                                         "save|screenshot|view3d|viewdir|pick3d|"
-                                        "export|insertstep|sketchface|anim|companion|pick2d"));
+                                        "export|insertstep|sketchface|anim|companion|pick2d|"
+                                        "nets|drc|boardsetup|ruleinspector"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -955,6 +956,36 @@ int cmdConnect(const QStringList& args)
                 params[QStringLiteral("chain")] = rest[4];
         } else if (rest[1] == QLatin1String("frame") && rest.size() > 2) {
             params[QStringLiteral("frame")] = rest[2].toInt();
+        }
+    }
+    // M10 — the Nets tree: `nets [show] [filter TEXT] [activate net|component|object KEY]`,
+    // and the DRC list: `drc [show] [row N]`. Same shape as `anim`: drive the panel
+    // headlessly and read back its own state.
+    else if (method == QLatin1String("nets")) {
+        for (int i = 1; i < rest.size(); ++i) {
+            const QString w = rest[i];
+            if (w == QLatin1String("show"))
+                params[QStringLiteral("show")] = true;
+            else if (w == QLatin1String("expand"))
+                params[QStringLiteral("expand")] = true;
+            else if (w == QLatin1String("filter") && i + 1 < rest.size())
+                params[QStringLiteral("filter")] = rest[++i];
+            else if (w == QLatin1String("activate") && i + 2 < rest.size()) {
+                params[QStringLiteral("activate")] = QJsonObject{
+                    {QStringLiteral("kind"), rest[i + 1]},
+                    {QStringLiteral("key"), rest[i + 2]},
+                };
+                i += 2;
+            }
+        }
+    }
+    else if (method == QLatin1String("drc")) {
+        for (int i = 1; i < rest.size(); ++i) {
+            const QString w = rest[i];
+            if (w == QLatin1String("show"))
+                params[QStringLiteral("show")] = true;
+            else if (w == QLatin1String("row") && i + 1 < rest.size())
+                params[QStringLiteral("row")] = rest[++i].toInt();
         }
     }
 

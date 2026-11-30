@@ -6,7 +6,9 @@
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
 #include "pcb/CrossSelect.h"
+#include "pcb/Drc.h"
 #include "pcb/EffectiveRules.h"
+#include "pcb/NetIndex.h"
 #include "query/Query.h"
 
 namespace viki {
@@ -138,6 +140,26 @@ public:
     pcb::RuleInspection& ruleInspection() { return m_ruleInspection; }
     const pcb::RuleInspection& ruleInspection() const { return m_ruleInspection; }
 
+    // PCB-B2 (M10) — the LIVE connectivity index. Session state like the mask
+    // and the cross-selection: it is a cache over the document, it dies with the
+    // run, and nothing about it belongs in the .vkd. The command (`PCBINDEX`) and
+    // the Nets panel read the SAME object, so the tree the user sees and the
+    // answer a headless caller reads can never be two different indexes.
+    pcb::NetIndex& netIndex() { return m_netIndex; }
+    const pcb::NetIndex& netIndex() const { return m_netIndex; }
+
+    // PCB-B2 (M10) — the DRC verdict the DRC panel lists. `PCBDRC` publishes it;
+    // the panel only renders it (and a click resolves the ids it carries).
+    const pcb::DrcReport& lastDrc() const { return m_lastDrc; }
+    const QString& lastDrcSource() const { return m_lastDrcSource; }
+    bool hasDrc() const { return m_hasDrc; }
+    void setLastDrc(const pcb::DrcReport& report, const QString& source)
+    {
+        m_lastDrc = report;
+        m_lastDrcSource = source;
+        m_hasDrc = true;
+    }
+
     // mm per display unit — input parsing multiplies bare numbers by this.
     double unitFactor() const
     {
@@ -203,6 +225,10 @@ private:
     query::QueryUiState m_queryState; // M4: mask + favourites/history
     pcb::CrossSelection m_crossSelection; // M3: the ordered schematic↔board selection
     pcb::RuleInspection m_ruleInspection; // E4: what the rules inspector is showing
+    pcb::NetIndex m_netIndex;             // PCB-B2: the live connectivity index
+    pcb::DrcReport m_lastDrc;             // PCB-B2: what PCBDRC last reported
+    QString m_lastDrcSource;
+    bool m_hasDrc = false;
 };
 
 } // namespace viki
