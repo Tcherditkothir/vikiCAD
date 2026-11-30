@@ -10,6 +10,7 @@
 
 #include "Camera2d.h"
 #include "cmd/CommandProcessor.h"
+#include "pcb/Drag.h"
 #include "pcb/Ratsnest.h"
 #include "query/Mask.h"
 #include "snap/SnapEngine.h"
@@ -119,6 +120,20 @@ public:
     // entity editor — which, with a companion view open, is the cross-navigation
     // ("show me this part on the other side").
     void simulateDoubleClick(const Vec2d& world);
+
+    // PCB-A3 — the DRAG gesture at two world points, for the IPC `drag2d` verb and
+    // for `query ui`: press at `from`, move to `to`, release. Same three steps a
+    // hand makes (mousePressEvent → mouseMoveEvent → mouseReleaseEvent), so a
+    // headless driver exercises the real gesture instead of editing the document.
+    // `snapGrid` applies the canvas's grid snap to the DELTA, as the toggle does.
+    // Returns false when nothing draggable was under `from`.
+    bool simulateDrag(const Vec2d& from, const Vec2d& to, bool snapGrid = false);
+    bool dragActive() const { return m_drag.active; }
+    // What the gesture is doing right now, and what the last one did — published
+    // by `query ui` under "drag" / "lastDrag" so a proof can read the object that
+    // was grabbed, the preview, and the transaction the release opened.
+    QJsonObject dragJson() const;
+    QJsonObject lastDragJson() const { return m_lastDrag; }
     // Union of the bounds of the selected entities (invalid when empty).
     BBox2d selectionBounds() const;
     // The pick tolerance a click uses, to world units — so a headless driver can
@@ -150,6 +165,14 @@ public:
     bool ortho() const { return m_ortho; }
     bool polar() const { return m_polar; }
     bool gridSnap() const { return m_gridSnap; }
+    // PCB-A3 — the GRID SNAP toggle through the ViewHook, so `GRIDSNAP ON` reaches
+    // the same state the status bar button and F7 set.
+    bool setGridSnapEnabled(bool on) override
+    {
+        setGridSnap(on);
+        return true;
+    }
+    bool gridSnapEnabled() const override { return m_gridSnap; }
 
 signals:
     // Emitted after any input reached the command processor or the selection
@@ -261,6 +284,33 @@ private:
     GripDrag m_grip;
     std::optional<std::pair<EntityId, int>> gripAt(const QPointF& px) const;
     void drawGrips(QPainter& p) const;
+
+    // PCB-A3 — the object DRAG (component / track segment / track end). The rule
+    // and the plan live in pcb/Drag.h; the canvas owns only the gesture: what was
+    // grabbed, the preview it paints, and the release that writes it in ONE
+    // transaction. A press that never moves is a click, not a drag.
+    struct ObjectDrag {
+        bool active = false;
+        bool moved = false;        // the pointer travelled: otherwise it is a click
+        pcb::DragKind kind = pcb::DragKind::None;
+        pcb::DragTarget target;    // what was grabbed (pcb::dragTargetAt)
+        pcb::DragPlan plan;        // the plan the release will write (the preview)
+        Vec2d from;                // where it was grabbed (world)
+        Vec2d to;                  // where the pointer is (world, snapped)
+        Vec2d delta;               // the translation, grid-snapped when the toggle is on
+        QPointF pressPx;           // the press, in pixels: the 4 px click threshold
+    };
+    ObjectDrag m_drag;
+    QJsonObject m_lastDrag;        // the report of the last applied drag
+    bool beginObjectDrag(const Vec2d& world, const QPointF& px);
+    void updateObjectDrag();
+    // Writes the drag (one transaction) or drops it. The message a hand sees goes
+    // to the command history, exactly as a typed command's does.
+    void finishObjectDrag(bool commit);
+    void drawDragPreview(QPainter& p) const;
+    // The plan for the current pointer, computed from the shared rule (pcb/Drag.h)
+    // with the delta this canvas's snap state produces.
+    pcb::DragPlan dragPlanFor(const Vec2d& from, const Vec2d& to) const;
 
     QPointF m_cursorPx;
     bool m_panning = false;

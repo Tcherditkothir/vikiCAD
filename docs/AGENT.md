@@ -1682,6 +1682,68 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2
   two layers it joins; and the pad approximations are the DRC's (top-layer size, holes
   not modelled).
 
+- **PCB-A3 — Le geste qui manquait : glisser un objet à la souris, et le rejouer sans
+  souris.** Jusqu'ici un composant ne bougeait qu'en tapant `REPOSITION`, une piste
+  qu'en tapant `PCBTRACKMOVE` : l'éditeur ne se dessinait pas à la main. Les trois
+  gestes (composant, **segment**, **extrémité**) sont désormais dans
+  `core/pcb/Drag.{h,cpp}`, une seule règle que la souris et la commande appellent :
+
+  ```
+  plan*       (const) : ce qui est saisi et où ça irait → un PLAN, jamais une mutation ;
+  applyDrag           : écrit le plan dans une transaction OUVERTE (un geste = un UNDO) ;
+  performDrag         : plan + transaction + PCBDRC AUTOUR du geste (les violations
+                        introduites sont nommées, pas découvertes plus tard).
+  ```
+
+  L'aperçu peint **le plan** que le relâchement écrira : les deux ne peuvent pas
+  diverger, parce que c'est la même liste de sommets. Un clic (presse + relâche sans
+  déplacement, seuil 4 px) reste un clic de sélection.
+
+  ```sh
+  # ce qu'une presse saisirait, dans les mots de `query ui`
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG PICK 137.795,56.2"
+  #   PCBDRAG PICK (137.795, 56.200): component D10, anchor (139.700, 56.200), net NetD10_1, layer 74
+  # le geste, sans souris (GRID quantifie le DELTA, comme le toggle de grille)
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG COMPONENT D10 137.795,56.2 140.795,56.2 GRID 0.1"
+  #   PCBDRAG COMPONENT D10: … delta (3.000, 0.000); 6 entit(ies) moved — one undo restores the board
+  #   PCBDRC: 7 violation(s) after the drag (0 before, + 7) — named: clearance NetD10_1/…
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG SEGMENT 151.9544,43.4 152.4544,43.4"
+  #   3 entit(ies) moved, 2 followed — both ends moved by one delta; 2 neighbours of net NetPIC24F_15 followed
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG END 151.3044,44.05 151.7044,44.05"
+  #   la règle de PCBTRACKMOVE : 2 entit(ies) moved, 1 followed
+  ```
+
+  Ce que chaque geste veut dire, arrêté sur les boards et non inventé : **composant** =
+  l'ENSEMBLE des entités `pcb.comp` (pastilles, designator, valeur) translaté d'un
+  delta, exactement ce que `REPOSITION` fait ; **segment** = la piste entière (deux
+  extrémités) plus les pistes droites du même net et de la même couche qui s'y
+  terminent (la route plie au lieu de se déchirer) — et **refus nommé** quand une
+  extrémité tombe sur du cuivre du même net qui ne peut pas suivre (pastille, via,
+  arc) : « refused: moving this segment would detach net +5V_reg from pad C118.1 at
+  (166.250, 46.300) », rien n'est écrit ; **extrémité** = `pcb::moveTrackEnd`, mêmes
+  règles de propagation, et le rapport nomme ce qui reste au nœud quitté.
+
+  Côté vue, `query ui` publie l'état du geste — `drag{active, kind, object, ref,
+  anchor, from, to, deltaMm, gridSnap, preview{ok,entities,followed,error},
+  transaction{open,commitsOnRelease,undo}}` — et `lastDrag{entities, followed,
+  transactions:1, undo:"PCBDRAG", drc{before,after,named}}`. La transaction est dite,
+  pas suggérée : l'aperçu n'est pas une mutation (`open:false`), le relâchement en
+  ouvre une seule (`commitsOnRelease:true`). L'IPC `drag2d {x,y,to_x,to_y[,snap]}`
+  déroule la même presse → mouvement → relâchement. `GRIDSNAP ON|OFF|TOGGLE` actionne
+  le drapeau du bouton GRID (F7) par le `ViewHook` : sans lui, « le geste respecte la
+  grille » ne se mesure pas. **Mesuré par de vrais mouvements X11**
+  (`scripts/pcb-drag-proof.sh`, socket privé, xdotool sous Xvfb, 50 vérifications) :
+  glissement d'une grille (2,54 mm) sur le composant C1 → delta 2,540 lu dans
+  `lastDrag` ET sur les pastilles du document, 1519 entités avant/après, `PCBDRC` 0
+  violation, **un seul undo ramène le digest `6d380550…`** ; grille OFF → delta brut
+  2,406 mm (non multiple de la grille) ; segment → 2 voisins suivis ; extrémité → 1
+  voisin ; capture PENDANT le geste : 205 103 octets contre 202 692 pour la même scène
+  sans le geste, l'écart en pixels étant l'aperçu peint. Suite : **689 cas · 680
+  verts · 9 sautés · 13 208 assertions · 0 échec** (dont 7 cas / 86 assertions
+  `tests/test_pcb_drag.cpp`). Non fait, et nommé : un composant glissé n'étire pas les
+  pistes qui le touchaient (le DRC le dit) ; les arcs et vias ne suivent pas un
+  glissement de segment (ils le refusent) ; pas de push-and-shove.
+
 - **Keyboard: one declarative keymap, aligned on Altium 18, and no combination in a
   widget (step E6).** `core/cmd/Keymap.{h,cpp}` is the ONLY place a chord is written.
   It is seeded on first run to `~/.config/VikiCAD/keymap.json` (or `$VIKICAD_KEYMAP`),

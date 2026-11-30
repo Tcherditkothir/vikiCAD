@@ -19,6 +19,8 @@
 #include <QWheelEvent>
 
 #include "cmd/Keymap.h"
+#include "doc/EntitiesEx.h"
+#include "geom/Xform2d.h"
 #include "pcb/LayerTable.h"
 #include "render/HitTest.h"
 #include "pcb/ObjectTypes.h"
@@ -39,6 +41,9 @@ const QColor kGrip(60, 130, 246);
 const QColor kRubberWindow(90, 140, 255);
 const QColor kRubberCrossing(90, 220, 120);
 const QColor kHover(255, 255, 255); // E2: the object a click would grab
+// PCB-A3: a drag the shared rule REFUSED (moving this segment would detach a net)
+// — painted in the alert colour, so the hand sees the refusal before letting go.
+const QColor kRefused(235, 82, 82);
 } // namespace
 
 CanvasWidget::CanvasWidget(QWidget* parent)
@@ -158,6 +163,276 @@ void CanvasWidget::simulateDoubleClick(const Vec2d& world)
         emit editEntityRequested(id);
     markDocumentDirty();
     emit interaction();
+}
+
+// ------------------------------------------------------------------ PCB-A3 drag
+//
+// The three gestures of the card — a PART, a track SEGMENT, a track END — share
+// one rule (pcb/Drag.h) and one lifecycle:
+//
+//   press    arms the drag on whatever the CLICK would have grabbed (the same
+//            pick priority, so the two gestures cannot disagree), and the press
+//            stays a selection click until the pointer actually travels;
+//   move     recomputes the plan and paints it: the preview IS the plan the
+//            release will write, so what you see land is what lands;
+//   release  writes it in ONE transaction (one UNDO) and answers to PCBDRC.
+//
+// A press that never travels is a click: nothing is written, the object is
+// selected, and a 4 px threshold keeps a shaky hand from moving a part.
+
+pcb::DragPlan CanvasWidget::dragPlanFor(const Vec2d& from, const Vec2d& to) const
+{
+    if (!m_doc)
+        return {};
+    const double tol = pickTolerance();
+    switch (m_drag.kind) {
+    case pcb::DragKind::Component:
+        return pcb::planComponentDrag(*m_doc, m_drag.target.ref, from, to);
+    case pcb::DragKind::Segment:
+        return pcb::planSegmentDrag(*m_doc, m_drag.target.id, from, to, tol);
+    case pcb::DragKind::Endpoint:
+        return pcb::planEndpointDrag(*m_doc, m_drag.target.id, from, to, tol);
+    case pcb::DragKind::None:
+        break;
+    }
+    return {};
+}
+
+bool CanvasWidget::beginObjectDrag(const Vec2d& world, const QPointF& px)
+{
+    if (!m_doc || m_readOnly)
+        return false;
+    const pcb::DragTarget t = pcb::dragTargetAt(*m_doc, world, pickTolerance());
+    if (t.kind == pcb::DragKind::None)
+        return false; // nothing draggable here: the press is a selection click
+    m_drag = ObjectDrag{};
+    m_drag.active = true;
+    m_drag.kind = t.kind;
+    m_drag.target = t;
+    m_drag.from = world;
+    m_drag.to = world;
+    m_drag.pressPx = px;
+    return true;
+}
+
+void CanvasWidget::updateObjectDrag()
+{
+    if (!m_drag.active || !m_doc)
+        return;
+    // Object snap pulls the POINTER onto a pad/via/end before the translation is
+    // measured; the grid then quantises the TRANSLATION, not the object's own
+    // coordinates, so a part keeps its sub-grid offset and a route keeps its
+    // joints where the grid put them (the same rule PCBDRAG GRID applies).
+    Vec2d to = m_camera.screenToWorld(m_cursorPx);
+    if (m_snapSettings.enabled) {
+        const auto snap =
+            snapQuery(*m_doc, to, m_camera.pixelsToWorld(10.0), m_snapSettings, std::nullopt);
+        if (snap)
+            to = snap->point;
+    }
+    Vec2d delta = to - m_drag.from;
+    if (m_gridSnap && m_gridSpacing > 0.0) {
+        delta.x = std::round(delta.x / m_gridSpacing) * m_gridSpacing;
+        delta.y = std::round(delta.y / m_gridSpacing) * m_gridSpacing;
+    }
+    m_drag.to = m_drag.from + delta;
+    m_drag.delta = delta;
+    if (!m_drag.moved && (m_cursorPx - m_drag.pressPx).manhattanLength() >= 4.0)
+        m_drag.moved = true;
+    if (m_drag.moved)
+        m_drag.plan = dragPlanFor(m_drag.from, m_drag.to);
+}
+
+void CanvasWidget::finishObjectDrag(bool commit)
+{
+    if (!m_drag.active)
+        return;
+    const ObjectDrag d = m_drag;
+    m_drag = ObjectDrag{};
+    if (!commit || !m_doc) {
+        update();
+        return;
+    }
+    if (!d.plan.ok) {
+        // A refused drag writes NOTHING and says why — the card's named refusal.
+        if (m_processor)
+            m_processor->ctx().info(QStringLiteral("DRAG %1: %2")
+                                        .arg(QLatin1String(pcb::dragKindName(d.kind)),
+                                             d.plan.error));
+        emit interaction();
+        update();
+        return;
+    }
+    const pcb::DragOutcome out = pcb::performDrag(*m_doc, d.plan);
+    const pcb::DragPlan& w = out.plan;
+    if (!w.ok) {
+        if (m_processor)
+            m_processor->ctx().info(
+                QStringLiteral("DRAG %1: %2").arg(QLatin1String(pcb::dragKindName(d.kind)), w.error));
+        emit interaction();
+        update();
+        return;
+    }
+    // What `query ui` publishes under "lastDrag": the object, the geometry, the
+    // ONE transaction it took, and the design-rule verdict around it.
+    m_lastDrag = QJsonObject{};
+    m_lastDrag[QStringLiteral("kind")] = QLatin1String(pcb::dragKindName(w.kind));
+    m_lastDrag[QStringLiteral("object")] = w.object;
+    m_lastDrag[QStringLiteral("ref")] = w.ref;
+    m_lastDrag[QStringLiteral("net")] = w.net;
+    m_lastDrag[QStringLiteral("layer")] = w.layer;
+    m_lastDrag[QStringLiteral("from")] = QJsonArray{w.from.x, w.from.y};
+    m_lastDrag[QStringLiteral("to")] = QJsonArray{w.to.x, w.to.y};
+    m_lastDrag[QStringLiteral("deltaMm")] = QJsonArray{w.delta.x, w.delta.y};
+    m_lastDrag[QStringLiteral("entities")] = w.entities;
+    m_lastDrag[QStringLiteral("followed")] = w.dragged;
+    m_lastDrag[QStringLiteral("gridSnap")] = m_gridSnap;
+    m_lastDrag[QStringLiteral("snapMm")] = m_gridSpacing;
+    m_lastDrag[QStringLiteral("transactions")] = 1;
+    m_lastDrag[QStringLiteral("undo")] = QStringLiteral("PCBDRAG");
+    m_lastDrag[QStringLiteral("notes")] = QJsonArray::fromStringList(w.notes);
+    m_lastDrag[QStringLiteral("drc")] = QJsonObject{
+        {QStringLiteral("ran"), out.hasDesign},
+        {QStringLiteral("before"), out.violationsBefore},
+        {QStringLiteral("after"), out.violationsAfter},
+        {QStringLiteral("named"), QJsonArray::fromStringList(out.namedAfter)},
+        {QStringLiteral("notListed"), out.notListedAfter},
+    };
+    if (m_processor) {
+        m_processor->ctx().info(
+            QStringLiteral("DRAG %1 %2: (%3, %4) → (%5, %6), delta (%7, %8); %9 entit(ies) "
+                           "moved, %10 followed — one undo restores the board")
+                .arg(QLatin1String(pcb::dragKindName(w.kind)),
+                     w.object,
+                     QString::number(w.from.x, 'f', 3),
+                     QString::number(w.from.y, 'f', 3),
+                     QString::number(w.to.x, 'f', 3),
+                     QString::number(w.to.y, 'f', 3),
+                     QString::number(w.delta.x, 'f', 3),
+                     QString::number(w.delta.y, 'f', 3),
+                     QString::number(w.entities),
+                     QString::number(w.dragged)));
+        for (const QString& note : w.notes)
+            m_processor->ctx().info(QStringLiteral("  %1").arg(note));
+        if (out.hasDesign) {
+            if (out.violationsAfter == 0) {
+                m_processor->ctx().info(
+                    QStringLiteral("  PCBDRC: 0 violation(s) after the drag (%1 before) — "
+                                   "nothing was introduced")
+                        .arg(out.violationsBefore));
+            } else {
+                m_processor->ctx().info(QStringLiteral("  PCBDRC: %1 violation(s) after the drag "
+                                                       "(%2 before) — named:")
+                                            .arg(out.violationsAfter)
+                                            .arg(out.violationsBefore));
+                for (const QString& named : out.namedAfter)
+                    m_processor->ctx().info(QStringLiteral("    %1").arg(named));
+                if (out.notListedAfter > 0)
+                    m_processor->ctx().info(
+                        QStringLiteral("    … %1 more (run PCBDRC for the full report)")
+                            .arg(out.notListedAfter));
+            }
+        }
+    }
+    markDocumentDirty();
+    emit interaction();
+}
+
+QJsonObject CanvasWidget::dragJson() const
+{
+    QJsonObject o;
+    o[QStringLiteral("active")] = m_drag.active;
+    o[QStringLiteral("moved")] = m_drag.moved;
+    o[QStringLiteral("kind")] = QLatin1String(pcb::dragKindName(m_drag.kind));
+    o[QStringLiteral("object")] = m_drag.target.object;
+    o[QStringLiteral("ref")] = m_drag.target.ref;
+    o[QStringLiteral("net")] = m_drag.target.net;
+    o[QStringLiteral("layer")] = m_drag.target.layer;
+    o[QStringLiteral("anchor")] = QJsonArray{m_drag.target.anchor.x, m_drag.target.anchor.y};
+    o[QStringLiteral("from")] = QJsonArray{m_drag.from.x, m_drag.from.y};
+    o[QStringLiteral("to")] = QJsonArray{m_drag.to.x, m_drag.to.y};
+    o[QStringLiteral("deltaMm")] = QJsonArray{m_drag.delta.x, m_drag.delta.y};
+    o[QStringLiteral("gridSnap")] = m_gridSnap;
+    o[QStringLiteral("snapMm")] = m_gridSpacing;
+    // The preview: what the release WOULD write, and the rule's verdict on it.
+    o[QStringLiteral("preview")] = QJsonObject{
+        {QStringLiteral("ok"), m_drag.plan.ok},
+        {QStringLiteral("entities"), m_drag.plan.entities},
+        {QStringLiteral("followed"), m_drag.plan.dragged},
+        {QStringLiteral("error"), m_drag.plan.error},
+    };
+    // The transaction, stated instead of implied: the preview is NOT a mutation,
+    // so nothing is open yet; the release is one transaction and one UNDO. A
+    // proof reads both fields, never one of them alone.
+    o[QStringLiteral("transaction")] = QJsonObject{
+        {QStringLiteral("open"), m_doc && m_doc->inTransaction()},
+        {QStringLiteral("commitsOnRelease"), m_drag.active && m_drag.moved && m_drag.plan.ok},
+        {QStringLiteral("undo"), QStringLiteral("PCBDRAG")},
+    };
+    return o;
+}
+
+void CanvasWidget::drawDragPreview(QPainter& p) const
+{
+    if (!m_drag.active || !m_drag.moved || !m_doc)
+        return;
+    const pcb::DragPlan& plan = m_drag.plan;
+    const QColor colour = plan.ok ? kPreview : kRefused;
+    // A refused plan carries no items (it stops before writing them), so the
+    // refusal is drawn on what was GRABBED, moved by the pointer: the hand still
+    // sees what it would have moved.
+    std::vector<pcb::DragItem> items = plan.items;
+    if (items.empty()) {
+        if (m_drag.kind == pcb::DragKind::Component) {
+            const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(*m_doc);
+            if (const pcb::BoardComponent* c = pcb::findComponent(comps, m_drag.target.ref))
+                for (const EntityId id : c->entities)
+                    items.push_back(pcb::DragItem{id, {}});
+        } else {
+            items.push_back(pcb::DragItem{m_drag.target.id, {}});
+        }
+    }
+    RenderContext gc;
+    gc.chordTolerance = m_camera.pixelsToWorld(0.5);
+    gc.pixelSize = m_camera.pixelsToWorld(1.0);
+    gc.doc = m_doc;
+    for (const pcb::DragItem& item : items) {
+        const Entity* e = m_doc->entity(item.id);
+        if (!e)
+            continue;
+        auto ghost = e->clone();
+        if (item.polyline.empty()) {
+            ghost->transform(Xform2d::translation(m_drag.delta));
+        } else if (auto* poly = dynamic_cast<PolylineEntity*>(ghost.get())) {
+            std::vector<PolyVertex> verts = poly->vertices();
+            if (verts.size() == item.polyline.size()) {
+                for (size_t i = 0; i < verts.size(); ++i)
+                    verts[i].pos = item.polyline[i];
+                poly->setVertices(std::move(verts));
+            }
+        }
+        PrimitiveList gl;
+        ghost->buildPrimitives(gc, gl);
+        drawPrimitives(p, gl, colour);
+    }
+}
+
+bool CanvasWidget::simulateDrag(const Vec2d& from, const Vec2d& to, bool snapGrid)
+{
+    if (!m_doc)
+        return false;
+    const QPointF fromPx = m_camera.worldToScreen(from);
+    if (!beginObjectDrag(from, fromPx))
+        return false;
+    // The gesture, step by step: the same three calls a hand produces, with the
+    // pointer placed by world coordinates instead of by a mouse.
+    const bool savedGrid = m_gridSnap;
+    m_gridSnap = snapGrid;
+    m_cursorPx = m_camera.worldToScreen(to);
+    updateObjectDrag();
+    finishObjectDrag(true);
+    m_gridSnap = savedGrid;
+    return true;
 }
 
 void CanvasWidget::markDocumentDirty()
@@ -857,6 +1132,10 @@ void CanvasWidget::paintEvent(QPaintEvent*)
         }
     }
 
+    // PCB-A3 — the object-drag ghost: the plan the release will write, painted
+    // where it would land (red when the shared rule refuses the move).
+    drawDragPreview(p);
+
     // Rubber-band selection rectangle.
     if (m_rubberBand) {
         const bool window = m_cursorPx.x() >= m_rubberStart.x();
@@ -1087,6 +1366,14 @@ void CanvasWidget::mousePressEvent(QMouseEvent* event)
                 m_grip.index = grip->second;
                 return;
             }
+            // PCB-A3 — the press ARMS the object drag (component / segment /
+            // track end). It stays a selection click unless the pointer travels,
+            // so nothing about clicking an object changed for a hand that clicks.
+            if (beginObjectDrag(m_camera.screenToWorld(event->position()),
+                                event->position())) {
+                setCursor(Qt::ClosedHandCursor);
+                return;
+            }
         }
         // Otherwise: pick or start a rubber band, decided on release/move.
         m_rubberBand = true;
@@ -1107,6 +1394,13 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent* event)
     m_effectiveCursor = effectivePoint(m_camera.screenToWorld(m_cursorPx));
     if (m_processor)
         m_processor->ctx().setPointerHint(m_effectiveCursor);
+    // PCB-A3 — a drag owns the pointer while it runs: it follows the movement
+    // (and repaints its preview) instead of hovering over objects.
+    if (m_drag.active) {
+        updateObjectDrag();
+        update();
+        return;
+    }
     // E2 — the hover readout follows the raw cursor, not the snapped point: the
     // status bar answers "what is under my mouse", the command preview answers
     // "where would a point land".
@@ -1218,6 +1512,23 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent* event)
         // End of a space-pan drag: the camera already moved in mouseMove.
         m_panning = false;
         setCursor(m_spacePan ? Qt::OpenHandCursor : Qt::BlankCursor);
+        return;
+    }
+    if (event->button() == Qt::LeftButton && m_drag.active) {
+        // PCB-A3 — the release ends the object drag. A press that never travelled
+        // is a CLICK and stays one: nothing is written, the object is selected.
+        if (!m_drag.moved) {
+            m_drag = ObjectDrag{};
+            clickSelect(m_camera.screenToWorld(event->position()),
+                        event->modifiers().testFlag(Qt::ShiftModifier));
+            markDocumentDirty();
+            emit clicked();
+            emit interaction();
+            update();
+            return;
+        }
+        finishObjectDrag(true);
+        setCursor(Qt::BlankCursor);
         return;
     }
     if (event->button() == Qt::LeftButton && m_grip.active) {
@@ -1354,6 +1665,15 @@ void CanvasWidget::keyPressEvent(QKeyEvent* event)
     if (handleKeymapKey(event))
         return;
     if (event->key() == Qt::Key_Escape) {
+        // PCB-A3 — Escape during a drag drops the gesture: the preview leaves and
+        // nothing is ever written (a cancel is never a half-move).
+        if (m_drag.active) {
+            finishObjectDrag(false);
+            setCursor(Qt::BlankCursor);
+            emit interaction();
+            update();
+            return;
+        }
         if (m_processor && m_processor->hasActiveCommand())
             m_processor->cancelActive();
         else if (m_selection)
