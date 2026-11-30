@@ -2,26 +2,46 @@
 
 #include <QStringList>
 
+#include <algorithm>
 #include <cmath>
 
 #include "io/QueryJson.h"
 #include "pcb/ActiveRoute.h"
+#include "pcb/CrossSelect.h"
 #include "pcb/Drc.h"
 
-// PCB-B6 (M8) — the headless face of ACTIVEROUTE: route a BUNDLE of connections
-// along a hand-drawn guide, one lane per connection, each lane on its own
-// rule-resolved width, spaced by the rules' own clearance.
+// PCB-B6 (M8) — the face of ACTIVEROUTE: route a BUNDLE of connections along a
+// hand-drawn guide, one lane per connection, each lane on its own rule-resolved
+// width, spaced by the rules' own clearance.
 //
 //   ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … [LAYER <n>]
 //               [MODE STOP|WALKAROUND|PUSHSHOVE|CROSS|IGNORE] [GAP <mm>] [NOGLOSS]
 //               [CHANGE <net|*> <layer> AT <guide point>] …
+//   ACTIVEROUTE            (blank line, or a click on the canvas)
+//                          -> THE GESTURE: the nets come from the SELECTION, each
+//                             click lays one guide vertex, the guide is painted
+//                             while it is drawn, Enter lays the bundle, Escape
+//                             abandons it without writing anything.
+//
+// PCB-M8g — THE TWO FACES, ONE COMMAND. The line above is the scriptable face and
+// its grammar is unchanged. The gesture is the same command with the guide left
+// to the mouse: before this card ACTIVEROUTE could only be TYPED (no keymap row,
+// no menu entry, `InputKind::Text` and nothing else), so a gesture that Altium
+// drives with a mouse was unreachable in the window.
+//
+// The nets of the gesture come from the SELECTION (`SELECT …` / `QUERY SELECT …`),
+// which is where a board editor states "these are the connections I mean": the
+// canvas has no pad to adopt in a bundle (there is no single start point — the
+// guide is the whole gesture), so the selection is the only honest source. A
+// typed `NET <name>` still wins, which keeps the line the scriptable path.
 //
 // PCB-M8v — `CHANGE` is the lane's STACK: at guide point `<point>` (counted from
-// 1, the points as typed) that lane's copper moves from `LAYER` to `<layer>` and
-// ONE through via joins the two, sized by the board's own RoutingVias rule. No
-// diameter is typed here: a hard-coded via would be a value the board never
-// stated. `*` names every lane of the bundle; a net name restricts it, and a
-// later clause overrides an earlier one for the lanes they share.
+// 1, the points as typed OR as clicked) that lane's copper moves from `LAYER` to
+// `<layer>` and ONE through via joins the two, sized by the board's own
+// RoutingVias rule. No diameter is typed here: a hard-coded via would be a value
+// the board never stated. `*` names every lane of the bundle; a net name
+// restricts it, and a later clause overrides an earlier one for the lanes they
+// share.
 //
 // A NET names a net, not a connection: a net whose copper sits in N islands
 // misses N-1 connections and takes N-1 lanes (PCB-M8c). One NET is therefore a
@@ -39,48 +59,344 @@
 namespace viki {
 namespace {
 
+// ActiveRouteOptions::nets is a std::vector<QString> (the headless face of the
+// module); the report wants one comma-separated line.
+QString joinNets(const std::vector<QString>& nets)
+{
+    return QStringList(nets.begin(), nets.end()).join(QStringLiteral(", "));
+}
+
 class ActiverouteCommand : public Command {
 public:
     const char* name() const override { return "ACTIVEROUTE"; }
+    // PCB-M8g — this command IS a routing gesture: the canvas feeds it the
+    // KeyScope::Route keys (Backspace takes a vertex back, Shift+F1 lists the
+    // keys) and builds its context menu from that scope, all through the
+    // predicate on Command rather than a comparison on this name.
+    bool isRoutingGesture() const override { return true; }
 
-    Step start(CommandContext&) override
+    Step start(CommandContext& ctx) override
     {
-        return Step::cont(InputKind::Text,
-                          QStringLiteral("ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … "
-                                         "[LAYER <n>] [CHANGE <net|*> <layer> AT <point>] "
-                                         "[MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] "
-                                         "[GAP <mm>] [NOGLOSS]:"));
+        m_options = pcb::ActiveRouteOptions{};
+        m_options.layer = 1;
+        m_parsed = false;
+        m_pending.clear();
+        m_guideFromMouse = 0;
+        return Step::cont(InputKind::Text, openingPrompt());
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
     {
-        if (v.kind == InputValue::Kind::Cancel)
+        if (v.kind == InputValue::Kind::Cancel) {
+            abandon(ctx);
             return Step::cancelled();
-        QString text;
-        if (v.kind == InputValue::Kind::Text)
-            text = v.text.trimmed();
-        else if (v.kind != InputValue::Kind::Finish)
+        }
+        if (!m_parsed)
+            return parseOpening(ctx, v);
+        return onGestureInput(ctx, v);
+    }
+
+    // The guide, painted WHILE it is drawn. This runs inside the canvas'
+    // paintEvent (the active command's preview), never in a neighbouring widget:
+    // a capture with decorations carries it, and a `clean` capture — the
+    // geometry the harness validates — carries nothing, which is what the proof
+    // needs on both sides.
+    void previewAt(CommandContext& ctx, const Vec2d& cursor, PrimitiveList& out) override
+    {
+        (void)ctx;
+        if (!m_parsed || m_options.guide.empty())
+            return;
+        // 1. The river as traced so far: a dashed hairline, the universal "this is
+        //    not copper yet".
+        StrokePrimitive river;
+        river.points = m_options.guide;
+        river.rgb = 0xFFFFFF;
+        out.strokes.push_back(std::move(river));
+        // 2. The pending segment, snapped to the effective cursor.
+        StrokePrimitive rub;
+        rub.points = {m_options.guide.back(), cursor};
+        rub.rgb = 0xFFFFFF;
+        out.strokes.push_back(std::move(rub));
+        // 3. Every vertex the clicks have landed, as a small square: the guide is a
+        //    list of points, and a user has to see WHERE they landed. Drawn at a
+        //    world width so it survives the zoom.
+        const double half = 0.25; // mm
+        for (const Vec2d& p : m_options.guide) {
+            StrokePrimitive box;
+            box.points = {Vec2d{p.x - half, p.y - half}, Vec2d{p.x + half, p.y - half},
+                          Vec2d{p.x + half, p.y + half}, Vec2d{p.x - half, p.y + half}};
+            box.closed = true;
+            box.width = 0.06;
+            box.rgb = 0xFFFFFF;
+            out.strokes.push_back(std::move(box));
+        }
+    }
+
+    // Escape reaches this through CommandProcessor::cancelActive(), NOT through
+    // onInput: nothing has been written while the guide is being drawn (the
+    // transaction is opened at validation, on the whole bundle), so there is
+    // nothing to unwind — but the guide itself has to be dropped, or its preview
+    // would outlive the command that no longer exists.
+    void onCancel(CommandContext& ctx) override { abandon(ctx); }
+
+private:
+    QString openingPrompt() const
+    {
+        return QStringLiteral("ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … "
+                              "[LAYER <n>] [CHANGE <net|*> <layer> AT <point>] "
+                              "[MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] [GAP <mm>] [NOGLOSS] "
+                              "— blank / click = draw the guide with the mouse:");
+    }
+
+    QString pointPrompt() const
+    {
+        return QStringLiteral("Guide point %1 — Enter lays the bundle on %2 point(s), "
+                              "Backspace takes one back, OPTIONS changes layer / mode / gap, "
+                              "Esc abandons it:")
+            .arg(m_options.guide.size() + 1)
+            .arg(m_options.guide.size());
+    }
+
+    void abandon(CommandContext& ctx)
+    {
+        if (m_parsed && !m_options.guide.empty())
+            ctx.info(QStringLiteral("ACTIVEROUTE: the guide (%1 point(s)) was abandoned — "
+                                    "nothing was written")
+                         .arg(m_options.guide.size()));
+        m_options.guide.clear();
+    }
+
+    // ------------------------------------------------------------- the opening
+    Step parseOpening(CommandContext& ctx, const InputValue& v)
+    {
+        if (v.kind != InputValue::Kind::Text && v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+        const QString text = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
+        if (!parseOptions(ctx, text, /*midGesture=*/false))
+            return Step::cancelled();
+        m_parsed = true;
+
+        if (m_options.nets.empty() && !netsFromSelection(ctx))
             return Step::cancelled();
 
-        pcb::ActiveRouteOptions options;
-        options.layer = 1;
-        bool haveGuide = false;
+        if (m_options.guide.size() >= 2)
+            return layBundle(ctx); // the scriptable face: the guide is on the line
 
+        if (!m_options.guide.empty())
+            ctx.setLastPoint(m_options.guide.back());
+        ctx.info(QStringLiteral("ACTIVEROUTE: %1 net(s) — %2\n  the guide is drawn with the "
+                                "mouse: GUIDE needs at least two points and a click lays each "
+                                "of them; Enter lays the bundle, Esc abandons it")
+                     .arg(m_options.nets.size())
+                     .arg(joinNets(m_options.nets)));
+        return Step::cont(InputKind::Point, pointPrompt());
+    }
+
+    // The nets of the gesture: every net the current SELECTION carries, in the
+    // order the selection holds them and without duplicates. A selection that
+    // names no copper (a text, an outline) contributes nothing, and no selection
+    // at all is a REFUSAL that says how to give one — never an empty bundle that
+    // would then fail somewhere less legible.
+    bool netsFromSelection(CommandContext& ctx)
+    {
+        QStringList nets;
+        for (const EntityId id : ctx.selection().ids()) {
+            const QString net = pcb::netOfEntity(ctx.doc(), id);
+            if (net.isEmpty() || nets.contains(net))
+                continue;
+            nets.push_back(net);
+        }
+        if (nets.isEmpty()) {
+            ctx.info(QStringLiteral("ACTIVEROUTE: name at least one net (NET <a> NET <b> …) or "
+                                    "SELECT its copper first — a bundle is what this gesture "
+                                    "routes, and the selection is where the window says which "
+                                    "connections those are"));
+            return false;
+        }
+        m_options.nets.assign(nets.begin(), nets.end());
+        ctx.info(QStringLiteral("ACTIVEROUTE: %1 net(s) from the selection — %2")
+                     .arg(nets.size())
+                     .arg(nets.join(QStringLiteral(", "))));
+        return true;
+    }
+
+    // -------------------------------------------------------------- the gesture
+    Step onGestureInput(CommandContext& ctx, const InputValue& v)
+    {
+        if (!m_pending.isEmpty())
+            return applyPending(ctx, v);
+        if (v.kind == InputValue::Kind::Keyword)
+            return onKeyword(ctx, v.text);
+        if (v.kind == InputValue::Kind::Finish)
+            return validate(ctx);
+        if (v.kind != InputValue::Kind::Point) {
+            ctx.info(QStringLiteral("ACTIVEROUTE: a guide point, OPTIONS, BACK, HOTKEYS, or "
+                                    "Enter to lay the bundle"));
+            return Step::cont(InputKind::Point, pointPrompt());
+        }
+        m_options.guide.push_back(v.point);
+        ++m_guideFromMouse;
+        ctx.setLastPoint(v.point);
+        ctx.info(QStringLiteral("ACTIVEROUTE: guide point %1 at (%2, %3) — %4 point(s) "
+                                "collected")
+                     .arg(m_options.guide.size())
+                     .arg(v.point.x, 0, 'f', 4)
+                     .arg(v.point.y, 0, 'f', 4)
+                     .arg(m_options.guide.size()));
+        return Step::cont(InputKind::Point, pointPrompt());
+    }
+
+    Step onKeyword(CommandContext& ctx, const QString& keyword)
+    {
+        const QString k = keyword.toUpper();
+        // Altium's Backspace, on the guide: the last vertex goes, the copper is
+        // untouched (nothing has been laid yet).
+        if (k == QLatin1String("BACK") || k == QLatin1String("U")
+            || k == QLatin1String("UNDO")) {
+            if (m_options.guide.empty()) {
+                ctx.info(QStringLiteral("ACTIVEROUTE BACK: the guide has no vertex to take "
+                                        "back"));
+            } else {
+                m_options.guide.pop_back();
+                ctx.info(QStringLiteral("ACTIVEROUTE BACK: the last guide vertex is taken "
+                                        "back — %1 point(s) left")
+                             .arg(m_options.guide.size()));
+            }
+            return Step::cont(InputKind::Point, pointPrompt());
+        }
+        // The options are given HERE — at the gesture, before it is validated —
+        // which is the half of the card that says a bundle's layer/mode/gap are
+        // not baked by the first click.
+        if (k == QLatin1String("OPTIONS") || k == QLatin1String("SET")
+            || k == QLatin1String("LAYER") || k == QLatin1String("MODE")
+            || k == QLatin1String("GAP") || k == QLatin1String("CHANGE")) {
+            m_pending = k == QLatin1String("SET") ? QStringLiteral("OPTIONS") : k;
+            return Step::cont(InputKind::Text, optionPrompt());
+        }
+        if (k == QLatin1String("NOGLOSS")) {
+            m_options.gloss = false;
+            ctx.info(QStringLiteral("ACTIVEROUTE: the gloss is off for this bundle"));
+            return Step::cont(InputKind::Point, pointPrompt());
+        }
+        if (k == QLatin1String("HOTKEYS") || k == QLatin1String("HELP")) {
+            ctx.info(QStringLiteral("ACTIVEROUTE (guide stage): <x,y> or a click adds a "
+                                    "vertex · Backspace takes one back · OPTIONS [LAYER <n>] "
+                                    "[MODE <mode>] [GAP <mm>] [CHANGE <net|*> <layer> AT "
+                                    "<point>] [NOGLOSS] · Enter lays the bundle · Esc "
+                                    "abandons it"));
+            return Step::cont(InputKind::Point, pointPrompt());
+        }
+        // Everything else the Route scope binds belongs to PCBROUTE's own options
+        // prompt (width, corner, gloss, props…). Saying so and staying here is the
+        // honest answer: swallowing the key would look like it did something.
+        ctx.info(QStringLiteral("ACTIVEROUTE: '%1' is not an option while the guide is being "
+                                "drawn — a point, BACK, OPTIONS, HOTKEYS, or Enter to lay the "
+                                "bundle")
+                     .arg(keyword));
+        return Step::cont(InputKind::Point, pointPrompt());
+    }
+
+    QString optionPrompt() const
+    {
+        if (m_pending == QLatin1String("LAYER"))
+            return QStringLiteral("Copper layer for the bundle (1..32, 1 = top):");
+        if (m_pending == QLatin1String("MODE"))
+            return QStringLiteral("Conflict mode (STOP, WALKAROUND, PUSHSHOVE, CROSS, IGNORE):");
+        if (m_pending == QLatin1String("GAP"))
+            return QStringLiteral("Extra gap between lanes, mm:");
+        if (m_pending == QLatin1String("CHANGE"))
+            return QStringLiteral("CHANGE <net|*> <layer> AT <guide point> (the point counted "
+                                  "from 1):");
+        return QStringLiteral("Options for this bundle — [LAYER <n>] [MODE <mode>] [GAP <mm>] "
+                              "[NOGLOSS] [CHANGE <net|*> <layer> AT <point>]:");
+    }
+
+    Step applyPending(CommandContext& ctx, const InputValue& v)
+    {
+        const QString what = m_pending;
+        m_pending.clear();
+        const QString text = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
+        if (v.kind == InputValue::Kind::Cancel) {
+            abandon(ctx);
+            return Step::cancelled();
+        }
+        if (v.kind != InputValue::Kind::Text) {
+            ctx.info(QStringLiteral("ACTIVEROUTE %1: give a value").arg(what));
+            return Step::cont(InputKind::Point, pointPrompt());
+        }
+        // A refused option keeps the guide: the parser has already said what was
+        // wrong, and losing a hand-drawn river over a typo is not a refusal, it is
+        // a punishment. Nothing has been written either way.
+        QString clause;
+        if (what == QLatin1String("LAYER"))
+            clause = QStringLiteral("LAYER ") + text;
+        else if (what == QLatin1String("MODE"))
+            clause = QStringLiteral("MODE ") + text;
+        else if (what == QLatin1String("GAP"))
+            clause = QStringLiteral("GAP ") + text;
+        else
+            clause = text; // OPTIONS / CHANGE: the whole clause, same grammar
+        if (!parseOptions(ctx, clause, /*midGesture=*/true)) {
+            if (!m_options.guide.empty())
+                return Step::cont(InputKind::Point, pointPrompt());
+            return Step::cancelled();
+        }
+        return back(ctx);
+    }
+
+    Step back(CommandContext& ctx)
+    {
+        ctx.info(QStringLiteral("ACTIVEROUTE: %1 net(s) on layer %2, mode %3, gap %4 mm — "
+                                "%5 guide point(s) so far")
+                     .arg(m_options.nets.size())
+                     .arg(m_options.layer)
+                     .arg(pcb::conflictModeName(m_options.mode))
+                     .arg(m_options.extraGap, 0, 'f', 4)
+                     .arg(m_options.guide.size()));
+        return Step::cont(InputKind::Point, pointPrompt());
+    }
+
+    Step validate(CommandContext& ctx)
+    {
+        if (m_options.guide.size() < 2) {
+            ctx.info(QStringLiteral("ACTIVEROUTE: the guide needs at least two points — a river "
+                                    "with one point has no corridor to follow (%1 collected)")
+                         .arg(m_options.guide.size()));
+            return Step::cont(InputKind::Point, pointPrompt());
+        }
+        return layBundle(ctx);
+    }
+
+    // -------------------------------------------------------------- the grammar
+    // `midGesture` refuses the two clauses that belong to the CLICKS: the nets
+    // (given at the opening line or by the selection) and the guide itself.
+    bool parseOptions(CommandContext& ctx, const QString& text, bool midGesture)
+    {
         const QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
         for (int i = 0; i < words.size(); ++i) {
             const QString key = words.at(i).toUpper();
             if (key == QLatin1String("NET")) {
+                if (midGesture) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE NET: the nets of the gesture come from "
+                                            "the SELECTION (or from the opening line) — they do "
+                                            "not change while the guide is drawn"));
+                    return false;
+                }
                 if (i + 1 >= words.size()) {
                     ctx.info(QStringLiteral("ACTIVEROUTE NET: name the net"));
-                    return Step::cancelled();
+                    return false;
                 }
-                options.nets.push_back(words.at(++i));
+                m_options.nets.push_back(words.at(++i));
                 continue;
             }
             if (key == QLatin1String("GUIDE")) {
+                if (midGesture) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE GUIDE: the guide is what the clicks "
+                                            "lay — points cannot be typed mid-gesture"));
+                    return false;
+                }
                 // The guide runs until the next keyword; a keyword is a bare word,
                 // a point carries a comma.
-                haveGuide = true;
                 while (i + 1 < words.size()) {
                     const QString& w = words.at(i + 1);
                     if (!w.contains(QLatin1Char(',')))
@@ -92,9 +408,9 @@ public:
                     if (xy.size() != 2 || !okX || !okY) {
                         ctx.info(QStringLiteral("ACTIVEROUTE GUIDE: '%1' is not a point x,y (mm)")
                                      .arg(w));
-                        return Step::cancelled();
+                        return false;
                     }
-                    options.guide.push_back(Vec2d{x, y});
+                    m_options.guide.push_back(Vec2d{x, y});
                     ++i;
                 }
                 continue;
@@ -102,7 +418,7 @@ public:
             if (key == QLatin1String("LAYER")) {
                 if (i + 1 >= words.size()) {
                     ctx.info(QStringLiteral("ACTIVEROUTE LAYER: give a copper layer number (1..32)"));
-                    return Step::cancelled();
+                    return false;
                 }
                 bool ok = false;
                 const int layer = words.at(++i).toInt(&ok);
@@ -110,18 +426,18 @@ public:
                     ctx.info(QStringLiteral("ACTIVEROUTE LAYER: '%1' is not a copper layer number "
                                             "(1..32)")
                                  .arg(words.at(i)));
-                    return Step::cancelled();
+                    return false;
                 }
-                options.layer = layer;
+                m_options.layer = layer;
                 continue;
             }
             if (key == QLatin1String("CHANGE")) {
                 // PCB-M8v — CHANGE <net|*> <layer> AT <guide point>, the point
-                // counted from 1 as typed (the report prints the same number).
+                // counted from 1 as typed (or as clicked — the count is the same).
                 if (i + 4 >= words.size()) {
                     ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: give CHANGE <net|*> <layer> AT "
                                             "<guide point> — the point counted from 1"));
-                    return Step::cancelled();
+                    return false;
                 }
                 pcb::LaneStack st;
                 const QString who = words.at(++i);
@@ -132,76 +448,85 @@ public:
                     ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a copper layer number "
                                             "(1..32)")
                                  .arg(words.at(i)));
-                    return Step::cancelled();
+                    return false;
                 }
                 if (words.at(++i).toUpper() != QLatin1String("AT")) {
-                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: expected AT before the guide point, "
-                                            "got '%1'")
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: expected AT before the guide "
+                                            "point, got '%1'")
                                  .arg(words.at(i)));
-                    return Step::cancelled();
+                    return false;
                 }
                 bool okPoint = false;
                 const int point = words.at(++i).toInt(&okPoint);
                 if (!okPoint || point < 1) {
-                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a guide point (counted "
-                                            "from 1)")
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a guide point "
+                                            "(counted from 1)")
                                  .arg(words.at(i)));
-                    return Step::cancelled();
+                    return false;
                 }
                 st.changeAt = point - 1;
-                options.stacks.push_back(st);
+                m_options.stacks.push_back(st);
                 continue;
             }
             if (key == QLatin1String("MODE")) {
                 if (i + 1 >= words.size()) {
                     ctx.info(QStringLiteral("ACTIVEROUTE MODE: STOP, WALKAROUND, PUSHSHOVE or "
                                             "IGNORE"));
-                    return Step::cancelled();
+                    return false;
                 }
-                if (!pcb::parseConflictMode(words.at(++i), options.mode)) {
+                if (!pcb::parseConflictMode(words.at(++i), m_options.mode)) {
                     ctx.info(QStringLiteral("ACTIVEROUTE MODE: '%1' is not STOP, WALKAROUND, "
                                             "PUSHSHOVE or IGNORE")
                                  .arg(words.at(i)));
-                    return Step::cancelled();
+                    return false;
                 }
                 continue;
             }
             if (key == QLatin1String("GAP")) {
                 if (i + 1 >= words.size()) {
                     ctx.info(QStringLiteral("ACTIVEROUTE GAP: give a distance in mm"));
-                    return Step::cancelled();
+                    return false;
                 }
                 bool ok = false;
                 const double mm = words.at(++i).toDouble(&ok);
                 if (!ok || mm < 0.0) {
                     ctx.info(QStringLiteral("ACTIVEROUTE GAP: '%1' is not a distance >= 0 mm")
                                  .arg(words.at(i)));
-                    return Step::cancelled();
+                    return false;
                 }
-                options.extraGap = mm;
+                m_options.extraGap = mm;
                 continue;
             }
             if (key == QLatin1String("NOGLOSS")) {
-                options.gloss = false;
+                m_options.gloss = false;
                 continue;
             }
             ctx.info(QStringLiteral("ACTIVEROUTE: '%1' is not an argument — NET <name>, GUIDE "
                                     "<x,y> …, LAYER <n>, CHANGE <net|*> <layer> AT <point>, "
                                     "MODE <mode>, GAP <mm>, NOGLOSS")
                          .arg(words.at(i)));
-            return Step::cancelled();
+            return false;
         }
+        return true;
+    }
 
-        if (options.nets.empty()) {
+    // ------------------------------------------------------------- the bundle
+    Step layBundle(CommandContext& ctx)
+    {
+        if (m_options.nets.empty()) {
             ctx.info(QStringLiteral("ACTIVEROUTE: name at least one net (NET <a> NET <b> …) — a "
                                     "bundle is what this gesture routes"));
             return Step::cancelled();
         }
-        if (!haveGuide || options.guide.size() < 2) {
+        if (m_options.guide.size() < 2) {
             ctx.info(QStringLiteral("ACTIVEROUTE: GUIDE <x,y> <x,y> … needs at least two points — "
                                     "the river is what the lanes follow"));
             return Step::cancelled();
         }
+        if (m_guideFromMouse > 0)
+            ctx.info(QStringLiteral("ACTIVEROUTE: %1 guide point(s) collected from the mouse — "
+                                    "laying the bundle")
+                         .arg(m_options.guide.size()));
 
         pcb::NetClassSet classes;
         pcb::RuleLibrary lib;
@@ -223,7 +548,7 @@ public:
         bool changed = false;
         {
             TransactionScope tx(ctx.doc(), QStringLiteral("ACTIVEROUTE"));
-            rep = pcb::activeRoute(ctx.doc(), options, classes, lib, matrix);
+            rep = pcb::activeRoute(ctx.doc(), m_options, classes, lib, matrix);
             // Only a bundle that came out WHOLE is journaled. A write pass that
             // failed half-way leaves segments in the document (the report says
             // so); committing them would make the caller's own promise — "one
@@ -274,6 +599,11 @@ public:
             return Step::cancelled();
         return Step::done();
     }
+
+    pcb::ActiveRouteOptions m_options;
+    bool m_parsed = false;
+    int m_guideFromMouse = 0; // how many vertices the CLICKS laid
+    QString m_pending;        // which option the next Text value answers ("" = point stage)
 };
 
 } // namespace

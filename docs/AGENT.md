@@ -2755,9 +2755,31 @@ de `NetD10_4` ; Altium lui-même y a mis un via — le cuivre supprimé le dit :
 (1 via(s))`), donc `STOP` refuse ce tronçon **en le nommant** et ne journalise rien. C'est la carte du via
 (`t_77a39afb`) qui ouvre ce cas, pas celle-ci.
 
-Deux limites sont **nommées dans l'en-tête** et pas cachées : le guide est une polyligne de coordonnées (le
-tracé à la souris dans le canevas n'est pas encore branché sur ce moteur), et la souris ne conduit pas encore
-ce geste (carte `t_10639aa2`).
+**Le geste à la souris (`ACTIVEROUTE` interactif, PCB-M8g).** La même commande a **deux faces**. La ligne
+ci-dessus est la face scriptable, et sa grammaire n'a pas bougé. Sur une **ligne vide** — ou un clic dans le
+canevas, qui vaut « prends les options par défaut » — la commande devient le geste d'Altium :
+
+```
+ACTIVEROUTE                      # les nets viennent de la SÉLECTION (SELECT / QUERY SELECT)
+   clic                  = un SOMMET du guide (le guide est peint pendant qu'on le trace)
+   Entrée                = VALIDE : le paquet est posé, avec les options en vigueur
+   Échap                 = ABANDONNE : le guide est jeté, rien n'est écrit
+   Retour arrière / BACK = retire le dernier sommet
+   OPTIONS [LAYER <n>] [MODE <mode>] [GAP <mm>] [NOGLOSS] [CHANGE …]
+                         = change les options SANS quitter le geste (la couche, le mode et
+                           l'écart se donnent donc à la validation, pas au premier clic)
+```
+
+| ce que le geste demande | ce qu'il répond |
+|---|---|
+| quels nets, sans les taper | la **sélection** : `SELECT …` ou `QUERY SELECT …` puis le geste. Le canevas n'a pas de pastille à adopter pour un paquet (il n'y a pas de point de départ unique — le guide **est** le geste), donc la sélection est la seule source honnête. Un `NET <nom>` tapé l'emporte : la ligne reste le chemin scriptable |
+| où est le guide | les **clics**, un sommet par clic ; `GUIDE <x,y> …` reste la forme tapée, et une ligne qui porte déjà deux points part directement au routage |
+| l'aperçu | peint dans le `paintEvent` du canevas par `Command::previewAt` — la rivière tracée, le segment en cours et un petit carré à chaque sommet. Une capture `clean` n'en porte **rien** (elle ne porte que la géométrie validée) ; la preuve se fait sur deux captures **avec décors**, souris immobile, en comptant les pixels qui changent au seuil de 12 niveaux |
+| comment on le découvre | une ligne de keymap : `pcb.route.activate` → `ACTIVEROUTE`, **Ctrl+Shift+A**, groupe `Route`. Le menu **Route** est construit depuis cette table, donc l'entrée y apparaît avec son raccourci sans une ligne de plus dans `MainWindow`. Altium n'imprime aucune combinaison pour ActiveRoute sur les deux pages que la table cite : la combinaison est la nôtre et la ligne le dit (`altiumChord` = « — (none printed) ») |
+| comment le canevas le reconnaît | un **prédicat**, pas une comparaison de chaîne : `Command::isRoutingGesture()`. `PCBROUTE` et `ACTIVEROUTE` répondent `true` ; les trois sites du canevas (alimentation des touches `KeyScope::Route`, menu contextuel, menu Route pendant le geste) posent cette question. Le prédicat n'est **pas** « ce geste prend des points » : `LINE`, `PLINE`, `RECT` en prennent aussi et recevraient `BACK`/`NEXTLAYER`/`GLOSS`, ce qui serait un mensonge sur ce qu'ils font |
+| l'annulation | `Command::onCancel` : `Échap` passe par `CommandProcessor::cancelActive`, qui **ne traverse pas** `onInput`. Aucune transaction n'est ouverte pendant le tracé (elle s'ouvre à la validation, sur le paquet entier), donc rien à dérouler — mais le guide est jeté, sinon son aperçu survivrait à la commande |
+| la preuve | `scripts/pcb-m8g-guide-gui.sh` (44 vérifications) : souris **réelle** sous Xvfb, `QUERY SELECT` puis le geste, aperçu compté au pixel (`3 822` pixels changent entre le geste et `Échap` à souris immobile), paquet de 3 nets `connected`, **12,2026 mm** — le chiffre exact du headless —, DRC 0, `journal 4 → 5`, un seul `UNDO` qui rend le digest |
+
 
 **Le changement de couche d'une voie (PCB-M8v), mesuré sur `S5M0PCBA1`.** Le guide est inversé — il monte des
 résistances vers la LED — pour que la voie qui plonge **arrive** sur une pastille traversante de `D10` (du

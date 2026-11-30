@@ -234,6 +234,25 @@ Keymap Keymap::builtin()
     // ------------------------------------------------ PCB: global
     add(row("pcb.route.start", "Start interactive routing", "Ctrl+W", "PCBROUTE",
             KeyScope::Global, "Route", "Ctrl+W", kUrlKeys));
+    // PCB-M8g — ActiveRoute: the bundle gesture. A GLOBAL row with a COMMAND, so
+    // the Route menu lists it (MainWindow builds that menu from this table) and
+    // the gesture is discoverable without knowing the word "ACTIVEROUTE". The
+    // command it runs is the bare command: the nets come from the SELECTION and
+    // the guide is drawn with the mouse.
+    //
+    // THE CHORD IS OURS, AND SAYS SO. The two Altium pages this table cites print
+    // no combination for ActiveRoute, so altiumChord records that instead of
+    // inventing one. Ctrl+Shift+A is free of every other row and of the
+    // bare-letter aliases the command bar owns (`L` is LINE, which is exactly the
+    // collision this table refuses) — and the unit test that forbids two rows on
+    // one chord runs over it.
+    add(row("pcb.route.activate", "ActiveRoute: route the selected nets along a guide",
+            "Ctrl+Shift+A", "ACTIVEROUTE", KeyScope::Global, "Route", "— (none printed)",
+            kUrlRouting,
+            "ActiveRoute has no combination on the Altium pages this table cites; Ctrl+Shift+A "
+            "is vikiCAD's own, chosen free of every other row and of the bare-letter aliases. "
+            "SELECT (or QUERY SELECT) the copper of the nets, then click the guide, Enter to lay "
+            "the bundle, Esc to abandon it"));
     add(row("pcb.measure.distance", "Measure distance between two points", "Ctrl+M", "DIST",
             KeyScope::Global, "Inspect", "Ctrl+M", kUrlKeys));
     // Shift+E is Altium's "cycle the object-snap modes". It is a GESTURE binding, not

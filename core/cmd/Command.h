@@ -29,6 +29,21 @@ public:
     virtual const char* name() const = 0;
     virtual Step start(CommandContext& ctx) = 0;
     virtual Step onInput(CommandContext& ctx, const InputValue& value) = 0;
+    // PCB-M8g — "this command is a ROUTING gesture": the canvas feeds it the
+    // KeyScope::Route keys, builds its context menu from that scope, and lists
+    // the routing actions in the Route menu while it runs.
+    //
+    // A PREDICATE, not a string comparison. Before this, the canvas compared
+    // `active->name()` to "PCBROUTE" in three places (key feeding, context menu,
+    // Route-menu routing), so every new routing gesture had to be taught to
+    // three string comparisons in a file that owns none of them. A gesture now
+    // answers this once, where it is defined.
+    //
+    // WHY NOT "this command takes points": LINE, PLINE, RECT and every other
+    // point-driven command take points too, and feeding them BACK / NEXTLAYER /
+    // GLOSS would be a lie about what they do. The question the canvas asks is
+    // narrower than that — "are the routing keys this command's keys?".
+    virtual bool isRoutingGesture() const { return false; }
     // Live preview points for the GUI overlay (rubber band). Optional.
     virtual void previewAt(CommandContext& ctx, const Vec2d& cursor, PrimitiveList& out)
     {

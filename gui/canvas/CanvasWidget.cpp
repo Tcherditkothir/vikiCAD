@@ -1775,8 +1775,8 @@ bool CanvasWidget::handleKeymapKey(QKeyEvent* event)
     if (!m_processor || !m_processor->hasActiveCommand())
         return false;
     const Command* active = m_processor->activeCommand();
-    if (!active || qstrcmp(active->name(), "PCBROUTE") != 0)
-        return false; // the routing gesture is the only stage the keymap binds keys for
+    if (!active || !active->isRoutingGesture())
+        return false; // the keymap binds keys for ROUTING gestures, and the command says so
     const Keymap& map = Keymap::active();
     const KeyBinding* b = map.byChord(eventChord(event));
     if (!b) {
@@ -1800,7 +1800,7 @@ bool CanvasWidget::routeGestureAction(const QString& action)
     if (!m_processor)
         return false;
     const bool routing = m_processor->hasActiveCommand()
-                         && qstrcmp(m_processor->activeCommand()->name(), "PCBROUTE") == 0;
+                         && m_processor->activeCommand()->isRoutingGesture();
     const auto feed = [this](const QString& keyword, const QString& value = QString()) {
         m_processor->provideInput(InputValue::makeKeyword(keyword));
         if (!value.isEmpty())
@@ -1897,7 +1897,7 @@ void CanvasWidget::contextMenuEvent(QContextMenuEvent* event)
         return;
     const Keymap& map = Keymap::active();
     const bool routing = m_processor && m_processor->hasActiveCommand()
-                         && qstrcmp(m_processor->activeCommand()->name(), "PCBROUTE") == 0;
+                         && m_processor->activeCommand()->isRoutingGesture();
 
     QMenu menu(this);
     menu.addAction(routing ? QStringLiteral("Routing — while the route runs")

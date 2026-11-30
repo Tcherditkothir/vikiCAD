@@ -1548,8 +1548,13 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // which is not a shortcut reached the input field instead of a gesture.
             result[QStringLiteral("commandBar")] = m_commandBar->inputText();
             result[QStringLiteral("prompt")] = m_commandBar->promptText();
+            // 48 lines, not 12: this read-out is a HARNESS surface, and a gesture
+            // that reports a bundle (ACTIVEROUTE: nets, links, one line per lane,
+            // the DRC guardrail around it) prints ~35 lines. A 12-line tail hid the
+            // very lines a proof has to assert — the net count and the number of
+            // guide vertices received — while still showing the copper's tail.
             result[QStringLiteral("log")] = QJsonArray::fromStringList(
-                m_commandBar->historyTail(12));
+                m_commandBar->historyTail(48));
             // The five object-family switches, read from the view itself (the
             // LayerPanel checkboxes mirror this; an agent asserts on it).
             QJsonObject objectTypes;

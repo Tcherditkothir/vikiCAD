@@ -915,12 +915,184 @@ TEST_CASE("ACTIVEROUTE is a command: ONE transaction, one line per lane, one UND
     toy.run(QStringLiteral("ACTIVEROUTE GUIDE 0,10 0,0"));
     CHECK(toy.log().contains(QStringLiteral("at least one net")));
 
-    toy.run(QStringLiteral("ACTIVEROUTE NET N1 NET N2"));
-    CHECK(toy.log().contains(QStringLiteral("GUIDE")));
-    CHECK(toy.log().contains(QStringLiteral("at least two points")));
+    // PCB-M8g: a line with no GUIDE no longer refuses — it opens the GESTURE (the
+    // guide is what the mouse draws). Under `strict` (headless, one implicit
+    // Finish) the gesture is still an ERROR, because nothing was laid: an
+    // incomplete request is refused, never guessed.
+    const CommandProcessor::Result open =
+        toy.run(QStringLiteral("ACTIVEROUTE NET N1 NET N2"), /*strict=*/true);
+    CHECK_FALSE(open.ok);
+    CHECK(toy.log().contains(QStringLiteral("GUIDE needs at least two points")));
+    CHECK_FALSE(toy.processor.hasActiveCommand());
 
     CHECK(toy.doc.undo() == QLatin1String("ACTIVEROUTE"));
     CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+// ---------------------------------------------- PCB-M8g: ACTIVEROUTE by mouse
+//
+// The command is reachable from the WINDOW (a keymap row builds the Route menu,
+// the menu runs the same public path a typed line takes) and it collects its
+// guide from the mouse. What is asserted here is exactly what a canvas click
+// hands over, one InputValue at a time — the canvas does nothing but deliver
+// these (CanvasWidget::handleLeftClick -> provideInput(makePoint …)).
+
+namespace {
+
+std::vector<EntityId> idsWithNet(const Document& doc, const QString& net)
+{
+    std::vector<EntityId> out;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        if (e->extra().value(QStringLiteral("pcb.net")).toString() == net)
+            out.push_back(id);
+    }
+    return out;
+}
+
+void selectNets(Toy& toy)
+{
+    for (int i = 1; i <= 3; ++i)
+        for (const EntityId id : idsWithNet(toy.doc, QStringLiteral("N%1").arg(i)))
+            toy.selection.add(id);
+}
+
+} // namespace
+
+TEST_CASE("ACTIVEROUTE takes points: the selection names the nets, the clicks lay the guide",
+          "[pcb][activeroute]")
+{
+    Toy toy;
+    selectNets(toy);
+    REQUIRE(toy.selection.size() == 6);
+    const QString before = queryjson::documentDigest(toy.doc);
+    const int undoBefore = toy.doc.undoDepth();
+
+    toy.ctx.clearMessages();
+    CHECK(toy.processor.submit(QStringLiteral("ACTIVEROUTE"), /*strict=*/false).pending);
+    // The first click on the canvas answers the OPTIONS prompt with "take the
+    // defaults" — the canvas' own contract for a Text stage (handleLeftClick).
+    toy.processor.provideInput(InputValue::makeText(QString()));
+    const QString opened = toy.log();
+    INFO(opened.toStdString());
+    CHECK(opened.contains(QStringLiteral("3 net(s) from the selection — N1, N2, N3")));
+    CHECK(toy.processor.currentRequest().kind == InputKind::Point);
+
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 10.0}));
+    CHECK(toy.log().contains(QStringLiteral("guide point 1 at (0.0000, 10.0000)")));
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    CHECK(toy.log().contains(QStringLiteral("2 point(s) collected")));
+
+    // Enter: the guide is validated and the bundle is laid in ONE transaction.
+    toy.processor.provideInput(InputValue::makeFinish());
+    const QString log = toy.log();
+    INFO(log.toStdString());
+    CHECK_FALSE(toy.processor.hasActiveCommand());
+    CHECK(log.contains(QStringLiteral("2 guide point(s) collected from the mouse")));
+    CHECK(log.contains(QStringLiteral("nets        3 requested · 3 routed")));
+    CHECK(log.contains(QStringLiteral("connected")));
+    CHECK(log.contains(QStringLiteral("one transaction 'ACTIVEROUTE'")));
+    CHECK(toy.doc.undoDepth() == undoBefore + 1);
+    CHECK(toy.doc.undo() == QLatin1String("ACTIVEROUTE"));
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+TEST_CASE("ACTIVEROUTE: Escape during the guide abandons it and writes nothing",
+          "[pcb][activeroute]")
+{
+    Toy toy;
+    selectNets(toy);
+    const QString before = queryjson::documentDigest(toy.doc);
+    const int undoBefore = toy.doc.undoDepth();
+
+    toy.ctx.clearMessages();
+    toy.processor.submit(QStringLiteral("ACTIVEROUTE"), /*strict=*/false);
+    toy.processor.provideInput(InputValue::makeText(QString()));
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 10.0}));
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 5.0}));
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    CHECK(toy.log().contains(QStringLiteral("3 point(s) collected")));
+
+    // This is what CanvasWidget::keyPressEvent does on Escape: cancelActive(),
+    // which calls Command::onCancel — the guide must not outlive its command.
+    toy.processor.cancelActive();
+    const QString log = toy.log();
+    INFO(log.toStdString());
+    CHECK_FALSE(toy.processor.hasActiveCommand());
+    CHECK(log.contains(QStringLiteral("the guide (3 point(s)) was abandoned")));
+    CHECK(toy.doc.undoDepth() == undoBefore);
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+TEST_CASE("ACTIVEROUTE: BACK takes a vertex back, OPTIONS changes the layer mid-guide",
+          "[pcb][activeroute]")
+{
+    Toy toy;
+    toy.ctx.clearMessages();
+    // Nets on the opening line, the guide by mouse: both faces of the same command.
+    toy.processor.submit(QStringLiteral("ACTIVEROUTE NET N1 NET N2 NET N3"), /*strict=*/false);
+    CHECK(toy.processor.currentRequest().kind == InputKind::Point);
+
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 10.0}));
+    toy.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 5.0}));
+    CHECK(toy.log().contains(QStringLiteral("2 point(s) collected")));
+
+    toy.processor.provideInput(InputValue::makeKeyword(QStringLiteral("BACK")));
+    CHECK(toy.log().contains(QStringLiteral("1 point(s) left")));
+
+    // The options of a bundle are given AT THE GESTURE, before it is validated.
+    toy.processor.provideInput(InputValue::makeKeyword(QStringLiteral("OPTIONS")));
+    CHECK(toy.processor.currentRequest().kind == InputKind::Text);
+    toy.processor.provideInput(InputValue::makeText(QStringLiteral("LAYER 32 MODE IGNORE")));
+    CHECK(toy.log().contains(
+        QStringLiteral("3 net(s) on layer 32, mode IGNORE, gap 0.0000 mm — 1 guide point(s) so far")));
+
+    // One point is not a river: Enter says so and KEEPS the gesture open (nothing
+    // is cancelled behind the user's back).
+    toy.processor.provideInput(InputValue::makeFinish());
+    CHECK(toy.log().contains(QStringLiteral("the guide needs at least two points")));
+    CHECK(toy.processor.currentRequest().kind == InputKind::Point);
+    CHECK(toy.processor.hasActiveCommand());
+    toy.processor.cancelActive();
+}
+
+TEST_CASE("ACTIVEROUTE: no net typed and nothing selected is a refusal naming both ways",
+          "[pcb][activeroute]")
+{
+    Toy toy;
+    toy.run(QStringLiteral("ACTIVEROUTE"));
+    const QString log = toy.log();
+    INFO(log.toStdString());
+    CHECK(log.contains(QStringLiteral("at least one net")));
+    CHECK(log.contains(QStringLiteral("SELECT its copper")));
+    CHECK_FALSE(toy.processor.hasActiveCommand());
+}
+
+TEST_CASE("a routing gesture says so: the canvas asks the command, not its name",
+          "[pcb][activeroute][keymap]")
+{
+    // The three canvas sites that used to compare the active command's NAME to
+    // "PCBROUTE" now ask this predicate (CanvasWidget: key feeding, context menu,
+    // Route-menu routing). LINE takes points too and must NOT be one.
+    Toy toy;
+    toy.ctx.clearMessages();
+
+    toy.processor.submit(QStringLiteral("LINE"), /*strict=*/false);
+    REQUIRE(toy.processor.hasActiveCommand());
+    CHECK_FALSE(toy.processor.activeCommand()->isRoutingGesture());
+    toy.processor.cancelActive();
+
+    toy.processor.submit(QStringLiteral("ACTIVEROUTE"), /*strict=*/false);
+    REQUIRE(toy.processor.hasActiveCommand());
+    CHECK(toy.processor.activeCommand()->isRoutingGesture());
+    toy.processor.cancelActive();
+
+    toy.processor.submit(QStringLiteral("PCBROUTE"), /*strict=*/false);
+    REQUIRE(toy.processor.hasActiveCommand());
+    CHECK(toy.processor.activeCommand()->isRoutingGesture());
+    toy.processor.cancelActive();
 }
 
 // ------------------------------------------------------------- the real board
