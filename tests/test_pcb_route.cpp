@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "cmd/CommandProcessor.h"
+#include "cmd/Keymap.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
@@ -847,4 +848,180 @@ TEST_CASE("route on S5M0PCBA1: three segments join two pads, DRC stays at zero, 
     // One undo takes the whole gesture back — the delete AND the three segments.
     CHECK_FALSE(doc.undo().isEmpty());
     CHECK(queryjson::documentDigest(doc) == digestBefore);
+}
+
+// ------------------------------------- E6: the routing gesture's hotkeys
+//
+// The canvas turns a KEY into one of these keywords (the chord → action table is
+// cmd/Keymap.cpp, editable without a recompile); this case proves that what the
+// keyword DOES is measured in the document — a width, an elbow, a via, a segment
+// taken back — and not in a screenshot.
+
+TEST_CASE("route: the gesture's hotkeys change width, angle and layer without leaving it",
+         "[pcb][e6][cmd]")
+{
+    // The built-in table only: the user's own keymap must not change a test result.
+    Keymap::setActivePath(QString());
+
+    Rig rig;
+    rig.doc.setPcbDesign(pcb::pcbDesignToJson(allNetsClassSet(), libraryWith(0.25, 0.2)));
+    {
+        OpenTx tx(rig.doc);
+        addRectPad(rig.doc, Vec2d{0.0, 0.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U1"),
+                   QStringLiteral("1"));
+        addRectPad(rig.doc, Vec2d{10.0, 10.0}, 1.0, 1, QStringLiteral("SIG"),
+                   QStringLiteral("U2"), QStringLiteral("2"));
+        // Two copper layers: stepping has somewhere to go, and the via has a layer
+        // to reach. A board with one layer is refused by the gesture, not silently
+        // ignored — the case below checks that too.
+        pcb::ensureBoardLayer(rig.doc, 32);
+    }
+    const QString digestBefore = queryjson::documentDigest(rig.doc);
+
+    auto r = rig.run(QStringLiteral("PCBROUTE NET SIG"), /*strict=*/false);
+    REQUIRE(r.pending);
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    REQUIRE(r.pending);
+
+    // ---- Shift+W: the width of the NEXT segment, from a prompt that names the rule
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("WIDTH")));
+    REQUIRE(r.pending);
+    CHECK(r.prompt.contains(QLatin1String("Track width in mm")));
+    CHECK(r.prompt.contains(QLatin1String("0.1000"))); // the rule's minimum, quoted
+    r = rig.processor.provideInput(InputValue::makeText(QStringLiteral("0.4")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("track width 0.4000 mm from User")));
+
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{5.0, 0.0}));
+    REQUIRE(r.pending);
+    auto tracks = tracksOf(rig.doc, QStringLiteral("SIG"));
+    REQUIRE(tracks.size() == 1);
+    const auto* first = dynamic_cast<const PolylineEntity*>(rig.doc.entity(tracks.front()));
+    REQUIRE(first);
+    CHECK(first->width() == Approx(0.4).margin(1e-9));
+
+    // ---- `3`: the width SOURCE cycles (User -> Rule Minimum -> ...), measured
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("WIDTH")));
+    REQUIRE(r.pending);
+    r = rig.processor.provideInput(InputValue::makeText(QStringLiteral("NEXT")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("track width 0.1000 mm from Rule Minimum")));
+
+    // ---- Shift+Space: the corner mode of the NEXT segment, and only of the next
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("ANGLE")));
+    REQUIRE(r.pending);
+    CHECK(r.prompt.contains(QLatin1String("Corner mode")));
+    r = rig.processor.provideInput(InputValue::makeText(QStringLiteral("90")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("corner mode 90 deg")));
+    // The segment already laid kept its own width: a mode change never rewrites copper.
+    CHECK(dynamic_cast<const PolylineEntity*>(rig.doc.entity(tracks.front()))->width()
+          == Approx(0.4).margin(1e-9));
+
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{10.0, 5.0}));
+    REQUIRE(r.pending);
+    tracks = tracksOf(rig.doc, QStringLiteral("SIG"));
+    // (5,0) -> (10,5) in 90-degree mode is TWO axis-aligned segments.
+    REQUIRE(tracks.size() == 3);
+    for (size_t i = 1; i < tracks.size(); ++i) {
+        const auto* seg = dynamic_cast<const PolylineEntity*>(rig.doc.entity(tracks[i]));
+        REQUIRE(seg);
+        const auto& v = seg->vertices();
+        REQUIRE(v.size() == 2);
+        const bool axisAligned = std::abs(v[0].pos.x - v[1].pos.x) < 1e-9
+                                 || std::abs(v[0].pos.y - v[1].pos.y) < 1e-9;
+        CHECK(axisAligned);
+        CHECK(seg->width() == Approx(0.1).margin(1e-9)); // the Rule Minimum, from `3`
+    }
+
+    // ---- Tab: the properties of the object being placed, without leaving the route
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("PROPS")));
+    REQUIRE(r.pending);
+    CHECK(r.prompt.contains(QLatin1String("WIDTH <mm>")));
+    CHECK(rig.said(QLatin1String("laid so far")));
+    r = rig.processor.provideInput(InputValue::makeText(QString()));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("properties kept")));
+    CHECK(rig.doc.inTransaction()); // still the same route, still one transaction
+
+    // ---- Shift+F1: what may I press now? The list comes from the keymap, not a literal
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("HOTKEYS")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("what you can press now")));
+    CHECK(rig.said(QLatin1String("Shift+W = Choose the track width")));
+
+    // ---- + / * on the numeric keypad: next signal layer, dropping a via
+    const size_t tracksBeforeStep = tracksOf(rig.doc, QStringLiteral("SIG")).size();
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("NEXTLAYER")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("enabled copper 1(TOP) 32(BOTTOM)")));
+    CHECK(r.prompt.contains(QLatin1String("BOTTOM"))); // the prompt follows the layer
+    bool bottomVia = false;
+    for (const EntityId id : rig.doc.drawOrder()) {
+        const Entity* e = rig.doc.entity(id);
+        if (!e || e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("via"))
+            continue;
+        bottomVia = bottomVia
+                    || e->extra().value(QStringLiteral("pcb.via_layers")).toString()
+                           == QLatin1String("1-32");
+    }
+    CHECK(bottomVia);
+
+    // A hop on the new layer is laid there, at the width in force.
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{12.0, 5.0}));
+    REQUIRE(r.pending);
+    bool onBottom = false;
+    for (const EntityId id : tracksOf(rig.doc, QStringLiteral("SIG"))) {
+        const Entity* e = rig.doc.entity(id);
+        onBottom = onBottom
+                   || (e->extra().value(QStringLiteral("pcb.layer")).toInt() == 32
+                       && tracksOf(rig.doc, QStringLiteral("SIG")).size() > tracksBeforeStep);
+    }
+    CHECK(onBottom);
+
+    // ---- Backspace: the last object laid goes back, and the route keeps going
+    const size_t beforeBack = tracksOf(rig.doc, QStringLiteral("SIG")).size();
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("BACK")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("the route is back at")));
+    CHECK(tracksOf(rig.doc, QStringLiteral("SIG")).size() < beforeBack);
+
+    // ---- Enter ends the gesture: everything above is still ONE undo
+    r = rig.processor.provideInput(InputValue::makeFinish());
+    CHECK(r.ok);
+    CHECK_FALSE(r.pending);
+    const QString digestAfter = queryjson::documentDigest(rig.doc);
+    CHECK(digestAfter != digestBefore);
+    CHECK_FALSE(rig.doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(rig.doc) == digestBefore);
+
+    Keymap::setActivePath(QString());
+}
+
+TEST_CASE("route: the layer step names a one-copper-layer board instead of doing nothing",
+         "[pcb][e6][cmd]")
+{
+    Rig rig;
+    rig.doc.setPcbDesign(pcb::pcbDesignToJson(allNetsClassSet(), libraryWith(0.25, 0.2)));
+    {
+        OpenTx tx(rig.doc);
+        addRectPad(rig.doc, Vec2d{0.0, 0.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U1"),
+                   QStringLiteral("1"));
+        addRectPad(rig.doc, Vec2d{10.0, 10.0}, 1.0, 1, QStringLiteral("SIG"),
+                   QStringLiteral("U2"), QStringLiteral("2"));
+    }
+    {
+        // A board the layer table knows as ONE copper layer: the step must SAY so
+        // rather than do nothing. TOP is declared, nothing else is.
+        OpenTx tx(rig.doc);
+        pcb::ensureBoardLayer(rig.doc, 1);
+    }
+    auto r = rig.run(QStringLiteral("PCBROUTE NET SIG"), /*strict=*/false);
+    REQUIRE(r.pending);
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    REQUIRE(r.pending);
+    r = rig.processor.provideInput(InputValue::makeKeyword(QStringLiteral("NEXTLAYER")));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("one copper layer")));
+    rig.processor.cancelActive();
 }

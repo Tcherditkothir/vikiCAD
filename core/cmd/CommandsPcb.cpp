@@ -10,6 +10,7 @@
 #include "doc/Entity.h"
 #include "io/PcbDocIo.h"
 #include "io/QueryJson.h"
+#include "Keymap.h"
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
 #include "pcb/Gloss.h"
@@ -1536,11 +1537,49 @@ public:
                                   QStringLiteral("Layer to change to (Altium number, 1 = top, "
                                                  "32 = bottom):"));
             }
+            // E6 — Altium's layer stepping during routing ("+ / * (numeric keypad) …
+            // dropping a via", "- … previous"). The list is the board's OWN enabled
+            // copper, so stepping never lands on a layer this board does not have.
+            if (k == QLatin1String("NEXTLAYER") || k == QLatin1String("LAYERNEXT"))
+                return stepLayer(ctx, +1);
+            if (k == QLatin1String("PREVLAYER") || k == QLatin1String("LAYERPREV"))
+                return stepLayer(ctx, -1);
+            // E6 — Altium's Shift+Spacebar: cycle the corner mode without leaving the
+            // route. "ANGLE" alone cycles; "ANGLE 45" / "ANGLE 90" sets.
+            if (k == QLatin1String("ANGLE")) {
+                m_pendingAngle = true;
+                return Step::cont(InputKind::Text, anglePrompt(ctx));
+            }
+            // E6 — Altium's Shift+W: choose the track width mid-gesture.
+            if (k == QLatin1String("WIDTH")) {
+                m_pendingWidth = true;
+                return Step::cont(InputKind::Text, widthPrompt(ctx));
+            }
+            // E6 — Altium's Tab: the properties of the object being placed, changed
+            // on the fly, without leaving the gesture.
+            if (k == QLatin1String("PROPS") || k == QLatin1String("TAB"))
+                return props(ctx);
+            // E6 — Altium's Shift+F1: what MAY I press at this stage?
+            if (k == QLatin1String("HOTKEYS") || k == QLatin1String("HELP"))
+                return hotkeys(ctx);
             if (k == QLatin1String("END") || k == QLatin1String("DONE"))
                 return finish(ctx);
-            ctx.info(QStringLiteral("\"%1\" is not an option here — VIA <layer>, BACK, or Enter to "
-                                    "end").arg(v.text));
+            ctx.info(QStringLiteral("\"%1\" is not an option here — VIA <layer>, NEXTLAYER, "
+                                    "PREVLAYER, ANGLE, WIDTH, PROPS, HOTKEYS, BACK, or Enter "
+                                    "to end").arg(v.text));
             return Step::cont(InputKind::Point, prompt());
+        }
+        if (m_pendingWidth) {
+            m_pendingWidth = false;
+            return applyWidth(ctx, v);
+        }
+        if (m_pendingAngle) {
+            m_pendingAngle = false;
+            return applyAngle(ctx, v);
+        }
+        if (m_pendingProps) {
+            m_pendingProps = false;
+            return applyProps(ctx, v);
         }
         if (m_pendingLayer) {
             // The Text input that follows a VIA keyword: the target layer.
@@ -1651,11 +1690,19 @@ private:
     double currentWidth(CommandContext& ctx)
     {
         if (m_req.width > 0.0)
-            return m_req.width;
+            return m_req.width; // User: an explicit width wins over every mode
         if (!m_styleResolved) {
             m_style = pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
             m_styleResolved = true;
         }
+        // Altium's `3` cycles the SOURCE of the width (line 188 of the shortcut
+        // table): User → Rule Minimum → Rule Preferred → Rule Maximum. vikiCAD has
+        // the same three numbers on its Width rule, so the mode changes which one
+        // the next segment is laid at — and the report names it.
+        if (m_widthMode == WidthMode::Min && m_style.minWidth > 0.0)
+            return m_style.minWidth;
+        if (m_widthMode == WidthMode::Max && m_style.maxWidth > 0.0)
+            return m_style.maxWidth;
         return m_style.width;
     }
 
@@ -1681,6 +1728,246 @@ private:
             ctx.info(QStringLiteral("  note: %1").arg(w));
         for (const QString& w : m_style.via.warnings)
             ctx.info(QStringLiteral("  note: %1").arg(w));
+        if (m_widthMode != WidthMode::Preferred || m_req.width > 0.0)
+            ctx.info(QStringLiteral("PCBROUTE: width source = %1")
+                         .arg(m_req.width > 0.0
+                                  ? QStringLiteral("User (%1 mm)")
+                                        .arg(m_req.width, 0, 'f', 4)
+                                  : (m_widthMode == WidthMode::Min
+                                         ? QStringLiteral("Rule Minimum")
+                                         : QStringLiteral("Rule Maximum"))));
+    }
+
+    // ---- E6: the routing-gesture hotkeys, as command keywords ----------------
+    //
+    // The canvas owns the KEYS — it is the only thing that sees a key event — and
+    // this command owns what a key MEANS. The split is what keeps the combinations
+    // out of the widget: chord → action lives in cmd/Keymap.cpp (a file Lex can
+    // edit), action → behaviour lives here, and neither is a switch on a key code.
+    // Everything below is reachable from the command line too, which is how the
+    // harness proves a gesture without trusting a screenshot.
+    enum class WidthMode { User, Min, Preferred, Max };
+
+    // The board's own enabled copper, in Altium layer order. A .PcbDoc that carries
+    // only TOP and BOTTOM steps between those two; a four-layer board steps through
+    // all four, because the list is read from the document, not from 1..32.
+    static std::vector<int> copperLayers(Document& doc)
+    {
+        std::vector<int> out;
+        for (int n = 1; n <= 32; ++n)
+            if (doc.layerByName(pcb::pcbLayerInfo(n).name))
+                out.push_back(n);
+        if (out.empty()) {
+            out.push_back(1);
+            out.push_back(32);
+        }
+        return out;
+    }
+
+    Step stepLayer(CommandContext& ctx, int direction)
+    {
+        const std::vector<int> layers = copperLayers(ctx.doc());
+        if (layers.size() < 2) {
+            ctx.info(QStringLiteral("PCBROUTE: the board has one copper layer — there is "
+                                    "nowhere to step"));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        int at = -1;
+        for (size_t i = 0; i < layers.size(); ++i)
+            if (layers[i] == m_req.layer)
+                at = static_cast<int>(i);
+        const int n = static_cast<int>(layers.size());
+        const int target = at < 0 ? (direction > 0 ? 0 : n - 1)
+                                  : ((at + direction + n) % n);
+        QStringList names;
+        for (const int l : layers)
+            names << QStringLiteral("%1(%2)").arg(l).arg(pcb::pcbLayerField(l));
+        ctx.info(QStringLiteral("PCBROUTE: enabled copper %1").arg(names.join(QLatin1Char(' '))));
+        return changeLayer(ctx, layers[static_cast<size_t>(target)]);
+    }
+
+    QString anglePrompt(CommandContext& ctx)
+    {
+        const int now = currentAngle(ctx);
+        return QStringLiteral("Corner mode [45/90/NEXT] — now %1 deg (Altium's Shift+Spacebar "
+                              "cycles 45 to 90; this router builds straight elbows only):")
+            .arg(now);
+    }
+
+    Step applyAngle(CommandContext& ctx, const InputValue& v)
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        const QString t = v.kind == InputValue::Kind::Text ? v.text.trimmed().toUpper() : QString();
+        if (t.isEmpty() || t == QLatin1String("NEXT") || t == QLatin1String("CYCLE")) {
+            const int now = currentAngle(ctx);
+            m_req.angle = now == 45 ? 90 : 45;
+        } else if (t == QLatin1String("45") || t == QLatin1String("90")) {
+            m_req.angle = t.toInt();
+        } else {
+            ctx.info(QStringLiteral("PCBROUTE ANGLE: '%1' is not 45, 90 or NEXT").arg(t));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        ctx.info(QStringLiteral("PCBROUTE: corner mode %1 deg — the NEXT segment is laid with "
+                                "it; nothing already laid changes").arg(m_req.angle));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    QString widthPrompt(CommandContext& ctx)
+    {
+        if (!m_styleResolved) {
+            m_style = pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
+            m_styleResolved = true;
+        }
+        return QStringLiteral("Track width in mm, or MIN/PREF/MAX/NEXT "
+                              "(rule '%1' range %2-%3 mm, preferred %4; now %5 mm):")
+            .arg(m_style.widthRule.isEmpty() ? QStringLiteral("(none)") : m_style.widthRule)
+            .arg(m_style.minWidth, 0, 'f', 4)
+            .arg(m_style.maxWidth, 0, 'f', 4)
+            .arg(m_style.width, 0, 'f', 4)
+            .arg(currentWidth(ctx), 0, 'f', 4);
+    }
+
+    Step applyWidth(CommandContext& ctx, const InputValue& v)
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        const QString t = v.kind == InputValue::Kind::Text ? v.text.trimmed().toUpper() : QString();
+        if (t.isEmpty()) {
+            ctx.info(QStringLiteral("PCBROUTE: width kept at %1 mm").arg(currentWidth(ctx), 0, 'f', 4));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        if (t == QLatin1String("MIN")) {
+            m_widthMode = WidthMode::Min;
+            m_req.width = 0.0;
+        } else if (t == QLatin1String("PREF") || t == QLatin1String("PREFERRED")) {
+            m_widthMode = WidthMode::Preferred;
+            m_req.width = 0.0;
+        } else if (t == QLatin1String("MAX")) {
+            m_widthMode = WidthMode::Max;
+            m_req.width = 0.0;
+        } else if (t == QLatin1String("NEXT") || t == QLatin1String("CYCLE")) {
+            // Altium's `3`: User -> Rule Minimum -> Rule Preferred -> Rule Maximum.
+            // A "User" width is left by pressing NEXT from it, so the cycle never
+            // strands the gesture on a width the rules do not own.
+            m_req.width = 0.0;
+            m_widthMode = m_widthMode == WidthMode::Min
+                              ? WidthMode::Preferred
+                              : (m_widthMode == WidthMode::Preferred ? WidthMode::Max
+                                                                     : WidthMode::Min);
+        } else {
+            bool ok = false;
+            const double mm = t.toDouble(&ok);
+            if (!ok || mm <= 0.0) {
+                ctx.info(QStringLiteral("PCBROUTE WIDTH: '%1' is not a width in mm, nor "
+                                        "MIN/PREF/MAX/NEXT").arg(t));
+                return Step::cont(InputKind::Point, prompt());
+            }
+            m_req.width = mm;
+            m_widthMode = WidthMode::User;
+        }
+        if (!m_styleResolved) {
+            m_style = pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
+            m_styleResolved = true;
+        }
+        const double mm = currentWidth(ctx);
+        const QString source =
+            m_req.width > 0.0
+                ? QStringLiteral("User")
+                : (m_widthMode == WidthMode::Min
+                       ? QStringLiteral("Rule Minimum")
+                       : (m_widthMode == WidthMode::Max ? QStringLiteral("Rule Maximum")
+                                                        : QStringLiteral("Rule Preferred")));
+        ctx.info(QStringLiteral("PCBROUTE: track width %1 mm from %2 — the next segment is laid "
+                                "with it")
+                     .arg(mm, 0, 'f', 4)
+                     .arg(source));
+        if (m_style.minWidth > 0.0 && m_style.maxWidth > 0.0 &&
+            (mm < m_style.minWidth - 1e-9 || mm > m_style.maxWidth + 1e-9))
+            ctx.info(QStringLiteral("  note: %1 mm is outside the rule's %2-%3 mm range — the "
+                                    "clearance probe and PCBDRC will name it, nothing is "
+                                    "rewritten here")
+                         .arg(mm, 0, 'f', 4)
+                         .arg(m_style.minWidth, 0, 'f', 4)
+                         .arg(m_style.maxWidth, 0, 'f', 4));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    // Altium's Tab: the Properties panel for the object being placed. Here it is the
+    // same block PCBROUTE already reports, plus the four things a router changes
+    // mid-gesture — and the gesture does NOT end while you read or change them.
+    Step props(CommandContext& ctx)
+    {
+        reportStyle(ctx);
+        ctx.info(QStringLiteral("PCBROUTE: %1 segment(s) and %2 via(s) laid so far at (%3, %4)")
+                     .arg(m_segments)
+                     .arg(m_vias)
+                     .arg(m_prev.x, 0, 'f', 3)
+                     .arg(m_prev.y, 0, 'f', 3));
+        m_pendingProps = true;
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("WIDTH <mm>|MIN|PREF|MAX|NEXT · ANGLE 45|90|NEXT · "
+                                         "LAYER <n> · NET <name> · <blank> = keep the route "
+                                         "going:"));
+    }
+
+    Step applyProps(CommandContext& ctx, const InputValue& v)
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        const QString t = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
+        if (t.isEmpty()) {
+            ctx.info(QStringLiteral("PCBROUTE: properties kept — the route is still running"));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        const QStringList words = t.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QString head = words.value(0).toUpper();
+        const QString arg = words.size() > 1 ? words.at(1) : QString();
+        if (head == QLatin1String("WIDTH"))
+            return applyWidth(ctx, InputValue::makeText(arg));
+        if (head == QLatin1String("ANGLE"))
+            return applyAngle(ctx, InputValue::makeText(arg));
+        if (head == QLatin1String("LAYER")) {
+            bool ok = false;
+            const int layer = arg.toInt(&ok);
+            if (!ok || !pcb::isCopperLayer(layer)) {
+                ctx.info(QStringLiteral("PCBROUTE PROPS LAYER: '%1' is not a copper layer number "
+                                        "(1..32)").arg(arg));
+                return Step::cont(InputKind::Point, prompt());
+            }
+            return changeLayer(ctx, layer);
+        }
+        if (head == QLatin1String("NET")) {
+            if (arg.isEmpty()) {
+                ctx.info(QStringLiteral("PCBROUTE PROPS NET: name the net"));
+                return Step::cont(InputKind::Point, prompt());
+            }
+            m_req.net = arg;
+            m_styleResolved = false;
+            ctx.info(QStringLiteral("PCBROUTE: net is now %1").arg(m_req.net));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        ctx.info(QStringLiteral("PCBROUTE PROPS: '%1' is not WIDTH, ANGLE, LAYER or NET").arg(t));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    // Altium's Shift+F1: the shortcuts valid at this stage of the running command.
+    // The list comes from the keymap FILE, so a rebind shows up here without a
+    // recompile — a shortcut that appears nowhere is a shortcut Lex cannot find.
+    Step hotkeys(CommandContext& ctx)
+    {
+        const Keymap& map = Keymap::active();
+        QStringList lines;
+        for (const KeyBinding& b : map.bindings())
+            if (b.scope == KeyScope::Route && !b.chord.isEmpty())
+                lines << QStringLiteral("%1 = %2").arg(b.chord, b.label);
+        ctx.info(QStringLiteral("PCBROUTE: what you can press now (keymap %1) — %2")
+                     .arg(Keymap::activePath().isEmpty() ? QStringLiteral("(built-in)")
+                                                        : Keymap::activePath(),
+                          lines.join(QStringLiteral(" | "))));
+        for (const QString& w : map.errors())
+            ctx.info(QStringLiteral("  ! %1").arg(w));
+        return Step::cont(InputKind::Point, prompt());
     }
 
     bool parseOptions(CommandContext& ctx, const QString& text)
@@ -1824,6 +2111,12 @@ private:
             ctx.doc().beginTransaction(QStringLiteral("PCBROUTE"));
 
         pcb::RouteRequest one = m_req;
+        // E6: the width SOURCE (Altium's `3`) lives in this command, not in the
+        // request. Resolve it into the request HERE, at the moment a segment is
+        // measured and written, so the probe and the written track agree with what
+        // the status line just said.
+        if (one.width <= 0.0)
+            one.width = currentWidth(ctx);
         one.points.clear();
         one.points.push_back(pcb::RoutePoint{m_prev, 0});
         one.points.push_back(pcb::RoutePoint{to, 0});
@@ -1956,6 +2249,11 @@ private:
     bool m_styleResolved = false;
     bool m_hasPrev = false;
     bool m_pendingLayer = false;
+    // E6 — the three mid-gesture prompts the hotkeys open (WIDTH / ANGLE / PROPS).
+    bool m_pendingWidth = false;
+    bool m_pendingAngle = false;
+    bool m_pendingProps = false;
+    WidthMode m_widthMode = WidthMode::Preferred;
     int m_pendingViaLayer = 0;
     Vec2d m_prev;
     Vec2d m_lastHopFrom;
