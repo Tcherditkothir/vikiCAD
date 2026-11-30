@@ -47,25 +47,45 @@ struct LayerInfo {
 };
 
 // Altium layer numbers, per KiCad's ALTIUM_LAYER enum (which matches the file).
+//
+// Colours and paint ranks are the CAM palette of doc/GerberRole.h, NOT an
+// independent set: Copper-Bottom blue paints first, Copper-Top red next, the
+// mid layers between them, silk yellow above copper, drills on top. A board
+// opened here therefore reads exactly like the same board opened as a Gerber
+// kit (same copper hue top and bottom, same silk colour), and the layer list
+// doubles as the physical stack: rank order = paint order = stack order.
 LayerInfo layerInfo(int layer)
 {
     const QString prefix = QStringLiteral("PCB_");
     if (layer == 1)
-        return {prefix + QStringLiteral("Cu_Top"), 0xC00000, 30};
+        return {prefix + QStringLiteral("Cu_Top"), 0xE53935, 20}; // Copper-Top
     if (layer == 32)
-        return {prefix + QStringLiteral("Cu_Bottom"), 0x0000C0, 10};
-    if (layer >= 2 && layer <= 31)
-        return {prefix + QStringLiteral("Cu_Mid%1").arg(layer - 1), 0x00A000, 20};
+        return {prefix + QStringLiteral("Cu_Bottom"), 0x3D7EFF, 10}; // Copper-Bottom
+    if (layer >= 2 && layer <= 31) {
+        // Inner copper: distinct hues, all painted between bottom (10) and
+        // top (20). Two-layer boards never reach this branch.
+        static const quint32 hues[] = {0x2FBF71, 0x00BFA5, 0x8BC34A, 0xFFA000,
+                                       0x9C27B0, 0x00ACC1, 0xAFB42B, 0xE64A19};
+        const int i = (layer - 2) % 8;
+        return {prefix + QStringLiteral("Cu_Mid%1").arg(layer - 1), hues[i],
+                14 + std::min(layer - 2, 5)};
+    }
     switch (layer) {
-    case 33: return {prefix + QStringLiteral("Overlay_Top"), 0xC0C000, 40};
-    case 34: return {prefix + QStringLiteral("Overlay_Bottom"), 0xC0C000, 40};
-    case 35: return {prefix + QStringLiteral("Paste_Top"), 0xA0A0A0, 12};
-    case 36: return {prefix + QStringLiteral("Paste_Bottom"), 0xA0A0A0, 12};
-    case 37: return {prefix + QStringLiteral("Solder_Top"), 0xA0A0A0, 12};
-    case 38: return {prefix + QStringLiteral("Solder_Bottom"), 0xA0A0A0, 12};
-    case 55: return {prefix + QStringLiteral("DrillGuide"), 0x808080, 5};
-    case 56: return {prefix + QStringLiteral("KeepOut"), 0xE000E0, 8};
-    case 73: return {prefix + QStringLiteral("DrillDrawing"), 0x808080, 5};
+    case 33: return {prefix + QStringLiteral("Overlay_Top"), 0xF2D544, 40}; // Silk
+    // Bottom silk is the same ink as top silk, one shade down so the two
+    // overlays are never mistaken for one another; it paints under the top
+    // side (rank 39) because that is where the bottom of the board is.
+    // The whole BOTTOM side rides between the bottom copper (10) and the
+    // inner layers (14): it is the far side of the board, so nothing of it
+    // may paint over anything of the near side.
+    case 34: return {prefix + QStringLiteral("Overlay_Bottom"), 0xB89B1E, 11};
+    case 36: return {prefix + QStringLiteral("Paste_Bottom"), 0x8A9199, 12};
+    case 38: return {prefix + QStringLiteral("Solder_Bottom"), 0x1F8F55, 13};
+    case 35: return {prefix + QStringLiteral("Paste_Top"), 0xB0B7BD, 30};
+    case 37: return {prefix + QStringLiteral("Solder_Top"), 0x2FBF71, 35}; // Mask
+    case 55: return {prefix + QStringLiteral("DrillGuide"), 0x808080, 95};
+    case 56: return {prefix + QStringLiteral("KeepOut"), 0xE000E0, 45};
+    case 73: return {prefix + QStringLiteral("DrillDrawing"), 0x606060, 96};
     case 74: return {prefix + QStringLiteral("Multi"), 0xB0B0B0, 25};
     case 75: return {prefix + QStringLiteral("Connections"), 0x606060, 3};
     case 0: break;
@@ -73,8 +93,16 @@ LayerInfo layerInfo(int layer)
     }
     if (layer >= 39 && layer <= 54)
         return {prefix + QStringLiteral("Plane%1").arg(layer - 38), 0x00A000, 20};
-    if (layer >= 57 && layer <= 72)
-        return {prefix + QStringLiteral("Mech%1").arg(layer - 56), 0x808080, 6};
+    if (layer >= 57 && layer <= 72) {
+        // Mechanical layers never carry board features, but six identical grey
+        // swatches in the Layers panel is how a real layer gets clicked by
+        // mistake. Muted, still distinct hues.
+        static const quint32 mechHues[] = {0x8FA3B0, 0x9E8FB0, 0xB09F8F,
+                                           0x8FB09A, 0xA8B08F, 0xB08F9E,
+                                           0x8F9EB0, 0xB0A88F};
+        return {prefix + QStringLiteral("Mech%1").arg(layer - 56),
+                mechHues[(layer - 57) % 8], 6};
+    }
     return {prefix + QStringLiteral("Layer%1").arg(layer), 0x808080, 6};
 }
 
@@ -1025,6 +1053,16 @@ bool Reader::run(const altium::Cfb& cfb)
                             "itself is not represented — TextEntity carries no mirror flag")
                  .arg(m_res->stats.textsMirrored));
     m_doc->commitTransaction();
+
+    // A board brings its own named layers: the constructor's empty "0" is
+    // residue (same rule as a fab-kit import). Make the top copper current —
+    // a PCB session starts on the top side, not on a phantom layer — then
+    // drop "0" so the layer list IS the board stack and nothing else.
+    if (const Layer* top = m_doc->layerByName(QStringLiteral("PCB_Cu_Top")))
+        m_doc->setCurrentLayer(top->id);
+    else if (!m_doc->layers().empty())
+        m_doc->setCurrentLayer(m_doc->layers().front().id);
+    m_doc->dropEmptyLayerZero();
 
     // The design model rides with the drawing: the .vkd keeps it as the
     // document's "pcb_design" meta object, so PCBRULES / PCBDRC work on a saved

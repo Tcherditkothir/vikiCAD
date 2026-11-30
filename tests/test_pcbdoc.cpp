@@ -6,6 +6,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QSet>
 #include <QTemporaryDir>
 #include <QVector>
 
@@ -13,7 +14,9 @@
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "doc/GerberRole.h"
 #include "io/PcbDocIo.h"
+#include "pcb/ObjectTypes.h"
 #include "io/altium/Cfb.h"
 
 // S5 — the Altium .PcbDoc container and record framing, on BYTES BUILT HERE.
@@ -539,4 +542,148 @@ TEST_CASE("PcbDoc: refusals name what the file actually is", "[pcbdoc]")
         REQUIRE_FALSE(r.warnings.isEmpty());
         REQUIRE(r.warnings.first().contains(QStringLiteral("Nets6")));
     }
+}
+
+// E1 — the layer list IS the board stack.
+//
+// The PCB canvas has no private palette and no private ordering: it paints
+// the layers of the document, in their paint rank, in their colour. That is
+// only a "PCB view" if the reader gives it a stack that means something, so
+// the contract is asserted here rather than left to a screenshot:
+//   * no phantom "0" layer survives the import, and the current layer is the
+//     top copper (new objects land on the board, not on residue);
+//   * copper/silk/mask/drill colours are the CAM palette of doc/GerberRole.h,
+//     so a board opened as .PcbDoc and the same board opened as a Gerber kit
+//     read the same way;
+//   * bottom copper paints under top copper, which paints under silk: the
+//     list reads outermost-first and the picture follows it.
+TEST_CASE("PcbDoc: the layer list is the board stack, in the CAM palette", "[pcbdoc]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = writeTemp(dir, "fixture.PcbDoc", buildCfb(fixtureSpecs()));
+    const PcbDocImportResult r = importPcbDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.document != nullptr);
+    Document& doc = *r.document;
+
+    // No residue: the constructor's layer "0" is dropped, so every row of the
+    // Layers panel is a named board layer.
+    for (const Layer& l : doc.layers())
+        REQUIRE(l.name != QStringLiteral("0"));
+
+    const Layer* top = doc.layerByName(QStringLiteral("PCB_Cu_Top"));
+    const Layer* silkTop = doc.layerByName(QStringLiteral("PCB_Overlay_Top"));
+    REQUIRE(top != nullptr);
+    REQUIRE(silkTop != nullptr);
+
+    // A PCB session starts on the top side.
+    REQUIRE(doc.currentLayer() == top->id);
+
+    // Coherence with the CAM palette: copper and silk are the SAME colours the
+    // Gerber role assignment uses (one palette, two importers).
+    const GerberRoleSpec* roleTop = findGerberRole(QStringLiteral("Copper-Top"));
+    const GerberRoleSpec* roleSilk = findGerberRole(QStringLiteral("Silk"));
+    REQUIRE(roleTop != nullptr);
+    REQUIRE(roleSilk != nullptr);
+    REQUIRE(top->rgb == roleTop->rgb);
+    REQUIRE(silkTop->rgb == roleSilk->rgb);
+
+    // Paint order = physical stack: copper first, silk above it.
+    REQUIRE(top->rank < silkTop->rank);
+
+    // This fixture is top-side only — a bottom-side row exists only when the
+    // board has ink there, which is the importer's contract. The two-sided
+    // case (bottom copper under top copper, bottom silk a different ink and
+    // painted below the top side) is asserted on the real S5M0PCBB1 in
+    // tests/test_pcb_netlist.cpp, where such a board is available.
+    if (const Layer* bottom = doc.layerByName(QStringLiteral("PCB_Cu_Bottom"))) {
+        const GerberRoleSpec* roleBottom = findGerberRole(QStringLiteral("Copper-Bottom"));
+        REQUIRE(roleBottom != nullptr);
+        REQUIRE(bottom->rgb == roleBottom->rgb);
+        REQUIRE(bottom->rank < top->rank);
+    }
+    if (const Layer* silkBottom = doc.layerByName(QStringLiteral("PCB_Overlay_Bottom"))) {
+        REQUIRE(silkBottom->rgb != silkTop->rgb);
+        REQUIRE(silkBottom->rank < top->rank);
+    }
+}
+
+// E1 — the five object families of PCBVIS are GROUPS over the reader's own
+// pcb.role vocabulary. Getting this mapping wrong hides the wrong ink: an arc
+// is routed copper (the 16-segment polyline of a curved track), and a fill is
+// copper area, so both must follow their family and not fall through.
+TEST_CASE("PCB object families group the reader's roles, not new tags", "[pcb][types]")
+{
+    REQUIRE(pcb::kindOfRole(QStringLiteral("track")) == pcb::ObjKind::Tracks);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("arc")) == pcb::ObjKind::Tracks);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("via")) == pcb::ObjKind::Vias);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("pad")) == pcb::ObjKind::Pads);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("text")) == pcb::ObjKind::Texts);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("designator")) == pcb::ObjKind::Texts);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("comment")) == pcb::ObjKind::Texts);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("fill")) == pcb::ObjKind::Regions);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("region")) == pcb::ObjKind::Regions);
+    REQUIRE(pcb::kindOfRole(QStringLiteral("region_hole")) == pcb::ObjKind::Regions);
+    // An unknown role belongs to no family: hiding a family must never be a
+    // way to lose an object the reader did not classify.
+    REQUIRE(pcb::kindOfRole(QStringLiteral("mystery")) == pcb::ObjKind::None);
+    REQUIRE(pcb::kindOfRole(QString()) == pcb::ObjKind::None);
+
+    // Tokens round-trip, and the command's case-insensitive parser accepts the
+    // short forms a human types.
+    for (const pcb::ObjKind k : {pcb::ObjKind::Tracks, pcb::ObjKind::Vias,
+                                 pcb::ObjKind::Pads, pcb::ObjKind::Texts,
+                                 pcb::ObjKind::Regions}) {
+        const QString token = QString::fromLatin1(pcb::kindToken(k));
+        REQUIRE(pcb::kindFromToken(token) == k);
+        REQUIRE(pcb::kindFromToken(token.toUpper()) == k);
+    }
+    REQUIRE(pcb::kindFromToken(QStringLiteral("TRACK")) == pcb::ObjKind::Tracks);
+    REQUIRE(pcb::kindFromToken(QStringLiteral("Arcs")) == pcb::ObjKind::Tracks);
+    REQUIRE(pcb::kindFromToken(QStringLiteral("silk")) == pcb::ObjKind::Texts);
+    REQUIRE(pcb::kindFromToken(QStringLiteral("holes")) == pcb::ObjKind::None);
+}
+
+// E1 — the two-sided reference board, where the bottom half of the stack is
+// real. This is the case the synthetic fixture cannot carry (it has top ink
+// only): S5M0PCBB1 has bottom copper and bottom silk, and the canvas has to
+// tell them from the top side at a glance — different ink, painted below.
+TEST_CASE("PcbDoc: S5M0PCBB1 opens as a two-sided stack, every layer distinct",
+          "[pcbdoc]")
+{
+    const QString path = QStringLiteral("/home/lex/computer/pcbdoc-ref/S5M0PCBB1.PcbDoc");
+    if (!QFileInfo::exists(path))
+        SKIP("reference board absent: " << path.toStdString());
+    const PcbDocImportResult r = importPcbDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.document != nullptr);
+    Document& doc = *r.document;
+
+    const Layer* top = doc.layerByName(QStringLiteral("PCB_Cu_Top"));
+    const Layer* bottom = doc.layerByName(QStringLiteral("PCB_Cu_Bottom"));
+    const Layer* silkTop = doc.layerByName(QStringLiteral("PCB_Overlay_Top"));
+    const Layer* silkBottom = doc.layerByName(QStringLiteral("PCB_Overlay_Bottom"));
+    REQUIRE(top != nullptr);
+    REQUIRE(bottom != nullptr);
+    REQUIRE(silkTop != nullptr);
+    REQUIRE(silkBottom != nullptr);
+    REQUIRE(doc.currentLayer() == top->id);
+
+    const GerberRoleSpec* roleBottom = findGerberRole(QStringLiteral("Copper-Bottom"));
+    REQUIRE(roleBottom != nullptr);
+    REQUIRE(bottom->rgb == roleBottom->rgb);
+    REQUIRE(bottom->rank < top->rank);   // bottom copper paints first
+    REQUIRE(top->rank < silkTop->rank);  // top silk paints last of the two
+    REQUIRE(silkBottom->rgb != silkTop->rgb);
+    REQUIRE(silkBottom->rank < top->rank); // far side under the near side
+
+    // The Layers panel is a stack of rows: two rows that look alike are a row
+    // the user will click by mistake. On this board no two layers share a
+    // swatch.
+    QSet<quint32> colours;
+    for (const Layer& l : doc.layers())
+        colours.insert(l.rgb);
+    REQUIRE(int(colours.size()) == int(doc.layers().size()));
+    REQUIRE(doc.layers().size() == 11); // 2 copper + 2 silk + Multi + KeepOut + 5 Mech
 }

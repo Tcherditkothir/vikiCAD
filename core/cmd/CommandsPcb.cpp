@@ -12,6 +12,7 @@
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
 #include "pcb/Gloss.h"
+#include "pcb/ObjectTypes.h"
 #include "pcb/RuleSets.h"
 #include "query/Query.h"
 
@@ -1312,10 +1313,142 @@ public:
     }
 };
 
+// PCBVIS — show/hide PCB object FAMILIES in the 2D canvas.
+//
+//   PCBVIS                     report the five families and their state
+//   PCBVIS <kind> [ON|OFF]     show/hide one family (no state = toggle)
+//   PCBVIS ALL ON|OFF          all five at once
+//
+// <kind> is tracks (track + arc), vias, pads, texts (text/designator/comment)
+// or regions (fill/region/region_hole) — the groups of pcb/ObjectTypes.h.
+//
+// This is a RENDER filter and nothing else: no entity is deleted, no
+// transaction is opened, the document digest does not move, and an object
+// hidden here is also out of reach of picking/selection (a hidden object you
+// can still click is a trap). The state belongs to the view, so it is not
+// persisted in the .vkd and does not survive a window restart — same contract
+// as the M4 mask and BOARDVIEW presets.
+class PcbvisCommand : public Command {
+public:
+    const char* name() const override { return "PCBVIS"; }
+
+    Step start(CommandContext& ctx) override
+    {
+        if (!ctx.view())
+            return fail(ctx, QStringLiteral(
+                                   "PCBVIS drives the 2D canvas: no view is attached here "
+                                   "(headless CLI). Use the GUI or `connect exec`."));
+        return Step::cont(InputKind::Keyword,
+                          QStringLiteral("Object type [Tracks/Vias/Pads/Texts/Regions/All] "
+                                         "(Enter = report):"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        switch (m_st) {
+        case St::Kind: {
+            if (v.kind == InputValue::Kind::Finish) {
+                report(ctx);
+                return Step::done();
+            }
+            if (v.kind != InputValue::Kind::Keyword) {
+                ctx.info(QStringLiteral("expected a type: Tracks, Vias, Pads, Texts, "
+                                        "Regions or All"));
+                return Step::cancelled();
+            }
+            if (v.text == QLatin1String("ALL") || v.text == QLatin1String("A")) {
+                m_all = true;
+                m_st = St::State;
+                return Step::cont(InputKind::Keyword,
+                                  QStringLiteral("Show or hide all five [On/Off]:"));
+            }
+            m_kind = pcb::kindFromToken(v.text);
+            if (m_kind == pcb::ObjKind::None) {
+                ctx.info(QStringLiteral("unknown object type '%1' (try Tracks, Vias, "
+                                        "Pads, Texts, Regions or All)")
+                             .arg(v.text.toLower()));
+                return Step::cancelled();
+            }
+            m_st = St::State;
+            return Step::cont(InputKind::Keyword, QStringLiteral("Show or hide [On/Off]:"));
+        }
+        case St::State: {
+            const QString t = pcb::kindToken(m_kind);
+            bool on = false;
+            if (v.kind == InputValue::Kind::Keyword &&
+                (v.text == QLatin1String("ON") || v.text == QLatin1String("O") ||
+                 v.text == QLatin1String("SHOW"))) {
+                on = true;
+            } else if (v.kind == InputValue::Kind::Keyword &&
+                       (v.text == QLatin1String("OFF") || v.text == QLatin1String("F") ||
+                        v.text == QLatin1String("HIDE"))) {
+                on = false;
+            } else if (v.kind == InputValue::Kind::Finish && !m_all) {
+                on = !ctx.view()->objectKindVisible(t);
+            } else {
+                ctx.info(QStringLiteral("%1 needs ON or OFF")
+                             .arg(m_all ? QStringLiteral("All") : t));
+                return Step::cancelled();
+            }
+            if (m_all) {
+                for (const pcb::ObjKind k : {pcb::ObjKind::Tracks, pcb::ObjKind::Vias,
+                                             pcb::ObjKind::Pads, pcb::ObjKind::Texts,
+                                             pcb::ObjKind::Regions})
+                    ctx.view()->setObjectKindVisible(
+                        QString::fromLatin1(pcb::kindToken(k)), on);
+                ctx.info(QStringLiteral("PCB object types: all %1").arg(
+                    on ? QStringLiteral("shown") : QStringLiteral("hidden")));
+            } else if (!ctx.view()->setObjectKindVisible(t, on)) {
+                ctx.info(QStringLiteral("the view does not expose object type '%1'")
+                             .arg(t));
+                return Step::cancelled();
+            } else {
+                ctx.info(QStringLiteral("PCB object type '%1': %2 (render filter only -- "
+                                        "the document is unchanged)")
+                             .arg(t,
+                                  on ? QStringLiteral("shown") : QStringLiteral("hidden")));
+            }
+            return Step::done();
+        }
+        }
+        return Step::cancelled();
+    }
+
+private:
+    enum class St { Kind, State };
+    St m_st = St::Kind;
+    pcb::ObjKind m_kind = pcb::ObjKind::None;
+    bool m_all = false;
+
+    Step fail(CommandContext& ctx, const QString& message)
+    {
+        ctx.info(message);
+        return Step::cancelled();
+    }
+
+    void report(CommandContext& ctx)
+    {
+        QStringList parts;
+        for (const pcb::ObjKind k : {pcb::ObjKind::Tracks, pcb::ObjKind::Vias,
+                                     pcb::ObjKind::Pads, pcb::ObjKind::Texts,
+                                     pcb::ObjKind::Regions}) {
+            const QString t = QString::fromLatin1(pcb::kindToken(k));
+            parts << QStringLiteral("%1 %2").arg(
+                t, ctx.view()->objectKindVisible(t) ? QStringLiteral("on")
+                                                    : QStringLiteral("off"));
+        }
+        ctx.info(QStringLiteral("PCB object types: %1").arg(parts.join(
+            QStringLiteral(" . "))));
+    }
+};
+
 std::unique_ptr<Command> makePcbdrc() { return std::make_unique<PcbdrcCommand>(); }
 std::unique_ptr<Command> makePcbgloss() { return std::make_unique<PcbglossCommand>(); }
 std::unique_ptr<Command> makeRuleset() { return std::make_unique<RulesetCommand>(); }
 std::unique_ptr<Command> makePcbclearance() { return std::make_unique<PcbclearanceCommand>(); }
+std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>(); }
 
 } // namespace
 
@@ -1327,6 +1460,7 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makePcbgloss);
     p.registerCommand(&makeRuleset);
     p.registerCommand(&makePcbclearance);
+    p.registerCommand(&makePcbvis);
 }
 
 } // namespace viki
