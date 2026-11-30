@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QStringList>
 
+#include <algorithm>
 #include <cmath>
 #include <vector>
 
@@ -212,6 +213,60 @@ pcb::ActiveRouteOptions toyBundle()
     o.layer = 1;
     o.mode = pcb::ConflictMode::Stop;
     return o;
+}
+
+
+// The id of a track of `net` on `layer` whose span is [x0, x1] to within the
+// file's own quantum — how the real-board chain case finds the two bottom-layer
+// links it is about to cut.
+EntityId trackSpanning(const Document& doc, const QString& net, int layer, double x0, double x1)
+{
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& x = e->extra();
+        if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("track"))
+            continue;
+        if (x.value(QStringLiteral("pcb.net")).toString() != net)
+            continue;
+        if (x.value(QStringLiteral("pcb.layer")).toInt(0) != layer)
+            continue;
+        const auto* p = dynamic_cast<const PolylineEntity*>(e);
+        if (!p)
+            continue;
+        double lo = 1e9, hi = -1e9;
+        for (const PolyVertex& v : p->vertices()) {
+            lo = std::min(lo, v.pos.x);
+            hi = std::max(hi, v.pos.x);
+        }
+        if (std::fabs(lo - x0) < 0.6 && std::fabs(hi - x1) < 0.6)
+            return id;
+    }
+    return kInvalidEntityId;
+}
+
+double trackLength(const Document& doc, const QString& net, int layer)
+{
+    double total = 0.0;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& x = e->extra();
+        if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("track"))
+            continue;
+        if (x.value(QStringLiteral("pcb.net")).toString() != net)
+            continue;
+        if (x.value(QStringLiteral("pcb.layer")).toInt(0) != layer)
+            continue;
+        if (const auto* p = dynamic_cast<const PolylineEntity*>(e)) {
+            const auto& v = p->vertices();
+            for (size_t i = 0; i + 1 < v.size(); ++i)
+                total += (v[i + 1].pos - v[i].pos).length();
+        }
+    }
+    return total;
 }
 
 } // namespace
@@ -458,13 +513,14 @@ TEST_CASE("ACTIVEROUTE hands the conflict mode down to the router: IGNORE writes
     CHECK(drc.totalViolations() >= 3); // one crossing per lane, named by the DRC
 }
 
-TEST_CASE("ACTIVEROUTE: a net in three islands is refused by name, a complete one is skipped",
+TEST_CASE("ACTIVEROUTE routes a net in three islands as a chain of two lanes",
           "[pcb][activeroute]")
 {
     Toy toy;
     {
         OpenTx tx(toy.doc);
-        // N1 gains a third island: three pads, none joined. Two connections missing.
+        // N1 gains a third island: three pads in a column, none joined, so the net
+        // misses TWO connections — the case this module used to refuse outright.
         addRectPad(toy.doc, Vec2d{-0.5, 5.0}, 0.3, 1, QStringLiteral("N1"), QStringLiteral("J3"),
                    QStringLiteral("1"));
         // N3 is already routed: one track joins its two pads.
@@ -486,24 +542,101 @@ TEST_CASE("ACTIVEROUTE: a net in three islands is refused by name, a complete on
             tx.rollback();
     }
     INFO(pcb::activeRouteToText(rep, QStringLiteral("toy")).toStdString());
-    CHECK_FALSE(rep.ok);
-    CHECK(rep.netsRefused == 1);
+    REQUIRE(rep.ok);
+    // N1 takes TWO lanes and N2 one; N3 is skipped as already complete.
+    CHECK(rep.netsRouted == 2);
     CHECK(rep.netsSkipped == 1);
-    CHECK(rep.error.contains(QStringLiteral("cannot be planned")));
-    // The refusal NAMES the net and the number of connections it still misses.
-    bool named = false;
-    for (const QString& m : rep.messages) {
-        if (m.contains(QStringLiteral("N1")) && m.contains(QStringLiteral("misses 2")))
-            named = true;
-    }
-    CHECK(named);
-    bool skipped = false;
-    for (const QString& m : rep.messages) {
-        if (m.contains(QStringLiteral("N3")) && m.contains(QStringLiteral("already complete")))
-            skipped = true;
-    }
-    CHECK(skipped);
+    CHECK(rep.netsRefused == 0);
+    CHECK(rep.connections == 3);
+    CHECK(rep.connectionsRouted == 3);
+    REQUIRE(rep.laneDetail.size() == 3);
+
+    // The two lanes of N1 are the SAME net and the same copper: same offset, no
+    // pitch between them, and they meet on the middle pad.
+    const pcb::ActiveRouteNet& a = rep.laneDetail[0];
+    const pcb::ActiveRouteNet& b = rep.laneDetail[1];
+    CHECK(a.name == QLatin1String("N1"));
+    CHECK(b.name == QLatin1String("N1"));
+    CHECK(a.connection == 1);
+    CHECK(a.connections == 2);
+    CHECK(b.connection == 2);
+    CHECK(b.connections == 2);
+    CHECK(a.offset == Approx(b.offset).margin(1e-9));
+    CHECK(a.islands == 3);
+    CHECK(a.connected);
+    CHECK(b.connected);
+    CHECK(a.length == Approx(5.0).margin(1e-6)); // pad y=10 -> y=5
+    CHECK(b.length == Approx(5.0).margin(1e-6)); // pad y=5  -> y=0
+
+    // The ratsnest is the proof the CHAIN joins: N1 has no edge left.
+    const pcb::RatsnestReport rn1 = pcb::computeRatsnest(toy.doc, QStringLiteral("N1"));
+    REQUIRE(rn1.netsDetail.size() == 1);
+    CHECK(rn1.netsDetail.front().edges == 0);
+    CHECK(rn1.netsDetail.front().groups == 1);
+
+    const pcb::DrcReport drc = pcb::runDrc(toy.doc, classes, lib, matrix);
+    CHECK(drc.totalViolations() == 0);
+
+    // One undo takes the whole chain back.
+    CHECK(toy.doc.undo() == QLatin1String("ACTIVEROUTE"));
     CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+TEST_CASE("ACTIVEROUTE routes a six-pad net as a chain of five lanes", "[pcb][activeroute]")
+{
+    Toy toy;
+    {
+        OpenTx tx(toy.doc);
+        // N1 becomes a column of six pads (y = 10, 8, 6, 4, 2, 0): six islands,
+        // five connections — the 6-pad case the card asks to be routable.
+        for (int y = 8; y >= 2; y -= 2)
+            addRectPad(toy.doc, Vec2d{-0.5, double(y)}, 0.3, 1, QStringLiteral("N1"),
+                       QStringLiteral("J3"), QString::number(y));
+    }
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(toy.doc.pcbDesign(), classes, lib, matrix);
+
+    const pcb::RatsnestReport before = pcb::computeRatsnest(toy.doc, QStringLiteral("N1"));
+    REQUIRE(before.netsDetail.size() == 1);
+    REQUIRE(before.netsDetail.front().groups == 6);
+    REQUIRE(before.netsDetail.front().edges == 5);
+
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(toy.doc, toyBundle(), classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("toy")).toStdString());
+    REQUIRE(rep.ok);
+    REQUIRE(rep.connections == 7); // N1's five, N2's one, N3's one
+    CHECK(rep.connectionsRouted == 7);
+    CHECK(rep.netsRouted == 3);
+    CHECK(rep.netsRefused == 0);
+
+    // Five lanes carry N1, numbered 1/5 .. 5/5, each the 2 mm between two pads.
+    int n1 = 0;
+    for (const pcb::ActiveRouteNet& lane : rep.laneDetail) {
+        if (lane.name != QLatin1String("N1"))
+            continue;
+        ++n1;
+        CHECK(lane.connections == 5);
+        CHECK(lane.connection == n1);
+        CHECK(lane.connected);
+        CHECK(lane.length == Approx(2.0).margin(1e-6));
+    }
+    CHECK(n1 == 5);
+
+    const pcb::RatsnestReport after = pcb::computeRatsnest(toy.doc, QStringLiteral("N1"));
+    REQUIRE(after.netsDetail.size() == 1);
+    CHECK(after.netsDetail.front().edges == 0);
+    CHECK(after.netsDetail.front().groups == 1);
+    CHECK(pcb::runDrc(toy.doc, classes, lib, matrix).totalViolations() == 0);
 }
 
 TEST_CASE("ACTIVEROUTE is a command: ONE transaction, one line per lane, one UNDO",
@@ -523,9 +656,14 @@ TEST_CASE("ACTIVEROUTE is a command: ONE transaction, one line per lane, one UND
     CHECK(log.contains(QStringLiteral("one transaction 'ACTIVEROUTE'")));
     CHECK(toy.doc.undoDepth() == 2);
 
-    // The command refuses an incomplete request instead of guessing.
+    // The command refuses an incomplete request instead of guessing. One NET is a
+    // legal request now (a net can need several lanes), but a bundle is still at
+    // least two LANES — a single complete net has nothing to lay.
     toy.run(QStringLiteral("ACTIVEROUTE NET N1 GUIDE 0,10 0,0"));
-    CHECK(toy.log().contains(QStringLiteral("at least two nets")));
+    CHECK(toy.log().contains(QStringLiteral("fewer than two connections")));
+
+    toy.run(QStringLiteral("ACTIVEROUTE GUIDE 0,10 0,0"));
+    CHECK(toy.log().contains(QStringLiteral("at least one net")));
 
     toy.run(QStringLiteral("ACTIVEROUTE NET N1 NET N2"));
     CHECK(toy.log().contains(QStringLiteral("GUIDE")));
@@ -643,4 +781,90 @@ TEST_CASE("ACTIVEROUTE on S5M0PCBA1: the LED bundle, 0 DRC before and after",
     CHECK(rep.after.corners == original.corners); // same number of corners
     CHECK(rep.after.length <= original.length + 1e-6); // and not one micron longer
     CHECK(rep.glossRan);
+}
+
+TEST_CASE("ACTIVEROUTE on S5M0PCBA1: a net cut in three islands is chained in one gesture",
+          "[pcb][activeroute][board]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+    pcb::NetClassSet classes = imp.classSet;
+    pcb::RuleLibrary lib = imp.ruleLibrary;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // NetPIC24F_17 carries a long bottom-layer run at y ~ 35.2. Cutting two of
+    // its links there leaves SIX islands of copper and exactly two connections
+    // missing, both inside the corridor the board's own copper left free — the
+    // realistic multi-island gesture: two tracks were removed, put them back.
+    const QString net = QStringLiteral("NetPIC24F_17");
+    const double before32 = trackLength(doc, net, 32);
+    pcb::DeleteReport del;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBTRACKDEL"));
+        const EntityId a = trackSpanning(doc, net, 32, 97.2984, 108.6016);
+        const EntityId b = trackSpanning(doc, net, 32, 109.1000, 130.0999);
+        REQUIRE(a != kInvalidEntityId);
+        REQUIRE(b != kInvalidEntityId);
+        del = pcb::deleteCopper(doc, {a, b}, QString(), /*wholeNet=*/false);
+        tx.commit();
+    }
+    REQUIRE(del.removed == 2);
+
+    const pcb::RatsnestReport cut = pcb::computeRatsnest(doc, net);
+    REQUIRE(cut.netsDetail.size() == 1);
+    INFO(QStringLiteral("cut: %1 island(s), %2 edge(s)")
+             .arg(cut.netsDetail.front().groups)
+             .arg(cut.netsDetail.front().edges)
+             .toStdString());
+    REQUIRE(cut.netsDetail.front().groups >= 3);
+    REQUIRE(cut.netsDetail.front().edges == cut.netsDetail.front().groups - 1);
+
+    pcb::ActiveRouteOptions options;
+    options.nets = {net};
+    options.guide = {Vec2d{130.0, 35.2}, Vec2d{97.0, 35.2}};
+    options.layer = 32;
+    options.mode = pcb::ConflictMode::Stop;
+
+    const pcb::DrcReport drcBefore = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drcBefore.totalViolations() == 0);
+
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(doc, options, classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("S5M0PCBA1")).toStdString());
+    REQUIRE(rep.ok);
+    CHECK(rep.netsRouted == 1);
+    CHECK(rep.connections == cut.netsDetail.front().edges);
+    CHECK(rep.connectionsRouted == rep.connections);
+    CHECK(rep.refusedHops == 0);
+
+    // Every lane is named after the net, numbered in its chain, on its rule width
+    // and CONNECTED — the ratsnest is what says so.
+    for (const pcb::ActiveRouteNet& lane : rep.laneDetail) {
+        CHECK(lane.name == net);
+        CHECK(lane.connections == rep.connections);
+        CHECK(lane.width == Approx(0.2));
+        CHECK(lane.connected);
+    }
+    const pcb::RatsnestReport after = pcb::computeRatsnest(doc, net);
+    REQUIRE(after.netsDetail.size() == 1);
+    CHECK(after.netsDetail.front().edges == 0);
+
+    const pcb::DrcReport drcAfter = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drcAfter.totalViolations() == 0);
+
+    // The chain puts back what was cut, measured by the same instrument: the
+    // bottom-layer copper is back to its original length.
+    CHECK(trackLength(doc, net, 32) == Approx(before32).margin(1e-6));
 }

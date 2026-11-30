@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# PCB-B6 (M8) — the ACTIVEROUTE proof, replayed on the real board.
+# PCB-B6 (M8) / PCB-M8c — the ACTIVEROUTE proof, replayed on the real board.
 #
-# Two states of the SAME board, in one process each, so no number can be
+# Four states of the SAME board, in one process each, so no number can be
 # confused with a previous run:
 #
 #   1. UNTOUCHED: the LED series-resistor bundle (NetD10_1, NetD10_2, NetD10_4 —
@@ -13,6 +13,17 @@
 #      missing connection per net, and ACTIVEROUTE lays the three lanes along a
 #      guide. The output must say 3 routed, 0 DRC violation before AND after,
 #      every lane `connected`, and one UNDO for the whole bundle.
+#   3. ONE NET, SEVERAL ISLANDS (PCB-M8c): NetD10_3 sits in three islands, i.e.
+#      TWO connections. The gesture now PLANS both (it used to refuse the net by
+#      name), measures them, and refuses the ONE hop that has no room on layer 1:
+#      Altium itself crossed it with a via (the deleted copper says so), the
+#      obstacle is named (NetD10_4's track), and NOTHING is journaled — the board
+#      is left intact. That is the stop criterion of the card.
+#   4. A CHAIN ROUTED WHOLE (PCB-M8c): two bottom-layer links of NetPIC24F_17 are
+#      cut, leaving three islands and two connections inside the corridor the
+#      board's own copper left free. ACTIVEROUTE lays BOTH lanes (1/2 and 2/2),
+#      named after the net, connected, DRC 0 before and after, one journal step —
+#      and one UNDO puts the original digest back.
 #
 # The exit code is the number of checks that failed; a green run prints PASS.
 set -u
@@ -81,6 +92,8 @@ count_is "bundle out: three nets are incomplete, one edge each" "$tmp/2.json" \
      "edges=1" 3
 has  "route: 3 nets routed, none refused" "$tmp/2.json" \
      "nets        3 requested · 3 routed · 0 skipped (already complete) · 0 refused"
+has  "route: one lane per connection, three of them" "$tmp/2.json" \
+     "links       3 connection(s) to route · 3 laid"
 has  "route: the whole corridor was measured before anything was written" "$tmp/2.json" \
      "hop(s) measured, 0 refused"
 count_is "route: every lane is connected (ratsnest edge = 0)" "$tmp/2.json" "· connected" 3
@@ -101,9 +114,95 @@ m=re.search(r"after       \d+ track\(s\), \d+ corner\(s\), ([0-9.]+) mm",t)
 sys.exit(0 if m and float(m.group(1)) <= 12.5731 else 1)' "$tmp/2.json"
 pass_or_fail $? "route: the bundle is not one micron longer than the Altium route (12.5731 mm)" "$tmp/2.json"
 
+# ------------------------------------------- 3. one net, several islands (M8c)
+"$CLI" open "$BOARD" \
+    --exec "PCBTRACKDEL NET NetD10_3" \
+    --exec "PCBRATSNEST NET NetD10_3" \
+    --exec "ACTIVEROUTE NET NetD10_3 GUIDE $GUIDE LAYER 1" >"$tmp/3.json" 2>&1
+
+has  "islands: NetD10_3 emptied sits in three islands, two connections" "$tmp/3.json" \
+     "NET NetD10_3  colour"
+has  "islands: its own Altium route went through ONE via — the deleted copper says so" \
+     "$tmp/3.json" "8 copper object(s) deleted (1 via(s))"
+has  "islands: the gesture PLANS both connections (it used to refuse the net by name)" \
+     "$tmp/3.json" "links       2 connection(s) to route · 0 laid"
+has  "islands: the refusal is NAMED — net, connection, obstacle and both distances" \
+     "$tmp/3.json" "NET NetD10_3, connection 1 of 2 (lane 0) hop 3: 0.0000 mm to net NetD10_4"
+has  "islands: STOP wrote nothing and journaled nothing — the board is intact" \
+     "$tmp/3.json" "journal     2 → 2 step(s)"
+has  "islands: the document digest did not move" "$tmp/3.json" \
+     "unchanged — nothing was journaled"
+
+# ------------------------------------------------ 4. a chain routed whole (M8c)
+# The two bottom-layer links this state cuts, found by the query language so no
+# entity id is hard-coded: the run that cuts them is composed from this answer.
+"$CLI" open "$BOARD" \
+    --exec "QUERY OBJECTS InNet('NetPIC24F_17') And IsTrack And OnLayer('PCB_Cu_Bottom')" \
+    >"$tmp/4a.json" 2>&1
+CUT=$(python3 - "$tmp/4a.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+for m in d["result"]["messages"]:
+    if not m.startswith("{"):
+        continue
+    o=json.loads(m)
+    ids=[]
+    for ob in o.get("objects", []):
+        b=ob.get("bounds")
+        if not b: continue
+        x0,x1=b[0],b[2]
+        # the two links of the long run at y ~ 35.2: 97.3..108.6 and 109.1..130.1
+        if abs(x0-97.2984)<0.6 and abs(x1-108.6016)<0.6: ids.append(ob["id"])
+        if abs(x0-109.1000)<0.6 and abs(x1-130.0999)<0.6: ids.append(ob["id"])
+    if len(ids)==2:
+        print(" ".join(str(i) for i in ids)); break
+PY
+)
+[ -n "$CUT" ] || { echo "FAIL  chain: the two bottom-layer links of NetPIC24F_17 were not found"; exit 1; }
+echo "  (chain: cutting the NetPIC24F_17 links $CUT)"
+
+"$CLI" open "$BOARD" \
+    --exec "PCBTRACKDEL $CUT" \
+    --exec "PCBRATSNEST NET NetPIC24F_17" \
+    --exec "ACTIVEROUTE NET NetPIC24F_17 GUIDE 130,35.2 97,35.2 LAYER 32" \
+    --exec "PCBRATSNEST NET NetPIC24F_17" \
+    --exec "UNDO" \
+    --exec "ACTIVEROUTE NET NetPIC24F_17 GUIDE 130,35.2 97,35.2 LAYER 32" >"$tmp/4.json" 2>&1
+
+has  "chain: two tracks cut leave three islands and two connections" "$tmp/4.json" \
+     "islands=3 edges=2"
+has  "chain: both connections of the net are planned and laid" "$tmp/4.json" \
+     "links       2 connection(s) to route · 2 laid"
+has  "chain: 1 net routed, none refused" "$tmp/4.json" \
+     "nets        1 requested · 1 routed · 0 skipped (already complete) · 0 refused"
+count_is "chain: the first link is named after the net and numbered 1/2" \
+     "$tmp/4.json" "NetPIC24F_17   1/2" 2
+count_is "chain: the second link is numbered 2/2" "$tmp/4.json" "NetPIC24F_17   2/2" 2
+count_is "chain: both lanes are connected (ratsnest edge = 0)" "$tmp/4.json" "· connected" 4
+has  "chain: PCBDRC 0 violation before AND after" "$tmp/4.json" \
+     "DRC         0 violation(s) before → 0 after"
+has  "chain: the journal gained exactly one step" "$tmp/4.json" "journal     2 → 3 step(s)"
+has  "chain: the net leaves the ratsnest empty after the gesture" "$tmp/4.json" \
+     "edges=0  (complete)"
+python3 - "$tmp/4.json" <<'PY'
+import json,re,sys
+d=json.load(open(sys.argv[1]))
+t="\n".join(d["result"]["messages"])
+# The report prints "document  <before> → <after>" for each ACTIVEROUTE, and the
+# SECOND one runs after one UNDO: its `before` must be the FIRST one's `before`.
+# That is what "one undo restores the board" means, measured on the digest itself
+# (the two `after` digests differ because a second route allocates new entity ids,
+# which the digest covers — the restored STARTING point is the claim).
+pairs=re.findall(r"document\s+([0-9a-f]{16})\s+→\s+([0-9a-f]{16})", t)
+sys.exit(0 if len(pairs)>=2 and pairs[0][0]==pairs[1][0] else 1)
+PY
+pass_or_fail $? "chain: ONE undo puts the original document digest back" "$tmp/4.json"
+
 echo
 if [ "$fail" -eq 0 ]; then
-    echo "PASS — S5M0PCBA1: the LED bundle is routed, joined, on its rule width, DRC 0/0, one undo."
+    echo "PASS — S5M0PCBA1: the LED bundle routes as before, a net in three islands is"
+    echo "       planned as two lanes and refused by name where a via is needed, and a"
+    echo "       chain of two connections is laid whole with one undo."
 else
     echo "FAIL — $fail check(s) failed"
 fi

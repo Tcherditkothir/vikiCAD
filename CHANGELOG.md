@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **`ACTIVEROUTE` routes a net with several islands instead of refusing it
+  (PCB-M8c).** A `NET` names a net, not a connection: a net whose copper sits in
+  N islands misses N-1 connections — the ratsnest already names every one of them
+  — and each becomes a lane of its own. The net's lanes are a CHAIN (each
+  connection enters the corridor from the anchor that comes first along the
+  guide, the lanes are ordered on the first segment's normal, so island k's lane
+  ends where island k+1's begins) and each lane follows only the STRETCH of guide
+  between its two anchors. The bundle's floor is now two LANES, not two nets, so
+  `ACTIVEROUTE NET NetD10_3` (three pads, two connections) is a legal request.
+  Two links of the SAME net are one copper: no rule clearance is asked between
+  them, so a chain that turns a corner is not pushed out of the channel its own
+  pads left free. On `S5M0PCBA1`, of the 32 nets, the 9 that carry three pads or
+  more (112 of the 158 named pads, 103 of the 126 connections) used to be refused
+  by name; they are now planned lane by lane, and a hop that has no room is still
+  refused BY NAME (net, connection, obstacle, both distances) with nothing
+  journaled. Measured: `NetPIC24F_17` cut in three islands by removing two
+  bottom-layer tracks is routed whole — two lanes of 11.1032 and 20.8000 mm,
+  `edges=0`, DRC 0 → 0, one journal step, one `UNDO` restores the digest. Where
+  Altium itself crossed on the other side, the gesture says so instead of
+  pretending: the `NetD10_3 → R112.2` link has no layer-1 room under
+  `NetD10_4`, so STOP refuses that one hop and leaves the board intact (the via
+  that clears it is PCB-M8v's, `t_77a39afb`).
+
 - **A route can now cross an obstacle instead of stopping at it (PCB-RT1).** The
   practitioner's hand test named one blocking gesture: « croisement d'obstacle
   (ACROSS) ». `WALKAROUND` draws ONE dogleg and refuses when that single run

@@ -8,12 +8,17 @@
 #include "pcb/ActiveRoute.h"
 #include "pcb/Drc.h"
 
-// PCB-B6 (M8) — the headless face of ACTIVEROUTE: route a BUNDLE of nets along
-// a hand-drawn guide, one lane per net, each lane on its own rule-resolved
-// width, spaced by the rules' own clearance.
+// PCB-B6 (M8) — the headless face of ACTIVEROUTE: route a BUNDLE of connections
+// along a hand-drawn guide, one lane per connection, each lane on its own
+// rule-resolved width, spaced by the rules' own clearance.
 //
 //   ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … [LAYER <n>]
-//               [MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] [GAP <mm>] [NOGLOSS]
+//               [MODE STOP|WALKAROUND|PUSHSHOVE|CROSS|IGNORE] [GAP <mm>] [NOGLOSS]
+//
+// A NET names a net, not a connection: a net whose copper sits in N islands
+// misses N-1 connections and takes N-1 lanes (PCB-M8c). One NET is therefore a
+// legitimate request — `ACTIVEROUTE NET NetD10_3` routes its two links — and the
+// bundle's floor is two LANES, not two nets.
 //
 // The guide is the "river": a polyline the user traced, and the route follows
 // it. One command, ONE transaction: a single UNDO brings the whole bundle back
@@ -140,8 +145,8 @@ public:
             return Step::cancelled();
         }
 
-        if (options.nets.size() < 2) {
-            ctx.info(QStringLiteral("ACTIVEROUTE: name at least two nets (NET <a> NET <b> …) — a "
+        if (options.nets.empty()) {
+            ctx.info(QStringLiteral("ACTIVEROUTE: name at least one net (NET <a> NET <b> …) — a "
                                     "bundle is what this gesture routes"));
             return Step::cancelled();
         }
@@ -172,7 +177,11 @@ public:
         {
             TransactionScope tx(ctx.doc(), QStringLiteral("ACTIVEROUTE"));
             rep = pcb::activeRoute(ctx.doc(), options, classes, lib, matrix);
-            changed = rep.written && !rep.created.empty();
+            // Only a bundle that came out WHOLE is journaled. A write pass that
+            // failed half-way leaves segments in the document (the report says
+            // so); committing them would make the caller's own promise — "one
+            // undo, no half-bundle" — false.
+            changed = rep.ok && rep.written && !rep.created.empty();
             if (changed)
                 tx.commit();
             else
