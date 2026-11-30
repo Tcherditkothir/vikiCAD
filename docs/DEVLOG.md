@@ -4,6 +4,78 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-A2 : écrire un `.PcbDoc`, ou le board qui ressort de l'éditeur ✅
+
+**Périmètre.** Carte `t_2d0bb60f`. `core/io/PcbDocIo.h` n'exposait que `looksLikePcbDoc()` et
+`importPcbDoc()` : **aucune écriture**. Tout ce que l'éditeur ajoutait sortait en `.vkd` et nulle part
+ailleurs — on ne pouvait ni rendre le fichier à Altium, ni le faire relire par KiCad/gerbv, ni prouver qu'un
+geste d'édition survivait au disque. Jusque-là, le board était jetable.
+
+**Livré.** `core/io/altium/CfbWriter.{h,cpp}` — conteneur **MS-CFB v3** (FAT, DIFAT, arbre d'annuaire
+équilibré, mini stream, mini FAT), la contrepartie du lecteur `Cfb` qui existait depuis S5 ·
+`core/io/PcbDocWriter.{h,cpp}` — réécrit **le fichier**, pas le modèle (le lecteur est lossy par
+construction : un arc devient une polyligne à 16 segments, une pastille son contour ; re-synthétiser un
+board depuis les entités produirait un *autre* board) · `core/cmd/CommandsPcbExport.cpp` —
+`EXPORTPCBDOC <out.PcbDoc> [FROM <board.PcbDoc>]` · `Document::pcbSource` + méta `pcb_source` dans le `.vkd`
+(l'importateur note le conteneur dont le board vient ; ce n'est jamais la cible d'un `--save`) ·
+`tests/test_pcbdoc_write.cpp` (7 cas, 143 assertions) · `scripts/pcbdoc-write-proof.sh` · `docs/AGENT.md`
+§7g.
+
+**Le contrat, en deux étages.** (1) *Round trip à l'identique* : tout stream dont aucun record n'a changé est
+réémis **à l'octet près** dans un conteneur neuf ; réimporté, le board rend le **même digest de document** et
+les **mêmes gerbers**. (2) *Les modifications sortent* : piste (couche/net/extrémités/largeur), via
+(net/position/diamètre/couches), pastille (position — ce que déplace un `REPOSITION`), texte
+(position/hauteur/rotation/chaîne) et **règle** (champs + paramètres) sont réécrits dans leur record, en
+place, l'ordre des clés et tout ce que le modèle ne nomme pas (`UNIQUEID`, table de largeurs par couche)
+restant intacts.
+
+**Ce qui n'est pas porté est nommé, ce qui ne peut pas l'être est refusé.** Chaque export publie ses
+**écarts nommés** (`Components6` origine d'une part déplacée, `Classes6`, `Nets6`, `Polygons6`,
+`Arcs6`/`Fills6`/`Regions6` — un arc n'est pas reconstruit depuis la polyligne du lecteur). Et il
+**refuse** au lieu de perdre : objet ajouté ou supprimé depuis l'import (comptes de records et d'entités
+divergents), redimensionnement de pastille, chaîne hors Latin-1, paramètre de règle absent du record,
+`FileHeaderSix` autre que la trame mesurée « PCB 6.0 Binary File ». Un export refusé n'écrit **aucun**
+fichier ; la source est ouverte en lecture seule et un export sur sa propre source est refusé (aucun `.bak`).
+
+**Preuve 1 — le conteneur, jugé par 7-Zip (pas par notre lecteur).** `7z x` des deux fichiers puis
+`diff -r` : **107/107 streams identiques** sur `S5M0PCBA1` et **109/109** sur `S5M0PCBB1` ; `7z l` liste les
+mêmes 107 fichiers / 45 dossiers et les mêmes octets alloués (2 590 848). Digests de document après
+réimport : `S5M0PCBA1` `6d3805503dca1e58a47c96d52379e01e0fad7065a5d3529e8d37ca52e640b8c3` (identique à
+l'original), `S5M0PCBB1` `6f0512e404ab4d2c…` ; `pcb_design` et `pcb_components` égaux aussi. Le fichier
+écrit pour PCBA1 : 2 634 240 octets, `sha256:27f47192…`, et **deux exports du même board donnent le même
+sha256** (voir le piège 2). La source est intacte (sha256 avant == après). Gerbers : **8 couches** (PCBA1) et
+**11 couches** (PCBB1) exportées depuis le board réécrit, **identiques octet pour octet** à celles du board
+d'origine. `gerber-ref-diff.sh` rejoué : **ALL GREEN, 32 couches, 0 FAIL**.
+
+**Preuve 2 — un geste survit au disque.** `PCBTRACKMOVE` sur une extrémité de piste **alignée sur la grille
+du format** (`NetPIC24F_15`, 151,304412 → 151,305428 mm, soit +1 mil = 400 unités), 2 segments entraînés :
+le fichier exporté réimporté rend **exactement le digest du document édité**
+(`fa1ccfa5bb2439ba7035187699ac0597109fd5aad849e204b77805c261acd608`), et le board non édité garde le sien.
+La résolution est **nommée** : 1/10 000 mil = 2,54e-6 mm ; une position hors grille est écrite à l'unité la
+plus proche (1,0 mm → 1,000000254 mm), et un cas de test le fixe. Éditer une règle de conception
+(`Clearance`/`Width`) revient de même : `PCBDESIGN` → export → réimport, le paramètre relu est le nouveau.
+
+**Deux pièges trouvés par les juges, tous deux dus au format.**
+1. **7-Zip refusait le conteneur** (« Cannot open the file as archive ») alors que les 107 streams étaient
+   intacts : une entrée de *storage* doit porter `start = 0`, pas `ENDOFCHAIN`. Mesuré sur les deux boards
+   Altium, corrigé, et c'est ce qui fait passer `7z x … && diff -r` de « rien » à 107/107.
+2. **La sortie n'était pas déterministe** : la queue du dernier mini-secteur de 64 octets était `resize()`ée
+   et laissée **non initialisée** — le mini stream emportait du tas non initialisé, donc deux exports du
+   même board différaient octet pour octet *pendant que tous les streams s'extrayaient identiquement*.
+   Corrigé (padding explicite), et le test de round trip compare maintenant le digest de deux exports.
+
+**Suite et builds.** `debug` et `release` reconstruits (rc=0) : **682 cas · 673 verts · 9 sautés · 13 120
+assertions · 0 échec** (avant : 675/666/9/12 977 — les 7 cas et 143 assertions sont les nouveaux) ;
+`gui-smoke.sh` vert ; les 9 sautés sont les kits PCB absents/les cas qui ne s'appliquent pas à cette
+machine, comme avant.
+
+**Preuve rejouable.** `scripts/pcbdoc-write-proof.sh` refait tout : les deux boards, 7-Zip stream par stream,
+les digests, les gerbers, le geste `PCBTRACKMOVE` aligné, les deux refus, puis `gerber-ref-diff.sh`.
+
+**Ce qui reste ouvert, et c'est nommé.** Créer/supprimer des records (un routage qui ajoute de la piste, un
+`PCBTRACKDEL`) n'est pas porté : l'export **refuse** par son compte au lieu d'écrire un board amputé — c'est
+la carte suivante. Idem l'origine `Components6`, les classes de net et les tables de nets/polygones.
+
 ## 2026-11-30 — PCB-A1 : le ratsnest, ou le board cesse d'être à l'aveugle ✅
 
 **Périmètre.** Carte `t_a903b35b`. `grep -ri ratsnest` ne rendait qu'une occurrence (un commentaire dans
