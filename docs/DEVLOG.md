@@ -4,6 +4,125 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — M4 : filtre par langage de requête (schéma + PCB) et masque réversible ✅
+
+**Périmètre.** Carte `t_8f6fa9f2`, branche `bigb/pcb-query`. Troisième tranche du top 5 de R1
+(`docs/manques-altium-vs-kicad9-2026-11-29.md`, item **M4**) : **le filtre par langage de requête avec masque**.
+Altium ouvre en F12 un Query Helper (auto-complétion, Check Syntax), avec scopes, combinaisons
+Select/Deselect/Zoom/Mask (atténué + non éditable), favoris, historique et requêtes composables ; KiCad 9 n'a
+qu'un filtre de sélection par types d'objets et un Find textuel. M1 est livré par S3.3, M5 par M5a/M5b/M5c ;
+cette carte ouvre la voie de l'ordre retenu (M4 → M3 → M7) parce que le moteur de requête est la brique de
+sélection que le cross-select et le gloss réutiliseront. Aucun `.SchDoc` ni `.PcbDoc` écrit, rien de CAM.
+
+**Livrable — un vrai parseur, une vraie sémantique.** `core/query/Query.{h,cpp}` : lexer + parseur récursif
+descendant (`And` lie plus fort que `Or`, `&&`/`||`/`!` acceptés, chaînes `'…'` ou `"…"` avec `\` d'échappement),
+catalogue unique de 25 prédicats (types PCB `IsPad`/`IsTrack`/`IsArc`/`IsVia`/`IsFill`/`IsRegion`/`IsBoardText`,
+types schéma `IsWire`/`IsBus`/`IsBusEntry`/`IsJunction`/`IsNetLabel`/`IsPowerPort`/`IsPort`/`IsPin`/`IsSymbol`/
+`IsSheetSymbol`/`IsSheetEntry`/`IsSchText`, appartenance `InNet`/`InNetClass`/`BelongsToComponent`/`OnLayer`/
+`WithinRect`/`Like`), et un évaluateur qui parcourt la table d'entités du document.
+
+**L'univers adressable est fermé, et c'est un choix.** Seules les entités du document sont adressables — le
+seul objet que le noyau modélise (schéma S1/S2 par tags `sch.*`, PCB S5 par tags `pcb.*`, classes et règles S6).
+Un net, une classe, un composant ne sont donc **pas** des lignes inventées : ils s'atteignent par appartenance,
+exactement ce que fait un filtre Altium (`InNet('GND')` rend les pads, pistes et vias qui portent GND, pas « le
+net »). `WithinBoard` n'est **pas** offert : le contour de carte n'est pas un objet modélisé, et une prédicat
+qui le devinerait vaudrait moins que son absence ; `WithinRect` le remplace.
+
+**`InNet` sur une carte vise les conducteurs, pas tous les tags qui épèlent le net.** Une carte S5 porte
+`pcb.net` aussi sur le texte de désignateur et sur les anneaux de perçage d'un plan (`region_hole`) : les
+compter ferait diverger `InNet` de `NETLIST PCB` sans raison. `InNet` (et `InNetClass`) ne retiennent donc que
+les rôles que S5 appelle conducteurs — pad, track, arc, via, fill, region — et les autres restent joignables par
+`Like('pcb.net','…')`. C'est ce qui rend la preuve 1 ci-dessous exacte au lieu d'approximative.
+
+**Erreur localisée, jamais « erreur de syntaxe ».** `Diag` porte position + jeton + message et se rend en une
+ligne : `syntax error at 13: expected ',' or ')' after the arguments of InNet opened at 5, found 'And'
+(token: 'And')`. Un prédicat inconnu cite son nom, sa position et la liste complète ; une arité fausse, une
+chaîne non fermée, une parenthèse vide, un reste de ligne sont des erreurs. Les noms sont **pré-validés** avant
+le parcours, pour que le court-circuit `And`/`Or` ne puisse pas taire un net inexistant : `InNet('3V3_reg')` sur
+la feuille S5M0 (qui écrit `+3V3_reg`) rend 0 objet **et** `no net named '3V3_reg' in this schematic — did you
+mean +3V3_reg?`. Un prédicat de la mauvaise famille est une erreur, pas un 0 : `IsPad is a PCB predicate, but
+this document is a schematic`. Une classe de nets inconnue arrête la requête en listant les classes réelles.
+
+**Le masque est un état réversible et hashable.** `core/query/Mask.{h,cpp}` : `MaskState` (ids triés, uniques),
+`visibilityDigest()` = sha256 sur l'état de visibilité du document entier (id · couche visible · masqué) dans
+l'ordre de dessin. Le masque est **non éditable** : `SELECT` et `ERASE` refusent les objets masqués en disant
+combien, le canevas ne les prend pas au clic ni à la fenêtre, et il les peint à 30 % d'opacité (y compris dans
+la composition par couche des Gerbers LPC). Il vit dans le `CommandContext` (état de session), pas dans le
+document.
+
+**Session contre document.** Historique (20 dernières) et favoris vivent dans la session ; `QUERY SAVE` écrit
+les favoris dans le `.vkd` sous la méta `query_saved` (`{"version":1,"queries":{nom:expression}}`), donc un
+collègue qui ouvre le fichier rejoue le filtre à l'identique — la seule partie du filtre qui méritait de voyager.
+
+**Composition.** `QUERY USING SELECTED <expr>` exécute la requête **dans** la sélection courante : c'est la
+composition d'Altium (le résultat d'une requête nourrit la suivante), et c'est aussi la brique dont M3
+(cross-select) et M7 (gloss selected) ont besoin. Sans sélection, la commande refuse au lieu de requêter tout
+le document.
+
+**Canaux.** `QUERY` (alias `FILTER`) est la seule porte de mutation/sélection/masque — barre de commandes GUI,
+`--exec`, IPC, scripts. Le verbe `query FILE --filter "…"` est la contrepartie en lecture seule (comme
+`--entities`/`--digest`) : il rend `{"count","ids","objects","warnings"}`, et une expression invalide y est une
+**erreur** `E_QUERY` avec code de sortie 1 — la commande, elle, rapporte par ses `messages` comme toutes les
+autres.
+
+**Preuve 1 — dix requêtes réelles sur les données S5M0, recoupées à un comptage indépendant.**
+
+| requête | rendu | twin indépendant |
+|---|---|---|
+| `IsPad` (PCBA1) | **202** | `NETLIST PCB` : 202 pads |
+| `IsPad And InNet('GND')` | **47** | `NETLIST PCB` : GND pads=47 |
+| `InNet('GND') And Not IsPad` | **63** | `NETLIST PCB` : GND copper=63 (t0 a0 v49 f0 r14) |
+| `InNet('+3V3_reg') And IsTrack` | **76** | `NETLIST PCB` : t76 |
+| `IsPad And InNet('V_batt')` | **8** | `NETLIST PCB` : 8 pads |
+| `InNet('+5V_reg') And IsVia` | **5** | `NETLIST PCB` : v5 |
+| `IsRegion And InNet('GND')` | **14** | `NETLIST PCB` : r14 |
+| `IsPad And OnLayer('PCB_Cu_Top')` | **115** | identique à `OnLayer(1)` : le nom et le numéro de couche du fichier disent la même chose |
+| `InNetClass('All Nets')` | **685** | 202 − 44 pads sans net + 527 objets cuivre = 685 |
+| `Like('component','PIC24F') And IsPad` | **28** | `NETLIST PCB` : PIC24F porte 28 pads (broches au schéma : 28) |
+| PCBB1 : `IsPad` / `IsPad And InNet('GND')` / `InNet('GND') And Not IsPad` | **223 / 45 / 228** | `NETLIST PCB` : 223 pads, GND pads=45, copper=228 (t0 a0 v220 f0 r8) |
+| schéma : `IsPin And InNet('GND')` / `IsWire And InNet('GND')` | **42 / 10** | `NETLIST` : GND pins=42 ; 10 fils sur le net GND |
+
+**Écart nommé, pas moyenné.** GND compte **47 pads** sur la carte et **42 broches** au schéma : les cinq de
+différence sont déjà consignés par `NETLIST CROSS` (S5, entrée de ce journal) — sur S5M0PCBA1 la numérotation
+des broches du symbole ne coïncide pas avec celle des pads de l'empreinte, et deux pads portent le même
+désignateur `C118`. `+5V_reg` et `V_batt` concordent (10/10 et 8/8).
+
+**Preuve 2 — le masque revient exactement à l'état initial.** Sur PCBA1, même invocation :
+```
+mask: 0 object(s) · visibility digest d59b13a7ac54321a986c55064e6e44ef7fcc75fe4c579f4af7078586ddd512f4
+mask: 47 object(s) dimmed to non-editable · visibility digest d59b13a7ac54321a → f4db55cfb9ae8f18
+mask lifted (47 object(s)) · visibility digest f4db55cfb9ae8f18 → d59b13a7ac54321a
+mask: 0 object(s) · visibility digest d59b13a7ac54321a986c55064e6e44ef7fcc75fe4c579f4af7078586ddd512f4
+```
+Les 64 caractères sont identiques avant et après. Et le masque mord : sur la carte réelle, `ERASE` d'un objet
+masqué le laisse en place et le dit (`1 masked object(s) were not erased — QUERY UNMASK lifts the mask`).
+
+**Preuve 3 — une requête invalide échoue en nommant la position et le jeton.** `InNet('VBAT' And` :
+`exit=1`, `E_QUERY`, `syntax error at 13: expected ',' or ')' after the arguments of InNet opened at 5, found
+'And' (token: 'And')`. Le banc vérifie aussi la position exacte (`pos == 13`, jeton `And`) et six autres formes
+d'erreur (prédicat inconnu, chaîne non fermée, arité, parenthèses vides, reste de ligne, mauvaise famille).
+
+**Preuve 4 — la composition, par sortie CLI.** Sur PCBA1 :
+`QUERY SELECT IsPad And InNet('GND')` → `47 object(s) match, 47 selected` ;
+`QUERY USING SELECTED IsPad And OnLayer('PCB_Cu_Top')` → **29** objets (les pads GND de la face top) ;
+`QUERY USING SELECTED InNet('+3V3_reg')` → **0** (un pad ne peut pas être sur deux rails : le scope composé
+n'est pas un scope ignoré).
+
+**Preuve 5 — suite, build, GUI.** `600 cas · 591 verts · 9 sautés · 11 335 assertions · 0 échec` (baseline du
+jour 579 / 570 / 9 / 11 075 ; **+21 cas, +260 assertions**, aucun test existant affaibli — les cas S6, M5a,
+M5b et M5c passent inchangés). Build `-j12` rc=0. `scripts/gui-smoke.sh` : 389 vérifications, 1 étape en échec
+— `refdiff` 2 couches sur 32 (`S5M0PCBB1.GTL` dhash 223, `.GBL`), qui est le **défaut d'instrument déjà
+consigné** dans ce journal (chaque rendu recadré sur sa propre bbox d'encre) et que cette carte ne touche pas
+(aucun fichier Gerber/CAM modifié).
+
+**Fichiers.** `core/query/{Query,Mask}.{h,cpp}`, `core/cmd/CommandsQuery.cpp`, `tests/test_query.cpp` (21 cas) ;
+`core/sch/Netlist.{h,cpp}` gagne `NetEntry::wires` (les entités de fil d'un net, une passe, aucun test modifié) ;
+`core/doc/Document.{h,cpp}` + `core/io/NativeStore.cpp` gagnent les requêtes enregistrées (`query_saved`) ;
+`core/cmd/CommandContext.h` porte l'état de session ; `cli/main.cpp` gagne `query --filter` ; GUI :
+`gui/canvas/CanvasWidget.{h,cpp}` (atténuation, non-sélection) et `gui/MainWindow.cpp` (branchement du masque).
+
+---
+
 ## 2026-11-29 (nuit) — M5c : contraintes posées au schéma, transportées par le document, conflits nommés (reste de M5, écart 3/3) ✅
 
 **Périmètre.** Carte `t_2489ea4b`, branche `bigb/sch-constraints`. Troisième et dernier écart du reste de M5

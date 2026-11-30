@@ -568,6 +568,62 @@ plus 10 mm de marge, en millimètres, sans mise à l'échelle. Une extension inc
 `open X.kicad_sch` lit un schéma KiCad 6+ **en consultation** (géométrie, `lib_symbols`, broches transformées) :
 vikiCAD ne réécrit jamais un `.kicad_sch`. Pour partager vers Altium : `EXPORTNET protel` + `SCHPLOT .pdf`.
 
+---
+
+### M4 — le filtre par langage de requête : `QUERY` (et `query --filter`)
+
+```
+QUERY <expression>                    exécute et rend le compte + les ids en JSON
+QUERY SELECT   <expression>           remplace la sélection par le résultat
+QUERY DESELECT <expression>           retire le résultat de la sélection
+QUERY ZOOM     <expression>           cadre le résultat
+QUERY MASK     <expression>           atténue le RESTE et le rend non éditable
+QUERY UNMASK                          lève le masque
+QUERY MASKSTATE                       ce qui est masqué + le digest de visibilité
+QUERY USING SELECTED <expression>     exécute DANS la sélection courante (composition)
+QUERY OBJECTS  <expression>           le JSON par objet (pas seulement les ids)
+QUERY PREDICATES                      la liste du Query Helper, en headless
+QUERY HISTORY | FAV ADD <nom> | FAV LIST | FAV <nom> | SAVE
+```
+
+La grammaire est celle d'Altium : prédicats combinés par `And` / `Or` / `Not` (`&&`, `||`, `!` acceptés),
+parenthèses, chaînes entre `'` ou `"` avec échappement `\`. `And` lie plus fort que `Or`. Les prédicats sont :
+
+| famille | prédicats |
+|---|---|
+| PCB (tags `pcb.role`) | `IsPad` `IsTrack` `IsArc` `IsVia` `IsFill` `IsRegion`(`IsPolygon`) `IsBoardText`(`IsText`) |
+| schéma (tags `sch.role`) | `IsWire` `IsBus` `IsBusEntry` `IsJunction` `IsNetLabel` `IsPowerPort` `IsPort` `IsPin` `IsSymbol` `IsSheetSymbol` `IsSheetEntry` `IsSchText` |
+| appartenance (les deux) | `InNet('X')` `BelongsToComponent('U1')` `InNetClass('X')` (PCB, S6) `OnLayer('X')` `WithinRect(x1,y1,x2,y2)` `Like('champ','motif')` |
+
+**L'univers adressable est la table d'entités** — le seul objet que le noyau modélise. Les nets, classes et
+composants ne sont pas des lignes inventées : ils s'atteignent par appartenance, exactement comme Altium.
+`InNet` sur une carte vise **les objets sur le net** (pad, piste, arc, via, fill, région) et pas le texte de
+désignateur ni les anneaux de perçage d'un plan, qui portent pourtant `pcb.net` dans le fichier : c'est ce qui
+fait tomber `InNet('GND')` sur les mêmes chiffres que `NETLIST PCB`. `WithinBoard` n'existe pas — le contour de
+carte n'est pas un objet modélisé, et le deviner serait pire que de l'omettre ; `WithinRect` le remplace.
+
+**Toute erreur est localisée** : la sortie nomme la position et le jeton, jamais « erreur de syntaxe ».
+Exemple réel : `InNet('VBAT' And` →
+`syntax error at 13: expected ',' or ')' after the arguments of InNet opened at 5, found 'And' (token: 'And')`.
+Un prédicat inconnu cite son nom, sa position et la liste des prédicats connus ; une arité fausse, une chaîne
+non fermée, un reste de ligne sont des erreurs, jamais des valeurs par défaut silencieuses. Un nom d'objet
+absent (`InNet('3V3_reg')` sur une feuille qui écrit `+3V3_reg`) donne 0 objet **et le dit** :
+`no net named '3V3_reg' in this schematic — did you mean +3V3_reg?`. Un prédicat de la mauvaise famille
+(`IsPad` sur un schéma) est une erreur, pas un 0 : « IsPad is a PCB predicate, but this document is a schematic ».
+
+**Le masque est un état, pas un effet.** `QUERY MASK` atténue le reste de 70 % et le rend **non éditable** :
+`SELECT`, `ERASE` et le clic sur le canevas refusent les objets masqués et le disent. `QUERY MASKSTATE` publie
+son digest de visibilité (sha256 sur l'état du document : id · couche visible · masqué). Appliquer puis lever
+rend le **même** digest — c'est la preuve de réversibilité.
+
+En batch, la même requête passe par le verbe `query`, qui échoue avec un code de sortie non nul :
+
+```sh
+$CLI query board.vkd --filter "IsPad And InNet('GND')"
+$CLI query board.vkd --filter "InNet('VBAT' And"   # → exit 1, E_QUERY, position + jeton
+```
+
+
 ## 3. Sub-shape addressing: INSPECT indices + the parity commands
 
 Headless agents reference faces and edges by **deterministic index**: the
