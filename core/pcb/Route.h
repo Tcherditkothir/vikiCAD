@@ -73,8 +73,34 @@
 //               the copper keeps its two nodes. Accepted only if the probe then
 //               passes; otherwise the shove is undone and the refusal is NAMED
 //               with the object and the rule, the laid copper intact;
+//   CROSS       the hop goes THROUGH the obstruction, by the cheapest measured
+//               route that exists — see the block below;
 //   IGNORE      the candidate is written in spite of the probe and PCBDRC is
 //               expected to name the violation (this is `force` as a mode).
+//
+// CROSS — franchir, décidé par la mesure (PCB-RT1)
+// The other three modes all fail on the same gesture: a hop that must CROSS
+// something. WALKAROUND draws ONE dogleg, at the offset the blocking set implies,
+// and refuses when that single lateral run happens to land in other copper;
+// PUSHSHOVE refuses by name an obstacle that runs ACROSS the candidate (a
+// perpendicular displacement can never clear a crossing). Measured on S5M0PCBA1
+// (2026-11-30): of the hops the dogleg refuses, only a handful can be cleared by
+// a via — the board is dense — so CROSS tries the two routes in the order the
+// measurement dictates, and takes the FIRST that every piece of which passes the
+// same probe:
+//   1. a WIDER DETOUR. The dogleg is re-tried on both sides at growing offsets
+//      (1×, 1.5×, 2×, 3×, 4× the envelope the rules imply), never past
+//      kWalkaroundLimit. This is what clears most of the real cases: the single
+//      offset WALKAROUND picks is often not the one copper leaves free.
+//   2. a LAYER CHANGE. When no lateral offset is free, the hop dives through a
+//      via just before the obstruction and comes back up just after it, the
+//      crossing run laid on another copper layer of the board. That is the
+//      gesture a hand makes in Altium (drop a via and continue), automated —
+//      and it is why CROSS exists as a mode rather than as a wider WALKAROUND.
+// Nothing is written unless EVERY piece of the chosen route has been measured,
+// vias included: a crossing that cannot be measured is refused by name (the
+// object, the layer, the distance and the rule) and the board is left exactly as
+// it was — never half a hop, never a via with no copper on it.
 //
 // The three modes that act are measured, not promised: `RouteReport` counts what
 // each one did (shoved tracks, detours, ignored segments) and the counters are
@@ -96,16 +122,19 @@ namespace pcb {
 // How a route meets copper of another net. `Stop` is the default and the
 // historic behaviour; every other value is a negotiation, and every negotiation
 // is measured before it is written.
-enum class ConflictMode { Stop, Walkaround, PushShove, Ignore };
+enum class ConflictMode { Stop, Walkaround, PushShove, Cross, Ignore };
 
-// "STOP" / "WALKAROUND" / "PUSHSHOVE" / "IGNORE", and the two spellings a hand
-// types for Altium's own mode list ("PUSH", "SHOVE", "PUSH&SHOVE", "WALK").
+// "STOP" / "WALKAROUND" / "PUSHSHOVE" / "CROSS" / "IGNORE", and the spellings a
+// hand types for Altium's own mode list ("PUSH", "SHOVE", "PUSH&SHOVE", "WALK")
+// plus the words a hand reaches for when it means "get me across" ("ACROSS",
+// "THROUGH", "VIA").
 QString conflictModeName(ConflictMode mode);
 // Returns false and leaves `out` untouched when the word is not a mode: the
 // caller names the refusal, it does not guess.
 bool parseConflictMode(const QString& text, ConflictMode& out);
-// The Altium order, so Shift+R is a cycle a hand can learn: Stop → Walkaround
-// → PushAndShove → Ignore → Stop.
+// The cycle Shift+R walks, in the Altium order with CROSS added after
+// PushAndShove (so the first two steps a hand has learned do not move):
+// Stop → Walkaround → PushAndShove → Cross → Ignore → Stop.
 ConflictMode nextConflictMode(ConflictMode mode);
 // The widest detour a walkaround will draw, in millimetres. Past it the refusal
 // is named instead of the copper being flung across the board.
@@ -229,6 +258,15 @@ struct LaidSegment {
     bool shoved = false;
     bool walkedAround = false;
     bool ignored = false;
+    // CROSS (PCB-RT1): the hop went THROUGH the obstruction. `crossed` means the
+    // crossing run was laid on another copper layer and `viaIds` are the two
+    // barrels it hangs on; `crossDetour` means a wider lateral dogleg cleared it
+    // and the layer was never changed. Exactly one of the two is set when a
+    // crossing was accepted — and every id in `ids`/`viaIds` was measured first.
+    bool crossed = false;
+    bool crossDetour = false;
+    int crossLayer = 0;          // the layer the crossing run was laid on
+    std::vector<EntityId> viaIds;
     double length = 0.0;         // mm of copper written (the detour included)
     // The measurement of the copper that was actually written (the detour's
     // pieces, or the displacement's result). `probe` is what the caller asked
@@ -303,6 +341,15 @@ struct RouteReport {
     int walkarounds = 0;     // candidates rerouted around an obstacle
     int walkaroundSegments = 0; // the extra segments those detours cost
     int ignored = 0;         // segments written by IGNORE in spite of the probe
+    // What CROSS did, counted apart so "it crossed" is never confused with "it
+    // went round": `crossDetours` are hops a wider dogleg cleared, `crossings`
+    // are hops that changed layer, and `crossedVias` is the barrels those cost.
+    int crossDetours = 0;
+    int crossings = 0;
+    int crossedVias = 0;
+    // The layer each crossing came back through, in the order they were laid,
+    // with the number of vias; the report says WHERE the copper went.
+    QStringList crossRoutes; // "1→32 by 2 vias at (.., ..)/(.., ..)"
     // The tracks a shove moved, with the distance each one was displaced: the
     // measure the card asks for ("décalage attendu mesuré").
     std::vector<ShoveRecord> shoves;

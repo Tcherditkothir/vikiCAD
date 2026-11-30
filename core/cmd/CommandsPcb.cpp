@@ -1511,7 +1511,7 @@ std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>()
 // single UNDO, which is what a hand-drawn route has to cost.
 //
 //   PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] [FORCE]
-//            [CONFLICT STOP|WALKAROUND|PUSHSHOVE|IGNORE] [VIA <layer>] <x,y> [<x,y> ...]
+//            [CONFLICT STOP|WALKAROUND|PUSHSHOVE|CROSS|IGNORE] [VIA <layer>] <x,y> [<x,y> ...]
 //
 // With points on the line, the whole route is laid at once (the headless form).
 // With no points, the command becomes the interactive gesture: a start point, a
@@ -1528,9 +1528,11 @@ std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>()
 //            the violation. Without it a refused segment writes nothing.
 //   CONFLICT how the route meets copper of another net (Altium's Shift+R):
 //            STOP (default, the historic refusal), WALKAROUND (go round it),
-//            PUSHSHOVE (displace the obstacle track, ends anchored) or IGNORE
-//            (write it and let PCBDRC name it). Mid-gesture, the keyword
-//            CONFLICT cycles the mode without leaving the route.
+//            PUSHSHOVE (displace the obstacle track, ends anchored), CROSS (go
+//            THROUGH it: a wider detour when one exists, a via pair and a run on
+//            another copper layer when none does — PCB-RT1) or IGNORE (write it
+//            and let PCBDRC name it). Mid-gesture, the keyword CONFLICT cycles
+//            the mode without leaving the route.
 //   VIA      after the last point, change to that layer and continue: a via is
 //            put down at the point the route has reached, sized by the
 //            RoutingVias rule. In the interactive gesture the same thing is typed
@@ -1549,8 +1551,8 @@ public:
         return Step::cont(
             InputKind::Text,
             QStringLiteral("PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] "
-                           "[FORCE] [CONFLICT STOP|WALKAROUND|PUSHSHOVE|IGNORE] [VIA <layer>] "
-                           "<x,y> [<x,y> ...]  [blank = pick points]:"));
+                           "[FORCE] [CONFLICT STOP|WALKAROUND|PUSHSHOVE|CROSS|IGNORE] "
+                           "[VIA <layer>] <x,y> [<x,y> ...]  [blank = pick points]:"));
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
@@ -1932,7 +1934,7 @@ private:
     // next segment is laid under the new mode, nothing already laid changes.
     QString conflictPrompt()
     {
-        return QStringLiteral("Conflict mode [STOP/WALKAROUND/PUSHSHOVE/IGNORE/NEXT] — now %1 "
+        return QStringLiteral("Conflict mode [STOP/WALKAROUND/PUSHSHOVE/CROSS/IGNORE/NEXT] — now %1 "
                               "(Altium's Shift+R cycles; STOP refuses, the others negotiate):")
             .arg(pcb::conflictModeName(m_req.conflict));
     }
@@ -1948,7 +1950,7 @@ private:
             pcb::ConflictMode parsed = m_req.conflict;
             if (!pcb::parseConflictMode(t, parsed)) {
                 ctx.info(QStringLiteral("PCBROUTE CONFLICT: '%1' is not STOP, WALKAROUND, "
-                                        "PUSHSHOVE, IGNORE or NEXT")
+                                        "PUSHSHOVE, CROSS, IGNORE or NEXT")
                              .arg(t));
                 return Step::cont(InputKind::Point, prompt());
             }
@@ -1968,6 +1970,10 @@ private:
                                   return QStringLiteral("an existing straight track is pushed aside, "
                                                         "its ends anchored, or the segment is "
                                                         "refused by name");
+                              case pcb::ConflictMode::Cross:
+                                  return QStringLiteral("the hop goes THROUGH: a wider detour if "
+                                                        "one is free, otherwise a via pair and a "
+                                                        "run on another copper layer");
                               case pcb::ConflictMode::Ignore:
                                   return QStringLiteral("the segment is written in spite of the "
                                                         "probe and PCBDRC names the violation");
@@ -2471,7 +2477,7 @@ private:
                 pcb::ConflictMode mode = m_req.conflict;
                 if (!pcb::parseConflictMode(words.at(++i), mode)) {
                     ctx.info(QStringLiteral("PCBROUTE CONFLICT: '%1' is not STOP, WALKAROUND, "
-                                            "PUSHSHOVE or IGNORE")
+                                            "PUSHSHOVE, CROSS or IGNORE")
                                  .arg(words.at(i)));
                     return false;
                 }

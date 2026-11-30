@@ -82,7 +82,7 @@ de `LINE` et à la saisie de ne jamais être cassée.
 | `Shift+W` | Largeur de piste | la piste posée fait 0,3500 mm (lu dans l'entité) | `Shift+W` | implémenté |
 | `3` | Source de la largeur | passe à Rule Minimum : 0,1016 mm (la valeur de la règle) | `3` | implémenté |
 | `Tab` | Propriétés sans quitter le geste | largeur / angle / couche / net réglables, la route continue | `Tab` | implémenté |
-| `Shift+R` | Mode de résolution de conflit | cycle `STOP → WALKAROUND → PUSHSHOVE → IGNORE` ; le mode courant est dans le prompt | `Shift+R` | implémenté (PCB-C1) |
+| `Shift+R` | Mode de résolution de conflit | cycle `STOP → WALKAROUND → PUSHSHOVE → CROSS → IGNORE` ; le mode courant est dans le prompt | `Shift+R` | implémenté (PCB-C1, CROSS en PCB-RT1) |
 | `Ctrl+Shift+G` | Gloss de la route **en cours** | le cuivre du geste est retracé sur place (4 → 1 segment, 2 → 0 coin mesurés sur `S5M0PCBA1`) et la route CONTINUE ; `Tab` élargit le scope au net, puis à ses autres couches | `Ctrl+Shift+G` | implémenté (PCB-C2) |
 | `Shift+E` | Snap électrique | bascule le collage aux objets | `Shift+E` | implémenté |
 | `Shift+F1` | Liste des touches valides à cette étape | lit la table chargée, donc un rebind s'y voit | `Shift+F1` | implémenté |
@@ -117,16 +117,20 @@ aucune ne centre, en inventer une serait mentir dans la table.
 qui est annulée quand la signature `broche → net` change (voir `AGENT.md`, M2). Les six lignes sont
 `Implemented` : plus aucun de ces gestes n'apparaît dans « Altium has them, vikiCAD does not ».
 
-### `Shift+R` — les quatre modes de conflit (PCB-C1)
+### `Shift+R` — les cinq modes de conflit (PCB-C1, `CROSS` en PCB-RT1)
 
-`Shift+R` cycle le mode dans l'ordre d'Altium, et le mode courant est écrit dans le prompt
-(`Next point on … · conflict PUSHSHOVE`), donc lisible par `query ui` sans capture :
+`Shift+R` cycle le mode dans l'ordre d'Altium **avec `CROSS` inséré après `PUSHSHOVE`**
+(les deux premiers pas de la main ne bougent pas, et `IGNORE` reste le dernier avant la
+boucle parce que c'est le seul mode qui écrit une violation), et le mode courant est écrit
+dans le prompt (`Next point on … · conflict PUSHSHOVE`), donc lisible par `query ui` sans
+capture :
 
 | Mode | Ce que le routeur fait d'un segment qui casse la clearance |
 |---|---|
 | `STOP` (défaut) | il est **refusé**, rien n'est écrit — le comportement historique, à l'octet près |
 | `WALKAROUND` | la route passe **autour** de l'obstacle (chien de fusil latéral + deux raccords, chaque morceau mesuré avant écriture) ; rien d'existant ne bouge |
 | `PUSHSHOVE` | la piste obstacle est **décalée perpendiculairement** de la valeur mesurée, ses deux extrémités restant ancrées (deux épaulements) ; si le décalage ne peut pas aboutir, refus **nommé** (objet + règle) et tracé intact |
+| `CROSS` | la route passe **au travers** : le chien de fusil est réessayé des deux côtés à 1×, 1,5×, 2×, 3×, 4× l'enveloppe des règles (jamais au-delà de 25 mm) ; si aucun décalage latéral n'est libre, un **couple de vias** fait plonger le tracé sur une autre couche cuivre du tableau, puis le fait remonter — mesuré sur `S5M0PCBA1` : 38 franchissements par changement de couche, 34 par détour élargi, 435 refus nommés sur les 507 cas que `STOP` **et** `WALKAROUND` refusent |
 | `IGNORE` | le segment est écrit malgré la sonde, et `PCBDRC` nomme la violation |
 
 Limites nommées (elles sont dans `pcb/Route.h`, pas seulement ici) : le shove ne déplace que
