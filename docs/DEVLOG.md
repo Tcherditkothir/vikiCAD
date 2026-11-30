@@ -4,6 +4,74 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-A1 : le ratsnest, ou le board cesse d'être à l'aveugle ✅
+
+**Périmètre.** Carte `t_a903b35b`. `grep -ri ratsnest` ne rendait qu'une occurrence (un commentaire dans
+`EagleImporter.cpp`) : la connectivité du board était calculée depuis S5 (nets ↔ pastilles ↔ cuivre,
+`PCBINSPECT NET` répond 8 pastilles + 13 cuivre sur `V_batt`) mais **rien ne dessinait les connexions
+manquantes**. On pouvait inspecter un board, pas le router guidé. Livré : le calcul, la commande headless, le
+rendu, la preuve sur la carte réelle.
+
+**Livré.** `core/pcb/Ratsnest.{h,cpp}` (calcul pur : union-find du cuivre déjà joint par net, puis arbre
+couvrant minimal sur les îlots ; sortie triée par une clé canonique — rôle, libellé, coordonnées, jamais l'id
+d'entité — et digest sha256 des arêtes à six décimales) · `core/cmd/CommandsPcbRatsnest.cpp` (`PCBRATSNEST
+[NET <nom>] [FILE <board.PcbDoc>]`) · rendu dans `gui/canvas/CanvasWidget` (traits cosmétiques d'un pixel,
+une couleur par net hachée FNV-1a du nom, halo sombre dessous, extinction des autres nets quand un net est
+surligné par E5) · `tests/test_pcb_ratsnest.cpp` (10 cas, 99 assertions) · `docs/AGENT.md` (grammaire).
+
+**La règle de connexion, nommée.** Même quantum que le DRC (2,54e-5 mm, un 1/10 000 de mil), mais la
+géométrie est traitée **comme une surface quand le lecteur a dessiné une surface** : une pastille
+rectangulaire ou un fill ou un pour est un polygone PLEIN, donc une piste qui s'arrête à l'intérieur d'une
+pastille est connectée. Une distance contour-à-contour, celle que le DRC utilise et dont il nomme la
+limitation pour la clearance, aurait déclaré ce cas non connecté — le ratsnest n'hérite pas de cette
+limitation. Un via et une pastille multicouche (couche 74) occupent toutes les couches cuivre du board ;
+deux îlots qui ne partagent **aucune** couche sont quand même reliés (c'est le via qui manque), `layer 0` =
+traversant.
+
+**L'approximation des pours, comptée.** Un polygone vaut son contourage. Ses trous sont dessinés comme des
+anneaux séparés, mais une liaison thermique fait partie de la géométrie du pour dans Altium et non d'une
+piste : honorer les trous déclarerait non routées les 47 pastilles de `S5M0PCBA1` (resp. 45 de `PCBB1`) qui
+ne tiennent au GND que par le pour. Les trous ne sont donc pas des exclusions, `padsThroughPour` les compte
+et la sortie porte l'avertissement. C'est une approximation **nommée**, pas un silence.
+
+**Preuve 1 — le calcul, sur des boards construits pour échouer.** Deux pastilles d'un même net sans cuivre
+entre elles → 1 arête de 10,000 mm (centre à centre) ; une piste les joint → 0 ; trois îlots → 2 arêtes et
+la somme vaut 20,000 mm (3 + 17, jamais 3 + 20) ; deux nets distincts dont les cuivres se recouvrent → 0
+arête ; une piste qui se termine au centre d'une pastille → 0 arête ; deux pastilles sur des couches
+différentes → 1 arête, l'ajout d'un via + d'une piste sur la seconde couche → 0 ; **même digest** sur trois
+demandes successives et sur le même board reconstruit dans l'ordre inverse des entités.
+
+**Preuve 2 — le clic n'est pas volé.** Au milieu d'une arête, `hittest::pickTopmost` rend
+`kInvalidEntityId` et `PCBPICK 5.0,0.0` ne sélectionne rien ; une piste réelle posée dessous est prise à sa
+place et l'arête reste. Le ratsnest n'est pas une entité : la règle de clic unique n'a pas eu besoin d'un
+cas particulier.
+
+**Preuve 3 — la carte réelle, avant/après routage (GUI vivante, IPC).**
+`S5M0PCBA1.PcbDoc` tel qu'Altium l'a routé : **32 nets · 0 incomplet · 32 îlots · 0 arête**
+`digest sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`. On retire le cuivre de
+`NetD10_1` (`PCBTRACKDEL NET NetD10_1`) : le net entre dans le ratsnest avec **1 arête**
+`pad D10.1 (137.794997,56.199987) → pad R114.1 (137.300002,52.150007)  4.080117 mm  layer 1` (digest
+`sha256:7f86128b…23b5`). On le route avec `PCBROUTE NET NetD10_1 LAYER 1` (3 segments, 1 corner, 0.2000 mm
+venant de `PREFEREDWIDTH`) : `NET NetD10_1 objects=5 islands=1 edges=0 (complete)`, le board revient à
+**0 incomplete / 0 edge** et le digest **revient exactement au digest d'origine** — la preuve du round trip.
+`PCBDRC` reste à **0 violation**. Captures `1-before-routing.png` / `2-after-routing.png` (zoom sur le net,
+`ZOOM W`) : 2346 px changent (45 bp), l'arête verte a disparu, la piste rouge est là.
+
+**Second board, pour ne pas ne prouver que sur un seul.** `S5M0PCBB1.PcbDoc` : **39 nets · 1 incomplet · 41
+îlots · 2 arêtes**, toutes deux sur GND et entre deux **régions** (îlots de pour non reliés, 0.648 mm et
+0.713 mm, couche 32) — un vrai défaut de la carte, pas un artefact du calcul : `digest
+sha256:0e6521098f3141f352fdbc68adfe7c9416c65a36d54cb8dce26231bbfa8e71cf`.
+
+**Compteurs.** Suite complète, mesurée dans ce worktree (`origin/main` a7c80e9, kits PCB présents) :
+**665 cas · 656 verts · 9 sautés · 12 876 assertions · 0 échec** avant → **675 cas · 666 verts · 9 sautés ·
+12 975 assertions · 0 échec** après (+10 cas, +99 assertions, aucun cas vert devenu rouge). Coût du calcul :
+0.13 s pour importer + calculer les deux boards confondus (le board PCBB1 complet, import inclus).
+
+**Piège.** `qHash(QString)` est randomisé par processus : une couleur dérivée de `qHash` change à chaque
+lancement. La couleur par net est un FNV-1a sur les octets UTF-8 du nom, et le test le vérifie.
+
+---
+
 ## 2026-11-30 — Réattribution de l'historique : 104 commits créditaient un tiers (spirosbax)
 
 **Le défaut.** La configuration git de la machine signait avec
