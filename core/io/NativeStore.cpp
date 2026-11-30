@@ -207,6 +207,12 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
         putMeta("sheet_info",
                 QString::fromUtf8(QJsonDocument(doc.sheetInfo().toJson()).toJson(
                     QJsonDocument::Compact)));
+    // The document's SAVED QUERIES (M4): the named filters travel with the
+    // drawing, so a colleague opening the .vkd can replay them verbatim.
+    if (doc.hasSavedQueries())
+        putMeta("query_saved",
+                QString::fromUtf8(QJsonDocument(doc.savedQueries()).toJson(
+                    QJsonDocument::Compact)));
     sqlite3_finalize(stmt);
 
     sqlite3_prepare_v2(db.get(),
@@ -444,6 +450,10 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
                     doc->setSheetInfo(SheetInfo::fromJson(jd.object()));
+            } else if (key == QLatin1String("query_saved")) {
+                const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
+                if (jd.isObject())
+                    doc->setSavedQueries(jd.object());
             }
         }
         sqlite3_finalize(stmt);

@@ -5,6 +5,7 @@
 
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
+#include "query/Query.h"
 
 namespace viki {
 
@@ -42,6 +43,15 @@ public:
     ViewHook* view() { return m_view; }
     ClipboardHook* clipboard() { return m_clipboard; }
     void setClipboard(ClipboardHook* hook) { m_clipboard = hook; }
+
+    // M4 — the filter's session state: the MASK (dimmed + non-editable, shared
+    // with the canvas so what the query did is what the user sees) and the
+    // favourites/history. Session state on purpose: it dies with the run, and
+    // only Document::savedQueries() travels in the .vkd.
+    query::MaskState& mask() { return m_queryState.mask; }
+    const query::MaskState& mask() const { return m_queryState.mask; }
+    query::QueryUiState& queryState() { return m_queryState; }
+    const query::QueryUiState& queryState() const { return m_queryState; }
 
     // mm per display unit — input parsing multiplies bare numbers by this.
     double unitFactor() const
@@ -104,6 +114,7 @@ private:
     bool m_hasPointerHint = false;
     double m_pickTolerance = 0.0;
     std::vector<QString> m_messages;
+    query::QueryUiState m_queryState; // M4: mask + favourites/history
 };
 
 } // namespace viki

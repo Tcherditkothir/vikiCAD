@@ -48,6 +48,12 @@ struct NetEntry {
     QStringList labels;
     QStringList sheets; // sheets the net is drawn on (project netlist only)
     std::vector<NetPin> pins;
+    // The WIRE entities of this net, in draw order. The netlist itself does not
+    // need them (it is a bill of material for the electrical truth), but a
+    // SELECTION does: "everything on 3V3" has to reach the copper, and the
+    // union-find above is the only thing that knows which conductor is on which
+    // node. Filled by netlistFromSet; empty on a net that is only a name.
+    std::vector<EntityId> wires;
 };
 
 struct OrphanPin {

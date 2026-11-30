@@ -17,6 +17,7 @@
 #include "anim/Chain.h"
 #include "anim/GlbExporter.h"
 #include "io/WebpAnimWriter.h"
+#include "query/Query.h"
 
 #include "Version.h"
 #include "cmd/CommandProcessor.h"
@@ -83,8 +84,11 @@ int printUsage(FILE* out)
         "               several Gerber/Excellon paths = one kit, a layer each)\n"
         "  vikicad-cli query FILE.vkd [--entities] [--layers] [--bounds]\n"
         "              [--notes] [--blocks] [--layouts] [--describe] [--digest]\n"
+        "              [--filter \"<query>\"]\n"
         "              (--digest = sha256 of the document's canonical state, the\n"
-        "               identity a save/undo round-trip is judged on)\n"
+        "               identity a save/undo round-trip is judged on; --filter =\n"
+        "               the M4 query language, answered as JSON, a bad expression\n"
+        "               being an error with its position and token)\n"
         "  vikicad-cli import IN.dxf|IN.dwg --save-as OUT.vkd\n"
         "  vikicad-cli import IN.brd|IN.sch|IN.lbr --save-as OUT.vkd   (EAGLE 6+ "
         "XML, viewing-grade; .lbr = grid of packages/symbols)\n"
@@ -136,12 +140,38 @@ int cmdQuery(const QStringList& args)
     const bool wantLayouts = args.contains(QLatin1String("--layouts"));
     const bool wantDescribe = args.contains(QLatin1String("--describe"));
     const bool wantDigest = args.contains(QLatin1String("--digest"));
+
+    // M4 — the filter language, offline: `query FILE --filter "<expr>"`
+    // answers with the objects in JSON, and a BAD expression is an ERROR with a
+    // non-zero exit code (unlike the QUERY command, which reports through its
+    // messages like every other command). Same parser, same evaluator.
+    QString filter;
+    const int filterAt = args.indexOf(QLatin1String("--filter"));
+    if (filterAt >= 0) {
+        if (filterAt + 1 >= args.size())
+            return emitError(QStringLiteral("E_ARGS"),
+                             QStringLiteral("--filter needs an expression, e.g. "
+                                            "--filter \"IsPad And InNet('GND')\""));
+        filter = args.at(filterAt + 1);
+    }
+
     const bool anyFlag = wantEntities || wantLayers || wantBounds || wantNotes ||
-                         wantBlocks || wantLayouts || wantDescribe || wantDigest;
+                         wantBlocks || wantLayouts || wantDescribe || wantDigest ||
+                         !filter.isEmpty();
 
     QJsonObject result;
     result[QStringLiteral("file")] = path;
     result[QStringLiteral("count")] = qint64(doc->entityCount());
+
+    if (!filter.isEmpty()) {
+        const query::Parsed parsed = query::parse(filter);
+        if (!parsed.ok())
+            return emitError(QStringLiteral("E_QUERY"), parsed.error.toString());
+        const query::Result r = query::run(*doc, parsed, query::Domain::Auto, nullptr);
+        if (!r.ok)
+            return emitError(QStringLiteral("E_QUERY"), r.error.toString());
+        result[QStringLiteral("filter")] = query::resultToJson(r);
+    }
 
     if (wantEntities || !anyFlag)
         result[QStringLiteral("entities")] = queryjson::entitiesJson(*doc);

@@ -195,6 +195,15 @@ public:
     void setSheetInfo(const SheetInfo& s) { m_sheetInfo = s; }
     bool hasSheetInfo() const { return !m_sheetInfo.isEmpty(); }
 
+    // --- SAVED QUERIES (M4): {"version":1,"queries":{"name":"expression"}}.
+    // The ONE piece of filter state that belongs to the document rather than to
+    // the session: a named filter a colleague can replay. Persisted in the .vkd
+    // as the "query_saved" meta object; direct edit, not journaled (the same v1
+    // choice as layers and the design model).
+    const QJsonObject& savedQueries() const { return m_savedQueries; }
+    void setSavedQueries(const QJsonObject& q) { m_savedQueries = q; }
+    bool hasSavedQueries() const { return !m_savedQueries.isEmpty(); }
+
     // --- extra snap points (transient reference targets, e.g. the sketch-on-
     // face outline). Not journaled, not persisted; SnapEngine also considers
     // them so the profile can snap to real face features. Cleared when the
@@ -246,6 +255,7 @@ private:
     ParamTable m_params;
     QJsonObject m_pcbDesign; // net classes + design rules of an imported board
     SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)
+    QJsonObject m_savedQueries; // named filters carried by the .vkd (M4)
     LayerId m_currentLayer = 0;
     LayerId m_nextLayerId = 1;
     DisplayUnits m_displayUnits = DisplayUnits::Millimeters;

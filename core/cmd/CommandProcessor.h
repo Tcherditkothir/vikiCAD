@@ -130,6 +130,8 @@ void registerHierarchyCommands(CommandProcessor& processor);
 // S4 — schematic gateways (EXPORTNET, SCHPLOT).
 void registerSchGatewayCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
+// M4 — the filter language (QUERY / FILTER) and its mask (query/Query.h).
+void registerQueryCommands(CommandProcessor& processor);
 // M5c — constraints stated on the schematic and the headless Constraint
 // Manager (SCHCONSTRAINT, PCBCONSTRAINT).
 void registerConstraintCommands(CommandProcessor& processor);

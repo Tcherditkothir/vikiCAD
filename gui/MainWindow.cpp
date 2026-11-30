@@ -1507,6 +1507,10 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     registerBuiltinCommands(*m_processor);
     m_commandBar->setCompletions(m_processor->completionEntries());
     m_canvas->attach(m_doc.get(), m_processor.get(), &m_selection);
+    // M4: the canvas paints the query mask, which lives in the CommandContext
+    // (session state). Re-pointed on every document adoption for the same
+    // reason the selection is.
+    m_canvas->setMask(&m_ctx->mask());
     if (m_occtView)
         m_occtView->attach(m_doc.get(), m_processor.get(), &m_selection);
     m_layerPanel->attach(m_doc.get());

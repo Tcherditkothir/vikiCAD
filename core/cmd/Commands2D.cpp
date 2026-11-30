@@ -402,12 +402,23 @@ private:
     static void eraseIds(CommandContext& ctx, const std::vector<EntityId>& ids)
     {
         ctx.doc().beginTransaction(QStringLiteral("ERASE"));
-        int n = 0;
-        for (const EntityId id : ids)
+        int n = 0, masked = 0;
+        for (const EntityId id : ids) {
+            // A masked object is DIM AND OUT OF REACH (M4): the mask is not a
+            // rendering hint, so ERASE honours it like SELECT does.
+            if (!ctx.mask().editable(id)) {
+                ++masked;
+                continue;
+            }
             if (ctx.doc().removeEntity(id))
                 ++n;
+        }
         ctx.doc().commitTransaction();
         ctx.info(QStringLiteral("%1 erased").arg(n));
+        if (masked > 0)
+            ctx.info(QStringLiteral("%1 masked object(s) were not erased — QUERY UNMASK lifts the "
+                                    "mask")
+                         .arg(masked));
     }
     std::vector<EntityId> m_picked;
 };
@@ -610,6 +621,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerDescribeCommands(p);
     registerSchCommands(p);
     registerPcbCommands(p);
+    registerQueryCommands(p);
     registerConstraintCommands(p);
     registerFeatEditCommands(p);
     registerSubShapeOpCommands(p);

@@ -76,6 +76,9 @@ add_library(vikicore STATIC
     pcb/ClearanceMatrix.cpp
     pcb/Constraints.cpp
     pcb/Drc.cpp
+    query/Query.cpp
+    query/Mask.cpp
+    cmd/CommandsQuery.cpp
     cmd/CommandsFeatEdit.cpp
     cmd/CommandsSubShapeOps.cpp
     edit/EditOps.cpp

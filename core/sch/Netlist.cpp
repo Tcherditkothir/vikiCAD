@@ -199,6 +199,13 @@ Netlist netlistFromSet(ConductorSet& set)
             pinsByRoot[dsu.find(int(i))].push_back(i);
     }
 
+    // Wire ENTITIES per node, in conductor order (which is draw order): what a
+    // selection needs to reach the copper of a named net (NetEntry::wires).
+    std::map<int, std::vector<EntityId>> wiresByRoot;
+    for (size_t i = 0; i < conds.size(); ++i)
+        if (!conds[i].pin && conds[i].id != kInvalidEntityId)
+            wiresByRoot[dsu.find(int(i))].push_back(conds[i].id);
+
     std::map<int, QString> powerName, portName, labelName;
     std::map<int, QStringList> labelsByRoot;
     for (const NamedNode& n : named) {
@@ -285,8 +292,14 @@ Netlist netlistFromSet(ConductorSet& set)
             netsByRoot[root] = std::move(net);
         }
 
-    for (auto& [root, net] : netsByRoot)
+    for (auto& [root, net] : netsByRoot) {
+        // The wires of this net, in draw order (see NetEntry::wires): one pass
+        // over the conductors, keyed by root, rather than one pass per net.
+        const auto it = wiresByRoot.find(root);
+        if (it != wiresByRoot.end())
+            net.wires = it->second;
         nl.nets.push_back(std::move(net));
+    }
 
     std::sort(nl.nets.begin(), nl.nets.end(), [](const NetEntry& a, const NetEntry& b) {
         if (a.kind != b.kind)
