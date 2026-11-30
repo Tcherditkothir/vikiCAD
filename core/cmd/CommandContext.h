@@ -25,6 +25,16 @@ public:
     // in the document, no-op headless. Returns 0 when there is no 2D view.
     virtual void setGridSpacingMm(double mm) { (void)mm; }
     virtual double gridSpacingMm() const { return 0.0; }
+    // PCB-A3 — the GRID SNAP toggle (the status bar's GRID button, F7). It has to
+    // be reachable without a keyboard: a gesture that snaps to the grid can only
+    // be PROVEN against a grid that a headless driver can switch on and off.
+    // View state, like the spacing: nothing about it belongs in the document.
+    virtual bool setGridSnapEnabled(bool on)
+    {
+        (void)on;
+        return false;
+    }
+    virtual bool gridSnapEnabled() const { return false; }
     // PCB object-family visibility (PCBVIS tracks|vias|pads|texts|regions).
     // A RENDER filter, not a document edit: nothing is deleted, the digest
     // does not move, and returning `true` here only means "the view owns

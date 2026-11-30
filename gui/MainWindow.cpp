@@ -1451,6 +1451,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // What the Properties panel currently SHOWS (key/value rows):
             // lets an agent verify the gerber inspector after a SELECT.
             result[QStringLiteral("propRows")] = m_propsPanel->tableRows();
+            // PCB-A3 — the DRAG gesture: what is grabbed right now (object,
+            // preview, the transaction the release opens) and what the last drag
+            // did (entities moved, followers, ONE undo, the DRC verdict around it).
+            result[QStringLiteral("drag")] = m_canvas->dragJson();
+            result[QStringLiteral("lastDrag")] = m_canvas->lastDragJson();
             // E1: what the PCB canvas is actually showing, and what it costs
             // to paint at the current zoom. `renderMs` is measured on this
             // query (the committed-entity layer is rebuilt), so a latency
@@ -1793,6 +1798,34 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         else
             canvas->simulateClick(world, keep);
         return {{QStringLiteral("ok"), true}, {QStringLiteral("link"), linkJson()}};
+    }
+    if (method == QLatin1String("drag2d")) {
+        // PCB-A3 — the DRAG gesture at two world points on a named canvas
+        // (primary or companion): the same press → move → release a hand makes,
+        // so a headless driver drives the GESTURE and never edits the document.
+        // `snap` applies the canvas's grid snap to the translation, as the
+        // toggle does.
+        const QString target = params[QStringLiteral("target")].toString();
+        CanvasWidget* canvas =
+            target == QLatin1String("companion") ? m_companionCanvas : m_canvas;
+        if (!canvas || (target == QLatin1String("companion") && !m_companionDoc))
+            return {{QStringLiteral("ok"), false},
+                    {QStringLiteral("error"),
+                     QStringLiteral("no companion view is open")}};
+        const Vec2d from{params[QStringLiteral("x")].toDouble(),
+                         params[QStringLiteral("y")].toDouble()};
+        const Vec2d to{params[QStringLiteral("to_x")].toDouble(),
+                       params[QStringLiteral("to_y")].toDouble()};
+        const bool snap = params[QStringLiteral("snap")].toBool(false);
+        if (!canvas->simulateDrag(from, to, snap))
+            return {{QStringLiteral("ok"), false},
+                    {QStringLiteral("error"), QStringLiteral("nothing draggable at (%1, %2)")
+                                                  .arg(from.x, 0, 'f', 3)
+                                                  .arg(from.y, 0, 'f', 3)},
+                    {QStringLiteral("drag"), canvas->dragJson()}};
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("drag"), canvas->lastDragJson()},
+                {QStringLiteral("link"), linkJson()}};
     }
     if (method == QLatin1String("screenshot")) {
         const QString path = params[QStringLiteral("path")].toString();
