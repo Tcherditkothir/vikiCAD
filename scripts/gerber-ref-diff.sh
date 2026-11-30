@@ -36,7 +36,10 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
-UNIT=vikicad-gui
+# Overridable for the same reason gui-smoke.sh's unit is: two checkouts sharing
+# one user bus with a fixed unit name kill each other's run mid-render (measured
+# 2026-11-30: 25 layers "failed" because the GUI vanished).
+UNIT="${VIKICAD_SMOKE_UNIT:-vikicad-gui}"
 # Instance-scoped IPC (see AGENT.md §1b): this script starts its own unit, so
 # it must give it a socket name of its own. With the shared default name, the
 # unit could not bind while the user's window owned "vikicad" — and a second

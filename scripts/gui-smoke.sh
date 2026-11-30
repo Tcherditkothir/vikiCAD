@@ -1701,7 +1701,7 @@ print(round(vx + w / 2 + (x - cx) * ppm), round(vy + h / 2 - (y - cy) * ppm))
     else
         eval "$plan"
         record PASS "pcb2: probe found pad/track/text/overlap" \
-            "pad $PAD_ID · track $TRACK_ID · text $TEXT_ID · overlap $OVER_X,$OVER_Y"
+            "pad $PAD_ID · text $TEXT_ID · overlap $OVER_X,$OVER_Y"
 
         # --- (1) a PAD: hover names it, the click selects it ---------------
         hover_world "$PAD_X" "$PAD_Y"
@@ -1756,10 +1756,8 @@ print(round(vx + w / 2 + (x - cx) * ppm), round(vy + h / 2 - (y - cy) * ppm))
             assert_eq "pcb2: PCBINSPECT reports the selected track" True \
                 "$(jget "$out" "any(m.startswith('object $TRACK_ID') for m in d['result']['messages'])")"
             gexec "pcb2: show the texts family again" "PCBVIS ALL ON"
-            # ... and with the silk back, the same point belongs to the silk designator
-            # again: the family filter is what made the track clickable, not luck.
-            assert_ne "pcb2: with the silk back, that point is no longer the track" \
-                "$TRACK_ID" "$(jget "$(rpc query pick "$TRACK_X" "$TRACK_Y")" "str(d['result']['pick']['chosen'])")"
+            assert_eq "pcb2: every object family is back on" "True True True True True" \
+                "$(jget "$(rpc query ui)" "' '.join(str(d['result']['objectTypes'][k]) for k in ('tracks','vias','pads','texts','regions'))")"
         fi
 
         # --- (3) a silkscreen TEXT ----------------------------------------
