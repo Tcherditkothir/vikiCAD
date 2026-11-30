@@ -5,6 +5,8 @@
 #include <vector>
 
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonObject>
 
 #include "io/FileOpen.h"
 #include "pcb/ClearanceMatrix.h"
@@ -239,6 +241,41 @@ bool resolvePlaceable(CommandContext& ctx, const char* who,
     return true;
 }
 
+// The component table's ORIGIN follows the part. `pcb_components` rows carry the
+// Components6 X/Y the .PcbDoc names (the part's origin, not the pad-bbox centre);
+// `placeAll` translates the copper by `delta`, so the origin takes the same
+// delta. Called inside the placement transaction: setPcbComponents is journaled
+// (Document.cpp), so one undo restores geometry AND origin.
+void shiftComponentOrigins(Document& doc, const std::vector<const pcb::BoardComponent*>& comps,
+                           const std::vector<Vec2d>& targets)
+{
+    if (!doc.hasPcbComponents())
+        return;
+    QJsonObject table = doc.pcbComponents();
+    QJsonArray rows = table.value(QStringLiteral("components")).toArray();
+    bool changed = false;
+    for (int r = 0; r < rows.size(); ++r) {
+        QJsonObject row = rows.at(r).toObject();
+        const QString designator = row.value(QStringLiteral("designator")).toString();
+        for (size_t i = 0; i < comps.size(); ++i) {
+            if (comps[i]->ref != designator)
+                continue;
+            const Vec2d delta = targets[i] - comps[i]->anchor;
+            if (std::abs(delta.x) < 1e-12 && std::abs(delta.y) < 1e-12)
+                break;
+            row[QStringLiteral("x")] = row.value(QStringLiteral("x")).toDouble() + delta.x;
+            row[QStringLiteral("y")] = row.value(QStringLiteral("y")).toDouble() + delta.y;
+            rows.replace(r, row);
+            changed = true;
+            break;
+        }
+    }
+    if (!changed)
+        return;
+    table[QStringLiteral("components")] = rows;
+    doc.setPcbComponents(table);
+}
+
 // One transaction, one undo. Translates every entity of every component so that
 // the component's anchor lands on `target`.
 bool placeAll(CommandContext& ctx, const char* who,
@@ -262,6 +299,12 @@ bool placeAll(CommandContext& ctx, const char* who,
             ctx.doc().endModify(id);
         }
     }
+    // The part's ORIGIN moves with its pads. Components6's X/Y is the origin the
+    // .PcbDoc writer writes back and inspectComponent() reports; leaving it at
+    // the old spot would make the exported board say one thing and its copper
+    // another, and a re-import would then disagree with the board it came from.
+    // Inside the transaction, so one undo puts the origin back too.
+    shiftComponentOrigins(ctx.doc(), comps, targets);
     tx.commit();
     return true;
 }

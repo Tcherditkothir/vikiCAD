@@ -231,8 +231,13 @@ public:
     void setPcbSource(const QString& path) { m_pcbSource = path; }
     bool hasPcbSource() const { return !m_pcbSource.isEmpty(); }
 
+    // Components6: designator -> footprint/layer/origin. JOURNALED when a
+    // transaction is open (Change::Kind::Design, slot "pcb_components"), because
+    // moving a part must move its ORIGIN with its pads: an undo that put the pads
+    // back while leaving the origin moved would leave the board self-
+    // contradictory, and the .PcbDoc writer reads this table.
     const QJsonObject& pcbComponents() const { return m_pcbComponents; }
-    void setPcbComponents(const QJsonObject& c) { m_pcbComponents = c; }
+    void setPcbComponents(const QJsonObject& c);
     bool hasPcbComponents() const { return !m_pcbComponents.isEmpty(); }
 
     // --- the sheet's TITLE BLOCK (S3.4): title, revision, date, author, sheet
