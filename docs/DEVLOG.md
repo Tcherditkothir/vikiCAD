@@ -4,6 +4,45 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — Jalon : le top 5 de R1 est clos (M1, M5, M4, M3, M7) ✅
+
+**Mandat.** Carte `t_0ee95972`. Aucune ligne de code de production : cette entrée **vérifie l'état fusionné** de
+`main` et consigne le jalon. Le top 5 retenu par le chantier dans `docs/manques-altium-vs-kicad9-2026-11-29.md`
+(M1, M5, M4, M3, M7) est intégralement consommé — M5 y compris par sa matrice de clearance, que l'inventaire
+liste à part sous M6 et qui est livrée par M5b.
+
+**Mesure fraîche, aujourd'hui, sur `main`** — pas une reprise des chiffres des cartes :
+
+- `git fetch` + `git status -sb` : arbre propre, `main` = `origin/main` = **`cacae6e`**.
+- `cmake --build build/debug -j12` : **rc=0** (7/7, 5,7 s, incrémental).
+- suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **617 cas · 613 verts · 4 sautés · 11 902
+  assertions · 0 échec**, rc=0. Sans contexte GL, les cinq cas de `test_offscreen_render.cpp` sautent
+  (mesuré dans la même passe : 617 · 608 · 9 · 11 622) ; sous xvfb ils tournent et passent. Les **4 sautés**
+  restants sont des kits absents de BigB, nommés par la sortie : Gerber Aki3, bibliothèque Eagle du vault,
+  échantillons Eagle du vault, `.igs` réel. **Aucun ne vient d'une carte du soir ; pas de carte fille ouverte.**
+- contrôle frais d'un chiffre du jalon, par le CLI, sur la fixture réelle : `QUERY IsPin And InNet('GND')` sur
+  `S5M0PCBA1.SchDoc` → **42 objets** (le point de départ de M3). Les `.PcbDoc` ne sont pas sur BigB (le kit
+  `pcb-ref` n'a que les Gerbers), donc les chiffres PCB du tableau restent ceux des cartes, sous leur sha.
+
+| Item R1 | Carte | Livrable | Preuve chiffrée | Fusion |
+|---|---|---|---|---|
+| **M1** | `t_665ceda4` (S3.3) | annotation stable, propriétés en place et en groupe | banc SB **7 gestes / 0 dialogue modal** contre eeschema 9.0.8 **53 gestes / 5 modaux**, référence re-mesurée le même soir | `47e51c4` |
+| **M5a** | `t_71134efb` | jeux de règles réutilisables + priorité globale entre jeux ; `RULESET LIST\|SHOW\|EXPORT\|IMPORT\|APPLY` | 37 règles d'import rangées dans le jeu `altium-import`, échange JSON sans horodatage (`rulesHash()` = sha256 du canonique), document v2 relu par un binaire S6 | `485fb6f` |
+| **M5b** | `t_6495b723` | matrice de clearance par **paire** d'objets et par couche, dernier maillon du DRC | 7 paires éprouvées une à une (0,12 mm contre 0,20 mm détectée, 0,26 mm épargnée) ; non-régression PCBA1 + PCBB1 : **0 violation**, 131 075 / 150 702 paires, **paire la plus proche 0,1016 mm inchangée** | `134d646` |
+| **M5c** | `t_2489ea4b` | contraintes posées depuis le schéma, transportées par le document, conflits **nommés** | directive = `TextEntity` ordinaire portant `sch.con…` ; conflit `0,0500` contre `0,1016` nommé, jamais moyenné | `7eb2167` |
+| **M4** | `t_8f6fa9f2` | `core/query` : lexer + parseur + **25 prédicats**, masque réversible, `QUERY`/`FILTER` porte unique | 11 requêtes recoupées contre `NETLIST PCB` sur deux cartes réelles (202 pads, 47 GND…) ; masque 0 → 47 → 0 avec **digest de visibilité identique** `d59b13a7…` ; `InNet('VBAT' And` → `syntax error at 13`, jeton `And` | `98c2937` |
+| **M3** | `t_5ddafaf5` | cross-select schéma↔PCB, placement dans l'**ordre de sélection**, `CLASSPCB` | **42 broches GND → 29 désignateurs**, 28 présents sur la carte, écart nommé (`VREG-5V` / `VREG_5V`) ; `C3 C1 C2` → (20,20) (40,20) (60,20) ; `REPOSITION`/`ARRANGE` en une transaction, **un seul undo** (digest avant/après identique) | `79f618e` |
+| **M7** | `t_b87d2f2e` | gloss/retracing gardé (`core/pcb/Gloss`), `PCBGLOSS [MERGE] [DEV <mm>] [WHERE]` | PCBA1 **400 → 274 segments**, **247 → 120 coins**, 1456,304 → **1439,227 mm (−17,076)**, DRC **0 → 0** (plus proche 0,1016 mm), **ancres 126 → 126**, undo → digest initial `78678575…` | `d9d1b2c` |
+
+**CHANGELOG.** Rien ajouté : les cinq livraisons y sont déjà avec leurs chiffres, et l'entrée M7 dit déjà
+« the last item of R1's top five ». Une seconde formulation du même fait serait une redondance à maintenir.
+
+**Ce que ce jalon ne dit pas.** Le reste de l'inventaire R1 (M2, M6, M8-M12) reste ouvert, aux priorités que
+R1 leur donne ; « supérieur à KiCad 9 » n'est acquis que sur ces cinq gestes, chacun avec sa mesure. La
+vérification porte sur l'état de `main` au `cacae6e` : toute carte ultérieure reprend la mesure, pas ce texte.
+
+---
+
 ## 2026-11-29 (nuit) — M7 : gloss / retracing d'une sélection de routes, sans violation DRC ✅
 
 **Périmètre.** Carte `t_b87d2f2e`, branche `bigb/pcb-gloss`. Troisième et dernière voie de l'ordre
