@@ -1656,12 +1656,19 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         if (path.isEmpty())
             return {{QStringLiteral("error"), QStringLiteral("no file path")}};
         QString error;
+        // Issue #14: the reply now names the container it wrote. A save that
+        // answers ok:true used to be silent about writing a .vkd under a
+        // .PcbDoc name; the extension check lives in NativeStore::save (the
+        // single write path) and this key makes the successful case explicit
+        // too, so no caller has to infer the format from the extension.
         if (!NativeStore::save(*m_doc, path, error))
             return {{QStringLiteral("error"), error}};
         m_doc->setFilePath(path);
         m_savedStateId = m_doc->stateId();
         updateWindowTitle();
-        return {{QStringLiteral("ok"), true}, {QStringLiteral("savedTo"), path}};
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("savedTo"), path},
+                {QStringLiteral("format"), QStringLiteral("vkd")}};
     }
     if (method == QLatin1String("view3d")) {
         const bool on = params[QStringLiteral("on")].toBool(true);

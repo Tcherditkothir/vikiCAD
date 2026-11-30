@@ -4,6 +4,7 @@
 
 #include <sqlite3.h>
 
+#include <QFileInfo>
 #include <QJsonDocument>
 
 #include "doc/EntityFactory.h"
@@ -126,10 +127,54 @@ std::optional<WorkPlane> planeFromString(const QString& value)
                      gp_Dir(c[6], c[7], c[8])};
 }
 
+// Issue #14 — a save must never lie about the container it writes.
+//
+// The bytes are a SQLite database whose application_id is 'VIKD', whatever the
+// name says. Written as `travail.pcbdoc`, that file is a .vkd that no .PcbDoc
+// reader can open, and the failure only surfaces at the NEXT open, phrased in
+// the importer's vocabulary ("not an OLE2 compound document") — i.e. miles from
+// the gesture that caused it. The name is therefore checked HERE, before
+// sqlite3_open, so no file (not even an empty one) is created on refusal.
+//
+// A bare name (no suffix) promises nothing it cannot keep, so it is allowed:
+// `open` dispatches it on CONTENT and reports `dispatch: "vkd"`.
+QString nativeSaveRefusal(const QString& path)
+{
+    const QFileInfo fi(path);
+    const QString suffix = fi.suffix();
+    const QString suggested = fi.completeBaseName() + QStringLiteral(".vkd");
+    return QStringLiteral(
+               "refusing to save '%1': vikiCAD writes its native .vkd container "
+               "(SQLite, application_id 'VIKD'), and '.%2' names another format — the "
+               "file would be a .vkd that no .%2 reader can open. Name it '%3', or "
+               "export: EXPORTPCBDOC <out.PcbDoc> writes an Altium board back, "
+               "`export OUT.<ext>` writes STEP/DXF/STL/Gerber.")
+        .arg(path, suffix, suggested);
+}
+
 } // namespace
+
+bool NativeStore::savePathIsNative(const QString& path)
+{
+    const QString suffix = QFileInfo(path).suffix();
+    return suffix.isEmpty() || suffix.compare(QLatin1String("vkd"), Qt::CaseInsensitive) == 0;
+}
+
+QString NativeStore::nativeSaveRefusalFor(const QString& path)
+{
+    return savePathIsNative(path) ? QString() : nativeSaveRefusal(path);
+}
 
 bool NativeStore::save(const Document& doc, const QString& path, QString& error)
 {
+    if (path.isEmpty()) {
+        error = QStringLiteral("refusing to save: no file path");
+        return false;
+    }
+    if (!savePathIsNative(path)) {
+        error = nativeSaveRefusal(path);
+        return false;
+    }
     sqlite3* rawDb = nullptr;
     if (sqlite3_open(path.toUtf8().constData(), &rawDb) != SQLITE_OK) {
         error = QStringLiteral("cannot open %1").arg(path);

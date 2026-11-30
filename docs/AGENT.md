@@ -33,6 +33,13 @@ file), so `open file.stl` works wherever `import file.stl` did — it is the sam
 | script | `$CLI new --run script.vks --save-as out.vkd` — a `.vks` file, one input line per row (AutoCAD `.scr` semantics) |
 | `anim` | `$CLI anim render --pose p.json --avatar a.json --out DIR` — animated GLB + transparent looping WebP of a kinematic chain (§8; CLI-native, not a CommandProcessor command) |
 
+**`--save` / `--save-as` obey the same format rule as `connect save`** (issue
+#14): the target must be `.vkd` (any case) or bare — a `.PcbDoc`/`.step`/`.dxf`
+name is refused with `E_SAVE` BEFORE anything is written, and the message names
+the `.vkd` name to use and the export verb that actually produces that format.
+A successful save carries `format:"vkd"` in its result, so no script has to
+infer the container from the extension it typed.
+
 `--exec` runs ONE complete command per flag, in order, left to right; the
 first failure aborts with `E_EXEC` (the message names the failing line).
 A `;` inside one `--exec` value separates complete commands —
@@ -73,7 +80,7 @@ to listen and says so in the command bar.
 | `exec` | `$CLI connect exec "CIRCLE 50,50 10"` | run any command; result carries `messages` |
 | `query` | `$CLI connect query bounds` | kinds: `entities` (default), `layers`, `bounds`, `notes`, `blocks`, `layouts`, `describe` (§4), `ui`, `view`, `digest`. `view` publishes the world->screen mapping (`canvas{x,y,w,h}` in GLOBAL pixels, `center`, `pixels_per_mm`) — a headless driver clicks by world point instead of guessing pixels; `digest` is the document's identity (same value as `query FILE --digest`) |
 | `open` | `$CLI connect open part.vkd` | File>Open dispatch by extension: `.vkd` `.dxf` `.dwg` `.step` `.igs` `.stl`, EAGLE `.brd`/`.sch`/`.lbr`, Altium `.SchDoc`; Gerber kit dir or lone fab file too. **Several Gerber/Excellon paths in a row = ONE kit** (`connect open A.GTL B.GBL`, or `"paths":[...]` directly): one layer per file, one undo — the same entry point as File>Open's multi-selection and the CLI `open A B`. Importer warnings (e.g. valid-but-empty fab file) come back in the reply's `warnings` array, and a refusal comes back with the importer's own reason. **The reply only travels once the whole file finished loading** — on heavy documents raise the wait window first (see §1c below). The offline `open` verb takes the SAME routing (issue #11), so both channels accept the same files |
-| `save` | `$CLI connect save out.vkd` | save the live document |
+| `save` | `$CLI connect save out.vkd` | save the live document. **The name must SAY what is written**: `.vkd` (any case) or no suffix at all. The container is always SQLite `'VIKD'`, so any other extension is REFUSED before the file is opened (`{"ok":false,"error":…}` naming the container, the extension and the cure) — issue #14: `connect save travail.pcbdoc` used to write a `.vkd` under that name and answer `ok:true`, and only the next open said "*not an OLE2 compound document*". A success replies `savedTo` **and** `format:"vkd"`. Want an Altium board back: `EXPORTPCBDOC` (§7g). Want STEP/DXF/STL/Gerber: `export` |
 | `export` | `$CLI connect export out.step` | File>Export by extension: `.step` `.dxf` `.stl` `.obj`, fab extensions (one layer, optional layer-name arg), directory = Gerber kit (§7d) |
 | `screenshot` | `$CLI connect screenshot shot.png` | 2D canvas grab, or the OCCT framebuffer when in 3D. Add `clean` (`… screenshot shot.png clean`) for the 2D document WITHOUT overlays (grid/UCS/crosshair) — image-diff friendly, works even while the 3D view is up |
 | `view3d` | `$CLI connect view3d on` | toggle the 3D view (`on`/`off`); returns `is3d` |
@@ -108,7 +115,7 @@ wiring — that File>Open still asks for a multi-selection and hands it to
 | File > Import DXF/DWG…, Import EAGLE… | `open FILE.ext` (dispatch by extension) |
 | File > Insert STEP/STL as component… | `connect insertstep FILE` |
 | File > Export…, Export > Gerber kit (directory)… | `export FILE.vkd OUT.ext` / `connect export OUT.ext [layer]` / a directory target exports the whole kit |
-| File > Save / Save As… | `connect save OUT.vkd` / `--save-as` |
+| File > Save / Save As… | `connect save OUT.vkd` / `--save-as`. Save is the NATIVE store only: the dialog's non-`.vkd` filters call the export path (a STEP/DXF/STL choice exports and leaves the working file alone), and an IPC/CLI save to another extension is refused (issue #14) |
 | View > Board view, Zoom… | `connect exec "BOARDVIEW TOP"`, `ZOOM …` |
 | File > Preferences… | **no command**: the dialog writes `~/.config/VikiCAD/prefs.json` and `shortcuts.json`, which an agent edits directly (applied at the next start) |
 | Route (menu), every keyboard shortcut | `KEYS` lists the table, `KEYS <action>` one row; the file is `~/(config)/VikiCAD/keymap.json`, re-read with `KEYS RELOAD` |

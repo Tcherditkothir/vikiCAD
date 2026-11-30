@@ -507,6 +507,39 @@ else
     record SKIP "open dispatch: CLI open phase" "STL export produced nothing"
 fi
 
+# Save must not lie about its container (issue #14). Reported from a real
+# Altium board: `connect open S5M0PCBA1.PcbDoc` -> `connect save
+# travail.pcbdoc` answered ok:true, and the next open failed with "not an OLE2
+# compound document" — a .vkd wearing a .PcbDoc name, with the failure three
+# gestures away from its cause. Both channels (CLI --save-as, IPC save) funnel
+# through NativeStore::save, which now refuses BEFORE opening the file.
+out="$("$CLI" new --exec "RECT 0,0 10,10" --save-as "$TMP/lie.pcbdoc" 2>/dev/null)"
+assert_eq "save format: CLI --save-as .pcbdoc refuses (issue #14)" "E_SAVE" \
+    "$(jget "$out" "d['error']['code']")"
+assert_eq "save format: the refusal names the native container" True \
+    "$(jget "$out" "'vkd' in d['error']['message']")"
+assert_eq "save format: the refusal names the Altium way out" True \
+    "$(jget "$out" "'EXPORTPCBDOC' in d['error']['message']")"
+assert_eq "save format: the refusal suggests the .vkd name" True \
+    "$(jget "$out" "'lie.vkd' in d['error']['message']")"
+assert_eq "save format: no .pcbdoc file written" False \
+    "$(test -e "$TMP/lie.pcbdoc" && echo True || echo False)"
+
+# The same rule over the live link, and the same promise on the way out: a
+# successful save NAMES the container it wrote instead of leaving the format to
+# be guessed from the extension.
+out="$(rpc save "$TMP/lie.pcbdoc")"
+assert_eq "save format: IPC save .pcbdoc refuses" "E_RPC" \
+    "$(jget "$out" "d['error']['code']")"
+assert_eq "save format: IPC refusal names the container" True \
+    "$(jget "$out" "'vkd' in d['error']['message']")"
+assert_eq "save format: IPC refusal wrote nothing" False \
+    "$(test -e "$TMP/lie.pcbdoc" && echo True || echo False)"
+out="$("$CLI" new --exec "RECT 0,0 10,10" --save-as "$TMP/UPPER.VKD" 2>/dev/null)"
+assert_eq "save format: .VKD is ours in any case" True "$(jget "$out" "d.get('ok')")"
+assert_eq "save format: success names the container" "vkd" \
+    "$(jget "$out" "d['result'].get('format')")"
+
 # Silent self-cancellation (issue #12): `SWEEP 1 2` on ONE line feeds both ids
 # to the profile stage, starves the path stage, and the command cancels itself.
 # Before the fix the CLI answered {"ok":true} with an untouched document — the

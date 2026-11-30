@@ -4,6 +4,27 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un save qui répond `ok:true` doit nommer le conteneur qu'il écrit (issue #14)
+
+- **Leçon (mensonge de format)** : `connect save travail.pcbdoc` a répondu
+  `ok:true` en écrivant une base SQLite `VIKD` sous un nom `.pcbdoc` ; l'erreur
+  n'est apparue qu'à la RÉOUVERTURE, dans le vocabulaire de l'importeur
+  (« not an OLE2 compound document ») — trois gestes après la cause. La règle
+  générale : un `save` doit soit écrire le format que le nom annonce, soit
+  refuser en nommant le conteneur réel. Ici la voie honnête est le refus, parce
+  que le writer `.PcbDoc` (PCB-WDOC2) **réécrit le fichier source** d'un board
+  importé — ce n'est pas un save de document natif, c'est `EXPORTPCBDOC`.
+- **Leçon (où mettre la garde)** : dans le SEUL chemin d'écriture
+  (`NativeStore::save`), pas dans chaque canal. Corriger `connect` seul laissait
+  `--save-as` mentir ; corriger les deux laissait le prochain canal à naître
+  mentir. Et la garde passe **avant `sqlite3_open`** : un refus ne doit pas
+  laisser un fichier vide derrière lui, sinon la prochaine ouverture échoue
+  encore, sur un fichier de 0 octet.
+- **Leçon (l'extension vide n'est pas un mensonge)** : `.vkd` insensible à la
+  casse, et un nom SANS suffixe reste accepté — `open` dispatche sur le CONTENU
+  et répond `dispatch:"vkd"`, donc rien n'est promis que le fichier ne tient
+  pas. C'est l'extension d'un AUTRE format qui est un mensonge.
+
 ## 2026-11-29 — « ça ne marche toujours pas » : le binaire lancé n'était pas celui testé
 
 - **Leçon (canal de lancement)** : `~/.local/bin/vikicad` — et donc l'entrée de

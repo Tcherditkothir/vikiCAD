@@ -4,6 +4,90 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — Issue #14 : le `save` refuse un nom qui annonce un autre format, et dit lequel il écrit ✅
+
+**Mandat.** Issue GitHub #14, rapportée depuis un vrai board Altium sur Vivi :
+
+```
+ connect open S5M0PCBA1.PcbDoc          # ok
+ connect save travail.pcbdoc            # {"ok":true,"savedTo":".../travail.pcbdoc"}
+ connect open travail.pcbdoc            # ERROR: not an OLE2 compound document
+```
+
+Le fichier écrit est un conteneur SQLite (application_id `0x56494B44` = `'VIKD'`, mesuré), mais il porte
+le nom d'un autre format ; le `save` répond `ok:true` et la faute n'apparaît qu'à la RÉOUVERTURE, dans
+le vocabulaire de l'importeur. L'issue offrait deux voies : écrire le vrai OLE2 selon l'extension, ou
+refuser l'extension non-native avec un message nominatif.
+
+**Ce qui a été mesuré AVANT de coder, et qui a tranché la voie.**
+
+- La règle manquait au SEUL chemin d'écriture : `NativeStore::save` ne regardait jamais le nom. Les deux
+  canaux y arrivent (IPC `save`, `cli/main.cpp` `--save` / `--save-as`), donc corriger un canal laissait
+  l'autre mentir — et le prochain canal à naître aussi. Corriger ici les ferme tous ensemble.
+- Le dialogue File>Save As du GUI routait **déjà** les filtres non-`.vkd` vers l'export (`exportToPath`) :
+  le trou était donc exclusivement headless, ce qui explique qu'il ait survécu aux tests de GUI.
+- `open board.PcbDoc --save` était **déjà** refusé (garde #11 « cannot --save over the imported source
+  file ») : vérifié, message conservé tel quel.
+- « Écrire le vrai OLE2 » n'est pas un `save` : le writer `.PcbDoc` de PCB-WDOC2 **réécrit le fichier
+  SOURCE** d'un board importé (contrat de `PcbDocWriter.h`, il refuse par nom ce qu'il ne sait pas
+  reconstruire) et exige la provenance. Le router depuis `save` ferait d'une sauvegarde de document
+  natif l'export d'un fichier que le document ne possède pas — et un board né d'un `.vkd` n'aurait
+  aucune source. La voie honnête est donc le refus, qui NOMME la sortie Altium : `EXPORTPCBDOC` (§7g).
+
+**Livré.**
+
+- `NativeStore::save` refuse **avant `sqlite3_open`** (donc sans créer de fichier, pas même vide) tout
+  chemin dont l'extension n'est pas `.vkd` (insensible à la casse) : le message nomme le conteneur réel,
+  l'extension fautive, le nom `.vkd` concret à utiliser et les deux voies d'export. Un nom **sans
+  suffixe** reste accepté — il ne promet aucun format, et `open` dispatche sur le CONTENU
+  (`dispatch:"vkd"`).
+- La règle est exposée (`NativeStore::savePathIsNative` / `nativeSaveRefusalFor`) pour qu'un appelant
+  puisse s'expliquer avant d'écrire, et pour qu'un test la pin sans fichier.
+- Un `save` réussi porte désormais `format:"vkd"` dans sa réponse — IPC **et** CLI : plus aucun script
+  n'a à déduire le conteneur de l'extension qu'il a tapée.
+- Docs : `AGENT.md` (ligne du verbe `save`, note CLI `--save`/`--save-as`, ligne du dialogue File>Save),
+  `CHANGELOG.md`, `LESSONS.md` (leçon « un save qui répond ok:true doit nommer son conteneur »).
+
+**Preuve — sur la machine, binaire `build/debug` (celui que `~/.local/bin/vikicad-cli` exécute).**
+
+| Geste | Résultat mesuré |
+|---|---|
+| `open S5M0PCBA1.PcbDoc --save-as travail.pcbdoc` | `E_SAVE`, message cité plus bas, **aucun fichier créé** |
+| `open S5M0PCBA1.PcbDoc --save-as travail.vkd` | `ok:true`, `format:"vkd"`, 1519 entités, réouverture `digest 6d380550…` |
+| `.vkd` renommé `.pcbdoc` puis rouvert | `E_OPEN: not an OLE2 compound document` — la panne exacte de l'issue, reproduite pour montrer ce que le refus évite |
+| `open S5M0PCBA1.PcbDoc --save` | `E_ARGS` (garde #11), inchangé |
+
+Message exact du refus :
+
+```
+refusing to save 'travail.pcbdoc': vikiCAD writes its native .vkd container (SQLite,
+application_id 'VIKD'), and '.pcbdoc' names another format — the file would be a .vkd that
+no .pcbdoc reader can open. Name it 'travail.vkd', or export: EXPORTPCBDOC <out.PcbDoc>
+writes an Altium board back, `export OUT.<ext>` writes STEP/DXF/STL/Gerber.
+```
+
+- `tests/test_store.cpp`, cas `save refuses a path that names another format` (`[store][issue14]`) :
+  trois extensions refusées (dont `board.PcbDoc` en casse Altium), aucun fichier laissé, `.VKD` et nom
+  nu acceptés et relus, refus citant la suggestion concrète.
+- `scripts/gui-smoke.sh`, phase « save format » : refus CLI (`E_SAVE`) et IPC (`E_RPC`) avec le message
+  attendu, absence de fichier des deux côtés, `.VKD` accepté, succès portant `format:"vkd"`.
+- Suite complète sous `xvfb-run -a` : **772 cas · 738 verts · 34 sautés · 13 733 assertions · 0 échec**.
+  Les 34 sautés sont ENVIRONNEMENTAUX et antérieurs à cette carte : les boards de référence
+  `~/computer/pcbdoc-ref/` ne sont pas sur Vivi (30 cas de plus que les 4 sautés enregistrés par
+  PCB-WDOC2 sur une machine qui les a) ; aucun `SKIP` ne vient de ce correctif.
+- gui-smoke sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` (socket et unité propres à l'exécution) :
+  **ALL GREEN, 406 vérifications, 0 échec**, dont les **10 vérifications neuves** de la phase
+  « save format » (refus CLI `E_SAVE` **et** IPC `E_RPC`, message, aucun fichier écrit des deux côtés,
+  `.VKD` accepté, succès portant `format:"vkd"`). Les **4 lignes sautées** sont les mêmes qu'avant cette
+  carte : boards de référence `~/computer/pcbdoc-ref/` et `.SchDoc` absents sur Vivi (phases pcb, pcb2,
+  e4, link).
+
+**Reste ouvert.** Rien sur ce contrat. `EXPORTPCBDOC` reste la seule écriture `.PcbDoc`, avec son propre
+contrat de refus nommés ; un `save` vers un autre format que `.vkd` est désormais impossible, et le
+message dit où aller.
+
+---
+
 ## 2026-11-30 — PCB-WDOC2 : `Classes6` et `Nets6` entrent dans l'écriture `.PcbDoc`, et une perte silencieuse est refermée ✅
 
 **Mandat.** Carte `t_8cd310fa`, suite de PCB-J1 (`t_74b93377`, point 4 du « reste ouvert ») : les trois

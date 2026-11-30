@@ -321,6 +321,10 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
     result[QStringLiteral("entityCount")] = qint64(doc->entityCount());
     if (!savedTo.isEmpty())
         result[QStringLiteral("savedTo")] = savedTo;
+    // Issue #14: the successful save names the container it wrote, so a reply
+    // never leaves the format to be inferred from the extension.
+    if (!savedTo.isEmpty())
+        result[QStringLiteral("format")] = QStringLiteral("vkd");
     // `open` reports how it dispatched AND mirrors the `import` verb's
     // counters (issue #11): an agent that reached for `open f.stl` reads the
     // same numbers as one that used `import f.stl` — same key names, same

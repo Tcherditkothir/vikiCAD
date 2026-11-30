@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QTemporaryDir>
 
@@ -99,4 +100,56 @@ TEST_CASE("load rejects a non-vkd file", "[store]")
     QString error;
     REQUIRE(NativeStore::load(path, error) == nullptr);
     REQUIRE_FALSE(error.isEmpty());
+}
+
+// Issue #14 — reported from a real Altium board on Vivi:
+//
+//   connect open S5M0PCBA1.PcbDoc      # ok
+//   connect save travail.pcbdoc        # {"ok":true,"savedTo":".../travail.pcbdoc"}
+//   connect open travail.pcbdoc        # ERROR: not an OLE2 compound document
+//
+// The save wrote a .vkd container under a .PcbDoc name and said nothing. The
+// check lives in NativeStore::save — the ONE write path both channels use — so
+// no caller can put that lie on disk, and it runs BEFORE sqlite3_open, so a
+// refusal leaves no file behind (an empty travail.pcbdoc would be the same lie
+// with less content).
+TEST_CASE("save refuses a path that names another format", "[store][issue14]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+
+    Document doc;
+    doc.beginTransaction(QStringLiteral("draw"));
+    doc.addEntity(std::make_unique<LineEntity>(Vec2d{0, 0}, Vec2d{10, 0}));
+    doc.commitTransaction();
+
+    // The reporter's exact name, its Altium casing, and a neighbour format.
+    for (const QString& name : {QStringLiteral("travail.pcbdoc"),
+                                QStringLiteral("board.PcbDoc"),
+                                QStringLiteral("part.step")}) {
+        const QString path = dir.filePath(name);
+        QString error;
+        CHECK_FALSE(NativeStore::save(doc, path, error));
+        // The message names what we DO write, what was asked for, and a cure.
+        CHECK(error.contains(QStringLiteral("vkd")));
+        CHECK(error.contains(QFileInfo(name).suffix()));
+        CHECK(error.contains(QStringLiteral("EXPORTPCBDOC")));
+        CHECK_FALSE(QFileInfo::exists(path)); // refused before opening
+    }
+
+    // The same rule, quotable without a file (what a caller would pre-check).
+    CHECK_FALSE(NativeStore::savePathIsNative(QStringLiteral("out.pcbdoc")));
+    CHECK(NativeStore::savePathIsNative(QStringLiteral("out.vkd")));
+    CHECK(NativeStore::nativeSaveRefusalFor(QStringLiteral("out.pcbdoc"))
+              .contains(QStringLiteral("out.vkd"))); // concrete suggestion
+    CHECK(NativeStore::nativeSaveRefusalFor(QStringLiteral("out.vkd")).isEmpty());
+
+    // Accepted, because neither name promises a format it cannot keep: our own
+    // extension in ANY case, and a bare name (`open` dispatches it on content).
+    for (const QString& name : {QStringLiteral("out.VKD"), QStringLiteral("bare")}) {
+        const QString path = dir.filePath(name);
+        QString error;
+        CHECK(NativeStore::save(doc, path, error));
+        CHECK(NativeStore::load(path, error) != nullptr);
+    }
 }

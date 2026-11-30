@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Save no longer lies about its container (issue #14).** `connect save
+  travail.pcbdoc` (and `--save-as travail.pcbdoc`) used to write the native
+  SQLite `.vkd` under that name and answer `ok:true`; the damage only showed at
+  the NEXT open, as "*not an OLE2 compound document*" — an Altium-shaped
+  complaint about a gesture three steps earlier. The rule now lives in
+  `NativeStore::save`, the single write path both channels use, and runs
+  BEFORE `sqlite3_open` so a refusal leaves no file: the target must be `.vkd`
+  (any case) or bare, and anything else is refused with the container, the
+  extension and the cure in the message (`EXPORTPCBDOC` for an Altium board,
+  `export` for STEP/DXF/STL/Gerber). A successful save now also replies
+  `format:"vkd"`, so no script infers the format from the name it typed.
+
 - **PCB selection, inspection and the F12 filter (E2).** A click on a board now
   takes what the renderer painted last — layer rank, then a pad, then a stroke
   before an area, then distance, then draw order (`render/HitTest.h`, one rule
