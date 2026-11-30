@@ -55,6 +55,7 @@ EntityId Document::addEntity(std::unique_ptr<Entity> entity)
 
     m_entities.emplace(id, std::move(entity));
     m_drawOrder.push_back(id);
+    noteEntityChanged(id); // PCB-B2: the live connectivity index reads this log
     // While a sketch is open, everything drawn belongs to it. This is THE
     // single tagging choke point — commands never tag entities themselves.
     if (m_activeSketch != 0)
@@ -81,6 +82,7 @@ bool Document::removeEntity(EntityId id)
     m_entities.erase(it);
     m_drawOrder.erase(std::remove(m_drawOrder.begin(), m_drawOrder.end(), id),
                       m_drawOrder.end());
+    noteEntityChanged(id); // removal: the index drops it by id alone
     return true;
 }
 
@@ -104,6 +106,7 @@ void Document::endModify(EntityId id)
     change.before = m_modifyBefore;
     change.after = e->toJson();
     m_openTransaction->changes.push_back(std::move(change));
+    noteEntityChanged(id); // a rewrite can move an object to another net
 }
 
 void Document::beginTransaction(const QString& name)
@@ -320,6 +323,10 @@ void Document::applyInverse(const Change& change)
         break;
     }
     }
+    // An undo is a change too (PCB-B2): a live index that only listened to the
+    // forward path would show the board the user just undid.
+    if (change.kind != Change::Kind::Design)
+        noteEntityChanged(change.id);
 }
 
 void Document::applyForward(const Change& change)
@@ -357,6 +364,8 @@ void Document::applyForward(const Change& change)
         break;
     }
     }
+    if (change.kind != Change::Kind::Design)
+        noteEntityChanged(change.id);
 }
 
 const Layer* Document::layer(LayerId id) const
@@ -661,7 +670,39 @@ void Document::restoreEntity(std::unique_ptr<Entity> entity, EntityId id)
     entity->m_id = id;
     m_entities.emplace(id, std::move(entity));
     m_drawOrder.push_back(id);
+    noteEntityChanged(id); // a load is a change too: revision() starts here
     m_nextId = std::max(m_nextId, id + 1);
+}
+
+// ------------------------------------------------------- change journal
+void Document::noteEntityChanged(EntityId id)
+{
+    ++m_revision;
+    m_revisionLog.push_back(RevisionEntry{m_revision, id});
+    if (m_revisionLog.size() > kMaxRevisionLog)
+        m_revisionLog.erase(m_revisionLog.begin(),
+                            m_revisionLog.begin() +
+                                std::ptrdiff_t(m_revisionLog.size() - kMaxRevisionLog));
+}
+
+bool Document::entityChangesSince(uint64_t since, std::vector<EntityId>& out) const
+{
+    out.clear();
+    if (since > m_revision)
+        return false; // a revision from the future: not ours to interpret
+    if (since == m_revision)
+        return true; // nothing happened
+    // The log must reach back to `since + 1`; otherwise the delta is
+    // incomplete and the caller has to rescan. Never a partial answer.
+    if (m_revisionLog.empty() || m_revisionLog.front().rev > since + 1)
+        return false;
+    // Walk back from the end (the common case is a handful of entries).
+    for (auto it = m_revisionLog.rbegin(); it != m_revisionLog.rend(); ++it) {
+        if (it->rev <= since)
+            break;
+        out.push_back(it->id);
+    }
+    return true;
 }
 
 const SketchInfo* Document::sketchById(int64_t id) const
