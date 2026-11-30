@@ -78,6 +78,10 @@ plans (pours = enveloppes). (3) Rien n'a été mesuré sur une carte à plan int
 sont bicouches — le cas « dimension différente entre surface et plan » est prouvé sur un banc d'essai à
 trois couches, pas sur S5M0.
 
+**État final.** Branche `bigb/pcb-padstack` (`3bac35d` le code, `06e0d6f` le rapport et les docs),
+fusionnée dans `main` sans conflit : `origin/main` = **`7c01ff5`**. Suite verte en debug et en release
+sur l'arbre fusionné.
+
 ---
 
 ## 2026-11-30 — PCB-B4 / M11 : l'ECO schéma→PCB, statut par entrée et application partielle ✅
