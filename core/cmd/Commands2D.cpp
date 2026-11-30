@@ -724,6 +724,71 @@ private:
     }
 };
 
+// ---- GRIDSNAP ------------------------------------------------------------------
+
+// GRIDSNAP            report the grid-snap state
+// GRIDSNAP ON|OFF|TOGGLE
+//
+// PCB-A3 — the GRID SNAP toggle (status bar button, F7). Like GRID and SNAP this
+// is VIEW state: it decides where a drag LANDS, never what the document holds.
+// It exists as a command because the drag proof has to switch the grid on and off
+// headlessly: "the gesture respects the toggle" is only measurable if a driver can
+// flip the toggle. Nothing here is new behaviour — it is the same flag the button
+// and F7 set (MainWindow binds them to CanvasWidget::setGridSnap).
+class GridsnapCommand : public Command {
+public:
+    const char* name() const override { return "GRIDSNAP"; }
+
+    Step start(CommandContext& ctx) override
+    {
+        if (!ctx.view())
+            return noView(ctx);
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("Grid snap is %1 — [ON|OFF|TOGGLE] <blank = keep>:")
+                              .arg(onOff(ctx.view()->gridSnapEnabled())));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        if (!ctx.view())
+            return noView(ctx);
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed().toUpper();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+        if (text.isEmpty()) {
+            ctx.info(QStringLiteral("grid snap is %1").arg(onOff(ctx.view()->gridSnapEnabled())));
+            return Step::done();
+        }
+        if (text != QLatin1String("ON") && text != QLatin1String("OFF")
+            && text != QLatin1String("TOGGLE")) {
+            ctx.info(QStringLiteral("GRIDSNAP: '%1' is neither ON, OFF nor TOGGLE").arg(text));
+            return Step::cancelled();
+        }
+        const bool on = text == QLatin1String("TOGGLE") ? !ctx.view()->gridSnapEnabled()
+                                                       : text == QLatin1String("ON");
+        if (!ctx.view()->setGridSnapEnabled(on)) {
+            noView(ctx);
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("grid snap %1").arg(onOff(on)));
+        return Step::done();
+    }
+
+private:
+    static QString onOff(bool on) { return on ? QStringLiteral("ON") : QStringLiteral("OFF"); }
+
+    static Step noView(CommandContext& ctx)
+    {
+        ctx.info(QStringLiteral("GRIDSNAP drives the 2D canvas: no view is attached here "
+                                "(headless CLI). Use the GUI or `connect exec`."));
+        return Step::cancelled();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> make()
 {
@@ -742,6 +807,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     p.registerCommand(&make<UndoCommand>, {QStringLiteral("U")});
     p.registerCommand(&make<RedoCommand>);
     p.registerCommand(&make<GridCommand>);
+    p.registerCommand(&make<GridsnapCommand>);
     p.registerCommand(&make<SnapCommand>);
     p.registerCommand(&make<ZoomCommand>, {QStringLiteral("Z")});
     registerDrawCommands2(p);
