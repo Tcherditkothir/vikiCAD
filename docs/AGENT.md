@@ -746,6 +746,59 @@ contre-gain est mesuré, pas raconté. L'unité prouve le reste (`tests/test_sch
 gauches à 1e-9, écarts de centres à 1e-6, `EDGES` sur deux largeurs différentes, un seul undo par
 commande, et un second `ALIGN` sans effet n'ouvre **aucune** étape de journal.
 
+### M11 — la mise à jour schéma→PCB : `ECODIFF` et `ECO` (PCB-B4)
+
+Le verdict du praticien (2026-11-29) : « le cœur = **statut par entrée** + **application partielle** ;
+les catégories configurables sont du confort secondaire ». L'exemple vécu : « rejouer proprement une
+mise à jour schéma→PCB partielle — j'accepte les nouveaux nets, je refuse le re-placement ».
+
+```
+ECODIFF [<sch.vkd|.SchDoc>] [JSON]   le diff du PCB ouvert contre ce schéma, gardé en session
+ECO                                  les statuts de la session (fait / refusé + raison / en attente)
+ECO JSON                             le même, pour une machine
+ECO APPLY <id> [<id>…] | ALL         applique ces entrées, UNE TRANSACTION CHACUNE
+ECO SKIP <id> [<id>…] | ALL          écarte ces entrées de la session
+```
+
+**Une entrée = un changement**, avec un identifiant **lisible et stable** (`net.add:N$9`,
+`net.rm:NetPIC24F_11`, `net.ren:NetC7`, `net.chg:GND`, `comp.add:C99`, `comp.rm:C105`,
+`comp.desig:VREG-5V`, `fp.chg:C1`, `val.chg:R1`, `con.add:width/net/+3V3`, `con.chg:…`) : deux
+exécutions sur les mêmes fichiers rendent **les mêmes identifiants dans le même ordre**, donc `ECO
+APPLY <id>` s'écrit à la main.
+
+**Ce que chaque entrée fait — et ce qu'elle refuse, dit AVANT tout apply :**
+
+| entrée | applicable quand | refus (nommé, avec le compte) |
+|---|---|---|
+| `net.add` | tous les pads du net existent sur le PCB et ne portent aucun net | un pad absent (la pièce n'est pas sur la carte) ou déjà sur un autre net |
+| `net.rm` | le net n'est pas routé | le net porte N objets de cuivre : vider le net laisserait du cuivre finir sur rien — `PCBTRACKDEL` d'abord |
+| `net.ren` | aucune règle de conception n'est visée sur l'ANCIEN nom | une règle `InNet('<ancien>')` : renommer la re-ciblerait silencieusement sur rien |
+| `net.chg` | tous les pads manquants existent et sont libres | un pad absent / déjà sur un autre net ; les pads EN TROP sont nommés mais non effacés (c'est l'affaire d'une autre entrée) |
+| `comp.rm` | aucun net de la pièce n'est routé | ses pads sont sur des nets ROUTÉS (N objets) : supprimer la pièce laisserait du cuivre sur rien |
+| `comp.add` | jamais : les pads d'une pièce viennent d'une empreinte (`.PcbLib`), qu'aucun document ici ne porte | — |
+| `comp.desig` | toujours (même jeu de pads, candidat unique) : réécrit `pcb.comp`, le TEXTE de désignateur (Texts6) et la ligne de la table | — |
+| `fp.chg` | jamais : la table porte un NOM d'empreinte, pas sa géométrie | — |
+| `val.chg` | la carte énonce une valeur (une carte native peut ; Components6 n'écrit que PATTERN) — sinon **aucune entrée**, et le rapport le dit une fois | — |
+| `con.add` / `con.chg` | la directive M5c devient une règle de carte dans le set `eco` (priorité sous les sets importés), ou remplace la valeur d'une règle qui vise déjà ce sujet | — |
+
+**Rien n'est inventé pour faire nombre.** Un net dont la seule divergence est une pièce déjà portée
+par une entrée `comp.*` **n'est pas répété** : la liste des non-répétés est imprimée (`note:`), et la
+pièce porte le changement. Sur S5M0PCBA1 cela retire exactement le `net.chg:+5V_reg` que la paire
+`VREG-5V`/`VREG_5V` explique.
+
+**Mesuré sur les fichiers S5M0** (`ECODIFF` entre `S5M0PCBA1.SchDoc` et le `.PcbDoc` importé) :
+**46 entrées** — 9 net ajouté, 5 retiré, 22 renommé, 3 changé, 1 composant ajouté, 6 retiré — dont
+**26 applicables en l'état** ; les 22 renommages reproduisent exactement les compteurs de
+`NETLIST CROSS`. Deux exécutions → mêmes identifiants (sha256 de la liste : `aeb1b82d…`, identique sur
+les deux passes). `ECO APPLY ALL` sur une copie : **26 appliquées · 20 refusées**, et `PCBDRC`
+avant/après reste à **0 violation** (largeur 400 objets mesurés, clearance 709 → 720 objets,
+131 075 → 135 390 paires, 0 violation) : aucune violation introduite.
+
+**Une transaction par entrée** (`TransactionScope` dans `core/pcb/Eco.cpp`) : un `UNDO` défait
+l'entrée qu'on vient d'appliquer, pas les autres. `ECO` garde le statut de chaque entrée pour la
+session : une entrée déjà appliquée n'est pas réappliquée par `ALL`, une entrée refusée garde sa
+raison.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

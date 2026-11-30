@@ -157,6 +157,9 @@ void registerPcbRatsnestCommands(CommandProcessor& processor);
 // M5c — constraints stated on the schematic and the headless Constraint
 // Manager (SCHCONSTRAINT, PCBCONSTRAINT).
 void registerConstraintCommands(CommandProcessor& processor);
+// M11 (PCB-B4) — ECODIFF / ECO: the schematic→board update, one entry per
+// change with its own status and a partial application (pcb/Eco.h).
+void registerPcbEcoCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
 

@@ -7,6 +7,7 @@
 #include "doc/SelectionSet.h"
 #include "pcb/CrossSelect.h"
 #include "pcb/Drc.h"
+#include "pcb/Eco.h"
 #include "pcb/EffectiveRules.h"
 #include "pcb/NetIndex.h"
 #include "query/Query.h"
@@ -148,6 +149,13 @@ public:
     pcb::NetIndex& netIndex() { return m_netIndex; }
     const pcb::NetIndex& netIndex() const { return m_netIndex; }
 
+    // M11 (PCB-B4) — the ECO session: the last `ECODIFF` and the STATUS each of
+    // its entries carries. Session state on purpose, like the mask: it is the
+    // record of what this run applied or refused, it dies with the run, and the
+    // .vkd never sees it.
+    pcb::EcoSession& eco() { return m_eco; }
+    const pcb::EcoSession& eco() const { return m_eco; }
+
     // PCB-B2 (M10) — the DRC verdict the DRC panel lists. `PCBDRC` publishes it;
     // the panel only renders it (and a click resolves the ids it carries).
     const pcb::DrcReport& lastDrc() const { return m_lastDrc; }
@@ -226,6 +234,7 @@ private:
     pcb::CrossSelection m_crossSelection; // M3: the ordered schematic↔board selection
     pcb::RuleInspection m_ruleInspection; // E4: what the rules inspector is showing
     pcb::NetIndex m_netIndex;             // PCB-B2: the live connectivity index
+    pcb::EcoSession m_eco;                // M11: the last ECODIFF and its statuses
     pcb::DrcReport m_lastDrc;             // PCB-B2: what PCBDRC last reported
     QString m_lastDrcSource;
     bool m_hasDrc = false;

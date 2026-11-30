@@ -4,6 +4,78 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-B4 / M11 : l'ECO schéma→PCB, statut par entrée et application partielle ✅
+
+**Périmètre.** Carte `t_993bdced`. Verdict praticien du 2026-11-29 (`t_9fec9cf5`) : **M11 classe n°3**,
+5-10×/semaine, avec la reformulation qui commande le reste : « le cœur = **statut par entrée** +
+**application partielle** ; les catégories configurables sont du confort secondaire ». L'exemple vécu :
+« rejouer proprement une mise à jour schéma→PCB partielle — j'accepte les nouveaux nets, je refuse le
+re-placement ».
+
+**L'état mesuré d'abord, pas supposé.** `NETLIST CROSS <sch>` existait (S5) et rend déjà un diff net par
+net : compteurs, divergences par nom, renommages, pads inexpliqués. `XLINK` en est la vue depuis les
+dessins. Mais c'est un **rapport** : aucun identifiant par changement, aucun statut, aucune pièce /
+empreinte / valeur / contrainte, et rien à appliquer. Mesuré sur S5M0PCBA1 : 36 nets vs 32, 22
+renommages, 5 nets propres à la carte, 9 propres au schéma, 4 divergents. Le diff exploitable **n'existe
+donc pas** : il est construit, sur les deux mêmes constructeurs (`sch::Netlist`, `pcb::Connectivity`),
+et l'ECO est ce qui agit dessus.
+
+**Ce qui est livré.**
+
+* `core/pcb/Eco.{h,cpp}` — le diff et l'application, sans GUI : `buildEcoDiff(sheet, board)` rend une
+  entrée par changement, chacune avec un id **lisible et stable** (`net.add:N$9`, `net.rm:NetD7_2`,
+  `net.ren:NetC7`, `net.chg:GND`, `comp.add:C99`, `comp.rm:C105`, `comp.desig:VREG-5V`, `fp.chg:C1`,
+  `val.chg:R1`, `con.add:width/net/+3V3`), sa **raison de refus calculée avant tout apply**, et
+  `applyEcoEntry(doc, entry)` qui ouvre **sa propre transaction**.
+* `core/cmd/CommandsPcbEco.cpp` — `ECODIFF [<sch>] [JSON]`, `ECO [JSON]`, `ECO APPLY <id>…|ALL`, `ECO
+  SKIP <id>…|ALL`. La session est portée par `CommandContext::eco()` (comme le masque et la
+  cross-sélection : état de session, jamais dans le `.vkd`).
+* **Les refus sont nommés, pas génériques** : un `net.rm`/`comp.rm` dont le cuivre est routé refuse en
+  comptant les objets et en renvoyant à `PCBTRACKDEL` (même règle que `ALIGN` : on refuse plutôt que de
+  déchirer) ; un `net.ren` refuse dès qu'une règle est visée `InNet('<ancien nom>')` — il la re-ciblerait
+  silencieusement sur rien ; `comp.add` et `fp.chg` refusent toujours en disant pourquoi (les pads d'une
+  pièce viennent d'une empreinte `.PcbLib`, qu'aucun document ici ne porte).
+* **`val.chg` est comparé seulement si les DEUX côtés énoncent une valeur.** Components6 n'écrit que
+  `PATTERN` : sur une carte importée d'un `.PcbDoc`, aucune entrée de valeur n'est inventée, et le
+  rapport le dit une fois (« the board states no value for 48 of its 48 component(s) »).
+* **Un net dont la seule divergence est une pièce déjà portée par une entrée `comp.*` n'est pas
+  répété** ; la liste des non-répétés est imprimée en `note:`. Sur S5M0PCBA1 cela retire le
+  `net.chg:+5V_reg` que la paire `VREG-5V`/`VREG_5V` explique déjà.
+* Deux pièges **mesurés** pendant l'écriture : (1) le schéma S5M0 écrit le bloc `PICKIT` alors que ses
+  propres broches portent `PicKit` — comparer les pads en texte rendait une divergence qui n'existait
+  que dans le lecteur ; les jeux de pads se comparent donc par **clé** (désignateur majuscules, zéros de
+  tête retirés, le contrat de `pcb/Connectivity.h`) et s'affichent avec l'orthographe de chaque côté ;
+  (2) un appariement de désignateurs par jeu de pads identique n'est accepté que s'il est **unique des
+  deux côtés** — sinon `comp.add` + `comp.rm` séparés, ce qui est le cas de `VREG-5V` (4 broches) contre
+  `VREG_5V` (3 pads).
+
+**Preuves.**
+
+* `tests/test_pcb_eco.cpp` — 8 cas, 172 assertions : les trois changements (net ajouté, pièce retirée,
+  valeur changée) donnent **exactement 3 entrées** ; `ECO APPLY net.add:SIG` laisse **2 pads changés et
+  rien d'autre** (instantané de tous les tags, table de composants et modèle de conception comparés
+  octet pour octet) et les deux autres entrées gardent leur statut et leur raison ; `APPLY ALL` applique
+  la valeur et **refuse** la suppression routée, puis **un** `UNDO` défait la valeur sans toucher au net ;
+  un renommage refusé par une règle `InNet('OLD')` devient applicable quand la règle disparaît ; une
+  directive de largeur (M5c) devient une règle du set `eco` et la **seconde** exécution du diff n'en
+  parle plus.
+* Suite complète : **751 cas · 742 verts · 9 sautés · 18 744 assertions · 0 échec** (avant : 743 / 734 /
+  9 / 18 568 ; +8 cas, +176 assertions).
+* Référence S5M0PCBA1 (`ECODIFF` entre le `.SchDoc` et le `.PcbDoc` importés) : **46 entrées** — 9 net
+  ajouté, 5 retiré, **22 renommé** (les compteurs exacts de `NETLIST CROSS`), 3 changé, 1 composant
+  ajouté, 6 retiré — dont **26 applicables en l'état** ; deux exécutions → mêmes identifiants
+  (sha256 de la liste `aeb1b82d…`, identique).
+* `ECO APPLY ALL` sur une copie de la carte : **26 appliquées · 20 refusées**, `PCBDRC` **0 violation
+  avant et après** (largeur 400 objets ; clearance 709 → 720 objets, 131 075 → 135 390 paires) : aucune
+  violation introduite silencieusement.
+
+**Ce que cette carte ne fait pas, nommé.** Une suppression de pièce routée est refusée, jamais exécutée
+(il faut dérouter puis rejouer) ; `comp.add` et `fp.chg` demandent une empreinte, donc un import
+`.PcbLib` qui n'existe pas encore ; le diff est un **instantané** — appliquer une entrée peut changer
+l'appariement des suivantes, et c'est `ECODIFF` rejoué qui le dit.
+
+---
+
 ## 2026-11-30 — PCB-B3 / M2 : aligner et distribuer la sélection SANS casser le câblage ✅
 
 **Périmètre.** Carte `t_29f8cb5a`. Verdict praticien du 2026-11-29 : **M2 classe n°2** — « 4 colonnes

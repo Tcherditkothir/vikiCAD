@@ -2922,6 +2922,7 @@ void registerPcbCommands(CommandProcessor& p)
     registerPcbDocWriteCommands(p);
     registerPcbDragCommands(p);
     registerPcbPolyCommands(p);
+    registerPcbEcoCommands(p);
 }
 
 } // namespace viki
