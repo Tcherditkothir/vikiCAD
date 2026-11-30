@@ -659,6 +659,66 @@ private:
     }
 };
 
+// ---- SNAP ----------------------------------------------------------------------
+
+// SNAP            report the object-snap state
+// SNAP ON|OFF     turn it on or off
+//
+// Like GRID this is VIEW state: a drafting aid that decides WHERE a click lands,
+// never what the document holds. It is a command because the E3 routing harness
+// has to be able to say "click the pad's centre, exactly" — with object snap on,
+// a click that lands 0.3 mm from a pad edge midpoint is moved onto it, and a
+// measurement of the elbow geometry then measures the snap, not the gesture.
+class SnapCommand : public Command {
+public:
+    const char* name() const override { return "SNAP"; }
+
+    Step start(CommandContext& ctx) override
+    {
+        if (!ctx.view())
+            return noView(ctx);
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("Object snap is %1 — [ON|OFF] <blank = keep>:")
+                              .arg(onOff(ctx.view()->objectSnapEnabled())));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        if (!ctx.view())
+            return noView(ctx);
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed().toUpper();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+        if (text.isEmpty()) {
+            ctx.info(QStringLiteral("object snap is %1")
+                         .arg(onOff(ctx.view()->objectSnapEnabled())));
+            return Step::done();
+        }
+        if (text != QLatin1String("ON") && text != QLatin1String("OFF")) {
+            ctx.info(QStringLiteral("SNAP: '%1' is neither ON nor OFF").arg(text));
+            return Step::cancelled();
+        }
+        const bool on = text == QLatin1String("ON");
+        ctx.view()->setObjectSnapEnabled(on);
+        ctx.info(QStringLiteral("object snap %1").arg(onOff(on)));
+        return Step::done();
+    }
+
+private:
+    static QString onOff(bool on) { return on ? QStringLiteral("ON") : QStringLiteral("OFF"); }
+
+    static Step noView(CommandContext& ctx)
+    {
+        ctx.info(QStringLiteral("SNAP drives the 2D canvas: no view is attached here "
+                                "(headless CLI). Use the GUI or `connect exec`."));
+        return Step::cancelled();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> make()
 {
@@ -677,6 +737,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     p.registerCommand(&make<UndoCommand>, {QStringLiteral("U")});
     p.registerCommand(&make<RedoCommand>);
     p.registerCommand(&make<GridCommand>);
+    p.registerCommand(&make<SnapCommand>);
     p.registerCommand(&make<ZoomCommand>, {QStringLiteral("Z")});
     registerDrawCommands2(p);
     registerLayerCommands(p);

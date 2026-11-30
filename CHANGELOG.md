@@ -32,6 +32,32 @@
   wins every tie. `gui-smoke.sh` / `gerber-ref-diff.sh` now use a per-run systemd
   unit (`vikicad-gui-$$`): a shared unit name made two harness runs on one
   machine kill each other's GUI.
+- **PCB routing (E3): lay and edit copper, with the board's own rules as the only
+  source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
+  [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line
+  the route is laid in one transaction; with none, the command IS the gesture (a
+  start point, a point per click, Enter or a double-click to end, Escape to abandon,
+  `VIA <layer>` to change layer with the via put down, `BACK` to take back the last
+  segment). The width is the Width rule's `PREFEREDWIDTH` per layer (Altium's own
+  spelling; `MINLIMIT`, named as such, when no preferred width is stated), the elbow
+  mode is RoutingCorners' `CORNERSTYLE`, the via is RoutingVias' `WIDTH`/`HOLEWIDTH`
+  checked against HoleSize — never "the last width used", and a schematic width
+  directive (M5c) widens the track when it is stricter. Every candidate segment is
+  measured by `pcb::probeSegment` BEFORE it is written: a segment that would break
+  clearance is refused with its numbers and nothing is mutated (`FORCE` writes it and
+  the report hands the violation to `PCBDRC`). The pending segment is drawn at the
+  width it will have, in MAGENTA when the probe already knows it would be refused.
+  `PCBTRACKDEL [NET <name>] [<id>…]` deletes a segment or a whole net (never a pad);
+  `PCBTRACKMOVE <from> <to>` moves a track END and drags the segments that share the
+  node; `SNAP ON|OFF` joins `GRID` as view state. The Altium layer table moved to
+  `core/pcb/LayerTable.h` so the reader and the router share one mapping. A
+  double-click now ends a point-driven command, and a click answers an options prompt
+  with its default. Measured on S5M0PCBA1: three segments between D10.1 and R114.1 at
+  0.2000 mm, `PCBDRC` 0 violation, one undo back to the digest of before the route;
+  the same gesture driven by real X11 clicks (`scripts/pcb-route-bench.sh`, 24/24
+  green in debug and release) changes 1249 canvas pixels and one undo restores the
+  capture to 0 changed pixels; `gui-smoke.sh` is 417/417 green. Suite 636 cases /
+  632 passed / 4 skipped / 12 451 assertions.
 - **PCB canvas (E1): the board opens as a board.**
   A `.PcbDoc` now lands in the 2D canvas with a layer stack that means
   something: colours and paint ranks come from the CAM palette of

@@ -39,6 +39,14 @@ public:
     // filter: hidden families are not painted AND not pickable.
     bool setObjectKindVisible(const QString& kind, bool on) override;
     bool objectKindVisible(const QString& kind) const override;
+    // SNAP ON|OFF: the status-bar toggle, reachable headlessly.
+    bool setObjectSnapEnabled(bool on) override
+    {
+        m_snapSettings.enabled = on;
+        update();
+        return true;
+    }
+    bool objectSnapEnabled() const override { return m_snapSettings.enabled; }
 
     // Sketch-on-face reference outline (world 2D, in the sketch plane frame).
     void setSketchReference(std::vector<std::vector<Vec2d>> loops);

@@ -1,0 +1,850 @@
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_approx.hpp>
+
+#include <QFileInfo>
+#include <QJsonObject>
+
+#include <algorithm>
+#include <cmath>
+#include <vector>
+
+#include "cmd/CommandProcessor.h"
+#include "doc/Document.h"
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
+#include "io/PcbDocIo.h"
+#include "io/QueryJson.h"
+#include "pcb/Connectivity.h"
+#include "pcb/Drc.h"
+#include "pcb/LayerTable.h"
+#include "pcb/Route.h"
+#include "pcb/RuleSets.h"
+
+// E3 — the routing gesture (docs, card t_950e8f51).
+//
+// The claims, each built so that it can FAIL:
+//   * the width laid is the width the RULES resolve for that net AND layer, and
+//     it MOVES when the rule moves — never "the last width used";
+//   * a 45° hop becomes a 45° run plus its axis remainder, a 90° hop becomes one
+//     axis-aligned corner, and a hop that is already aligned stays one segment;
+//   * a candidate segment that would break clearance is REFUSED BEFORE anything
+//     is written (the document digest does not move), and PCBDRC then stays at
+//     zero; FORCE writes it and PCBDRC names exactly that violation;
+//   * a layer change puts down a via sized by the board's RoutingVias rule, on the
+//     two layers it joins, and is REFUSED when the board states no via size;
+//   * the net is ADOPTED from the copper the route starts on when the caller does
+//     not name it;
+//   * a whole route is ONE transaction: one undo takes the document back to its
+//     initial digest, whatever the segment count;
+//   * on the real S5M0PCBA1 board: the two pads of NetD10_1 are joined by three
+//     traced segments, PCBDRC reports 0 violations, the S5 connectivity counts
+//     the three tracks on that net and both pads, and one undo restores the
+//     document.
+//
+// The reference board lives outside the repository: that case SKIPs when the
+// file is absent, it never goes red.
+
+using namespace viki;
+using Catch::Approx;
+
+namespace {
+
+const char* kPcbRef = "/home/lex/computer/pcbdoc-ref";
+
+QString pcbRef(const char* board)
+{
+    return QString::fromLatin1(kPcbRef) + QLatin1Char('/') + QLatin1String(board)
+           + QStringLiteral(".PcbDoc");
+}
+
+struct OpenTx {
+    Document& doc;
+    explicit OpenTx(Document& d) : doc(d) { doc.beginTransaction(QStringLiteral("build")); }
+    ~OpenTx() { doc.commitTransaction(); }
+};
+
+EntityId addTrack(Document& doc, const Vec2d& a, const Vec2d& b, double width, int layer,
+                  const QString& net)
+{
+    std::vector<PolyVertex> verts{PolyVertex{a, 0.0}, PolyVertex{b, 0.0}};
+    auto p = std::make_unique<PolylineEntity>(std::move(verts), false);
+    p->setWidth(width);
+    p->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("track"));
+    p->setExtraValue(QStringLiteral("pcb.net"), net);
+    p->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    return doc.addEntity(std::move(p));
+}
+
+EntityId addRectPad(Document& doc, const Vec2d& c, double size, int layer, const QString& net,
+                    const QString& comp = QStringLiteral("U1"),
+                    const QString& pad = QStringLiteral("1"))
+{
+    const double h = size / 2.0;
+    std::vector<PolyVertex> verts{PolyVertex{Vec2d{c.x - h, c.y - h}, 0.0},
+                                  PolyVertex{Vec2d{c.x + h, c.y - h}, 0.0},
+                                  PolyVertex{Vec2d{c.x + h, c.y + h}, 0.0},
+                                  PolyVertex{Vec2d{c.x - h, c.y + h}, 0.0}};
+    auto p = std::make_unique<PolylineEntity>(std::move(verts), true);
+    p->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("pad"));
+    p->setExtraValue(QStringLiteral("pcb.net"), net);
+    p->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    p->setExtraValue(QStringLiteral("pcb.comp"), comp);
+    p->setExtraValue(QStringLiteral("pcb.pad"), pad);
+    return doc.addEntity(std::move(p));
+}
+
+pcb::NetClassSet allNetsClassSet()
+{
+    pcb::NetClassSet set;
+    pcb::NetClass all;
+    all.name = QStringLiteral("All Nets");
+    all.code = 0;
+    all.kind = pcb::ClassKind::Net;
+    all.superClass = true;
+    set.classes.push_back(all);
+    return set;
+}
+
+pcb::RuleSet ruleSetWith(const QString& name, int priority, bool applied,
+                         std::vector<pcb::DesignRule> rules)
+{
+    pcb::RuleSet s;
+    s.name = name;
+    s.priority = priority;
+    s.applied = applied;
+    s.source = QStringLiteral("test");
+    for (pcb::DesignRule& r : rules)
+        s.rules.rules.push_back(r);
+    return s;
+}
+
+pcb::DesignRule rule(const QString& kind, const QString& name, int priority,
+                     const QString& param, const QString& value)
+{
+    pcb::DesignRule r;
+    r.kind = kind;
+    r.name = name;
+    r.priority = priority;
+    r.scope1 = QStringLiteral("All");
+    r.scope2 = QStringLiteral("All");
+    if (!param.isEmpty())
+        r.params.push_back(pcb::makeRuleParam(param, value));
+    return r;
+}
+
+// A board that states the three rules a route asks for, with the reference
+// board's own vocabulary (PREFEREDWIDTH, CORNERSTYLE, WIDTH/HOLEWIDTH).
+pcb::RuleLibrary libraryWith(double widthMm, double gapMm, double viaDia = 0.7,
+                             double viaHole = 0.3)
+{
+    std::vector<pcb::DesignRule> rules;
+    // ONE Width rule carrying BOTH bounds: two rules with the same NAME would be
+    // two different rules, and the resolution would hand back whichever came
+    // first in file order — which is exactly the trap this fixture must not fall
+    // into.
+    pcb::DesignRule width = rule(QStringLiteral("Width"), QStringLiteral("Width"), 1,
+                                 QStringLiteral("MINLIMIT"), QStringLiteral("0.1mm"));
+    width.params.push_back(pcb::makeRuleParam(QStringLiteral("MAXLIMIT"),
+                                              QStringLiteral("10mm")));
+    width.params.push_back(pcb::makeRuleParam(QStringLiteral("PREFEREDWIDTH"),
+                                              QString::number(widthMm, 'f', 4)
+                                                  + QStringLiteral("mm")));
+    rules.push_back(width);
+    rules.push_back(rule(QStringLiteral("Clearance"), QStringLiteral("Clearance"), 1,
+                         QStringLiteral("GAP"),
+                         QString::number(gapMm, 'f', 4) + QStringLiteral("mm")));
+    rules.push_back(rule(QStringLiteral("RoutingCorners"), QStringLiteral("RoutingCorners"), 1,
+                         QStringLiteral("CORNERSTYLE"), QStringLiteral("45-Degree")));
+    if (viaDia > 0.0) {
+        pcb::DesignRule via = rule(QStringLiteral("RoutingVias"), QStringLiteral("RoutingVias"),
+                                   1, QStringLiteral("WIDTH"),
+                                   QString::number(viaDia, 'f', 4) + QStringLiteral("mm"));
+        via.params.push_back(pcb::makeRuleParam(QStringLiteral("HOLEWIDTH"),
+                                                QString::number(viaHole, 'f', 4)
+                                                    + QStringLiteral("mm")));
+        via.params.push_back(pcb::makeRuleParam(QStringLiteral("VIASTYLE"),
+                                                QStringLiteral("Through Hole")));
+        rules.push_back(via);
+    }
+    pcb::RuleLibrary lib;
+    REQUIRE(lib.add(ruleSetWith(QStringLiteral("board"), 1, true, std::move(rules))));
+    return lib;
+}
+
+// The Width rule only: what a board that states no preferred width looks like.
+pcb::RuleLibrary libraryWidthMinOnly(double minMm, double gapMm)
+{
+    pcb::DesignRule width = rule(QStringLiteral("Width"), QStringLiteral("Width 1"), 1,
+                                 QStringLiteral("MINLIMIT"),
+                                 QString::number(minMm, 'f', 4) + QStringLiteral("mm"));
+    width.params.push_back(pcb::makeRuleParam(QStringLiteral("MAXLIMIT"),
+                                              QStringLiteral("10mm")));
+    std::vector<pcb::DesignRule> rules{
+        width,
+        rule(QStringLiteral("Clearance"), QStringLiteral("Clearance 1"), 1,
+             QStringLiteral("GAP"), QString::number(gapMm, 'f', 4) + QStringLiteral("mm")),
+    };
+    pcb::RuleLibrary lib;
+    REQUIRE(lib.add(ruleSetWith(QStringLiteral("board"), 1, true, std::move(rules))));
+    return lib;
+}
+
+std::vector<EntityId> tracksOf(const Document& doc, const QString& net)
+{
+    std::vector<EntityId> out;
+    for (EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& x = e->extra();
+        if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("track"))
+            continue;
+        if (!net.isEmpty() && x.value(QStringLiteral("pcb.net")).toString() != net)
+            continue;
+        out.push_back(id);
+    }
+    return out;
+}
+
+// A board with two pads of net SIG at (0,0) and (10,10) and nothing between them.
+struct TwoPadBoard {
+    Document doc;
+    EntityId padA = kInvalidEntityId;
+    EntityId padB = kInvalidEntityId;
+    explicit TwoPadBoard(double padSize = 1.0)
+    {
+        OpenTx tx(doc);
+        padA = addRectPad(doc, Vec2d{0.0, 0.0}, padSize, 1, QStringLiteral("SIG"),
+                          QStringLiteral("U1"), QStringLiteral("1"));
+        padB = addRectPad(doc, Vec2d{10.0, 10.0}, padSize, 1, QStringLiteral("SIG"),
+                          QStringLiteral("U2"), QStringLiteral("2"));
+    }
+};
+
+struct Rig {
+    Document doc;
+    SelectionSet selection;
+    CommandContext ctx{doc, selection};
+    CommandProcessor processor{ctx};
+    Rig() { registerBuiltinCommands(processor); }
+    CommandProcessor::Result run(const QString& line, bool strict = true)
+    {
+        return processor.submit(line, strict);
+    }
+    bool said(const QString& needle) const
+    {
+        for (const QString& m : ctx.messages())
+            if (m.contains(needle))
+                return true;
+        return false;
+    }
+};
+
+} // namespace
+
+// --------------------------------------------------------------------- elbow
+
+TEST_CASE("route: a 45-degree hop becomes a 45-degree run plus its axis remainder", "[pcb][e3]")
+{
+    // (0,0) -> (10,3): the diagonal run first (3 on both axes), then 7 on x.
+    const std::vector<Vec2d> down = pcb::elbow(Vec2d{0.0, 0.0}, Vec2d{10.0, 3.0}, 45);
+    REQUIRE(down.size() == 2);
+    CHECK(down[0].x == Approx(3.0).margin(1e-9));
+    CHECK(down[0].y == Approx(3.0).margin(1e-9));
+    CHECK(down[1].x == Approx(10.0).margin(1e-9));
+    CHECK(down[1].y == Approx(3.0).margin(1e-9));
+
+    // Sign is carried: going left and down mirrors the elbow.
+    const std::vector<Vec2d> up = pcb::elbow(Vec2d{0.0, 0.0}, Vec2d{-4.0, -9.0}, 45);
+    REQUIRE(up.size() == 2);
+    CHECK(up[0].x == Approx(-4.0).margin(1e-9));
+    CHECK(up[0].y == Approx(-4.0).margin(1e-9));
+    CHECK(up[1].y == Approx(-9.0).margin(1e-9));
+
+    // A perfect diagonal needs no corner at all.
+    const std::vector<Vec2d> diag = pcb::elbow(Vec2d{0.0, 0.0}, Vec2d{5.0, 5.0}, 45);
+    CHECK(diag.size() == 1);
+    // An axis-aligned hop is one segment in either mode.
+    CHECK(pcb::elbow(Vec2d{0.0, 0.0}, Vec2d{0.0, 5.0}, 45).size() == 1);
+    CHECK(pcb::elbow(Vec2d{0.0, 0.0}, Vec2d{5.0, 0.0}, 90).size() == 1);
+    // Zero length: nothing to lay.
+    CHECK(pcb::elbow(Vec2d{1.0, 1.0}, Vec2d{1.0, 1.0}, 45).empty());
+}
+
+TEST_CASE("route: a 90-degree hop gets one axis-aligned corner", "[pcb][e3]")
+{
+    const std::vector<Vec2d> pts = pcb::elbow(Vec2d{0.0, 0.0}, Vec2d{10.0, 3.0}, 90);
+    REQUIRE(pts.size() == 2);
+    CHECK(pts[0].x == Approx(10.0).margin(1e-9)); // horizontal run first
+    CHECK(pts[0].y == Approx(0.0).margin(1e-9));
+    CHECK(pts[1].x == Approx(10.0).margin(1e-9));
+    CHECK(pts[1].y == Approx(3.0).margin(1e-9));
+}
+
+// --------------------------------------------------------------------- width
+
+TEST_CASE("route: the width laid is the Width rule's, and it follows the rule", "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::ClearanceMatrix matrix;
+    // A route of two hops between the pads, through (10,0).
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("SIG");
+    req.layer = 1;
+    req.angle = 45;
+    req.points = {{Vec2d{0.0, 0.0}, 0}, {Vec2d{10.0, 0.0}, 0}, {Vec2d{10.0, 10.0}, 0}};
+
+    // ---- rule A: preferred width 0.25 mm
+    {
+        const pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+        const pcb::RouteStyle style =
+            pcb::resolveRouteStyle(board.doc, classes, lib, QStringLiteral("SIG"), 1);
+        CHECK(style.widthFound);
+        CHECK(style.width == Approx(0.25).margin(1e-9));
+        CHECK(style.widthParam == QLatin1String("PREFEREDWIDTH"));
+        CHECK(style.widthRule == QLatin1String("Width"));
+        CHECK(style.cornerAngle == 45);
+        CHECK(style.via.found);
+        CHECK(style.via.diameter == Approx(0.7).margin(1e-9));
+        CHECK(style.via.hole == Approx(0.3).margin(1e-9));
+
+        pcb::RouteReport rep;
+        {
+            TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+            rep = pcb::traceRoute(board.doc, req, classes, lib, matrix);
+            tx.commit();
+        }
+        REQUIRE(rep.ok);
+        CHECK(rep.width == Approx(0.25).margin(1e-9));
+        CHECK(rep.widthParam == QLatin1String("PREFEREDWIDTH"));
+        CHECK(rep.segments == 2); // (0,0)->(10,0) then (10,0)->(10,10): both aligned
+        for (EntityId id : tracksOf(board.doc, QStringLiteral("SIG"))) {
+            const auto* p = dynamic_cast<const PolylineEntity*>(board.doc.entity(id));
+            REQUIRE(p);
+            CHECK(p->width() == Approx(0.25).margin(1e-9));
+        }
+    }
+    // ---- rule B, same document: an applied set of higher priority says 0.4 mm,
+    //      and the SAME route is laid at 0.4 mm. That is the proof that the width
+    //      is asked for, not remembered.
+    {
+        // A set in force at a HIGHER global priority than the board's own set
+        // (1 = highest) is what "the rule changed" looks like here: the answer
+        // moves to the set that outranks, and the report names it.
+        pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+        REQUIRE(lib.byName(QStringLiteral("board")));
+        lib.byName(QStringLiteral("board"))->priority = 2;
+        std::vector<pcb::DesignRule> tighter{
+            rule(QStringLiteral("Width"), QStringLiteral("Width tight"), 1,
+                 QStringLiteral("PREFEREDWIDTH"), QStringLiteral("0.4mm"))};
+        REQUIRE(lib.add(ruleSetWith(QStringLiteral("tight"), 1, true, std::move(tighter))));
+        const pcb::RouteStyle style =
+            pcb::resolveRouteStyle(board.doc, classes, lib, QStringLiteral("SIG"), 1);
+        CHECK(style.width == Approx(0.4).margin(1e-9));
+        CHECK(style.widthRule == QLatin1String("Width tight"));
+        CHECK(style.widthRuleSet == QLatin1String("tight"));
+
+        pcb::RouteRequest again = req;
+        again.points = {{Vec2d{1.0, 0.0}, 0}, {Vec2d{9.0, 0.0}, 0}};
+        pcb::RouteReport rep;
+        {
+            TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+            rep = pcb::traceRoute(board.doc, again, classes, lib, matrix);
+            tx.commit();
+        }
+        REQUIRE(rep.ok);
+        CHECK(rep.width == Approx(0.4).margin(1e-9));
+        CHECK(rep.widthRuleSet == QLatin1String("tight"));
+    }
+}
+
+TEST_CASE("route: a board that states no preferred width gets its MINLIMIT, and says so",
+         "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWidthMinOnly(0.15, 0.2);
+    const pcb::RouteStyle style =
+        pcb::resolveRouteStyle(board.doc, classes, lib, QStringLiteral("SIG"), 1);
+    CHECK(style.widthFound);
+    CHECK(style.width == Approx(0.15).margin(1e-9));
+    CHECK(style.widthParam == QLatin1String("MINLIMIT"));
+}
+
+TEST_CASE("route: an explicit width below the rule's MINLIMIT is refused before any copper",
+         "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+    const pcb::ClearanceMatrix matrix;
+    const QString before = queryjson::documentDigest(board.doc);
+
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("SIG");
+    req.layer = 1;
+    req.width = 0.05; // narrower than the rule's 0.1 mm MINLIMIT
+    req.points = {{Vec2d{0.0, 0.0}, 0}, {Vec2d{10.0, 0.0}, 0}};
+    pcb::RouteReport rep;
+    {
+        TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+        rep = pcb::traceRoute(board.doc, req, classes, lib, matrix);
+        tx.rollback();
+    }
+    CHECK_FALSE(rep.ok);
+    CHECK(rep.widthRefusals == 1);
+    CHECK(rep.error.contains(QLatin1String("narrower than the rule allows")));
+    CHECK(queryjson::documentDigest(board.doc) == before);
+}
+
+// ---------------------------------------------------------------- clearance
+
+TEST_CASE("route: a segment that would break clearance is refused before anything is written",
+         "[pcb][e3]")
+{
+    Document doc;
+    {
+        OpenTx tx(doc);
+        addRectPad(doc, Vec2d{0.0, 0.0}, 0.6, 1, QStringLiteral("SIG"), QStringLiteral("U1"),
+                   QStringLiteral("1"));
+        addRectPad(doc, Vec2d{10.0, 0.0}, 0.6, 1, QStringLiteral("SIG"), QStringLiteral("U2"),
+                   QStringLiteral("2"));
+        // A pad of ANOTHER net sits right on the straight path, 0.3 mm wide, so the
+        // 0.25 mm track cannot pass without breaking the 0.2 mm gap.
+        addRectPad(doc, Vec2d{5.0, 0.0}, 0.6, 1, QStringLiteral("OTHER"), QStringLiteral("U3"),
+                   QStringLiteral("3"));
+    }
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+    const pcb::ClearanceMatrix matrix;
+    const QString before = queryjson::documentDigest(doc);
+
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("SIG");
+    req.layer = 1;
+    req.points = {{Vec2d{0.0, 0.0}, 0}, {Vec2d{10.0, 0.0}, 0}};
+
+    pcb::RouteReport refused;
+    {
+        // A route is written inside the caller's transaction; a refused route
+        // leaves the transaction with nothing to commit, and the digest proves it.
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        refused = pcb::traceRoute(doc, req, classes, lib, matrix);
+        if (refused.segments > 0)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(refused.messages.join(QStringLiteral(" | ")).toStdString());
+    CHECK_FALSE(refused.ok);
+    CHECK(refused.segments == 0);
+    CHECK(refused.refused == 1);
+    CHECK(refused.messages.join(QLatin1Char('\n')).contains(QLatin1String("OTHER")));
+    // Nothing was written: the document is byte-identical to before the attempt.
+    CHECK(queryjson::documentDigest(doc) == before);
+
+    // FORCE writes it, and PCBDRC names exactly that violation — which is what
+    // makes the guardrail provable rather than decorative.
+    req.force = true;
+    pcb::RouteReport forced;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        forced = pcb::traceRoute(doc, req, classes, lib, matrix);
+        tx.commit();
+    }
+    CHECK(forced.ok);
+    CHECK(forced.segments == 1);
+    CHECK(forced.forced == 1);
+
+    const pcb::DrcReport drc = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drc.clearanceViolations == 1);
+    // The pair is named whichever way round the DRC walked it; what matters is
+    // that the two nets ARE the two that were too close.
+    const pcb::DrcViolation& v = drc.violations.front();
+    const bool sigOther = (v.netA == QLatin1String("SIG") && v.netB == QLatin1String("OTHER"))
+                          || (v.netA == QLatin1String("OTHER") && v.netB == QLatin1String("SIG"));
+    CHECK(sigOther);
+}
+
+TEST_CASE("route: a whole route is one transaction — one undo restores the document", "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+    const pcb::ClearanceMatrix matrix;
+    const QString before = queryjson::documentDigest(board.doc);
+
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("SIG");
+    req.layer = 1;
+    req.points = {{Vec2d{0.0, 0.0}, 0},
+                  {Vec2d{4.0, 1.0}, 0},   // 45° elbow: (0,0)->(1,1)->(4,1)
+                  {Vec2d{10.0, 10.0}, 0}}; // and a second one: (4,1)->(10,7)->(10,10)
+    pcb::RouteReport rep;
+    {
+        TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+        rep = pcb::traceRoute(board.doc, req, classes, lib, matrix);
+        REQUIRE(rep.ok);
+        tx.commit();
+    }
+    CHECK(rep.segments == 4); // two hops, each elbowed once
+    CHECK(rep.corners == 2);
+    CHECK(board.doc.entityCount() > 2); // the pads plus the route
+    CHECK(queryjson::documentDigest(board.doc) != before);
+
+    CHECK_FALSE(board.doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(board.doc) == before);
+    CHECK(tracksOf(board.doc, QStringLiteral("SIG")).empty());
+}
+
+// --------------------------------------------------------------------- vias
+
+TEST_CASE("route: a layer change puts down the via the RoutingVias rule names", "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2, /*viaDia*/ 0.8, /*viaHole*/ 0.4);
+    const pcb::ClearanceMatrix matrix;
+
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("SIG");
+    req.layer = 1;
+    req.points = {{Vec2d{0.0, 0.0}, 0}, {Vec2d{5.0, 0.0}, 0}, {Vec2d{5.0, 5.0}, 32}};
+    pcb::RouteReport rep;
+    {
+        TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+        rep = pcb::traceRoute(board.doc, req, classes, lib, matrix);
+        tx.commit();
+    }
+    REQUIRE(rep.ok);
+    CHECK(rep.vias == 1);
+    CHECK(rep.viaDiameter == Approx(0.8).margin(1e-9));
+    CHECK(rep.viaHole == Approx(0.4).margin(1e-9));
+    REQUIRE(rep.viasCreated.size() == 1);
+
+    const Entity* via = board.doc.entity(rep.viasCreated.front());
+    REQUIRE(via);
+    CHECK(via->extra().value(QStringLiteral("pcb.role")).toString() == QLatin1String("via"));
+    CHECK(via->extra().value(QStringLiteral("pcb.via_layers")).toString()
+          == QLatin1String("1-32"));
+    const auto* circle = dynamic_cast<const CircleEntity*>(via);
+    REQUIRE(circle);
+    CHECK(circle->radius() == Approx(0.4).margin(1e-9)); // the rule's diameter / 2
+    CHECK(circle->center().x == Approx(5.0).margin(1e-9));
+    // The via sits on the layer it starts from, and the second hop is on layer 32.
+    CHECK(via->extra().value(QStringLiteral("pcb.layer")).toInt() == 1);
+    bool bottomTrack = false;
+    for (EntityId id : tracksOf(board.doc, QStringLiteral("SIG")))
+        bottomTrack = bottomTrack
+                      || board.doc.entity(id)->extra().value(QStringLiteral("pcb.layer")).toInt()
+                             == 32;
+    CHECK(bottomTrack);
+}
+
+TEST_CASE("route: with no RoutingVias rule the layer change is refused, not invented",
+         "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2, /*viaDia*/ 0.0);
+    const pcb::ClearanceMatrix matrix;
+    const QString before = queryjson::documentDigest(board.doc);
+
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("SIG");
+    req.layer = 1;
+    req.points = {{Vec2d{0.0, 0.0}, 0}, {Vec2d{5.0, 0.0}, 0}, {Vec2d{5.0, 5.0}, 32}};
+    pcb::RouteReport rep;
+    {
+        TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+        rep = pcb::traceRoute(board.doc, req, classes, lib, matrix);
+        tx.commit();
+    }
+    INFO(rep.messages.join(QStringLiteral(" | ")).toStdString());
+    CHECK(rep.vias == 0);
+    CHECK(rep.messages.join(QLatin1Char('\n')).contains(QLatin1String("no via size")));
+    // The first hop was laid, the second never was: no copper floats on a layer
+    // the route never legally reached.
+    bool bottomTrack = false;
+    for (EntityId id : tracksOf(board.doc, QStringLiteral("SIG")))
+        bottomTrack = bottomTrack
+                      || board.doc.entity(id)->extra().value(QStringLiteral("pcb.layer")).toInt()
+                             == 32;
+    CHECK_FALSE(bottomTrack);
+}
+
+// ----------------------------------------------------------------- adoption
+
+TEST_CASE("route: the net is adopted from the pad the route starts on", "[pcb][e3]")
+{
+    TwoPadBoard board;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+    const pcb::ClearanceMatrix matrix;
+
+    const pcb::CopperPick pick = pcb::copperAt(board.doc, Vec2d{0.2, -0.3}, 0.0);
+    REQUIRE(pick.found);
+    CHECK(pick.role == QLatin1String("pad"));
+    CHECK(pick.net == QLatin1String("SIG"));
+    CHECK(pick.label == QLatin1String("pad U1.1"));
+
+    pcb::RouteRequest req; // no net named
+    req.layer = 1;
+    req.points = {{Vec2d{0.0, 0.0}, 0}, {Vec2d{10.0, 10.0}, 0}};
+    pcb::RouteReport rep;
+    {
+        TransactionScope tx(board.doc, QStringLiteral("PCBROUTE"));
+        rep = pcb::traceRoute(board.doc, req, classes, lib, matrix);
+        tx.commit();
+    }
+    REQUIRE(rep.ok);
+    CHECK(rep.net == QLatin1String("SIG"));
+    CHECK(rep.netOrigin.contains(QLatin1String("adopted from pad U1.1")));
+    CHECK(rep.startsOnPad);
+    CHECK(rep.endsOnPad);
+    // A diagonal hop in 45 mode is a single segment, and it lands on the far pad.
+    CHECK(rep.endsOn.contains(QLatin1String("U2.2")));
+}
+
+// ------------------------------------------------- the interactive state machine
+
+TEST_CASE("route: the interactive gesture is ONE transaction, Enter ends it, Escape drops it",
+         "[pcb][e3][cmd]")
+{
+    TwoPadBoard board;
+    // The design model travels with the document, which is how the GUI has it.
+    board.doc.setPcbDesign(pcb::pcbDesignToJson(allNetsClassSet(), libraryWith(0.25, 0.2)));
+
+    Rig rig;
+    rig.doc.setPcbDesign(board.doc.pcbDesign());
+    // Put the same two pads in the rig's document.
+    {
+        OpenTx tx(rig.doc);
+        addRectPad(rig.doc, Vec2d{0.0, 0.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U1"),
+                   QStringLiteral("1"));
+        addRectPad(rig.doc, Vec2d{10.0, 10.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U2"),
+                   QStringLiteral("2"));
+    }
+    const QString before = queryjson::documentDigest(rig.doc);
+
+    // A blank option line turns the command into the point-by-point gesture.
+    auto r = rig.run(QStringLiteral("PCBROUTE"), /*strict=*/false);
+    REQUIRE(r.ok);
+    REQUIRE(r.pending);
+    CHECK(r.prompt.contains(QLatin1String("PCBROUTE ["))); // the options stage
+    // An empty line there is "no option, pick points": the gesture starts.
+    r = rig.processor.provideInput(InputValue::makeFinish());
+    REQUIRE(r.pending);
+    CHECK(r.prompt.contains(QLatin1String("Start point")));
+
+    // A click on the pad adopts the net.
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    REQUIRE(r.pending);
+    CHECK(rig.said(QLatin1String("net SIG adopted from pad U1.1")));
+
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{5.0, 0.0}));
+    REQUIRE(r.pending);
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{5.0, 5.0}));
+    REQUIRE(r.pending);
+    CHECK(tracksOf(rig.doc, QStringLiteral("SIG")).size() == 2);
+    // Still open: nothing is committed until the gesture ends.
+    CHECK(rig.doc.inTransaction());
+
+    r = rig.processor.provideInput(InputValue::makeFinish()); // Enter / double-click
+    CHECK(r.ok);
+    CHECK_FALSE(r.pending);
+    CHECK(rig.said(QLatin1String("ONE undo takes the whole route back")));
+    CHECK_FALSE(rig.doc.inTransaction());
+    CHECK(queryjson::documentDigest(rig.doc) != before);
+
+    CHECK_FALSE(rig.doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(rig.doc) == before);
+
+    // ---- and Escape on a second gesture rolls the whole thing back.
+    auto r2 = rig.run(QStringLiteral("PCBROUTE NET SIG"), /*strict=*/false);
+    REQUIRE(r2.pending);
+    rig.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    r2 = rig.processor.provideInput(InputValue::makePoint(Vec2d{3.0, 0.0}));
+    REQUIRE(tracksOf(rig.doc, QStringLiteral("SIG")).size() == 1);
+    rig.processor.cancelActive(); // Escape
+    CHECK(tracksOf(rig.doc, QStringLiteral("SIG")).empty());
+    CHECK(queryjson::documentDigest(rig.doc) == before);
+}
+
+TEST_CASE("route: the interactive gesture refuses a bad segment and keeps the route alive",
+         "[pcb][e3][cmd]")
+{
+    Rig rig;
+    rig.doc.setPcbDesign(pcb::pcbDesignToJson(allNetsClassSet(), libraryWith(0.25, 0.2)));
+    {
+        OpenTx tx(rig.doc);
+        addRectPad(rig.doc, Vec2d{0.0, 0.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U1"),
+                   QStringLiteral("1"));
+        addRectPad(rig.doc, Vec2d{5.0, 0.0}, 1.0, 1, QStringLiteral("OTHER"),
+                   QStringLiteral("U3"), QStringLiteral("3"));
+    }
+    auto r = rig.run(QStringLiteral("PCBROUTE NET SIG"), /*strict=*/false);
+    REQUIRE(r.pending);
+    rig.processor.provideInput(InputValue::makePoint(Vec2d{0.0, 0.0}));
+    r = rig.processor.provideInput(InputValue::makePoint(Vec2d{10.0, 0.0}));
+    REQUIRE(r.pending); // the gesture is still running
+    CHECK(tracksOf(rig.doc, QStringLiteral("SIG")).empty());
+    CHECK(rig.said(QLatin1String("not laid")));
+    rig.processor.cancelActive();
+}
+
+// -------------------------------------------------------------- edit: delete
+
+TEST_CASE("edit: deleting a net takes its segments and vias, never its pads", "[pcb][e3]")
+{
+    Document doc;
+    EntityId t1 = kInvalidEntityId, t2 = kInvalidEntityId, other = kInvalidEntityId;
+    {
+        OpenTx tx(doc);
+        t1 = addTrack(doc, Vec2d{0.0, 0.0}, Vec2d{5.0, 0.0}, 0.2, 1, QStringLiteral("SIG"));
+        t2 = addTrack(doc, Vec2d{5.0, 0.0}, Vec2d{5.0, 5.0}, 0.2, 1, QStringLiteral("SIG"));
+        other = addTrack(doc, Vec2d{0.0, 2.0}, Vec2d{5.0, 2.0}, 0.2, 1, QStringLiteral("KEEP"));
+        addRectPad(doc, Vec2d{0.0, 0.0}, 1.0, 1, QStringLiteral("SIG"));
+    }
+    pcb::DeleteReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBTRACKDEL"));
+        rep = pcb::deleteCopper(doc, {}, QStringLiteral("SIG"), /*wholeNet=*/true);
+        tx.commit();
+    }
+    CHECK(rep.removed == 2);
+    CHECK(doc.entity(t1) == nullptr);
+    CHECK(doc.entity(t2) == nullptr);
+    CHECK(doc.entity(other) != nullptr);
+    // The pad of that net is still there: a footprint is not a route.
+    CHECK(tracksOf(doc, QStringLiteral("SIG")).empty());
+    CHECK(doc.entityCount() == 2);
+}
+
+TEST_CASE("edit: moving a track end drags the segments that share the node", "[pcb][e3]")
+{
+    Document doc;
+    EntityId a = kInvalidEntityId, b = kInvalidEntityId;
+    {
+        OpenTx tx(doc);
+        a = addTrack(doc, Vec2d{0.0, 0.0}, Vec2d{10.0, 0.0}, 0.2, 1, QStringLiteral("SIG"));
+        b = addTrack(doc, Vec2d{10.0, 0.0}, Vec2d{10.0, 10.0}, 0.2, 1, QStringLiteral("SIG"));
+    }
+    pcb::MoveReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBTRACKMOVE"));
+        rep = pcb::moveTrackEnd(doc, a, Vec2d{10.0, 0.0}, Vec2d{12.0, 1.0}, 1e-6,
+                                QStringLiteral("SIG"), 1);
+        tx.commit();
+    }
+    REQUIRE(rep.ok);
+    CHECK(rep.dragged == 2); // both segments end at that node
+    const auto* pa = dynamic_cast<const PolylineEntity*>(doc.entity(a));
+    const auto* pb = dynamic_cast<const PolylineEntity*>(doc.entity(b));
+    REQUIRE(pa);
+    REQUIRE(pb);
+    CHECK(pa->vertices()[1].pos.x == Approx(12.0).margin(1e-9));
+    CHECK(pa->vertices()[1].pos.y == Approx(1.0).margin(1e-9));
+    CHECK(pb->vertices()[0].pos.x == Approx(12.0).margin(1e-9));
+    CHECK(pb->vertices()[0].pos.y == Approx(1.0).margin(1e-9));
+    // The far ends did not move: the move is a bend, not a translation.
+    CHECK(pa->vertices()[0].pos.x == Approx(0.0).margin(1e-9));
+    CHECK(pb->vertices()[1].pos.y == Approx(10.0).margin(1e-9));
+}
+
+// ------------------------------------------------------------- the real board
+
+TEST_CASE("route on S5M0PCBA1: three segments join two pads, DRC stays at zero, one undo",
+          "[pcb][e3][board]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+    pcb::NetClassSet classes = imp.classSet;
+    pcb::RuleLibrary lib = imp.ruleLibrary;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // The two pads of NetD10_1, found in the board — never hard-coded.
+    Vec2d padA, padB;
+    bool haveA = false, haveB = false;
+    for (EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& x = e->extra();
+        if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("pad"))
+            continue;
+        if (x.value(QStringLiteral("pcb.net")).toString() != QLatin1String("NetD10_1"))
+            continue;
+        const BBox2d box = e->bounds();
+        const Vec2d centre = box.center();
+        if (x.value(QStringLiteral("pcb.comp")).toString() == QLatin1String("D10"))
+            padA = centre, haveA = true;
+        else if (x.value(QStringLiteral("pcb.comp")).toString() == QLatin1String("R114"))
+            padB = centre, haveB = true;
+    }
+    REQUIRE(haveA);
+    REQUIRE(haveB);
+
+    // What the board came with: two segments already joining those pads.
+    pcb::Connectivity before = pcb::buildConnectivity(doc);
+    REQUIRE(before.nets.size() > 0);
+    const pcb::DrcReport drcBefore = pcb::runDrc(doc, classes, lib, matrix);
+    const QString digestBefore = queryjson::documentDigest(doc);
+
+    // Take the existing route away (the delete half of the gesture) and lay three
+    // segments between the pads (the routing half).
+    pcb::DeleteReport del;
+    pcb::RouteReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        del = pcb::deleteCopper(doc, {}, QStringLiteral("NetD10_1"), /*wholeNet=*/true);
+        REQUIRE(del.removed >= 2);
+        pcb::RouteRequest req;
+        req.net = QStringLiteral("NetD10_1");
+        req.layer = 1;
+        // Straight down from D10.1, then one 45° elbow into R114.1: three segments.
+        const Vec2d mid{padA.x, padB.y + 1.85};
+        req.points = {{padA, 0}, {mid, 0}, {padB, 0}};
+        rep = pcb::traceRoute(doc, req, classes, lib, matrix);
+        REQUIRE(rep.ok);
+        tx.commit();
+    }
+    CHECK(rep.segments == 3);
+    CHECK(rep.width > 0.0);
+    CHECK(rep.widthParam == QLatin1String("PREFEREDWIDTH"));
+    // 7.874 mil is the reference board's preferred width: 0.2000 mm.
+    CHECK(rep.width == Approx(0.2).margin(1e-4));
+    CHECK(rep.angle == 45);
+    CHECK(rep.startsOnPad);
+    CHECK(rep.endsOnPad);
+
+    // The S5 connectivity model counts the copper on that net, and both pads are
+    // in the same net node as the three new tracks.
+    const pcb::Connectivity after = pcb::buildConnectivity(doc);
+    const pcb::NetNode* node = nullptr;
+    for (const pcb::NetNode& n : after.nets)
+        if (n.name == QLatin1String("NetD10_1"))
+            node = &n;
+    REQUIRE(node);
+    CHECK(node->pads.size() == 2);
+    CHECK(node->tracks == 3);
+    CHECK(node->copper() >= 3);
+
+    // The DRC that ran before and the one after differ by exactly nothing on the
+    // violation counters: the route introduced 0 violations.
+    const pcb::DrcReport drcAfter = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drcAfter.totalViolations() == drcBefore.totalViolations());
+    CHECK(drcAfter.clearanceViolations == 0);
+    CHECK(drcAfter.widthViolations == 0);
+    CHECK(drcAfter.widthObjects == drcBefore.widthObjects + 3 - del.removed);
+
+    // One undo takes the whole gesture back — the delete AND the three segments.
+    CHECK_FALSE(doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(doc) == digestBefore);
+}

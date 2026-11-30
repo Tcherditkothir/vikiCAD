@@ -674,13 +674,29 @@ void CanvasWidget::paintEvent(QPaintEvent*)
         m_processor->activeCommand()->previewAt(m_processor->ctx(), m_effectiveCursor,
                                                 preview);
         if (!preview.strokes.empty()) {
-            QPen pen(kPreview);
-            pen.setCosmetic(true);
-            pen.setStyle(Qt::DashLine);
-            p.setPen(pen);
+            // A preview stroke carries its own colour when the command set one
+            // (`rgb` != white) and its own world width when it is a real piece of
+            // copper rather than a rubber band: PCBROUTE draws the pending track
+            // at the width the rules resolved, in the copper colour — or in RED
+            // when the clearance probe already knows the segment it is about to
+            // lay would be refused, which is the "signalé avant validation" half
+            // of the routing gesture.
             for (const StrokePrimitive& s : preview.strokes) {
                 if (s.points.size() < 2)
                     continue;
+                const bool ownColour = s.rgb != 0xFFFFFF;
+                QPen pen(ownColour ? QColor::fromRgb(s.rgb) : QPen(kPreview).color());
+                if (s.width > 0.0) {
+                    // World width -> pixels, so the rubber band looks like the
+                    // copper it will become.
+                    pen.setWidthF(std::max(2.0, s.width / m_camera.pixelsToWorld(1.0)));
+                    pen.setStyle(Qt::SolidLine);
+                    pen.setCosmetic(false);
+                } else {
+                    pen.setCosmetic(true);
+                    pen.setStyle(Qt::DashLine);
+                }
+                p.setPen(pen);
                 QPainterPath path(m_camera.worldToScreen(s.points.front()));
                 for (size_t i = 1; i < s.points.size(); ++i)
                     path.lineTo(m_camera.worldToScreen(s.points[i]));
@@ -1029,6 +1045,17 @@ void CanvasWidget::mouseReleaseEvent(QMouseEvent* event)
 
 void CanvasWidget::mouseDoubleClickEvent(QMouseEvent* event)
 {
+    // Double-click while a POINT-driven command runs = "that was the last one":
+    // the routing gesture ends on a double-click exactly as it ends on Enter
+    // (Qt sends the second press as a double-click, so the corner under the
+    // cursor was already placed by the first press — no duplicate point).
+    if (event->button() == Qt::LeftButton && m_processor && m_processor->hasActiveCommand()
+        && commandWantsPoint()) {
+        m_processor->provideInput(InputValue::makeFinish());
+        emit interaction();
+        update();
+        return;
+    }
     // Double-click an entity with no command running -> request an editor.
     if (event->button() != Qt::LeftButton || !m_doc ||
         (m_processor && m_processor->hasActiveCommand())) {
@@ -1060,6 +1087,14 @@ void CanvasWidget::handleLeftClick(const Vec2d& world, Qt::KeyboardModifiers)
         // Clicking at an options prompt accepts the default (like Enter),
         // so keyword stages (HATCH pattern/scale) are mouse-passable.
         m_processor->provideInput(InputValue::makeFinish());
+        break;
+    case InputKind::Text:
+        // Same rule for a free-text OPTIONS prompt: the click says "no option,
+        // take the default". Without this, a gesture command whose first stage
+        // lists its options (PCBROUTE) could only be started by typing, and the
+        // first click after it would go nowhere — the opposite of "click the pad
+        // and route".
+        m_processor->provideInput(InputValue::makeText(QString()));
         break;
     default:
         break;
