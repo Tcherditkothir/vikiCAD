@@ -4,6 +4,65 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit, 3) — B2 : refdiff PCBB1 GBL/GTL — l'instrument mesurait son propre anticrénelage ✅
+
+**Mandat.** Carte `t_d8d506b1`, fille de E1. `scripts/gerber-ref-diff.sh` échouait sur **2 des 32 couches** des
+kits S5M0 (`S5M0PCBB1.GBL` dhash=205 ink=5 %, `.GTL` dhash=223 ink=2 %), défaut reproduit sur un worktree propre
+d'`origin/main`. Trois pistes étaient ouvertes : trous de zone (`fill`/`region`/`region_hole`), polarité claire
+(LPC), pastilles flashées vs tracées.
+
+**Ce que la mesure a écarté avant de conclure.**
+
+- **Trous de région.** Les 532 régions des quatre fichiers de cuivre (112 + 132 + 114 + 174) ont **un seul
+  contour réel** : le second `D02` est un terminateur nu (`D02*`), pas un contour imbriqué. L'absence de
+  soustraction de trous dans `HatchEntity` (`// v1: rings filled individually`) n'est donc **pas exercée** par
+  ces kits et ne peut pas être la cause.
+- **Polarité.** Un seul `%LPC*%` dans le GBL, un `%LPD*%` : rien qui pèse 2 à 5 % d'encre.
+- **Différence spatiale.** XOR des deux masques, recalé à la même échelle : **92,4 % des pixels divergents sont
+  à ±1 px d'un bord** de la référence, 99,5 % à ±2 px ; 0,4 % de pixels « référence seule » contre 6,7 % de
+  « vikiCAD seule ». Aucune forme manquante, ajoutée ni remplie — le désaccord est un **halo de bord**.
+
+**La cause, nommée : deux biais de l'instrument, pas du rendu.**
+
+1. Le masque VikiCAD déclarait encre **tout** pixel à plus de 30/765 du fond : un pixel couvert à 12 % par
+   l'anticrénelage comptait pour 100 %, épaississant chaque bord vikiCAD d'environ 1 px.
+2. Les deux rasters n'ont pas la même nature : gerbv exporte à **400 dpi** (0,064 mm/px, bords durs) ; la capture
+   est le canevas au zoom d'ajustement (≈150 dpi, anticrénelé). Agrandir le rendu grossier dans le cadre fin puis
+   le binariser convertit sa rampe d'anticrénelage de 1-2 px en encre pleine.
+
+**Livré — `scripts/gerber-ref-diff.sh`, seuils inchangés (170 bits / 3 %).** `ink_cmp` compare désormais des
+**cartes de couverture sur une grille commune** : la référence reste un masque 0/255 à son dpi natif, puis est
+moyennée en surface (filtre BOX) vers la grille de la capture ; la capture devient une couverture par pixel
+(projection de la couleur sur l'axe fond→encre, bornée à [0,1]), donc un pixel à moitié couvert pèse une moitié.
+La grille commune est la plus grossière des deux — on ne fabrique jamais de l'encre avec la rampe d'un rendu
+grossier. En-tête du script réécrit avec les mesures et la justification.
+
+| couche | ancien instrument | nouveau |
+|---|---|---|
+| `S5M0PCBB1.GBL` | dhash **219** · encre 84,5 % / 89,2 % (Δ 4,8) → FAIL | dhash **100** · 82,0 % / 81,8 % (Δ 0,3) → PASS |
+| `S5M0PCBB1.GTL` | dhash **228** · Δ 1,7 → FAIL | dhash **51** · Δ 0,2 → PASS |
+
+**Preuves.**
+
+- Harnais complet, worktree `bigb/refdiff-pcbb1` sur `d9589a0`, build neuf :
+  `xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/gerber-ref-diff.sh` → **ALL GREEN (32 layers)**, 32 PASS.
+  Pire dhash **147** (`PCBB1.TXT`, disques de perçage à la limite de résolution de la capture), puis 100
+  (GBL), 83 (GM15) ; médiane ≈ 24 ; ink-delta 0-2 points.
+- Suite complète : `xvfb-run -a env QT_QPA_PLATFORM=xcb ./build/debug/tests/vikicad-tests` →
+  **621 cas · 617 verts · 4 sautés · 12 274 assertions · 0 échec** (identique à la baseline d'E1 ; sans
+  `xvfb`, 9 cas sautent au lieu de 4 — c'est un besoin d'affichage, pas une régression).
+- **Sensibilité de l'instrument, mesurée sur captures mutées** (le garde-fou contre un instrument devenu
+  aveugle) : un trou de zone rempli (60×40 px) et une perte de cuivre de **3,76 %** sortent en **FAIL** ; un patch
+  de 0,55 % et une translation de 2 px passent — c'est la sensibilité de conception (3 % / 170 bits), identique
+  avant et après. Le harnais n'a pas été affaibli : il a cessé de compter son propre anticrénelage.
+
+**Limite latente consignée, non corrigée (hors périmètre de la carte).** `HatchEntity` peint chaque anneau plein
+sans soustraction de trous : un Gerber dont une région `G36/G37` porterait des contours **imbriqués** serait
+sur-encré, et gerbv verrait le trou. Les kits S5M0 n'en contiennent aucun (mesuré ci-dessus) : c'est la seule
+famille de défaut que ces 32 couches ne peuvent pas révéler.
+
+---
+
 ## 2026-11-29 (nuit, 2) — E1 : le PCB s'ouvre enfin comme un PCB ✅
 
 **Mandat.** Carte `t_4a7949f3` (socle du chantier « éditeur PCB »). Déclencheur, mot pour mot : « je ne vois pas
