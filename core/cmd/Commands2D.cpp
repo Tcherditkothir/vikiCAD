@@ -525,7 +525,8 @@ public:
     Step start(CommandContext&) override
     {
         return Step::cont(InputKind::Keyword,
-                          QStringLiteral("Enter option [Extents/Window] or first corner:"));
+                          QStringLiteral("Enter option [Extents/Window/Object] or first "
+                                         "corner:"));
     }
     Step onInput(CommandContext& ctx, const InputValue& v) override
     {
@@ -543,6 +544,26 @@ public:
                 (v.text == QLatin1String("W") || v.text == QLatin1String("WINDOW"))) {
                 m_st = St::Corner1;
                 return Step::cont(InputKind::Point, QStringLiteral("First corner:"));
+            }
+            if (v.kind == InputValue::Kind::Keyword &&
+                (v.text == QLatin1String("O") || v.text == QLatin1String("OBJECT"))) {
+                // Centre on what is selected (AutoCAD ZOOM Object). This is
+                // the agent's/pointer's "go to that object": the box is the
+                // selection's own extents, inflated a little so the outline
+                // is not glued to the window edge.
+                BBox2d box;
+                for (const EntityId id : ctx.selection().ids())
+                    if (const Entity* e = ctx.doc().entity(id))
+                        box.expand(ctx.doc().entityBounds(*e));
+                if (!box.isValid()) {
+                    ctx.info(QStringLiteral("ZOOM Object needs a selection (SELECT <ids> "
+                                            "first, or click an object)"));
+                    return Step::cancelled();
+                }
+                if (ctx.view())
+                    ctx.view()->zoomWindow(
+                        box.inflated(std::max(box.width(), box.height()) * 0.1));
+                return Step::done();
             }
             if (v.kind == InputValue::Kind::Point) {
                 // Picking a corner right away implies Window.
@@ -581,6 +602,63 @@ private:
     Vec2d m_a;
 };
 
+// ---- GRID ----------------------------------------------------------------------
+
+// GRID            report the current grid spacing (mm)
+// GRID <mm>       set it (0.001 .. 1000 mm), then repaint
+//
+// The grid is VIEW state (CanvasWidget), never a document property: it is not
+// saved in the .vkd, it does not appear in the digest, and it does not move an
+// unsaved-changes flag. The value is always millimetres, whatever the status
+// bar's display unit, because that is what the canvas measures in.
+class GridCommand : public Command {
+public:
+    const char* name() const override { return "GRID"; }
+
+    Step start(CommandContext& ctx) override
+    {
+        if (!ctx.view())
+            return noView(ctx);
+        m_current = ctx.view()->gridSpacingMm();
+        return Step::cont(InputKind::Number,
+                          QStringLiteral("Grid spacing in mm <%1>:")
+                              .arg(m_current, 0, 'g', 6));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        if (v.kind == InputValue::Kind::Finish) {
+            ctx.info(QStringLiteral("grid %1 mm").arg(m_current, 0, 'g', 6));
+            return Step::done();
+        }
+        if (v.kind != InputValue::Kind::Number) {
+            ctx.info(QStringLiteral("grid unchanged: a distance in mm is required"));
+            return Step::cancelled();
+        }
+        const double mm = v.number;
+        if (!(mm >= 0.001 && mm <= 1000.0)) {
+            ctx.info(QStringLiteral("grid unchanged: %1 mm is outside 0.001 .. 1000 mm")
+                         .arg(mm, 0, 'g', 6));
+            return Step::cancelled();
+        }
+        ctx.view()->setGridSpacingMm(mm);
+        ctx.info(QStringLiteral("grid %1 mm").arg(mm, 0, 'g', 6));
+        return Step::done();
+    }
+
+private:
+    double m_current = 0.0;
+
+    static Step noView(CommandContext& ctx)
+    {
+        ctx.info(QStringLiteral("GRID drives the 2D canvas: no view is attached here "
+                                "(headless CLI). Use the GUI or `connect exec`."));
+        return Step::cancelled();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> make()
 {
@@ -598,6 +676,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     p.registerCommand(&make<SelectCommand>, {QStringLiteral("SEL")});
     p.registerCommand(&make<UndoCommand>, {QStringLiteral("U")});
     p.registerCommand(&make<RedoCommand>);
+    p.registerCommand(&make<GridCommand>);
     p.registerCommand(&make<ZoomCommand>, {QStringLiteral("Z")});
     registerDrawCommands2(p);
     registerLayerCommands(p);

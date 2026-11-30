@@ -167,6 +167,7 @@ systemd-run --user --unit="$UNIT" --collect \
     --setenv=QT_QPA_PLATFORM=xcb \
     --setenv=VIKICAD_SOCKET="$VIKICAD_SOCKET" \
     ${DISPLAY:+--setenv=DISPLAY="$DISPLAY"} \
+    ${XAUTHORITY:+--setenv=XAUTHORITY="$XAUTHORITY"} \
     "$GUI" >/dev/null 2>&1 || { echo "systemd-run failed"; exit 1; }
 up=""
 for _ in $(seq 1 50); do

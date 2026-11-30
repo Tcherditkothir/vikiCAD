@@ -15,6 +15,9 @@
 //   LAYER <name> CURRENT         make it the current layer (new entities
 //                                land here — the headless LayerPanel click,
 //                                e.g. CIRCLE a new hole on "Drill")
+//   LAYER <name> ON|OFF          show/hide the layer (the LayerPanel "On"
+//                                checkbox over IPC; render state on the layer,
+//                                saved with the .vkd like every other layer row)
 //
 //   BOARDVIEW TOP|BOTTOM|ALL     CAM stack presets: TOP = bottom-side layers
 //                                dimmed; BOTTOM = top-side dimmed + X-mirrored
@@ -91,7 +94,7 @@ public:
             m_st = St::Option;
             return Step::cont(
                 InputKind::Keyword,
-                QStringLiteral("Option [Alpha/Rank/Role/Up/Down/Current]:"));
+                QStringLiteral("Option [Alpha/Rank/Role/On/Off/Up/Down/Current]:"));
         }
         case St::Option: {
             if (v.kind != InputValue::Kind::Keyword) {
@@ -111,6 +114,22 @@ public:
                 return Step::cont(InputKind::Number,
                                   QStringLiteral("Paint rank (lower paints "
                                                  "first):"));
+            }
+            if (o == QLatin1String("ON") || o == QLatin1String("O") ||
+                o == QLatin1String("SHOW") || o == QLatin1String("OFF") ||
+                o == QLatin1String("F") || o == QLatin1String("HIDE")) {
+                const bool visible = o != QLatin1String("OFF") &&
+                                     o != QLatin1String("F") &&
+                                     o != QLatin1String("HIDE");
+                if (const Layer* cur = ctx.doc().layer(m_layerId)) {
+                    ctx.doc().setLayerProps(m_layerId, cur->rgb, visible, cur->locked);
+                    ctx.info(QStringLiteral("layer '%1' %2")
+                                 .arg(m_layerName, visible ? QStringLiteral("shown")
+                                                           : QStringLiteral("hidden")));
+                    return Step::done();
+                }
+                ctx.info(QStringLiteral("no layer named '%1'").arg(m_layerName));
+                return Step::cancelled();
             }
             if (o == QLatin1String("ROLE")) {
                 m_st = St::RoleValue;

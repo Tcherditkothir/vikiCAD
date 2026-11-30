@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- **PCB canvas (E1): the board opens as a board.**
+  A `.PcbDoc` now lands in the 2D canvas with a layer stack that means
+  something: colours and paint ranks come from the CAM palette of
+  `doc/GerberRole.h` (Copper-Top red, Copper-Bottom blue, Silk yellow, bottom
+  silk a distinct darker gold, mask green, drills on top) instead of one colour
+  shared by both overlays and one grey shared by every mechanical layer; the
+  whole bottom side paints under the whole top side; the empty constructor
+  layer `0` is dropped and the top copper becomes the current layer. The Layers
+  dock lists the stack outermost-first, multi-selects rows (On/Lock apply to the
+  selection), and carries five object-family checkboxes. New commands:
+  `PCBVIS [tracks|vias|pads|texts|regions] [on|off]` (a RENDER filter — no
+  transaction, document digest unchanged, hidden objects unpickable),
+  `GRID [mm]`, `LAYER <name> ON|OFF`, and `ZOOM Object`. Space+drag pans.
+  `query ui` now reports `canvas{renderMs, objects, scale, gridMm,
+  hiddenTypes, layerCount}`, so a latency claim is measured: 13.1 ms to paint
+  the whole of S5M0PCBB1 (1657 objects, 11 layers) at fit zoom, 13.1 ms after a
+  zoom, 12.2 ms after a layer-visibility toggle, 9.3 ms with the tracks family
+  hidden. `scripts/pcb-canvas-fidelity.py` checks a named landmark in the
+  pixels: the `BB1` designator's canvas ink corner is 0.192/0.117 mm from the
+  Gerber ink corner (1.6 px at fit zoom). `gui-smoke.sh` gained a `pcb:` block
+  of 25 checks; the suite is 621 cases / 617 passed / 4 skipped / 12 274
+  assertions.
+- **`gui-smoke.sh` / `gerber-ref-diff.sh`: pass `XAUTHORITY` to the GUI unit.**
+  Under `xvfb-run` (the normal case from SSH) the harness passed `DISPLAY` but
+  not `XAUTHORITY`, so the GUI could not authenticate to the Xvfb display and
+  died in a core dump before answering ping.
+
 - **Altium PCB silkscreen: the whole `Texts6` stream, at its own geometry (B1).**
   The reader used to invent one text per component — at the component origin,
   1.5 mm high, unrotated, always on layer 33 — and read no `Texts6` record at

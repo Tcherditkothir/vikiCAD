@@ -20,6 +20,26 @@ public:
     // only — never persisted, no-op headless.
     virtual void setMirroredX(bool on) { (void)on; }
     virtual bool mirroredX() const { return false; }
+    // 2D drafting grid, in mm (GRID <mm>). View state only — never persisted
+    // in the document, no-op headless. Returns 0 when there is no 2D view.
+    virtual void setGridSpacingMm(double mm) { (void)mm; }
+    virtual double gridSpacingMm() const { return 0.0; }
+    // PCB object-family visibility (PCBVIS tracks|vias|pads|texts|regions).
+    // A RENDER filter, not a document edit: nothing is deleted, the digest
+    // does not move, and returning `true` here only means "the view owns
+    // that state". Kinds are the groups of pcb/ObjectTypes.h.
+    virtual bool setObjectKindVisible(const QString& kind, bool on)
+    {
+        (void)kind;
+        (void)on;
+        return false;
+    }
+    virtual bool objectKindVisible(const QString& kind) const
+    {
+        (void)kind;
+        return true;
+    }
+
 };
 
 // Transport for COPYCLIP/CUTCLIP/PASTECLIP payloads. The GUI backs it with

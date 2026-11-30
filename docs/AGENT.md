@@ -1647,6 +1647,7 @@ $CLI connect exec "LAYER Mech-15 ROLE Outline"
 $CLI connect exec "LAYER Bottom-Copper UP"      # one slot later in the stack
 #   messages: ["layer 'Bottom-Copper' moved up (painted later, on top)"]
 $CLI connect exec "LAYER Bottom-Copper RANK 12" # absolute rank, if you prefer
+$CLI connect exec "LAYER Bottom-Copper OFF"    # hide it (the "On" checkbox over IPC)
 $CLI connect exec "LAYER Nope ALPHA 10"
 #   ok:true BUT messages: ["no layer named 'NOPE'"] — check messages!
 ```
@@ -1670,6 +1671,85 @@ $CLI connect exec "BOARDVIEW BOTTOM"
 #   [...,"view mirrored left-right (solder side)"]
 $CLI connect exec "BOARDVIEW"        # bare = ALL (the default)
 ```
+
+### 7e. The PCB canvas (E1): stack, navigation, object families
+
+A `.PcbDoc` opens in the SAME 2D canvas as everything else (`open`, File>Open,
+`connect open`); there is no second renderer. What E1 adds is what makes that
+canvas a PCB view rather than a pile of coloured strokes.
+
+**The layer list IS the stack.** The reader now colours and ranks every layer
+from the CAM palette of `doc/GerberRole.h` — `PCB_Cu_Top` red (rank 20),
+`PCB_Cu_Bottom` blue (10), `PCB_Overlay_Top` silk yellow (40),
+`PCB_Overlay_Bottom` a darker gold (11), mask green, drill grey on top (95/96) —
+so the same board opened here and as a Gerber kit reads the same way. Inner
+copper gets distinct hues between bottom and top; the whole bottom side paints
+under the whole top side; the empty constructor layer `0` is dropped and the
+top copper becomes current. The Layers dock lists rows by rank DESCENDING
+(outermost first) and multi-selects; a tick on a multi-row selection applies
+"On"/"Lock" to every selected row. Measured on S5M0PCBB1: 11 rows, no `0`, 0
+duplicate swatches.
+
+**Object families (`PCBVIS`).** Five groups over the reader's own `pcb.role`
+vocabulary (`core/pcb/ObjectTypes.h`): `tracks` (track + arc), `vias`, `pads`,
+`texts` (text/designator/comment), `regions` (fill/region/region_hole). An
+unknown role belongs to no family. This is a RENDER filter: nothing is deleted,
+no transaction opens, the document digest does not move, the state is not saved
+in the `.vkd`, and a hidden family is also unpickable (a hidden object you can
+still click is a trap). The five checkboxes under the Layers table drive the
+same state.
+
+```sh
+$CLI connect exec "PCBVIS"              # report: tracks on . vias on . pads on …
+$CLI connect exec "PCBVIS tracks OFF"   # hide routed copper (tracks + arcs)
+$CLI connect exec "PCBVIS vias"         # no state = toggle
+$CLI connect exec "PCBVIS ALL ON"       # everything back
+#   headless CLI (no view): "PCBVIS drives the 2D canvas: no view is attached here"
+```
+
+**Navigation.** Wheel zooms at the cursor, middle-button drags pan, Space+drag
+pans too while no command runs (a Space tap still repeats the last command),
+`ZOOM E` fits, and `ZOOM O` (Object) centres on the selection.
+
+**Grid.** `GRID` reports, `GRID <mm>` sets it (0.001 .. 1000 mm, default 10 mm).
+View state: not persisted, not in the digest.
+
+**Measured latency — `query ui` now reports the paint it just did.**
+
+```sh
+$CLI connect exec "open" …                         # then:
+$CLI connect query ui | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["canvas"])'
+# {"renderMs":13.1,"objects":1657,"scale":8.54,"gridMm":10,"hiddenTypes":[],"layerCount":11,…}
+```
+
+`renderMs` is measured by rebuilding the committed-entity layer at the CURRENT
+camera — exactly the work a zoom or a visibility toggle costs — so the number
+travels with the camera it was measured at. On S5M0PCBB1 (1657 entities, 639
+tracks, 223 pads, 36 components), 5 samples each:
+
+| state | median |
+|---|---|
+| initial display, fit zoom, all 11 layers | **13.1 ms** (min 13.06, max 13.24) |
+| zoom on a quarter of the board | **13.1 ms** (13.05 … 13.24) |
+| a layer's visibility toggled (bottom silk off) | **12.2 ms** (12.11 … 12.51) |
+| object family off (tracks) — 9.3 ms of it | **9.3 ms** |
+| Top Overlay alone (105 of 1657 objects) | **4.4 ms** |
+
+**Fidelity against the plot.** `scripts/pcb-canvas-fidelity.py` compares one
+NAMED landmark in the canvas PIXELS with the Gerber's ink corner for the same
+text (the Gerber side comes from `scripts/pcb-silk-alignment.py`'s frame fit,
+residual ~0.0005 mm on that board):
+
+```sh
+python3 scripts/pcb-canvas-fidelity.py S5M0PCBB1.PcbDoc S5M0PCBB1.GTO capture.png BB1
+#   Gerber ink corner  (168.000, 114.700) mm
+#   canvas ink corner  (168.192, 114.817) mm   -> dx=0.192 dy=0.117 mm (1.6 px at fit)
+```
+
+`gui-smoke.sh` carries the whole thing as its `pcb:` block (11 layer rows, no
+phantom layer, current top copper, stack order, no duplicate silk ink, digest
+immovable under PCBVIS, 105-object silk isolation, GRID, ZOOM Object/Extents,
+restored render bit-identical).
 
 ### 7b. Measuring on gerbers (G2): MINDIST + DIM, CAM semantics
 

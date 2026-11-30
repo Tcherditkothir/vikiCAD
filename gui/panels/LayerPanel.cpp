@@ -1,16 +1,20 @@
 #include "LayerPanel.h"
 
+#include <QCheckBox>
 #include <QColorDialog>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
+#include <QLabel>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPushButton>
 #include <QTableWidget>
 #include <QVBoxLayout>
 
+#include "canvas/CanvasWidget.h"
 #include "doc/GerberRole.h"
+#include "pcb/ObjectTypes.h"
 
 namespace viki {
 
@@ -37,15 +41,33 @@ LayerPanel::LayerPanel(QWidget* parent)
         {QStringLiteral(""), QStringLiteral("Name"), QStringLiteral("Color"),
          QStringLiteral("On"), QStringLiteral("Lock"), QStringLiteral("Alpha"),
          QStringLiteral("Rank"), QStringLiteral("Role")});
-    m_table->horizontalHeader()->setSectionResizeMode(ColName, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(ColName, QHeaderView::Interactive);
+    // The name is the only column that needs room; a board's rows are read as
+    // "which layer is this", and "PCB_Overlay_Bottom" elided to
+    // "PCB_Overlay_..." is the one thing that makes the panel useless. 150 px
+    // holds the longest reader name; the dock is widened to match
+    // (MainWindow::resizeDocks).
+    m_table->setColumnWidth(ColName, 145);
+    m_table->horizontalHeader()->setSectionResizeMode(ColColor, QHeaderView::Fixed);
+    m_table->setColumnWidth(ColColor, 54);
+    for (const int col : {ColCurrent, ColVisible, ColLocked, ColAlpha, ColRank, ColRole}) {
+        m_table->horizontalHeader()->setSectionResizeMode(col, QHeaderView::ResizeToContents);
+    }
     m_table->verticalHeader()->setVisible(false);
-    m_table->setSelectionMode(QAbstractItemView::SingleSelection);
+    // Multi-select: "On"/"Lock" then apply to the whole selected group (a
+    // board has 10..32 layers, and "hide every bottom side layer" is one
+    // gesture, not ten).
+    m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
     m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
     // Click a header to sort (by name, color, On/Lock state, alpha, rank).
     // Row->layer lookups go through the item's stored id, so sorting is safe.
+    // Default order = the STACK, outermost layer first: rank descending is
+    // the board cross-section as a CAM engineer reads it, and it is the same
+    // order the canvas paints (reversed), so the layer list explains the
+    // picture instead of contradicting it.
     m_table->setSortingEnabled(true);
     m_table->horizontalHeader()->setSectionsClickable(true);
-    m_table->sortByColumn(ColName, Qt::AscendingOrder);
+    m_table->sortByColumn(ColRank, Qt::DescendingOrder);
     // Right-click: Gerber-role assignment (and whatever lands there next).
     m_table->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_table, &QTableWidget::customContextMenuRequested, this,
@@ -73,6 +95,39 @@ LayerPanel::LayerPanel(QWidget* parent)
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(2, 2, 2, 2);
     layout->addWidget(m_table, 1);
+
+    // PCBVIS — the five object families of pcb/ObjectTypes.h. These are
+    // RENDER filters: unticking "tracks" hides every track and arc of the
+    // canvas (and makes them unpickable) without touching the document.
+    auto* typeRow = new QHBoxLayout;
+    typeRow->addWidget(new QLabel(QStringLiteral("Objects:"), this));
+    struct TypeSpec {
+        const char* kind;
+        const char* label;
+        const char* tip;
+    };
+    static const TypeSpec kTypes[] = {
+        {"tracks", "Tracks", "Routed copper: tracks and arcs (pcb.role track/arc)"},
+        {"vias", "Vias", "Vias through the stack (pcb.role via)"},
+        {"pads", "Pads", "Component pads (pcb.role pad)"},
+        {"texts", "Texts", "Texts, designators and comments"},
+        {"regions", "Regions", "Polygon pours, fills and their holes"},
+    };
+    for (int i = 0; i < 5; ++i) {
+        auto* box = new QCheckBox(QString::fromLatin1(kTypes[i].label), this);
+        box->setChecked(true);
+        box->setToolTip(QString::fromLatin1(kTypes[i].tip));
+        const QString kind = QString::fromLatin1(kTypes[i].kind);
+        connect(box, &QCheckBox::toggled, this, [this, kind](bool on) {
+            if (m_refreshing || !m_canvas)
+                return;
+            m_canvas->setObjectKindVisible(kind, on);
+        });
+        m_typeChecks[i] = box;
+        typeRow->addWidget(box);
+    }
+    typeRow->addStretch(1);
+    layout->addLayout(typeRow);
     layout->addLayout(buttons);
 
     connect(addBtn, &QPushButton::clicked, this, &LayerPanel::addLayerClicked);
@@ -87,6 +142,26 @@ void LayerPanel::attach(Document* doc)
 {
     m_doc = doc;
     refresh();
+}
+
+void LayerPanel::setCanvas(CanvasWidget* canvas)
+{
+    m_canvas = canvas;
+    refreshObjectTypes();
+}
+
+void LayerPanel::refreshObjectTypes()
+{
+    if (!m_canvas)
+        return;
+    const bool wasRefreshing = m_refreshing;
+    m_refreshing = true;
+    for (QCheckBox* box : m_typeChecks) {
+        if (!box)
+            continue;
+        box->setChecked(m_canvas->objectKindVisible(box->text().toLower()));
+    }
+    m_refreshing = wasRefreshing;
 }
 
 void LayerPanel::refresh()
@@ -146,6 +221,7 @@ void LayerPanel::refresh()
     }
     m_table->setSortingEnabled(wasSorted);
     m_refreshing = false;
+    refreshObjectTypes();
 }
 
 void LayerPanel::addLayerClicked()
@@ -298,7 +374,31 @@ void LayerPanel::cellChanged(int row, int column)
     if (column == ColVisible || column == ColLocked) {
         const bool visible = m_table->item(row, ColVisible)->checkState() == Qt::Checked;
         const bool locked = m_table->item(row, ColLocked)->checkState() == Qt::Checked;
-        m_doc->setLayerProps(id, l->rgb, visible, locked);
+        // A tick on a row that is part of a multi-row selection applies to
+        // the WHOLE selection: that is what the multi-select is for.
+        QVector<int> rows{row};
+        const QModelIndexList sel = m_table->selectionModel()->selectedRows();
+        bool rowInSelection = false;
+        for (const QModelIndex& index : sel)
+            rowInSelection = rowInSelection || index.row() == row;
+        if (rowInSelection && sel.size() > 1) {
+            rows.clear();
+            for (const QModelIndex& index : sel)
+                rows.append(index.row());
+        }
+        m_refreshing = true;
+        for (const int r : rows) {
+            const LayerId target = layerIdAtRow(r);
+            const Layer* lt = m_doc->layer(target);
+            if (!lt)
+                continue;
+            m_doc->setLayerProps(target, lt->rgb, visible, locked);
+            if (QTableWidgetItem* vi = m_table->item(r, ColVisible))
+                vi->setCheckState(visible ? Qt::Checked : Qt::Unchecked);
+            if (QTableWidgetItem* li = m_table->item(r, ColLocked))
+                li->setCheckState(locked ? Qt::Checked : Qt::Unchecked);
+        }
+        m_refreshing = false;
         emit layersChanged();
     } else if (column == ColAlpha) {
         bool ok = false;

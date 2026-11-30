@@ -149,6 +149,10 @@ MainWindow::MainWindow()
     // own. Properties in front by default.
     tabifyDockWidget(layerDock, propsDock);
     tabifyDockWidget(propsDock, asmDock);
+    // The layer rows are the board's stack: names must be readable without
+    // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
+    // the tabification, or the first dock's width is all the area gets.
+    resizeDocks({layerDock}, {505}, Qt::Horizontal);
     propsDock->raise();
 
     connect(m_assemblyPanel, &AssemblyPanel::selectionChanged, this, [this] {
@@ -632,6 +636,9 @@ MainWindow::MainWindow()
         m_canvas->markDocumentDirty();
         m_propsPanel->refresh();
     });
+    // E1: the Layers panel is also the GUI face of the canvas RENDER filter
+    // (PCBVIS object families) — one state, read and written by both.
+    m_layerPanel->setCanvas(m_canvas);
     connect(m_propsPanel, &PropertiesPanel::propertiesApplied, this, [this] {
         m_canvas->markDocumentDirty();
         // Colour / transparency / feature edits must reflect in the 3D view
@@ -1091,8 +1098,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         refreshPromptAndMessages();
         m_canvas->markDocumentDirty();
         // Commands can change the selection (SELECT) or entity properties:
-        // keep the Properties panel live for IPC-driven sessions too.
+        // keep the Properties panel live for IPC-driven sessions too. The
+        // Layers panel only needs its PCBVIS checkboxes re-read (a full
+        // refresh would drop the row selection on every exec).
         m_propsPanel->refresh();
+        m_layerPanel->refreshObjectTypes();
         // Issue #6: the reply must not wait on the 3D rebuild. On a real
         // assembly `refreshFrom` (recomputes every shape's selection
         // structures) can exceed the CLI's 10 s read timeout, so the caller
@@ -1162,6 +1172,19 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // What the Properties panel currently SHOWS (key/value rows):
             // lets an agent verify the gerber inspector after a SELECT.
             result[QStringLiteral("propRows")] = m_propsPanel->tableRows();
+            // E1: what the PCB canvas is actually showing, and what it costs
+            // to paint at the current zoom. `renderMs` is measured on this
+            // query (the committed-entity layer is rebuilt), so a latency
+            // claim always comes with the camera it was measured at.
+            result[QStringLiteral("canvas")] = m_canvas->renderStatsJson();
+            // The five object-family switches, read from the view itself (the
+            // LayerPanel checkboxes mirror this; an agent asserts on it).
+            QJsonObject objectTypes;
+            for (const QString& kind : {QStringLiteral("tracks"), QStringLiteral("vias"),
+                                        QStringLiteral("pads"), QStringLiteral("texts"),
+                                        QStringLiteral("regions")})
+                objectTypes.insert(kind, m_canvas->objectKindVisible(kind));
+            result[QStringLiteral("objectTypes")] = objectTypes;
         }
         return result;
     }

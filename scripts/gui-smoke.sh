@@ -235,6 +235,7 @@ systemd-run --user --unit="$UNIT" --collect \
     --setenv=QT_QPA_PLATFORM=xcb \
     --setenv=VIKICAD_SOCKET="$VIKICAD_SOCKET" \
     ${DISPLAY:+--setenv=DISPLAY="$DISPLAY"} \
+    ${XAUTHORITY:+--setenv=XAUTHORITY="$XAUTHORITY"} \
     "$GUI" >/dev/null 2>&1 || die gui-start "systemd-run failed"
 
 # ---- (3) wait for the IPC socket to answer ping ---------------------------
@@ -1525,6 +1526,90 @@ if [[ -f "$ANIMG/pose3d/yog-vrksasana.json" ]]; then
     assert_eq "anim: cleared" False "$(jget "$anim_out" "d['result'].get('loaded')")"
 else
     record SKIP "anim: timeline phase" "golden anim fixtures absent"
+fi
+
+# ---- PCB canvas phase (real S5M0PCBB1 .PcbDoc; SKIPs when absent) ------------
+# E1, the floor of the PCB editor: a board opens AS a board — its own layer
+# stack in the CAM palette, top copper current, no phantom "0" layer — the
+# canvas paints it, the five object families can be hidden and shown again
+# WITHOUT touching the document (the digest must not move), one layer can be
+# isolated, the drafting grid is settable, and every paint reports what it
+# cost. Numbers asserted here were measured on this board: 11 layer rows,
+# 1657 entities, 105 of them on the Top Overlay alone.
+PCBDOC=/home/lex/computer/pcbdoc-ref/S5M0PCBB1.PcbDoc
+if [[ -f "$PCBDOC" ]]; then
+    out="$(rpc open "$PCBDOC")"
+    assert_eq "pcb: open S5M0PCBB1 (IPC)" True "$(jget "$out" "d['result'].get('ok')")"
+    layers="$(rpc query layers)"
+    assert_eq "pcb: 11 layer rows, no phantom layer" 11 \
+        "$(jget "$layers" "len(d['result']['layers'])")"
+    assert_eq "pcb: no layer named 0" "[]" \
+        "$(jget "$layers" "[l['name'] for l in d['result']['layers'] if l['name']=='0']")"
+    assert_eq "pcb: top copper is the current layer" "PCB_Cu_Top" \
+        "$(jget "$layers" "([l['name'] for l in d['result']['layers'] if l['current']] or ['none'])[0]")"
+    assert_eq "pcb: bottom copper paints under top copper" True \
+        "$(jget "$layers" "[l['rank'] for l in d['result']['layers'] if l['name']=='PCB_Cu_Bottom'][0] < [l['rank'] for l in d['result']['layers'] if l['name']=='PCB_Cu_Top'][0]")"
+    assert_eq "pcb: top silk paints above top copper" True \
+        "$(jget "$layers" "[l['rank'] for l in d['result']['layers'] if l['name']=='PCB_Overlay_Top'][0] > [l['rank'] for l in d['result']['layers'] if l['name']=='PCB_Cu_Top'][0]")"
+    assert_eq "pcb: bottom silk is a different ink" True \
+        "$(jget "$layers" "[l['color'] for l in d['result']['layers'] if l['name']=='PCB_Overlay_Bottom'][0] != [l['color'] for l in d['result']['layers'] if l['name']=='PCB_Overlay_Top'][0]")"
+
+    ui_json="$(rpc query ui)"
+    assert_eq "pcb: every object family is on" "True True True True True" \
+        "$(jget "$ui_json" "' '.join(str(d['result']['objectTypes'][k]) for k in ('tracks','vias','pads','texts','regions'))")"
+    assert_ge "pcb: the canvas paints the whole board" \
+        "$(jget "$ui_json" "int(d['result']['canvas']['objects'])")" 1500
+    assert_ge "pcb: paint latency is reported (ms)" \
+        "$(jget "$ui_json" "int(float(d['result']['canvas']['renderMs']) * 10)")" 1
+
+    digest0="$(jget "$(rpc query digest)" "d['result']['digest']")"
+    rpc screenshot "$TMP/pcb_all.png" clean >/dev/null
+
+    # Object families: a render filter, not an edit.
+    gexec "pcb: hide the tracks family" "PCBVIS tracks OFF"
+    assert_eq "pcb: tracks family is off" False \
+        "$(jget "$(rpc query ui)" "d['result']['objectTypes']['tracks']")"
+    rpc screenshot "$TMP/pcb_notracks.png" clean >/dev/null
+    changed="$(img_px_changed "$TMP/pcb_all.png" "$TMP/pcb_notracks.png")"
+    assert_ge "pcb: hiding tracks changes the picture" "$changed" 1000
+    assert_eq "pcb: hiding a family does not touch the document" "$digest0" \
+        "$(jget "$(rpc query digest)" "d['result']['digest']")"
+    gexec "pcb: show all families again" "PCBVIS ALL ON"
+    rpc screenshot "$TMP/pcb_all2.png" clean >/dev/null
+    assert_le "pcb: all-on render is the initial render" \
+        "$(img_hash_dist "$TMP/pcb_all.png" "$TMP/pcb_all2.png")" "$SAME_HASH_MAX"
+
+    # One layer alone: the Top Overlay is 105 entities of the 1657.
+    for L in PCB_Cu_Top PCB_Cu_Bottom PCB_Overlay_Bottom PCB_KeepOut PCB_Multi \
+             PCB_Mech1 PCB_Mech4 PCB_Mech13 PCB_Mech15 PCB_Mech16; do
+        rpc exec "LAYER $L OFF" >/dev/null
+    done
+    assert_eq "pcb: Top Overlay alone paints 105 objects" 105 \
+        "$(jget "$(rpc query ui)" "int(d['result']['canvas']['objects'])")"
+    rpc screenshot "$TMP/pcb_silk.png" clean >/dev/null
+    assert_ge "pcb: isolating a layer changes the picture" \
+        "$(img_px_changed "$TMP/pcb_all.png" "$TMP/pcb_silk.png")" 1000
+    for L in PCB_Cu_Top PCB_Cu_Bottom PCB_Overlay_Bottom PCB_KeepOut PCB_Multi \
+             PCB_Mech1 PCB_Mech4 PCB_Mech13 PCB_Mech15 PCB_Mech16; do
+        rpc exec "LAYER $L ON" >/dev/null
+    done
+    rpc screenshot "$TMP/pcb_back.png" clean >/dev/null
+    assert_le "pcb: layers back on restores the render" \
+        "$(img_hash_dist "$TMP/pcb_all.png" "$TMP/pcb_back.png")" "$SAME_HASH_MAX"
+
+    # Grid: view state, settable, reported.
+    gexec "pcb: GRID 0.5" "GRID 0.5"
+    assert_eq "pcb: grid spacing is 0.5 mm" "0.5" \
+        "$(jget "$(rpc query ui)" "str(d['result']['canvas']['gridMm'])")"
+    gexec "pcb: GRID 10 back" "GRID 10"
+
+    # Centre on an object: pick the first track, then ZOOM Object.
+    track_id="$(jget "$(rpc query entities)" "([e['id'] for e in d['result']['entities'] if e.get('pcb.role')=='track'] or [0])[0]")"
+    gexec "pcb: select one track" "SELECT $track_id"
+    gexec "pcb: ZOOM Object centres on it" "ZOOM O"
+    gexec "pcb: ZOOM Extents refits the board" "ZOOM E"
+else
+    record SKIP "pcb: canvas phase" "reference board absent: $PCBDOC"
 fi
 
 # ---- (5) OPTIONAL final stage: pixel diff vs gerbv on the real kits ---------

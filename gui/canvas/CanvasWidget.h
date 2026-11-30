@@ -1,8 +1,10 @@
 #pragma once
 
 #include <optional>
+#include <set>
 #include <vector>
 
+#include <QElapsedTimer>
 #include <QPixmap>
 #include <QWidget>
 
@@ -30,6 +32,13 @@ public:
     void zoomWindow(const BBox2d& box) override;
     void setMirroredX(bool on) override;
     bool mirroredX() const override { return m_camera.mirroredX(); }
+    // GRID: drafting grid spacing in mm (view state, never persisted).
+    void setGridSpacingMm(double mm) override;
+    double gridSpacingMm() const override { return m_gridSpacing; }
+    // PCBVIS: object-family visibility (pcb/ObjectTypes.h groups). A RENDER
+    // filter: hidden families are not painted AND not pickable.
+    bool setObjectKindVisible(const QString& kind, bool on) override;
+    bool objectKindVisible(const QString& kind) const override;
 
     // Sketch-on-face reference outline (world 2D, in the sketch plane frame).
     void setSketchReference(std::vector<std::vector<Vec2d>> loops);
@@ -58,6 +67,15 @@ public:
     //   {"canvas":{"x","y","w","h"},"center":{"x","y"},"pixels_per_mm","mirror_x"}
     // x/y are GLOBAL pixels (root window), so an X11 driver can click them.
     QJsonObject viewMapJson() const;
+
+    // The render latency an agent has to be able to cite (E1): rebuilds the
+    // committed-entity layer at the CURRENT camera — exactly the work a zoom
+    // or a layer-visibility toggle costs — and reports how long it took, how
+    // many objects survived culling, and what the view is showing. Forcing
+    // the rebuild (instead of reading the last paint event) is what makes the
+    // number deterministic: a query never races the event loop.
+    //   {"renderMs","objects","scale","gridMm","hiddenTypes":[...],"layerCount"}
+    QJsonObject renderStatsJson();
 
     // Input-mode toggles (status bar buttons).
     SnapSettings& snapSettings() { return m_snapSettings; }
@@ -91,6 +109,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void wheelEvent(QWheelEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
+    void keyReleaseEvent(QKeyEvent* event) override;
 
 private:
     void rebuildStaticLayer();
@@ -114,6 +133,9 @@ private:
     Vec2d effectivePoint(const Vec2d& cursorWorld);
     bool commandWantsPoint() const;
     double pickTolerance() const { return m_camera.pixelsToWorld(6.0); }
+    // PCBVIS: is this entity's object family hidden by the view filter?
+    bool kindHidden(const Entity& e) const;
+    bool entityHidden(EntityId id) const;
 
     Document* m_doc = nullptr;
     CommandProcessor* m_processor = nullptr;
@@ -147,8 +169,17 @@ private:
     QPointF m_cursorPx;
     bool m_panning = false;
     QPointF m_panLast;
+    // Space-to-pan (AutoCAD): Space arms panning while idle; a drag pans, a
+    // tap (press+release without dragging) still repeats the last command.
+    bool m_spacePan = false;
+    bool m_spacePanned = false;
     bool m_rubberBand = false;
     QPointF m_rubberStart;
+
+    // E1 render accounting — what renderStatsJson() reports.
+    std::set<QString> m_hiddenKinds; // PCBVIS: hidden object families
+    int m_lastPainted = 0;           // entities that survived culling
+    double m_lastRebuildMs = 0.0;
 };
 
 } // namespace viki
