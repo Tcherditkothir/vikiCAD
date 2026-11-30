@@ -8,6 +8,7 @@
 
 #include "Camera2d.h"
 #include "cmd/CommandProcessor.h"
+#include "query/Mask.h"
 #include "snap/SnapEngine.h"
 
 namespace viki {
@@ -37,6 +38,11 @@ public:
     // the canvas shows only the active sketch's entities, exactly like the
     // face-sketch isolation. Dropped by MainWindow when the sketch closes.
     void setSketchIsolation(bool on);
+
+    // M4 — the query MASK. Masked objects are painted ATTENUATED and are not
+    // selectable: the mask is a state, not a filter hint (query/Mask.h). The
+    // pointer belongs to the CommandContext; the canvas only reads it.
+    void setMask(const query::MaskState* mask) { m_mask = mask; update(); }
 
     // Overlay-free render of the committed document (no grid, no UCS icon,
     // no crosshair/snap/selection decorations): what the IPC screenshot verb
@@ -126,6 +132,7 @@ private:
     Vec2d m_effectiveCursor;
     std::vector<std::vector<Vec2d>> m_sketchRef; // face outline while sketching
     bool m_sketchIsolate = false; // plane sketch: isolate without an outline
+    const query::MaskState* m_mask = nullptr; // M4: dim + non-editable objects
 
     // Grip editing (selection, no active command).
     struct GripDrag {

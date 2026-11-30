@@ -2,6 +2,49 @@
 
 ## Unreleased
 
+- **A query language over the objects the kernel models, with a reversible mask
+  (step M4, the third item of R1's top five; the filter Altium opens with F12,
+  which KiCad 9 does not have).** `core/query/Query.{h,cpp}`: a real lexer and
+  recursive-descent parser (`And` binds tighter than `Or`, `&&`/`||`/`!`
+  accepted, `'…'` and `"…"` strings with `\` escapes) over one catalogue of 25
+  predicates — PCB types (`IsPad`, `IsTrack`, `IsArc`, `IsVia`, `IsFill`,
+  `IsRegion`/`IsPolygon`, `IsBoardText`/`IsText`), schematic types (`IsWire`,
+  `IsBus`, `IsBusEntry`, `IsJunction`, `IsNetLabel`, `IsPowerPort`, `IsPort`,
+  `IsPin`, `IsSymbol`, `IsSheetSymbol`, `IsSheetEntry`, `IsSchText`) and
+  membership/geometry (`InNet`, `InNetClass`, `BelongsToComponent`, `OnLayer`,
+  `WithinRect`, `Like`). The addressable universe is the document's ENTITY
+  TABLE — the only object the kernel models — so nets, classes and components
+  are reached by membership (exactly what an Altium filter does), never as
+  invented rows; `InNet` on a board reaches the CONDUCTORS on the net (pad,
+  track, arc, via, fill, region), not the designator text or a pour's hole
+  rings, which is what makes it agree with `NETLIST PCB` to the object.
+  `WithinBoard` is deliberately absent: the board outline is not a modelled
+  object, so `WithinRect` replaces it. Every failure is LOCALISED — position and
+  token, never a bare "syntax error": `InNet('VBAT' And` answers
+  `syntax error at 13: expected ',' or ')' after the arguments of InNet opened
+  at 5, found 'And' (token: 'And')`; an unknown predicate names itself and the
+  catalogue; a wrong-family predicate is an error naming both families; an
+  unknown net answers 0 and says `did you mean +3V3_reg?`. `core/query/Mask.{h,cpp}`
+  makes the mask a STATE: `MaskState` + `visibilityDigest()` (sha256 over
+  id · layer visibility · masked, in draw order), so applying a mask and
+  lifting it returns the identical digest — and the mask is non-editable
+  (`SELECT`, `ERASE` and the canvas hit-test refuse masked objects and say so;
+  the canvas paints them at 30 % opacity, composed layers included). New command
+  `QUERY` (alias `FILTER`): `<expr>`, `SELECT`, `DESELECT`, `OBJECTS`, `ZOOM`,
+  `MASK`, `UNMASK`, `MASKSTATE`, `USING SELECTED <expr>` (composition: one
+  query's result is the next query's scope), `PREDICATES`, `HISTORY`,
+  `FAV ADD <name>` / `FAV LIST` / `FAV <name>`, `SAVE` (favourites written into
+  the `.vkd` as the `query_saved` meta object). Offline twin:
+  `vikicad-cli query FILE --filter "<expr>"`, which answers
+  `{count,ids,objects,warnings}` and makes a bad expression an `E_QUERY` error
+  with exit code 1. Ten real queries on the two S5M0 boards and the S5M0
+  schematic are cross-checked against the independent counts `NETLIST` already
+  produced (202 pads; GND 47 pads / 63 copper; +3V3_reg 76 tracks; V_batt 8 pads;
+  +5V_reg 5 vias; GND 14 regions; 115 pads on Cu_Top by name and by number;
+  685 objects in "All Nets"); GND's 47 board pads against 42 schematic pins is
+  reported, not averaged. Suite 600 cases · 591 passed · 9 skipped · 11 335
+  assertions · 0 failed.
+
 - **Constraints are stated on the schematic and carried by the project document
   (step M5c, the third and last gap R1 named against KiCad 9).**
   `core/pcb/Constraints.{h,cpp}`: a directive is an ordinary `TextEntity` whose

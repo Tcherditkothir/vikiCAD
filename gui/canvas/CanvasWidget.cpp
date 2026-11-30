@@ -283,7 +283,16 @@ void CanvasWidget::paintDocument(QPainter& painter)
         ctx.resolvedColor = m_doc->resolveColor(*e);
         PrimitiveList list;
         e->buildPrimitives(ctx, list);
-        drawPrimitives(painter, list);
+        // The MASK attenuates: the object stays where it is, at kMaskAlpha, so
+        // what the query left out is still legible (Altium dims, it never hides).
+        if (m_mask && m_mask->masked(id)) {
+            const qreal saved = painter.opacity();
+            painter.setOpacity(saved * query::kMaskAlpha);
+            drawPrimitives(painter, list);
+            painter.setOpacity(saved);
+        } else {
+            drawPrimitives(painter, list);
+        }
     }
 }
 
@@ -312,7 +321,14 @@ void CanvasWidget::composeLayer(QPainter& target, int64_t layerId,
         ctx.resolvedColor = m_doc->resolveColor(*e);
         PrimitiveList list;
         e->buildPrimitives(ctx, list);
-        drawPrimitives(p, list);
+        if (m_mask && m_mask->masked(id)) {
+            const qreal saved = p.opacity();
+            p.setOpacity(saved * query::kMaskAlpha);
+            drawPrimitives(p, list);
+            p.setOpacity(saved);
+        } else {
+            drawPrimitives(p, list);
+        }
     }
     p.end();
     // Layer opacity applies to the composite as a whole (default 100 =
@@ -853,10 +869,12 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
         if (!keep)
             m_selection->clear();
         if (id != kInvalidEntityId) {
-            // Locked layers: visible but not selectable.
+            // Locked layers: visible but not selectable. Masked objects: ditto
+            // (M4 — the mask is dim AND out of reach, QUERY UNMASK lifts it).
             const Entity* e = m_doc->entity(id);
             const Layer* layer = e ? m_doc->layer(e->layerId()) : nullptr;
-            if (!layer || !layer->locked)
+            const bool masked = m_mask && m_mask->masked(id);
+            if ((!layer || !layer->locked) && !masked)
                 m_selection->toggle(id);
         }
     } else {
@@ -870,6 +888,8 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
         if (!keep)
             m_selection->clear();
         for (const EntityId id : ids) {
+            if (m_mask && m_mask->masked(id))
+                continue; // masked: dim and out of reach
             const Entity* e = m_doc->entity(id);
             const Layer* layer = e ? m_doc->layer(e->layerId()) : nullptr;
             if ((!layer || (!layer->locked && layer->visible)))

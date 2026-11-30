@@ -74,6 +74,7 @@ add_executable(vikicad-tests
     test_pcbdoc.cpp
     test_pcb_netlist.cpp
     test_pcb_design.cpp
+    test_query.cpp
     test_pcb_rulesets.cpp
     test_pcb_clearance.cpp
     test_pcb_constraints.cpp
