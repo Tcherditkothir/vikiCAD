@@ -145,6 +145,12 @@ struct ViaStyle {
     bool found = false;
     double diameter = 0.0; // mm, WIDTH
     double hole = 0.0;     // mm, HOLEWIDTH
+    // The rule's own DECLARED range for the barrel's width, when it states one
+    // (MINWIDTH / MAXWIDTH); 0.0 = the rule says nothing. An instance diameter
+    // asked for by the caller is checked against these, so a size the board
+    // itself forbids is refused by name instead of written (issue #16).
+    double minWidth = 0.0;
+    double maxWidth = 0.0;
     QString style;         // VIASTYLE as written ("Through Hole")
     QString rule;          // the rule that answered
     QString ruleSet;       // and the set it came from

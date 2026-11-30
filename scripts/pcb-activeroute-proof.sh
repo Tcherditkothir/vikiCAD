@@ -307,12 +307,100 @@ has  "refusal: a change at the lane's own end is named, not drawn" "$tmp/5c.json
      "outside the stretch this lane runs"
 has  "refusal: nothing was journaled" "$tmp/5c.json" "journal     4 → 4 step(s)"
 
+# ------------------------------------- 6. THE BOARD'S OWN VIA SIZES (issue #16)
+# The board carries 113 barrels in THREE sizes (0.4064 mm x49, 0.5000 x36, 0.6000
+# x28) while its own RoutingVias rule states ONE (0.7000): 113 of 113 differ from
+# the rule, so with the rule alone an existing board cannot be REPRODUCED. `CHANGE
+# … VIA <mm>` names one lane's barrel and the engine checks it against the rule's
+# own MINWIDTH/MAXWIDTH and HOLEWIDTH — so each of the board's three sizes is laid,
+# measured, and read back from a written .PcbDoc, and a size the board forbids is
+# refused by name with nothing journaled. State 5 is untouched: naming NOTHING is
+# still the rule, which is what makes this an added spelling and not a replacement.
+for size in 0.4064 0.5000 0.6000; do
+    "$CLI" open "$BOARD" \
+        --exec "PCBTRACKDEL NET NetD10_1" \
+        --exec "PCBTRACKDEL NET NetD10_2" \
+        --exec "PCBTRACKDEL NET NetD10_4" \
+        --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 CHANGE NetD10_2 32 VIA $size AT 2" \
+        >"$tmp/6-$size.json" 2>&1
+    has  "size $size: ONE barrel of the size ASKED FOR, measured before it was written" \
+         "$tmp/6-$size.json" "vias        1 barrel(s) placed · 1 measured before writing · 0 refused"
+    has  "size $size: the lane's barrel is that size, its drill still the rule's (0.3000 mm)" \
+         "$tmp/6-$size.json" \
+         "via $size mm (drill 0.3000 mm) from RoutingVias at guide point 2 · layer 1→32 · via size asked for, checked against the rule"
+    count_is "size $size: all three nets are still connected" "$tmp/6-$size.json" "· connected" 3
+    has  "size $size: the DRC stays at 0, barrels measured on both layers" "$tmp/6-$size.json" \
+         "DRC         0 violation(s) before → 0 after"
+    has  "size $size: one transaction, one journal step" "$tmp/6-$size.json" \
+         "journal     4 → 5 step(s)"
+done
+# The barrel's size is what the PITCH is computed from — three sizes, three pitches,
+# each the number the rules imply (size/2 + 0.1016 clearance + 0.1000 half-track).
+has "size 0.4064: the pitch follows the barrel — 0.4048 mm apart" "$tmp/6-0.4064.json" \
+    "0.4048 mm apart at guide point 2 (0.4064 mm via diameter"
+has "size 0.5000: the pitch follows the barrel — 0.4516 mm apart" "$tmp/6-0.5000.json" \
+    "0.4516 mm apart at guide point 2 (0.5000 mm via diameter"
+has "size 0.6000: the pitch follows the barrel — 0.5016 mm apart" "$tmp/6-0.6000.json" \
+    "0.5016 mm apart at guide point 2 (0.6000 mm via diameter"
+
+# A barrel asked for that the board itself forbids is named, and nothing is written.
+for bad in 0.2000 8.0; do
+    "$CLI" open "$BOARD" \
+        --exec "PCBTRACKDEL NET NetD10_1" \
+        --exec "PCBTRACKDEL NET NetD10_2" \
+        --exec "PCBTRACKDEL NET NetD10_4" \
+        --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 CHANGE NetD10_2 32 VIA $bad AT 2" \
+        >"$tmp/6-no-$bad.json" 2>&1
+    has  "refusal $bad: the size is judged by the BOARD's own rule, not by the caller" \
+         "$tmp/6-no-$bad.json" \
+         "mm via at guide point 2, but it"
+    has  "refusal $bad: nothing was journaled" "$tmp/6-no-$bad.json" \
+         "unchanged — nothing was journaled"
+    has  "refusal $bad: the journal does not move" "$tmp/6-no-$bad.json" \
+         "journal     4 → 4 step(s)"
+done
+has "refusal 0.2000: the drill is what refuses it — a barrel with no wall" \
+    "$tmp/6-no-0.2000.json" "does not exceed the RoutingVias rule's HOLEWIDTH (0.3000 mm)"
+has "refusal 8.0: the rule's MAXWIDTH is what refuses it (275.5906mil = 7.0000 mm)" \
+    "$tmp/6-no-8.0.json" "above the RoutingVias rule's MAXWIDTH (7.0000 mm)"
+
+# …AND IT RELIT: the board is written back and re-opened, and the barrel the gesture
+# placed is counted at ITS size. The board's own histogram moves 0.5000 from 36 to 37
+# and nothing else moves — a size that reads back is a size that was reproduced.
+"$CLI" open "$BOARD" \
+    --exec "PCBTRACKDEL NET NetD10_1" \
+    --exec "PCBTRACKDEL NET NetD10_2" \
+    --exec "PCBTRACKDEL NET NetD10_4" \
+    --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 CHANGE NetD10_2 32 VIA 0.5000 AT 2" \
+    --exec "QUERY SELECT IsVia" \
+    --exec "EXPORTPCBDOC $tmp/6-size.PcbDoc" >"$tmp/6a.json" 2>&1
+has  "size: the board comes out at 114 bars after the gesture" "$tmp/6a.json" \
+     "114 object(s) match"
+has  "size: the modified board is written back to a .PcbDoc" "$tmp/6a.json" \
+     "EXPORTPCBDOC: wrote"
+[ -s "$tmp/6-size.PcbDoc" ] || { echo "FAIL  size: nothing was written to the .PcbDoc"; fail=$((fail + 1)); }
+
+"$CLI" open "$tmp/6-size.PcbDoc" --save-as "$tmp/6-size.vkd" >"$tmp/6b.json" 2>&1
+"$CLI" query "$tmp/6-size.vkd" --entities >"$tmp/6-ents.json" 2>&1
+python3 - "$tmp/6-ents.json" <<'PY'
+import json,sys,collections
+d=json.load(open(sys.argv[1]))
+vias=[e for e in d["result"]["entities"] if e.get("pcb.role")=="via"]
+c=collections.Counter(round(2*e["geom"]["radius"],4) for e in vias)
+# 49 barrels of 0.4064, 37 of 0.5000 (36 + the one asked for), 28 of 0.6000.
+sys.exit(0 if len(vias)==114 and c[0.4064]==49 and c[0.5]==37 and c[0.6]==28 else 1)
+PY
+pass_or_fail $? "size: relu — 114 barrels, and the 0.5000 count moves 36 → 37 (the one asked for)" \
+    "$tmp/6b.json"
+
 echo
 if [ "$fail" -eq 0 ]; then
     echo "PASS — S5M0PCBA1: the LED bundle routes as before, a net in three islands is"
     echo "       planned as two lanes and refused by name where a via is needed, a chain of"
-    echo "       two connections is laid whole with one undo, and a lane that changes layer"
-    echo "       dives through ONE rule-sized barrel which relit (reads back) from the .PcbDoc."
+    echo "       two connections is laid whole with one undo, a lane that changes layer"
+    echo "       dives through ONE rule-sized barrel which relit (reads back) from the .PcbDoc,"
+    echo "       and each of the board's OWN three barrel sizes is reproduced by name, checked"
+    echo "       against the board's rule, relu at that size — a size the rule forbids refused."
 else
     echo "FAIL — $fail check(s) failed"
 fi

@@ -4,6 +4,76 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — Issue #16 : la taille du via d'une voie est nommable, et bornée par la règle de la carte ✅
+
+**Mandat.** L'issue #16 referme la décision laissée ouverte par PCB-M8v (`t_77a39afb`) : la carte porte
+**113 vias en trois tailles** (0,4064 ×49, 0,5000 ×36, 0,6000 ×28) et sa propre règle `RoutingVias` n'en
+donne **qu'une** (WIDTH 27.5591mil = 0,7000 mm) — donc **113/113** des fûts du fichier diffèrent de la règle,
+et un geste dimensionné par la règle seule peut **redessiner** la carte mais pas la **reproduire**. Le moteur
+était prêt (`ActiveRouteOptions::viaDiameter` existait) ; seule la grammaire manquait.
+
+**Mesuré avant la carte**, sur `S5M0PCBA1` importée (`vikicad-cli open … --save-as`, puis les entités et
+`meta.pcb_design`) :
+
+- les trois tailles ci-dessus, **113 fûts** au total, comptés sur le rayon de chaque cercle ;
+- la règle `RoutingVias` dit aussi ses **bornes** : `MINWIDTH` 11.811mil = **0,3000 mm**, `MAXWIDTH`
+  275.5906mil = **7,0000 mm**, `HOLEWIDTH` 11.811mil = 0,3000 mm ; `HoleSize` donne `MINLIMIT` 0,3000 mm ;
+- **aucun** des 113 fûts importés n'expose de perçage : le modèle ne porte pas de trou sur un via. C'est ce
+  qui fixe la portée honnête de la carte — le **diamètre** peut être un nombre d'instance, le **perçage** non.
+
+**Livré — l'option 2, en ajout, jamais en remplacement.** `CHANGE <net|*> <couche> [VIA <mm>] AT <point>` :
+`VIA` est **optionnel**, donc un appelant qui ne nomme rien obtient exactement le geste de M8v (les états 1–5
+de la preuve sortent inchangés, octet pour octet) ; un appelant qui nomme une taille obtient un fût
+d'instance. C'est la seule façon d'écrire « on reproduit la carte » pour ses 113 fûts, et cela ne retire
+aucune fonction : la règle reste le **défaut**. Si Lex préfère l'option 1 stricte, il suffit de retirer le mot
+`VIA` de la grammaire — le moteur et la mesure ne bougent pas.
+
+1. **La grammaire.** `LaneStack::viaDiameter` (0 = la règle), lu seulement quand `VIA` est le mot suivant la
+   couche, ce qui laisse `CHANGE NetX 32 AT 2` se lire comme avant. Un mot là où un diamètre est attendu est
+   nommé (`'abc' is not a via diameter (a positive number of mm)`), une clause coupée demande la grammaire
+   entière (`give CHANGE <net|*> <layer> [VIA <mm>] AT <guide point>`).
+2. **L'échelle des tailles, du plus large au plus étroit** : le fût de la voie (`CHANGE … VIA`), puis celui
+   du paquet (`ActiveRouteOptions::viaDiameter`), puis la règle. La taille d'instance est vérifiée contre les
+   **bornes de la carte**, pas contre une constante : `HOLEWIDTH` (un fût doit entourer son perçage) puis
+   `MINWIDTH`/`MAXWIDTH`. Un refus est nommé avec la règle, le paramètre et sa valeur, et **rien n'est écrit**
+   (digest immobile, journal immobile). `ViaStyle` porte désormais `minWidth`/`maxWidth`, lus dans la règle.
+3. **Le rapport dit d'où vient la taille** : `via 0.5000 mm (drill 0.3000 mm) from RoutingVias at guide
+   point 2 · layer 1→32 · via size asked for, checked against the rule`. La phrase d'un fût réglé par la
+   règle n'a pas changé d'un caractère — la preuve de M8v l'épingle.
+4. **Un refus nomme sa voie.** `lane.info.lane` est fixé juste après le tri des voies, plus dans la boucle de
+   plan : un refus levé avant elle imprimait `lane -1` (constaté sur le nouveau refus de taille).
+5. **Trois cas de tests** (51 assertions) : la taille demandée sort à 0,4064 exactement (rayon 0,2032, perçage
+   de la règle, provenance `CHANGE VIA`), le pas qui la suit (**0,5032 mm** contre 0,6500 pour un fût de
+   0,7000), les deux refus de bornes + le contrôle qui prouve que 0,40 mm **passe**, et la grammaire.
+
+**Preuve, `scripts/pcb-activeroute-proof.sh` étendu à six états — 81 vérifications (51 avant), rc=0 :**
+
+- état 6, les trois tailles de la carte : chacune posée et mesurée avant écriture, trois nets `connected`,
+  DRC 0 → 0, `journal 4 → 5`, et le pas suit le fût — **0,4048 / 0,4516 / 0,5016 mm** (moitié du fût +
+  0,1016 de règle + 0,10 de piste) ;
+- **relu** : `EXPORTPCBDOC` puis réouverture, l'histogramme du fichier passe de (49, 36, 28) à
+  **(49, 37, 28)** — le fût demandé est celui qui relit, et rien d'autre ne bouge ;
+- refus nommés, rien d'écrit : `VIA 0.2000` → « does not exceed the RoutingVias rule's HOLEWIDTH
+  (0.3000 mm), so the barrel would have no wall » ; `VIA 8.0` → « above the RoutingVias rule's MAXWIDTH
+  (7.0000 mm) » ; `document 491536dd… → 491536dd…`, `journal 4 → 4` dans les deux cas.
+
+**Un piège mesuré.** Faire plonger **les trois** voies du paquet en une passe ne tient pas sur cette carte :
+à 0,6000 le fût de `NetD10_4` touche le cuivre de `NetD10_3` sur la couche 32 (`0.0000 mm` contre `0.1016`
+exigés) et le paquet entier est annulé. C'est pourquoi la preuve fait plonger **une** voie par exécution,
+trois fois, une taille chaque fois : c'est la reproduction qui est prouvée, pas un paquet de trois fûts qui
+n'existe pas sur la carte.
+
+**Limite nommée, pas cachée.** Le perçage reste celui de la règle (0,3000 mm) quelle que soit la taille
+demandée : le document ne porte aucun trou sur un via, donc reproduire le **diamètre** d'une carte est exact,
+son **perçage** non — il faudrait d'abord que le modèle (et `EXPORTPCBDOC`) porte le trou du fût.
+
+Suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **800 cas · 763 verts · 37 sautés ·
+14 114 assertions · 0 échec** (797 cas avant, les 3 neufs sont les miens ; les 37 sautés sont ceux de cet
+environnement, sans GL ni gerbv). `scripts/gui-smoke.sh` sous la même invocation : **ALL GREEN (406
+vérifications)**, quatre phases PCB sautées faute de `~/computer/pcbdoc-ref` sur cette machine.
+
+---
+
 ## 2026-11-30 — PCB-M8g : `ACTIVEROUTE` se trace à la souris (3ᵉ et dernier maillon) ✅
 
 **Mandat.** Troisième maillon de la chaîne `t_463b3213` (parent `t_77a39afb`, enfant de `t_fb746c52`) : le

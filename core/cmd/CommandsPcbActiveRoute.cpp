@@ -16,7 +16,7 @@
 //
 //   ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … [LAYER <n>]
 //               [MODE STOP|WALKAROUND|PUSHSHOVE|CROSS|IGNORE] [GAP <mm>] [NOGLOSS]
-//               [CHANGE <net|*> <layer> AT <guide point>] …
+//               [CHANGE <net|*> <layer> [VIA <mm>] AT <guide point>] …
 //   ACTIVEROUTE            (blank line, or a click on the canvas)
 //                          -> THE GESTURE: the nets come from the SELECTION, each
 //                             click lays one guide vertex, the guide is painted
@@ -38,10 +38,18 @@
 // PCB-M8v — `CHANGE` is the lane's STACK: at guide point `<point>` (counted from
 // 1, the points as typed OR as clicked) that lane's copper moves from `LAYER` to
 // `<layer>` and ONE through via joins the two, sized by the board's own
-// RoutingVias rule. No diameter is typed here: a hard-coded via would be a value
-// the board never stated. `*` names every lane of the bundle; a net name
+// RoutingVias rule. `*` names every lane of the bundle; a net name
 // restricts it, and a later clause overrides an earlier one for the lanes they
 // share.
+//
+// ISSUE #16 — `VIA <mm>` is the OPTIONAL instance size, and it exists because the
+// rule alone cannot REPRODUCE a board: S5M0PCBA1 carries 113 barrels in three
+// sizes (0.4064 x49, 0.5000 x36, 0.6000 x28) while its RoutingVias rule states
+// one (0.7000), so all 113 differ from it. Naming nothing keeps the rule — the
+// historic gesture, byte for byte — and naming a size puts one number in the
+// command, which the ENGINE checks against the board's own limits (the rule's
+// MINWIDTH/MAXWIDTH, and the HOLEWIDTH the barrel must surround) before anything
+// is written: a refused size is named, and nothing is journaled.
 //
 // A NET names a net, not a connection: a net whose copper sits in N islands
 // misses N-1 connections and takes N-1 lanes (PCB-M8c). One NET is therefore a
@@ -143,7 +151,7 @@ private:
     QString openingPrompt() const
     {
         return QStringLiteral("ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … "
-                              "[LAYER <n>] [CHANGE <net|*> <layer> AT <point>] "
+                              "[LAYER <n>] [CHANGE <net|*> <layer> [VIA <mm>] AT <point>] "
                               "[MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] [GAP <mm>] [NOGLOSS] "
                               "— blank / click = draw the guide with the mouse:");
     }
@@ -281,8 +289,8 @@ private:
         if (k == QLatin1String("HOTKEYS") || k == QLatin1String("HELP")) {
             ctx.info(QStringLiteral("ACTIVEROUTE (guide stage): <x,y> or a click adds a "
                                     "vertex · Backspace takes one back · OPTIONS [LAYER <n>] "
-                                    "[MODE <mode>] [GAP <mm>] [CHANGE <net|*> <layer> AT "
-                                    "<point>] [NOGLOSS] · Enter lays the bundle · Esc "
+                                    "[MODE <mode>] [GAP <mm>] [CHANGE <net|*> <layer> [VIA <mm>] "
+                                    "AT <point>] [NOGLOSS] · Enter lays the bundle · Esc "
                                     "abandons it"));
             return Step::cont(InputKind::Point, pointPrompt());
         }
@@ -305,10 +313,11 @@ private:
         if (m_pending == QLatin1String("GAP"))
             return QStringLiteral("Extra gap between lanes, mm:");
         if (m_pending == QLatin1String("CHANGE"))
-            return QStringLiteral("CHANGE <net|*> <layer> AT <guide point> (the point counted "
-                                  "from 1):");
+            return QStringLiteral("CHANGE <net|*> <layer> [VIA <mm>] AT <guide point> (the point "
+                                  "counted from 1; VIA is optional, the board's rule is the "
+                                  "default):");
         return QStringLiteral("Options for this bundle — [LAYER <n>] [MODE <mode>] [GAP <mm>] "
-                              "[NOGLOSS] [CHANGE <net|*> <layer> AT <point>]:");
+                              "[NOGLOSS] [CHANGE <net|*> <layer> [VIA <mm>] AT <point>]:");
     }
 
     Step applyPending(CommandContext& ctx, const InputValue& v)
@@ -434,9 +443,13 @@ private:
             if (key == QLatin1String("CHANGE")) {
                 // PCB-M8v — CHANGE <net|*> <layer> AT <guide point>, the point
                 // counted from 1 as typed (or as clicked — the count is the same).
+                // ISSUE #16 — an OPTIONAL `VIA <mm>` between the layer and AT names
+                // this lane's barrel size; without it the board's RoutingVias rule
+                // decides, which is what every script written before #16 asks for.
                 if (i + 4 >= words.size()) {
-                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: give CHANGE <net|*> <layer> AT "
-                                            "<guide point> — the point counted from 1"));
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: give CHANGE <net|*> <layer> "
+                                            "[VIA <mm>] AT <guide point> — the point counted "
+                                            "from 1"));
                     return false;
                 }
                 pcb::LaneStack st;
@@ -448,6 +461,31 @@ private:
                     ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a copper layer number "
                                             "(1..32)")
                                  .arg(words.at(i)));
+                    return false;
+                }
+                // The instance size is OPTIONAL: `VIA` is read only when it is the
+                // next word, so `CHANGE NetX 32 AT 2` keeps parsing exactly as it did.
+                if (i + 1 < words.size()
+                    && words.at(i + 1).compare(QLatin1String("VIA"), Qt::CaseInsensitive) == 0) {
+                    ++i; // the keyword
+                    if (i + 1 >= words.size()) {
+                        ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: VIA needs a diameter in mm, "
+                                                "e.g. VIA 0.4064"));
+                        return false;
+                    }
+                    bool okVia = false;
+                    const double mm = words.at(++i).toDouble(&okVia);
+                    if (!okVia || !(mm > 0.0)) {
+                        ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a via diameter "
+                                                "(a positive number of mm)")
+                                     .arg(words.at(i)));
+                        return false;
+                    }
+                    st.viaDiameter = mm;
+                }
+                if (i + 2 >= words.size()) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: expected AT <guide point> after "
+                                            "the layer — the point counted from 1"));
                     return false;
                 }
                 if (words.at(++i).toUpper() != QLatin1String("AT")) {

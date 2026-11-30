@@ -2710,7 +2710,7 @@ chaque voie sur **sa** largeur de règle et espacée de **la** clearance de règ
 
 ```
 ACTIVEROUTE NET <nom> NET <nom> … GUIDE <x,y> <x,y> … [LAYER <n>]
-            [CHANGE <net|*> <couche> AT <point du guide>] …
+            [CHANGE <net|*> <couche> [VIA <mm>] AT <point du guide>] …
             [MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] [GAP <mm>] [NOGLOSS]
 ```
 
@@ -2729,6 +2729,7 @@ ACTIVEROUTE NET <nom> NET <nom> … GUIDE <x,y> <x,y> … [LAYER <n>]
 | la preuve que ça relie | après écriture, le **ratsnest** est recalculé par net : `edges=0` est la seule réponse qui vaut « la voie joint ses deux pastilles » |
 | l'annulation | une seule `TransactionScope` : **un** `UNDO` ramène tout le paquet (`journal 1 → 2`) |
 | **changer de couche** (PCB-M8v) | `CHANGE <net|*> <couche> AT <point>` : à ce sommet du guide, la voie de ce net passe de `LAYER` à `<couche>` et **un** via traversant joint les deux, **dimensionné par la règle `RoutingVias`** de la carte (`resolveRouteStyle` → `ViaStyle`) — aucun diamètre tapé. `*` désigne toutes les voies ; un nom de net restreint ; une clause plus tardive l'emporte. Point compté **à partir de 1**, comme le rapport l'imprime |
+| **la taille du via d'une voie** (issue #16) | `CHANGE <net|*> <couche> VIA <mm> AT <point>` — `VIA <mm>` est **optionnel** : sans lui la règle décide (comportement historique, octet pour octet), avec lui c'est une **taille d'instance**, la seule façon de **reproduire** une carte dont les fûts diffèrent de sa propre règle. La valeur est vérifiée contre les bornes **de la carte**, pas contre une constante : `MINWIDTH`/`MAXWIDTH` de la règle `RoutingVias` et son `HOLEWIDTH` (un fût doit entourer son perçage). Un refus est **nommé** (la règle, le paramètre, sa valeur) et rien n'est écrit. Le **perçage reste celui de la règle** : le modèle ne porte aucun trou sur un via (mesuré : aucun des 113 fûts importés n'en expose un), donc seul le diamètre est un nombre d'instance |
 | le pas **au droit d'un changement** | c'est celui du **fût**, pas de la piste : `0,7000` contre `0,2000`, soit 3,5× plus large. Le pas retenu est le plus grand que le couloir exige — piste/piste **et**, à chaque point de changement de la paire, fût/fût ou fût/piste, la clearance de la matrice demandée **sur chaque couche que les deux voies y partagent**. Un paquet qui passait devient illégal exactement là où il plonge : mesuré `0,5516 mm` (0,35 + 0,1016 + 0,10) sur `S5M0PCBA1` |
 | la mesure d'un fût | `probeDisk` : le via est un **disque**, mesuré comme tel (pas la capsule d'un micron qui refusait un via posé à la clearance exacte). Les deux couches jointes sont mesurées, avant écriture, par la **même** fonction que celle qui écrit — un fût accepté en mesure est un fût posé |
 | le DRC et les fûts | `pcb/Drc` mesure un via sur **chaque** couche cuivre qu'il joint (`pcb.via_layers`) : avant M8v un via 1-32 n'était vu que sur la couche 1, donc une piste du dessous pouvait longer un fût et lire « clean ». Le rapport publie `via barrel N via(s) measured on every copper layer they join` |
@@ -2800,11 +2801,34 @@ $CLI open board.PcbDoc --exec "PCBTRACKDEL NET NetD10_1" … \
 
 `QUERY SELECT IsVia` passe de **113 à 114**, `IsVia And InNet('NetD10_2')` de 0 à 1, et après
 `EXPORTPCBDOC` le board relu porte **114 vias**, celui de `NetD10_2` avec **ses deux couches** (`1-32`),
-son lien toujours `edges=0` et un DRC à 0 avec les 114 fûts mesurés sur les deux couches. La **taille du
-via reste la règle** : le fichier de la carte porte trois diamètres (0,4064 ×49, 0,5000 ×36, 0,6000 ×28)
-que sa propre règle `RoutingVias` n'exprime pas (une seule valeur, 0,7000) — reproduire un board existant
-demanderait un `VIA <mm>` d'instance dans la grammaire ; c'est une **décision ouverte**, documentée sur la
-carte, pas tranchée ici : le moteur prend le diamètre en paramètre, la grammaire ne l'écrit pas encore.
+son lien toujours `edges=0` et un DRC à 0 avec les 114 fûts mesurés sur les deux couches.
+
+**Reproduire les tailles de la carte (issue #16), sur `S5M0PCBA1`.** Le fichier porte trois diamètres
+(0,4064 ×49, 0,5000 ×36, 0,6000 ×28) que sa propre règle `RoutingVias` n'exprime pas — une seule valeur,
+0,7000, et `MINWIDTH`/`MAXWIDTH` 0,3000/7,0000 : **113/113** des fûts du fichier diffèrent donc de la règle.
+`VIA <mm>` nomme le fût d'une voie, la règle restant ce qu'un appelant qui ne nomme rien obtient :
+
+```sh
+$CLI open board.PcbDoc --exec "PCBTRACKDEL NET NetD10_1" … \
+     --exec "ACTIVEROUTE NET NetD10_1 NET NetD10_2 NET NetD10_4 \
+             GUIDE 139,52.4 139,55.0 139,55.8 LAYER 1 CHANGE NetD10_2 32 VIA 0.5000 AT 2"
+# vias        1 barrel(s) placed · 1 measured before writing · 0 refused
+# lane 1  NetD10_2  1/1  offset 0.1667 mm · 4 segment(s) · via 0.5000 mm (drill 0.3000 mm)
+#                       from RoutingVias at guide point 2 · layer 1→32 · via size asked for,
+#                       checked against the rule · connected
+# lane 0 / lane 1: the pitch is the BARREL's — 0.4516 mm apart at guide point 2
+# DRC         0 violation(s) before → 0 after
+# journal     4 → 5 step(s)
+```
+
+Les trois tailles de la carte passent, chacune mesurée : `0,4064` → pas de fût **0,4048 mm**, `0,5000` →
+**0,4516**, `0,6000` → **0,5016** (la moitié du fût + 0,1016 de règle + 0,10 de piste), trois nets
+`connected`, DRC 0, `journal 4 → 5`. Après `EXPORTPCBDOC` et relecture, l'histogramme du fichier se
+déplace d'**une** unité — `0,4064` ×49, `0,5000` **×37** (36 + le fût demandé), `0,6000` ×28 — donc la
+taille demandée est celle qui **relit**. Un fût que la carte interdit est refusé nommément et rien n'est
+écrit : `VIA 0.2000` → « it does not exceed the RoutingVias rule's HOLEWIDTH (0.3000 mm), so the barrel
+would have no wall », `VIA 8.0` → « it is above the RoutingVias rule's MAXWIDTH (7.0000 mm) »,
+`document 491536dd… → 491536dd…`, `journal 4 → 4`.
 
 
 **Le filtre (F12), dans l'interface.** Une entrée de requête au-dessus du canevas (`Filtre`), trois gestes,

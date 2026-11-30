@@ -282,6 +282,10 @@ RouteStyle resolveRouteStyle(const Document& doc, const NetClassSet& classes,
         s.via.found = true;
         s.via.diameter = vrule->mm(QStringLiteral("WIDTH"), 0.0);
         s.via.hole = vrule->mm(QStringLiteral("HOLEWIDTH"), 0.0);
+        // The rule's own declared range, read so an INSTANCE size (issue #16) can
+        // be checked against what the board allows instead of against a constant.
+        s.via.minWidth = vrule->mm(QStringLiteral("MINWIDTH"), 0.0);
+        s.via.maxWidth = vrule->mm(QStringLiteral("MAXWIDTH"), 0.0);
         s.via.style = vrule->raw(QStringLiteral("VIASTYLE"));
         s.via.rule = via.ruleName;
         s.via.ruleSet = via.ruleSet;

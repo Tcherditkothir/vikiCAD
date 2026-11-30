@@ -144,9 +144,13 @@ pcb::RuleLibrary libraryWith(double widthMm, double gapMm)
 }
 
 // The same board rules, plus the one a layer change needs: the RoutingVias rule
-// states the barrel's outer diameter and its drill, and NOTHING in this file ever
-// types a via size — the engine asks the rule (PCB-M8v).
-pcb::RuleLibrary libraryWithVia(double widthMm, double gapMm, double viaDia, double viaHole)
+// states the barrel's outer diameter and its drill. By DEFAULT nothing types a via
+// size — the engine asks the rule (PCB-M8v). Issue #16 added the one spelling that
+// does type one (`CHANGE … VIA <mm>`, an instance size), and the rule's own
+// MINWIDTH/MAXWIDTH are what such a size is checked against, so the helper can
+// state them.
+pcb::RuleLibrary libraryWithVia(double widthMm, double gapMm, double viaDia, double viaHole,
+                                double viaMinW = 0.0, double viaMaxW = 0.0)
 {
     pcb::RuleLibrary lib = libraryWith(widthMm, gapMm);
     pcb::DesignRule via = rule(QStringLiteral("RoutingVias"), 1, QStringLiteral("WIDTH"),
@@ -156,6 +160,16 @@ pcb::RuleLibrary libraryWithVia(double widthMm, double gapMm, double viaDia, dou
                                                 + QStringLiteral("mm")));
     via.params.push_back(pcb::makeRuleParam(QStringLiteral("VIASTYLE"),
                                             QStringLiteral("Through Hole")));
+    // The rule's own DECLARED range (issue #16): a board states MINWIDTH/MAXWIDTH,
+    // and an instance size asked for by the caller is checked against them.
+    if (viaMinW > 0.0)
+        via.params.push_back(pcb::makeRuleParam(QStringLiteral("MINWIDTH"),
+                                                QString::number(viaMinW, 'f', 4)
+                                                    + QStringLiteral("mm")));
+    if (viaMaxW > 0.0)
+        via.params.push_back(pcb::makeRuleParam(QStringLiteral("MAXWIDTH"),
+                                                QString::number(viaMaxW, 'f', 4)
+                                                    + QStringLiteral("mm")));
     // libraryWith() hands back a library holding ONE set; add the rule to it.
     for (pcb::RuleSet& s : lib.sets) {
         if (s.name == QLatin1String("board"))
@@ -246,11 +260,13 @@ struct ViaToy {
     SelectionSet selection;
     CommandContext ctx{doc, selection};
     CommandProcessor processor{ctx};
-    ViaToy()
+    // `viaMinW` / `viaMaxW` state the rule's own range; 0 = the rule states none.
+    explicit ViaToy(double viaMinW = 0.0, double viaMaxW = 0.0, double viaHole = 0.3)
     {
         registerBuiltinCommands(processor);
         doc.setPcbDesign(
-            pcb::pcbDesignToJson(allNetsClassSet(), libraryWithVia(0.2, 0.2, 0.7, 0.3)));
+            pcb::pcbDesignToJson(allNetsClassSet(), libraryWithVia(0.2, 0.2, 0.7, viaHole, viaMinW,
+                                                                  viaMaxW)));
         OpenTx tx(doc);
         const double xs[3] = {-0.6, 0.0, 0.6};
         for (int i = 0; i < 3; ++i) {
@@ -797,6 +813,216 @@ TEST_CASE("ACTIVEROUTE dives at a guide point: one via, both layers, one undo",
     CHECK(toy.doc.undoDepth() == undoBefore + 1);
     toy.doc.undo();
     CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+TEST_CASE("ACTIVEROUTE names a lane's via size: the barrel is that size, measured, one undo",
+          "[pcb][activeroute][via-size]")
+{
+    // ISSUE #16 — the board S5M0PCBA1 carries 113 barrels in three sizes while its
+    // RoutingVias rule states one, so "reproduce the board" needs an instance size.
+    // This is that size, on the same toy the rule-sized dive uses: the barrel must
+    // come out EXACTLY as asked (not the rule's 0.7000), the drill stays the rule's
+    // (the model carries no per-via hole), the size is what the PITCH is computed
+    // from, and the report says the number was asked for.
+    ViaToy toy;
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(toy.doc.pcbDesign(), classes, lib, matrix);
+    REQUIRE(pcb::runDrc(toy.doc, classes, lib, matrix).totalViolations() == 0);
+
+    const QString before = queryjson::documentDigest(toy.doc);
+    const int undoBefore = toy.doc.undoDepth();
+
+    pcb::ActiveRouteOptions o = viaBundle();
+    REQUIRE(o.stacks.size() == 1);
+    o.stacks.front().viaDiameter = 0.4064; // one of the board's own three sizes
+
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(toy.doc, o, classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("toy")).toStdString());
+    REQUIRE(rep.ok);
+    CHECK(rep.vias == 1);
+    CHECK(rep.measuredVias == 1);
+
+    REQUIRE(rep.laneDetail.size() == 3);
+    const pcb::ActiveRouteNet& n2 = rep.laneDetail.at(1);
+    CHECK(n2.name == QLatin1String("N2"));
+    CHECK(n2.viaDiameter == Approx(0.4064).margin(1e-9)); // ASKED FOR, not 0.7000
+    CHECK(n2.viaHole == Approx(0.3).margin(1e-9));        // the rule's drill
+    CHECK(n2.viaRule == QLatin1String("RoutingVias"));    // the rule still answered
+    CHECK(n2.viaSizeSource == QLatin1String("CHANGE VIA"));
+    CHECK(n2.connected);
+    CHECK(n2.edgesAfter == 0);
+
+    // The copper object is a circle of the ASKED radius, at the change point.
+    const Entity* via = toy.doc.entity(rep.viasCreated.front());
+    REQUIRE(via);
+    const auto* circle = dynamic_cast<const CircleEntity*>(via);
+    REQUIRE(circle);
+    CHECK(circle->radius() == Approx(0.2032).margin(1e-9));
+    CHECK(circle->center().y == Approx(6.0).margin(1e-6));
+
+    // THE SIZE ENTERED THE PITCH, not only the drawing: 0.4064/2 + 0.2 (clearance)
+    // + 0.1 (half a 0.2 mm track) = 0.5032 mm, against the 0.6500 a 0.7000 barrel
+    // forces on the same bundle — the number the report prints, not an impression.
+    const QString text = pcb::activeRouteToText(rep, QStringLiteral("toy"));
+    CHECK(text.contains(QStringLiteral("0.5032 mm apart at guide point 2 (0.4064 mm via "
+                                       "diameter")));
+
+    // The DRC measures the barrel on both layers, and the board stays clean.
+    CHECK(pcb::runDrc(toy.doc, classes, lib, matrix).viaLayers == 1);
+    CHECK(pcb::runDrc(toy.doc, classes, lib, matrix).totalViolations() == 0);
+
+    // The report distinguishes an asked-for size from a rule-resolved one.
+    CHECK(text.contains(QStringLiteral("via 0.4064 mm (drill 0.3000 mm) from RoutingVias at "
+                                       "guide point 2")));
+    CHECK(text.contains(QStringLiteral("via size asked for, checked against the rule")));
+
+    // ONE undo takes the tracks AND the barrel back, exactly.
+    CHECK(toy.doc.undoDepth() == undoBefore + 1);
+    toy.doc.undo();
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+TEST_CASE("ACTIVEROUTE refuses a named via size the board's own rule forbids, writing nothing",
+          "[pcb][activeroute][via-size]")
+{
+    // ISSUE #16 — a number typed is not a licence. The rule states the range the
+    // board accepts (MINWIDTH 0.3 / MAXWIDTH 0.7 here, as on S5M0PCBA1 where they
+    // are 0.3 and 7.0), and the barrel must also surround the rule's drill. Each
+    // refusal is BY NAME, with the rule, the parameter and its value, and NOTHING
+    // is written — the digest does not move and the journal does not grow.
+    ViaToy toy(0.3, 0.7);
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(toy.doc.pcbDesign(), classes, lib, matrix);
+
+    const QString before = queryjson::documentDigest(toy.doc);
+    const int undoBefore = toy.doc.undoDepth();
+
+    // (a) ABOVE the rule's MAXWIDTH.
+    pcb::ActiveRouteOptions tooBig = viaBundle();
+    tooBig.stacks.front().viaDiameter = 0.9;
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(toy.doc, tooBig, classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(rep.error.toStdString());
+    CHECK_FALSE(rep.ok);
+    CHECK(rep.vias == 0);
+    CHECK(rep.error.contains(QStringLiteral("0.9000 mm via")));
+    CHECK(rep.error.contains(QStringLiteral("above the RoutingVias rule's MAXWIDTH (0.7000 mm)")));
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+    CHECK(toy.doc.undoDepth() == undoBefore);
+
+    // (b) NOT LARGER THAN THE RULE'S DRILL: a barrel with no wall is not a barrel.
+    pcb::ActiveRouteOptions noWall = viaBundle();
+    noWall.stacks.front().viaDiameter = 0.25;
+    rep = pcb::ActiveRouteReport();
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(toy.doc, noWall, classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(rep.error.toStdString());
+    CHECK_FALSE(rep.ok);
+    CHECK(rep.error.contains(QStringLiteral("does not exceed the RoutingVias rule's HOLEWIDTH "
+                                            "(0.3000 mm)")));
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+    CHECK(toy.doc.undoDepth() == undoBefore);
+
+    // (c) BELOW the rule's MINWIDTH while still wider than the drill: with a 0.2 mm
+    //     drill the wall check passes at 0.30 mm, so the RANGE is what refuses it —
+    //     the bound is exercised on its own, not hidden behind the drill one.
+    ViaToy narrow(0.35, 0.7, 0.2);
+    pcb::NetClassSet classes2;
+    pcb::RuleLibrary lib2;
+    pcb::ClearanceMatrix matrix2;
+    pcb::pcbDesignFromJson(narrow.doc.pcbDesign(), classes2, lib2, matrix2);
+    const QString before2 = queryjson::documentDigest(narrow.doc);
+
+    pcb::ActiveRouteOptions tooSmall = viaBundle();
+    tooSmall.stacks.front().viaDiameter = 0.30; // > 0.2 hole, < 0.35 MINWIDTH
+    pcb::ActiveRouteReport small;
+    {
+        TransactionScope tx(narrow.doc, QStringLiteral("ACTIVEROUTE"));
+        small = pcb::activeRoute(narrow.doc, tooSmall, classes2, lib2, matrix2);
+        if (small.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(small.error.toStdString());
+    CHECK_FALSE(small.ok);
+    CHECK(small.error.contains(QStringLiteral("below the RoutingVias rule's MINWIDTH (0.3500 mm)")));
+    CHECK(queryjson::documentDigest(narrow.doc) == before2);
+
+    // (d) THE CONTROL: the same board, a size INSIDE the range, is accepted — which
+    //     is what proves the refusals above are about the bounds and not about
+    //     "any instance size is refused".
+    pcb::ActiveRouteOptions inside = viaBundle();
+    inside.stacks.front().viaDiameter = 0.40;
+    pcb::ActiveRouteReport good;
+    {
+        TransactionScope tx(narrow.doc, QStringLiteral("ACTIVEROUTE"));
+        good = pcb::activeRoute(narrow.doc, inside, classes2, lib2, matrix2);
+        if (good.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(good.error.toStdString());
+    CHECK(good.ok);
+    CHECK(good.laneDetail.at(1).viaDiameter == Approx(0.40).margin(1e-9));
+    CHECK(good.laneDetail.at(1).viaSizeSource == QLatin1String("CHANGE VIA"));
+}
+
+TEST_CASE("ACTIVEROUTE accepts VIA <mm> in the grammar, and refuses a word that is not a size",
+          "[pcb][activeroute][via-size][grammar]")
+{
+    ViaToy toy;
+    // The spelling of issue #16, typed exactly as documented.
+    toy.run(QStringLiteral("ACTIVEROUTE NET N1 NET N2 NET N3 GUIDE 0,10 0,6 0,0 LAYER 1 "
+                           "CHANGE N2 32 VIA 0.4064 AT 2"));
+    CHECK(toy.log().contains(QStringLiteral("via 0.4064 mm")));
+    CHECK(toy.log().contains(QStringLiteral("via size asked for")));
+    CHECK(toy.log().contains(QStringLiteral("· connected")));
+
+    // A word where a diameter belongs is named, and the gesture stops before any
+    // guide is laid (nothing to undo: no transaction was ever opened).
+    ViaToy fresh;
+    fresh.run(QStringLiteral("ACTIVEROUTE NET N1 NET N2 NET N3 GUIDE 0,10 0,6 0,0 LAYER 1 "
+                             "CHANGE N2 32 VIA abc AT 2"),
+              /*strict=*/false);
+    CHECK(fresh.log().contains(
+        QStringLiteral("'abc' is not a via diameter (a positive number of mm)")));
+
+    // A clause cut short is named, not silently dropped: `CHANGE N2 32 VIA` has no
+    // AT and no point, so the grammar asks for the whole clause (with the optional
+    // VIA in it, so the caller sees the spelling).
+    ViaToy empty;
+    empty.run(QStringLiteral("ACTIVEROUTE NET N1 NET N2 NET N3 GUIDE 0,10 0,6 0,0 "
+                             "CHANGE N2 32 VIA"),
+              /*strict=*/false);
+    CHECK(empty.log().contains(QStringLiteral("give CHANGE <net|*> <layer> [VIA <mm>] AT "
+                                              "<guide point>")));
 }
 
 TEST_CASE("ACTIVEROUTE spaces the bundle by the BARREL where it dives, not by the track",

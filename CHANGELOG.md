@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **`ACTIVEROUTE … CHANGE <net|*> <layer> VIA <mm> AT <point>`: a lane's barrel
+  size, so an existing board can be REPRODUCED (issue #16).** `S5M0PCBA1` carries
+  113 vias in three diameters (0.4064 ×49, 0.5000 ×36, 0.6000 ×28) while its own
+  `RoutingVias` rule states one (0.7000 mm, `MINWIDTH`/`MAXWIDTH` 0.3000/7.0000):
+  **113 of 113** barrels differ from the rule, so a gesture sized by the rule alone
+  can re-draw a board but never reproduce it. `VIA <mm>` is **optional**, so the
+  rule stays what a caller who names nothing gets — the M8v gesture, byte for
+  byte — and naming a size puts ONE instance number in the command, which the
+  ENGINE checks against the board's own limits before anything is written: the
+  `RoutingVias` `MINWIDTH`/`MAXWIDTH` range and its `HOLEWIDTH` (a barrel needs a
+  wall). A size the board forbids is refused BY NAME, with the rule, the parameter
+  and its value, and nothing is journaled. The DRILL stays the rule's `HOLEWIDTH`:
+  the document model carries no per-via hole (measured — none of the 113 imported
+  barrels exposes one), so only the diameter is an instance number. The report
+  distinguishes an asked-for size from a rule-resolved one, and the refusal path
+  now names its lane instead of printing `lane -1`. Proof:
+  `scripts/pcb-activeroute-proof.sh` state 6 (81 checks, rc=0) — each of the
+  board's three sizes is laid, measured before writing, and the pitch follows the
+  barrel (0.4064 → 0.4048 mm, 0.5000 → 0.4516, 0.6000 → 0.5016), three nets
+  `connected`, DRC 0 → 0, `journal 4 → 5`; after `EXPORTPCBDOC` and re-read the
+  board's own histogram moves 0.5000 from 36 to 37 and nothing else moves;
+  `VIA 0.2000` (a barrel with no wall) and `VIA 8.0` (above `MAXWIDTH` 7.0000) are
+  refused by name with `journal 4 → 4`. Suite: 800 cases / 0 failed.
+
 - **`ACTIVEROUTE` can be DRAWN with the mouse (PCB-M8g).** The bundle gesture
   existed and was unreachable: no keymap row, no menu entry, `InputKind::Text`
   and nothing else, so the only way to route a bundle was to type it. The command

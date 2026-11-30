@@ -576,10 +576,14 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         return x.info.startOn < y.info.startOn;
     });
     // The connection index is this lane's place in its own net's chain, so the
-    // report and every refusal can say "connection 2 of 5 of NetPIC24F_17".
+    // report and every refusal can say "connection 2 of 5 of NetPIC24F_17". The
+    // lane NUMBER is fixed here too: a refusal raised before the plan loop (the
+    // via size a board forbids, issue #16) has to name its lane, not print "-1".
     QHash<QString, int> ranked;
-    for (Lane& lane : lanes)
-        lane.info.connection = ++ranked[lane.info.name];
+    for (size_t i = 0; i < lanes.size(); ++i) {
+        lanes[i].info.connection = ++ranked[lanes[i].info.name];
+        lanes[i].info.lane = int(i);
+    }
 
     // ------------------------------------------------------------- the stacks
     // PCB-M8v — WHICH LANE CHANGES LAYER, resolved now that a lane knows its place
@@ -596,7 +600,11 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         if (st == nullptr || st->to == 0)
             continue;
         const RouteStyle& style = netStyles[lane.info.name];
-        const double dia = options.viaDiameter > 0.0 ? options.viaDiameter : style.via.diameter;
+        // ISSUE #16 — THE SIZE LADDER, widest scope first: the lane's own instance
+        // size (CHANGE … VIA), then the bundle-wide one, then the board's rule.
+        // A caller who names nothing gets exactly the rule, as before.
+        const double asked = st->viaDiameter > 0.0 ? st->viaDiameter : options.viaDiameter;
+        const double dia = asked > 0.0 ? asked : style.via.diameter;
         if (!style.via.found || !(dia > 0.0)) {
             rep.error = QStringLiteral("NET %1, connection %2 of %3 changes layer at guide point %4, "
                                        "but the board states no via size (%5) — the layer change is "
@@ -611,6 +619,43 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
             publishLanes();
             return rep;
         }
+        // AN INSTANCE SIZE IS CHECKED AGAINST THE BOARD, not against a constant:
+        // a barrel needs a wall around the rule's drill, and the rule states the
+        // range of widths the board itself accepts (MINWIDTH / MAXWIDTH). A size
+        // outside either is refused BY NAME, with the rule, the parameter and its
+        // value, before anything is written — a number typed is not a licence.
+        if (asked > 0.0) {
+            QString why;
+            if (style.via.hole > 0.0 && dia <= style.via.hole + kTol)
+                why = QStringLiteral("it does not exceed the %1 rule's HOLEWIDTH (%2 mm), so the "
+                                     "barrel would have no wall")
+                          .arg(style.via.rule.isEmpty() ? QStringLiteral("RoutingVias")
+                                                        : style.via.rule)
+                          .arg(style.via.hole, 0, 'f', 4);
+            else if (style.via.minWidth > 0.0 && dia < style.via.minWidth - kTol)
+                why = QStringLiteral("it is below the %1 rule's MINWIDTH (%2 mm)")
+                          .arg(style.via.rule.isEmpty() ? QStringLiteral("RoutingVias")
+                                                        : style.via.rule)
+                          .arg(style.via.minWidth, 0, 'f', 4);
+            else if (style.via.maxWidth > 0.0 && dia > style.via.maxWidth + kTol)
+                why = QStringLiteral("it is above the %1 rule's MAXWIDTH (%2 mm)")
+                          .arg(style.via.rule.isEmpty() ? QStringLiteral("RoutingVias")
+                                                        : style.via.rule)
+                          .arg(style.via.maxWidth, 0, 'f', 4);
+            if (!why.isEmpty()) {
+                rep.error = QStringLiteral("NET %1, connection %2 of %3 asks for a %4 mm via at guide "
+                                           "point %5, but %6 — the layer change is refused and "
+                                           "nothing was written")
+                                .arg(lane.info.name)
+                                .arg(lane.info.connection)
+                                .arg(lane.info.connections)
+                                .arg(dia, 0, 'f', 4)
+                                .arg(st->changeAt + 1)
+                                .arg(why);
+                publishLanes();
+                return rep;
+            }
+        }
         lane.toLayer = st->to;
         lane.changeAt = st->changeAt;
         lane.via = style.via;
@@ -621,6 +666,8 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         lane.info.viaHole = style.via.hole;
         lane.info.viaRule = style.via.rule;
         lane.info.viaRuleSet = style.via.ruleSet;
+        lane.info.viaSizeSource = asked > 0.0 ? QStringLiteral("CHANGE VIA")
+                                             : QStringLiteral("the RoutingVias rule");
     }
 
     // ------------------------------------------------------------ the pitch
@@ -1166,6 +1213,11 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                             .arg(n.changeAt)
                             .arg(n.layer)
                             .arg(n.changeLayer);
+                // ISSUE #16 — an INSTANCE size says so, so a barrel reproduced from
+                // a board's file is never mistaken for one the rule resolved. The
+                // sentence above is unchanged when nothing was asked for.
+                if (n.viaSizeSource == QLatin1String("CHANGE VIA"))
+                    line += QStringLiteral(" · via size asked for, checked against the rule");
             }
             if (n.glossedLength > 0.0 && std::fabs(n.glossedLength - n.length) > kTol)
                 line += QStringLiteral(" → %1 mm after the gloss").arg(n.glossedLength, 0, 'f', 4);

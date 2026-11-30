@@ -134,13 +134,19 @@
 //     is nailed to one node. The report says so per lane instead of quietly
 //     leaving a via hanging off its copper.
 //
-// THE VIA'S SIZE IS THE RULE'S, and that is a decision left OPEN on the card:
-// the board this gesture is measured against carries three sizes (0.4064 mm x49,
-// 0.5000 mm x36, 0.6000 mm x28) while its own RoutingVias rule states one
-// (0.7000 mm), so 113 of its 113 barrels differ from the rule. Reproducing an
-// existing board would need an instance size (`VIA <mm>` in the grammar); the
-// engine is ready for it (the diameter is a parameter of the barrel, not a
-// constant), the grammar is not — that spelling waits for the arbitration.
+// THE VIA'S SIZE: THE RULE'S BY DEFAULT, AN INSTANCE SIZE ON REQUEST (issue
+// #16). The board this gesture is measured against carries three sizes (0.4064
+// mm x49, 0.5000 mm x36, 0.6000 mm x28) while its own RoutingVias rule states one
+// (0.7000 mm), so 113 of its 113 barrels differ from the rule: with the rule
+// alone an existing board cannot be REPRODUCED, only re-drawn to the board's
+// stated size. `CHANGE … VIA <mm>` therefore lets a caller name one lane's
+// barrel, and the rule stays what a caller who names nothing gets — option 1 is
+// not replaced, it is the default. The instance size is checked against the
+// board's OWN RoutingVias range (MINWIDTH / MAXWIDTH) and against the rule's
+// HOLEWIDTH (a barrel needs a wall), and a size that fails is refused BY NAME
+// before anything is written. The DRILL is still the rule's HOLEWIDTH: the board
+// model carries no hole on a via at all (measured: none of the 113 imported
+// barrels exposes one), so only the diameter is an instance number.
 namespace viki {
 namespace pcb {
 
@@ -159,6 +165,12 @@ struct LaneStack {
     int to = 0;         // the copper layer after the change; 0 = no change at all
     int changeAt = -1;  // 0-based guide vertex where the layer changes and the via
                         // is placed (the guide's points, duplicates removed)
+    // THIS lane's barrel diameter, mm (issue #16). 0 = the board's RoutingVias
+    // rule decides, which is the historic behaviour; a value > 0 is an INSTANCE
+    // size, for reproducing a board whose own barrels differ from its rule. It is
+    // checked against the rule's MINWIDTH/MAXWIDTH and its HOLEWIDTH and refused
+    // by name when the board does not allow it.
+    double viaDiameter = 0.0;
 };
 
 struct ActiveRouteOptions {
@@ -169,8 +181,10 @@ struct ActiveRouteOptions {
     // whole bundle stays on `layer`, which is the behaviour every earlier caller
     // and every earlier script depends on.
     std::vector<LaneStack> stacks;
-    // An INSTANCE via diameter, mm: 0 = the board's RoutingVias rule decides
-    // (the only spelling the grammar offers today — see the open decision above).
+    // An INSTANCE via diameter for the WHOLE bundle, mm: 0 = the board's
+    // RoutingVias rule decides (the default), > 0 = every barrel of every stack
+    // is this wide unless its own LaneStack names one. The grammar's face of this
+    // is `CHANGE <net|*> <layer> VIA <mm> AT <point>`, per lane (issue #16).
     double viaDiameter = 0.0;
     // How the WRITE pass meets copper it does not own (C1's five modes, RT1's
     // CROSS included). The
@@ -227,10 +241,14 @@ struct ActiveRouteNet {
     int changeAt = 0;
     Vec2d viaAt;
     int vias = 0;
-    double viaDiameter = 0.0; // mm, WIDTH of the RoutingVias rule
-    double viaHole = 0.0;     // mm, HOLEWIDTH
+    double viaDiameter = 0.0; // mm, the barrel's WIDTH — the rule's, or the one asked for
+    double viaHole = 0.0;     // mm, HOLEWIDTH (always the rule's: the model has no per-via hole)
     QString viaRule;
     QString viaRuleSet;
+    // WHERE the diameter came from: "the RoutingVias rule" (nothing was asked for)
+    // or "CHANGE VIA" (an instance size). Printed, so a reproduced size is
+    // distinguishable from a rule-resolved one at a glance.
+    QString viaSizeSource;
     std::vector<EntityId> viaIds;
 };
 
