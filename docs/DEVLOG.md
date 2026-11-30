@@ -4,6 +4,78 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-RT1 : franchir un obstacle (le blocage « ACROSS » mesuré en main) ✅
+
+**Mandat.** La vérification praticien du 2026-11-30 (carte `t_7f02f5e3`, dessinateur sur Vivi) rend ce
+verdict textuel : « utilisable pour du travail réel ; bloque sur le croisement d'obstacle (ACROSS) ».
+C'était le seul geste qu'il nommait comme bloquant, et aucune carte ne le couvrait.
+
+**Ce qui a été mesuré AVANT d'écrire quoi que ce soit.**
+
+- **Le refus a deux formes, et les deux sont nommées** — reproduites sur `S5M0PCBA1`. `WALKAROUND` tire
+  UN chien de fusil à l'offset que l'ensemble bloquant implique ; quand ce couloir unique tombe dans du
+  cuivre : `… refused: the 1.2251 mm detour would leave 0.0000 mm to net OTHER (pad/track) where
+  0.2000 mm are required` ; quand l'obstacle déborde des deux côtés au-delà de la limite :
+  `the detour would have to go 30.4251 mm aside (limit 25.0000 mm)`. `PUSHSHOVE` refuse nommément le
+  franchissement : `track of net +3V3_reg runs ACROSS the candidate: displacing it would never clear a
+  crossing (…) — 0.1016 mm required by track/track`.
+- **Le site du praticien n'est pas celui que la carte supposait.** Sur son propre cluster (D10),
+  `R113.1 → R112.2` **n'est pas bloqué** : `WALKAROUND` le passe (`walked around: 0.5017 mm aside`). Le
+  geste qu'il a rencontré est donc n'importe quel hop franchissant, pas ce couple de pastilles — d'où
+  une mesure de la carte entière plutôt qu'un cas épinglé.
+- **Balayage du board** (paires de pastilles d'un même net, 611 essais, largeur 0,2 mm, angle 90) :
+  `STOP` refuse 535, `WALKAROUND` en refuse encore **507**. C'est la population du blocage ACROSS.
+- **Ce qui marche sur ces 507** : un couple de vias en changeant de couche **38**, un détour élargi
+  **34**, et **435 refus nommés**. La carte est dense, et le mode le dit au lieu de le cacher. Le
+  tableau de bord ne porte que deux couches cuivre (Top/Bottom) : une seule couche d'accueil possible.
+- **Conséquence de mesure, et c'est elle qui décide la sémantique** : le changement de couche seul
+  aurait laissé 469 cas sur 507 sans réponse ; le détour élargi seul, 473. Le mode tente donc **les
+  deux, dans cet ordre** — c'est ce que la main fait dans Altium (elle pose un via et continue) quand
+  aucun couloir latéral n'existe, et c'est ce que les chiffres disent de plus fréquent ici.
+
+**Livré.** `pcb::ConflictMode::Cross` (`pcb/Route.{h,cpp}`), cinquième état de `Shift+R` inséré **après
+`PUSHSHOVE`** (les deux premiers pas de la mémoire musculaire ne bougent pas, `IGNORE` reste le dernier
+avant la boucle parce qu'il est le seul à écrire une violation) :
+
+1. **détour élargi** — le chien de fusil est réessayé des deux côtés à 1×, 1,5×, 2×, 3×, 4× l'enveloppe
+   des règles, jamais au-delà de `kWalkaroundLimit` (25 mm) ;
+2. **changement de couche** — enveloppe de l'obstacle projetée SUR le hop, deux vias posés juste
+   au-delà (reculés d'un diamètre de via si un fût ne tient pas), la course écrite sur une autre couche
+   cuivre du document, puis remontée.
+
+Chaque morceau **et les deux fûts** passent `probeSegment` avant la première écriture ; un refus
+n'écrit RIEN (ni segment, ni via, ni demi-hop). Le rapport compte séparément `crossDetours`,
+`crossings`, `crossedVias` et nomme la route (`1→32 by 2 vias`). Grammaire : `PCBROUTE CONFLICT CROSS`,
+mot-clé `CONFLICT` puis `CROSS`/`ACROSS`/`THROUGH` en geste. `docs/AGENT.md` et `docs/KEYMAP.md` à jour.
+
+**Preuve.** `tests/test_pcb_cross.cpp` (6 cas, 105 assertions) :
+- mur de 60 mm traversant le hop : `STOP`, `WALKAROUND` et `PUSHSHOVE` refusent chacun avec leur
+  message, digest inchangé — **puis `CROSS` passe** (via pair 1-32 à ±0,725 mm, course sur la couche
+  32), le **ratsnest du net passe de 1 à 0** (la continuité électrique, et rien d'autre), `PCBDRC`
+  0 violation, et **un seul UNDO** ramène le digest d'origine et supprime les deux vias ;
+- détour élargi : le chien de fusil unique tombe dans une pastille, la recherche prend 2,45 mm au lieu
+  de 1,2251 ;
+- refus : même mur sur les deux couches → refus nommé (`no lateral offset clears the copper …; no layer
+  change clears it either: the run on layer 32 would leave 0.0000 mm to net OTHER2`), digest inchangé,
+  zéro via orpheline ;
+- carte réelle : `NetPIC24F_4` (`PicKit.4 → PIC24F.4`) — les trois modes historiques refusent, `CROSS`
+  franchit (**3 segments, 2 vias, couche 32**), `PCBDRC` **0 violation avant et après** (133 687 paires
+  comparées), ratsnest du net à 0 avant/après (le board est déjà routé : le 1→0 se prouve dans le cas
+  jouet, même chemin de code), UNDO restaure le digest et retire les deux fûts ;
+- un hop sans issue (`TOF_AVD.1 → C7.2`) est refusé en nommant les deux voies épuisées.
+
+Suite complète : **784 cas · 775 verts · 9 sautés · 19 389 assertions · 0 échec** (debug, BigB,
+2026-11-30) — avant : 778 · 769 · 9 · 19 278. Aucune assertion existante affaiblie : la seule mise à
+jour de contrat est le cycle de `Shift+R`, qui passe de 4 à 5 états et reste asserté état par état.
+
+**Limites nommées, dans le code.** Le via de franchissement est un via **traversant** (le document ne
+porte pas de borgne/enterré) ; les stations sont reculées d'au plus deux diamètres de via (un
+environnement plus serré est un refus, pas une recherche) ; les **pours (`region`/`region_hole`) ne sont
+pas mesurés par le DRC** (lignes 215-218 de `pcb/Drc.cpp`), donc franchir un plan de cuivre n'est pas
+une question que la sonde sait poser aujourd'hui — c'est le prochain écart à chiffrer, pas un acquis.
+
+---
+
 ## 2026-11-30 — Issue #15 : `REPOSITION` prend une sélection PCB pure, et le refus nomme les trois voies ✅
 
 **Mandat.** Issue GitHub #15, rapportée depuis un test praticien sur un vrai board Altium :

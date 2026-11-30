@@ -523,16 +523,27 @@ TEST_CASE("conflict: the mode is an option, a keyword and Shift+R", "[pcb][c1][c
     CHECK(b->scope == KeyScope::Route);
     CHECK(map.byChord(QStringLiteral("Shift+R")) == b);
 
-    // The cycle is Altium's order, and it comes back to the default.
+    // The cycle is Altium's order with CROSS added after PushAndShove — the two
+    // steps a hand has already learned (Stop → Walkaround → PushAndShove) do not
+    // move, and IGNORE stays last before the loop, because it is the only mode
+    // that writes a violation (PCB-RT1, contract change documented in DEVLOG).
     CHECK(pcb::nextConflictMode(pcb::ConflictMode::Stop) == pcb::ConflictMode::Walkaround);
     CHECK(pcb::nextConflictMode(pcb::ConflictMode::Walkaround) == pcb::ConflictMode::PushShove);
-    CHECK(pcb::nextConflictMode(pcb::ConflictMode::PushShove) == pcb::ConflictMode::Ignore);
+    CHECK(pcb::nextConflictMode(pcb::ConflictMode::PushShove) == pcb::ConflictMode::Cross);
+    CHECK(pcb::nextConflictMode(pcb::ConflictMode::Cross) == pcb::ConflictMode::Ignore);
     CHECK(pcb::nextConflictMode(pcb::ConflictMode::Ignore) == pcb::ConflictMode::Stop);
     pcb::ConflictMode parsed = pcb::ConflictMode::Stop;
     CHECK(pcb::parseConflictMode(QStringLiteral("push&shove"), parsed));
     CHECK(parsed == pcb::ConflictMode::PushShove);
+    // The crossing mode answers to the word the gesture has in the trade, and to
+    // the two a router's vocabulary offers for it.
+    CHECK(pcb::parseConflictMode(QStringLiteral("cross"), parsed));
+    CHECK(parsed == pcb::ConflictMode::Cross);
+    CHECK(pcb::parseConflictMode(QStringLiteral("ACROSS"), parsed));
+    CHECK(parsed == pcb::ConflictMode::Cross);
+    CHECK(pcb::conflictModeName(pcb::ConflictMode::Cross) == QLatin1String("CROSS"));
     CHECK(pcb::parseConflictMode(QStringLiteral("nonsense"), parsed) == false);
-    CHECK(parsed == pcb::ConflictMode::PushShove); // an unknown word changes nothing
+    CHECK(parsed == pcb::ConflictMode::Cross); // an unknown word changes nothing
 
     // The inline form: the mode is read, the shove happens, the report says so.
     Rig rig;

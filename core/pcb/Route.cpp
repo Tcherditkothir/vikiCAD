@@ -136,6 +136,8 @@ QString conflictModeName(ConflictMode mode)
         return QStringLiteral("WALKAROUND");
     case ConflictMode::PushShove:
         return QStringLiteral("PUSHSHOVE");
+    case ConflictMode::Cross:
+        return QStringLiteral("CROSS");
     case ConflictMode::Ignore:
         return QStringLiteral("IGNORE");
     case ConflictMode::Stop:
@@ -169,6 +171,14 @@ bool parseConflictMode(const QString& text, ConflictMode& out)
         out = ConflictMode::Ignore;
         return true;
     }
+    // The words a hand reaches for when what it wants is to get ACROSS: the word
+    // the practitioner used for the gesture ("croisement d'obstacle"), and the
+    // two a router's vocabulary offers for it.
+    if (t == QLatin1String("CROSS") || t == QLatin1String("ACROSS")
+        || t == QLatin1String("THROUGH")) {
+        out = ConflictMode::Cross;
+        return true;
+    }
     return false;
 }
 
@@ -180,6 +190,8 @@ ConflictMode nextConflictMode(ConflictMode mode)
     case ConflictMode::Walkaround:
         return ConflictMode::PushShove;
     case ConflictMode::PushShove:
+        return ConflictMode::Cross;
+    case ConflictMode::Cross:
         return ConflictMode::Ignore;
     case ConflictMode::Ignore:
         break;
@@ -758,6 +770,317 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
         return out;
     }
 
+    if (mode == ConflictMode::Cross) {
+        // ---- CROSS: through the obstruction, by the cheapest measured route.
+        // Two routes, in the order the board's own measurement dictates: a wider
+        // lateral dogleg (what clears most real cases — the single offset
+        // WALKAROUND picks often lands in other copper), then a layer change (a
+        // via pair and a run on another copper layer, the gesture a hand makes in
+        // Altium). Nothing is written unless EVERY piece of the chosen route
+        // passes the probe, barrels included.
+        const Vec2d d = b - a;
+        const double len = d.length();
+        const Vec2d u = d / len;
+        const Vec2d n = u.perp();
+
+        // The extent of the blocking set, projected on one axis (mm from `a`):
+        // on `n` it is the lateral envelope WALKAROUND reads, on `u` it is where
+        // the obstruction starts and ends ALONG the hop.
+        const auto extent = [&](const Vec2d& axis, double extra, double& lo, double& hi) {
+            bool any = false;
+            for (const BlockingCopper& bk : inTheWay) {
+                const double pad = bk.radius + bk.required + width / 2.0 + extra + kConflictSafety;
+                const auto widen = [&](double s) {
+                    lo = any ? std::min(lo, s - pad) : s - pad;
+                    hi = any ? std::max(hi, s + pad) : s + pad;
+                    any = true;
+                };
+                if (bk.circle) {
+                    widen((bk.points.front() - a).dot(axis));
+                } else {
+                    for (const Vec2d& p : bk.points)
+                        widen((p - a).dot(axis));
+                }
+            }
+            return any;
+        };
+
+        // Writes a whole path, each piece measured first; a piece the probe
+        // refuses takes back everything this path already wrote, so a refusal
+        // never leaves half a hop behind.
+        const auto writePath = [&](const std::vector<Vec2d>& path) {
+            std::vector<EntityId> written;
+            double length = 0.0;
+            for (size_t i = 0; i + 1 < path.size(); ++i) {
+                if ((path[i + 1] - path[i]).lengthSq() <= kTol * kTol)
+                    continue;
+                const SegmentPlacement sp = placeSegment(doc, path[i], path[i + 1], width, net,
+                                                        layer, false, classes, rules, matrix);
+                if (!sp.accepted) {
+                    for (const EntityId id : written)
+                        doc.removeEntity(id);
+                    return std::pair<bool, QString>{false, sp.detail};
+                }
+                written.push_back(sp.id);
+                length += (path[i + 1] - path[i]).length();
+            }
+            out.ids = written;
+            out.length = length;
+            return std::pair<bool, QString>{!written.empty(), QString()};
+        };
+
+        const auto dedupe = [&](const std::vector<Vec2d>& pts) {
+            std::vector<Vec2d> path;
+            for (const Vec2d& p : pts)
+                if (path.empty() || (p - path.back()).lengthSq() > kTol * kTol)
+                    path.push_back(p);
+            return path;
+        };
+
+        // ---- route 1: a WIDER DETOUR, both sides, growing offsets.
+        double sideLo = 0.0, sideHi = 0.0;
+        if (extent(n, 0.0, sideLo, sideHi)) {
+            const bool nearIsHi = sideHi > kConflictSafety && !(sideLo < -kConflictSafety
+                                                              && std::abs(sideLo) < sideHi);
+            const double first = nearIsHi ? sideHi : sideLo;
+            std::vector<double> offsets;
+            for (const double k : {1.0, 1.5, 2.0, 3.0, 4.0}) {
+                for (const double sign : {1.0, -1.0}) {
+                    const double t = first * k * sign;
+                    if (std::abs(t) < kConflictSafety || std::abs(t) > kWalkaroundLimit)
+                        continue;
+                    offsets.push_back(t);
+                }
+            }
+            QString lastWhy;
+            for (const double t : offsets) {
+                const std::vector<Vec2d> path =
+                    dedupe({a, a + n * t, b + n * t, b});
+                QString why;
+                if (!plannedGeometryClears(doc, path, width, net, layer, classes, rules, matrix,
+                                           why)) {
+                    lastWhy = why;
+                    continue;
+                }
+                const auto written = writePath(path);
+                if (!written.first) {
+                    lastWhy = written.second;
+                    continue;
+                }
+                out.accepted = true;
+                out.crossDetour = true;
+                out.marginMeasured = false;
+                out.margin = 0.0;
+                out.detail = QStringLiteral("crossed by a detour: %1 mm aside, %2 segment(s) — the "
+                                            "single dogleg lands in copper, this one does not")
+                                 .arg(std::abs(t), 0, 'f', 4)
+                                 .arg(int(out.ids.size()));
+                return out;
+            }
+            out.detail = QStringLiteral("no lateral offset clears the copper (the nearest side is "
+                                        "%1 mm out, past the %2 mm limit, or the run lands in "
+                                        "other copper: %3)")
+                             .arg(std::abs(first), 0, 'f', 4)
+                             .arg(kWalkaroundLimit, 0, 'f', 4)
+                             .arg(lastWhy.isEmpty() ? QStringLiteral("no free run") : lastWhy);
+            // NOT a return: a layer change may still cross it.
+        }
+
+        // ---- route 2: a LAYER CHANGE. The hop dives through a via just before
+        // the obstruction, runs on another copper layer, and comes back up.
+        const RouteStyle style = resolveRouteStyle(doc, classes, rules, net, layer);
+        if (!(style.via.diameter > 0.0)) {
+            if (out.detail.isEmpty())
+                out.detail = QStringLiteral("no layer to cross to, and the board states no via "
+                                            "size (RoutingVias)");
+            else
+                out.detail += QStringLiteral("; and the board states no via size (RoutingVias)");
+            return out;
+        }
+        double alongLo = 0.0, alongHi = 0.0;
+        if (!extent(u, style.via.diameter / 2.0, alongLo, alongHi)) {
+            if (out.detail.isEmpty())
+                out.detail = QStringLiteral("the candidate is blocked, but no obstacle could be "
+                                            "measured along it");
+            return out;
+        }
+        std::vector<int> alternatives;
+        for (int n2 = 1; n2 <= 32; ++n2) {
+            if (n2 == layer)
+                continue;
+            if (doc.layerByName(pcbLayerInfo(n2).name))
+                alternatives.push_back(n2);
+        }
+        if (alternatives.empty()) {
+            // A document that has not declared its stack is still an Altium board:
+            // the two outer layers are where a through via lands.
+            if (layer != 32)
+                alternatives.push_back(32);
+            if (layer != 1)
+                alternatives.push_back(1);
+        }
+        // The two stations, moved outward along the hop until a barrel fits there
+        // — never through the obstacle (the station leaves the envelope outward).
+        const double inch = style.via.diameter + kConflictSafety;
+        const double guard = std::min(0.05, len * 0.1);
+        QString bestRefusal;
+        int bestLayer = 0;
+        for (const int alt : alternatives) {
+            double s0 = 0.0, s1 = 0.0;
+            bool laid = false;
+            QString why;
+            for (int k = 0; k < 3 && !laid; ++k) {
+                s0 = alongLo - (inch * k) - kConflictSafety;
+                s1 = alongHi + (inch * k) + kConflictSafety;
+                if (s0 < guard || s1 > len - guard) {
+                    why = QStringLiteral("the two barrels would not fit inside a %1 mm hop")
+                              .arg(len, 0, 'f', 4);
+                    break;
+                }
+                const Vec2d v1 = a + u * s0;
+                const Vec2d v2 = a + u * s1;
+                // Every piece is measured before the first is written.
+                const ClearanceProbe run =
+                    probeSegment(doc, v1, v2, width, net, alt, classes, rules, matrix);
+                if (run.measured && run.margin < -kDrcEps) {
+                    why = QStringLiteral("the run on layer %1 would leave %2 mm to net %3 (%4), "
+                                         "%5 mm required")
+                              .arg(alt)
+                              .arg(run.distance, 0, 'f', 4)
+                              .arg(run.netB)
+                              .arg(run.pair)
+                              .arg(run.required, 0, 'f', 4);
+                    continue;
+                }
+                const ClearanceProbe q1 =
+                    probeSegment(doc, a, v1, width, net, layer, classes, rules, matrix);
+                if (q1.measured && q1.margin < -kDrcEps) {
+                    why = QStringLiteral("the run up to the first via would leave %1 mm to net %2 "
+                                         "(%3), %4 mm required")
+                              .arg(q1.distance, 0, 'f', 4)
+                              .arg(q1.netB)
+                              .arg(q1.pair)
+                              .arg(q1.required, 0, 'f', 4);
+                    continue;
+                }
+                const ClearanceProbe q3 =
+                    probeSegment(doc, v2, b, width, net, layer, classes, rules, matrix);
+                if (q3.measured && q3.margin < -kDrcEps) {
+                    why = QStringLiteral("the run down from the second via would leave %1 mm to net "
+                                         "%2 (%3), %4 mm required")
+                              .arg(q3.distance, 0, 'f', 4)
+                              .arg(q3.netB)
+                              .arg(q3.pair)
+                              .arg(q3.required, 0, 'f', 4);
+                    continue;
+                }
+                // The barrels, as the capsule they are to within a micron.
+                const double micro = 1e-3;
+                bool barrelFits = true;
+                for (const Vec2d& p : {v1, v2}) {
+                    for (const int l : {layer, alt}) {
+                        const ClearanceProbe bq = probeSegment(
+                            doc, p - Vec2d{micro / 2.0, 0.0}, p + Vec2d{micro / 2.0, 0.0},
+                            style.via.diameter, net, l, classes, rules, matrix);
+                        if (bq.measured && bq.margin < -kDrcEps) {
+                            why = QStringLiteral("a barrel would leave %1 mm to net %2 (%3), %4 mm "
+                                                 "required on layer %5")
+                                      .arg(bq.distance, 0, 'f', 4)
+                                      .arg(bq.netB)
+                                      .arg(bq.pair)
+                                      .arg(bq.required, 0, 'f', 4)
+                                      .arg(l);
+                            barrelFits = false;
+                            break;
+                        }
+                    }
+                    if (!barrelFits)
+                        break;
+                }
+                if (!barrelFits)
+                    continue;
+
+                // Write: the two barrels, then the three pieces. Any refusal takes
+                // the whole crossing back.
+                std::vector<EntityId> made;
+                const ViaPlacement vp1 = placeVia(doc, v1, net, layer, alt, style.via, classes,
+                                                  rules, matrix, false);
+                if (!vp1.accepted) {
+                    why = vp1.detail;
+                    continue;
+                }
+                made.push_back(vp1.id);
+                const ViaPlacement vp2 = placeVia(doc, v2, net, layer, alt, style.via, classes,
+                                                  rules, matrix, false);
+                if (!vp2.accepted) {
+                    for (const EntityId id : made)
+                        doc.removeEntity(id);
+                    why = vp2.detail;
+                    continue;
+                }
+                made.push_back(vp2.id);
+                // `writePath` only knows the route's own layer, so the three pieces
+                // of a crossing are laid here, each on ITS layer.
+                std::vector<EntityId> pieces;
+                QString pieceWhy;
+                double total = 0.0;
+                const std::vector<Vec2d> pts = dedupe({a, v1, v2, b});
+                for (size_t i = 0; i + 1 < pts.size(); ++i) {
+                    // 0: a→v1 on `layer`; 1: v1→v2 on `alt`; 2: v2→b on `layer`.
+                    const int l = (i == 1) ? alt : layer;
+                    const SegmentPlacement sp =
+                        placeSegment(doc, pts[i], pts[i + 1], width, net, l, false, classes, rules,
+                                     matrix);
+                    if (!sp.accepted) {
+                        pieceWhy = sp.detail;
+                        break;
+                    }
+                    pieces.push_back(sp.id);
+                    total += (pts[i + 1] - pts[i]).length();
+                }
+                if (!pieceWhy.isEmpty() || pieces.size() != pts.size() - 1) {
+                    for (const EntityId id : pieces)
+                        doc.removeEntity(id);
+                    for (const EntityId id : made)
+                        doc.removeEntity(id);
+                    why = pieceWhy.isEmpty() ? QStringLiteral("a piece of the crossing was refused")
+                                             : pieceWhy;
+                    continue;
+                }
+                out.accepted = true;
+                out.crossed = true;
+                out.crossLayer = alt;
+                out.viaIds = made;
+                out.ids = pieces;
+                out.length = total;
+                out.marginMeasured = false;
+                out.margin = 0.0;
+                out.detail = QStringLiteral("crossed: via pair %1-%2 at (%3, %4) and (%5, %6), "
+                                            "the run laid on layer %7")
+                                 .arg(layer)
+                                 .arg(alt)
+                                 .arg(v1.x, 0, 'f', 3)
+                                 .arg(v1.y, 0, 'f', 3)
+                                 .arg(v2.x, 0, 'f', 3)
+                                 .arg(v2.y, 0, 'f', 3)
+                                 .arg(alt);
+                laid = true;
+                bestLayer = alt;
+            }
+            if (laid)
+                return out;
+            if (bestRefusal.isEmpty())
+                bestRefusal = why;
+        }
+        if (!out.detail.isEmpty())
+            out.detail += QStringLiteral("; no layer change clears it either: ");
+        out.detail += bestRefusal.isEmpty()
+                          ? QStringLiteral("no other copper layer could carry the crossing")
+                          : bestRefusal;
+        (void)bestLayer;
+        return out;
+    }
+
     // ---- PUSHSHOVE: displace the blocking tracks, ends anchored, and write the
     // candidate only once the board - as the shove leaves it - passes.
     struct Applied {
@@ -1058,6 +1381,36 @@ RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet
                                     .arg(to.y, 0, 'f', 3)
                                     .arg(sp.detail);
             }
+            // CROSS (PCB-RT1): the hop went through. Counted apart from a
+            // walkaround, because "it crossed" and "it went round" are different
+            // answers to the same question — and the crossing's barrels belong to
+            // the route's via list, so ONE undo and the DRC see them.
+            if (sp.crossDetour) {
+                rep.crossDetours += 1;
+                rep.messages << QStringLiteral("segment (%1, %2) → (%3, %4) %5")
+                                    .arg(from.x, 0, 'f', 3)
+                                    .arg(from.y, 0, 'f', 3)
+                                    .arg(to.x, 0, 'f', 3)
+                                    .arg(to.y, 0, 'f', 3)
+                                    .arg(sp.detail);
+            }
+            if (sp.crossed) {
+                rep.crossings += 1;
+                rep.crossedVias += int(sp.viaIds.size());
+                rep.vias += int(sp.viaIds.size());
+                for (const EntityId id : sp.viaIds)
+                    rep.viasCreated.push_back(id);
+                rep.crossRoutes << QStringLiteral("%1→%2 by %3 vias")
+                                       .arg(layer)
+                                       .arg(sp.crossLayer)
+                                       .arg(int(sp.viaIds.size()));
+                rep.messages << QStringLiteral("segment (%1, %2) → (%3, %4) %5")
+                                    .arg(from.x, 0, 'f', 3)
+                                    .arg(from.y, 0, 'f', 3)
+                                    .arg(to.x, 0, 'f', 3)
+                                    .arg(to.y, 0, 'f', 3)
+                                    .arg(sp.detail);
+            }
             if (sp.shoved) {
                 for (const ShoveRecord& r : sp.shoves) {
                     rep.shoved += 1;
@@ -1271,6 +1624,15 @@ QString routeToText(const RouteReport& r, const QString& source)
                               "extra segment(s)")
                    .arg(r.walkarounds)
                    .arg(r.walkaroundSegments);
+    if (r.crossDetours > 0)
+        out << QStringLiteral("  crossed    %1 hop(s) cleared by a WIDER detour — the single "
+                              "dogleg the rules imply landed in copper")
+                   .arg(r.crossDetours);
+    if (r.crossings > 0)
+        out << QStringLiteral("  crossed    %1 hop(s) went THROUGH by a layer change, %2 via(s): %3")
+                   .arg(r.crossings)
+                   .arg(r.crossedVias)
+                   .arg(r.crossRoutes.join(QStringLiteral(" · ")));
     if (r.ignored > 0)
         out << QStringLiteral("  ignored    %1 segment(s) written in spite of the probe (conflict "
                               "mode IGNORE) — PCBDRC names them")

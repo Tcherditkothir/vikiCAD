@@ -89,6 +89,7 @@ add_executable(vikicad-tests
     test_pcb_inspect.cpp
     test_pcb_ratsnest.cpp
     test_pcb_route.cpp
+    test_pcb_cross.cpp
     test_pcb_pushshove.cpp
     test_pcb_activeroute.cpp
     test_pcb_drag.cpp

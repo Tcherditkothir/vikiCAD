@@ -1904,12 +1904,25 @@ an assembly exploded across the scene).
   `PUSHSHOVE` (an obstacle straight track is displaced perpendicularly by
   `required − measured`, its two ends re-anchored by shoulders, accepted only if the
   probe then passes, otherwise refused by name with the object and the rule and the
-  board left exactly as it was) and `IGNORE` (`FORCE` as a mode: written, and
-  `PCBDRC` names it). The mode is in the route report (`conflict   PUSHSHOVE`) and in
-  the gesture prompt, so `query ui` reads it without a screenshot. Named limits, in
-  `pcb/Route.h`: the shove moves straight two-vertex tracks only (a pad, a via, a
-  pour or a bend cannot be pushed) and an obstacle running ACROSS the candidate is
-  refused rather than faked; the detour is a dogleg, capped at 25 mm.
+  board left exactly as it was), `CROSS` (the hop goes **through** the obstruction:
+  the dogleg is re-tried on both sides at growing offsets — 1×, 1.5×, 2×, 3×, 4× the
+  envelope the rules imply, never past 25 mm — and, when no lateral offset is free,
+  the hop dives through a via pair and runs on another copper layer of the board,
+  which is the gesture a hand makes in Altium; every piece and both barrels are
+  measured before the first one is written, so a crossing that cannot be measured
+  is refused by name and nothing is left behind) and `IGNORE` (`FORCE` as a mode:
+  written, and `PCBDRC` names it). The mode is in the route report (`conflict
+  PUSHSHOVE`, then `crossed    1 hop(s) went THROUGH by a layer change, 2 via(s)`)
+  and in the gesture prompt, so `query ui` reads it without a screenshot. `CROSS` is
+  the answer to the one gesture the practitioner named as blocking (« croisement
+  d'obstacle (ACROSS) », 2026-11-30). Named limits, in `pcb/Route.h`: the shove moves
+  straight two-vertex tracks only (a pad, a via, a pour or a bend cannot be pushed)
+  and an obstacle running ACROSS the candidate is refused rather than faked; the
+  detour is a dogleg, capped at 25 mm; a crossing via is a THROUGH via (the document
+  has no blind/buried barrel). Measured on `S5M0PCBA1` (2026-11-30): of the hops that
+  `STOP` and `WALKAROUND` both refuse, `CROSS` clears 38 by a layer change and 34 by
+  a wider detour, and refuses the other 435 by name — the board is dense, and the
+  mode says so instead of pretending.
   **`GLOSS` (Altium's `Ctrl+Shift+G`) retraces the copper inside the running
   gesture**, through `pcb/Gloss.h`, without leaving the route: the default scope is
   the copper THIS gesture has laid, and `Tab` — while the gloss is the last thing
