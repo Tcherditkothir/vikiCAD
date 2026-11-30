@@ -22,9 +22,12 @@ est en **degrés** (0/90/270 ; 71 textes sur 98 n'ont pas la rotation de leur co
 les 8 textes de la couche 34 (bottom overlay, miroir dans le fichier) ne sortaient pas non plus.
 
 **Deuxième cause trouvée en chemin.** `Reader::addArc` lisait les angles d'arc comme des **radians** : les 23
-arcs de PCBA1 sont tous des cercles complets écrits `0 … 360`, donc 360 rad = 57 tours tracés en 16 points — un
-gribouillis en étoile à la place du cercle (7 en top overlay, 4 en bottom, 12 sur les mécaniques). Le Gerber les
-trace comme des cercles parfaits. Corrigé : degrés, et un balayage nul ou négatif vaut un tour complet.
+arcs de PCBA1 et les 40 de PCBB1 sont tous des cercles complets ou des arcs partiels écrits en **degrés**
+(`0 … 360` sur les couches 33/34/69/71 ; PCBB1 porte en plus 4 arcs partiels sur la couche 74 —
+179,99 → 270,01°, 266,20 → 356,21°, 179,99 → 267,44°, 278,43 → 0,01° — que 14 tours de rayon trahissaient). Le
+Gerber les trace comme des cercles et des arcs propres. Corrigé : degrés, et un balayage nul ou négatif vaut un
+tour complet. **Aucun de ces arcs ne porte de net** (`0xFFFF` partout) : c'est de l'artwork, pas du cuivre, donc
+`PCBDRC` ne bouge pas d'un chiffre — vérifié ci-dessous.
 
 **Instrument de mesure** (livré, rejouable) : `scripts/pcb-silk-alignment.py`. Il cale les deux référentiels sur
 l'**artwork seul** (pistes + arcs de la couche), prend pour encre de texte tout ce que le Gerber trace et que
