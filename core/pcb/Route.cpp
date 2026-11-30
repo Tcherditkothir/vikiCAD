@@ -423,7 +423,7 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
     }
     out.probe = probeSegment(doc, a, b, width, net, layer, classes, rules, matrix);
     if (out.probe.measured && out.probe.margin < -kDrcEps && !force) {
-        out.detail = QStringLiteral("refused: %1 mm to net %2 (%3), %4 mm required by the rules")
+        out.detail = QStringLiteral("%1 mm to net %2 (%3), %4 mm required by the rules")
                          .arg(out.probe.distance, 0, 'f', 4)
                          .arg(out.probe.netB)
                          .arg(out.probe.pair)
