@@ -142,6 +142,22 @@ rend `ok:true` avec `1 net(s)` dans le message d'import **et** la ligne de synth
 exige la ligne produite par `PCBRATSNEST`. Pour un test de ratsnest, **prendre `edge\(s\)`** :
 l'import seul ne prouve pas que le calcul tourne.
 
+```sh
+# 3) la ligne que ce gabarit prescrit, jouée pour de vrai (2026-11-30 13:30:27, rc=0 en 4 s)
+scripts/vikicad-maj.sh --verify --proof "PCBRATSNEST => edge\(s\)" \
+    --doc /home/lex/LSB_LexSecondBrain/_2_Dossiers/41-MTG/P0005_MTG_TOKEN_Elemental/P0005P.PcbDoc \
+    --report /tmp/t_0237fc81/verify-gabarit.txt
+#   §7 : OK  [défaut] RECT 40x30 x EXTRUDE 10 -> solid 2 created (height 10)
+#        OK  [PCBRATSNEST] Imported Altium board …/P0005P.PcbDoc: 1 net(s), 3 component(s), …
+#   et le proof-1.json du logs_dir porte, lui, la ligne qui a satisfait la regex :
+#        1 net(s) · 1 incomplete · 3 island(s) · 2 edge(s) · 3 copper object(s) · 2 multi-layer pad(s)
+#        digest sha256:8254ba6c08f2c91b3193037b670ada2ffbcdcbb2847531f8c6639f90baea114e
+```
+
+Ce troisième run prouve les deux pièges à la fois : la regex étroite passe, et le rapport
+continue d'afficher la première ligne de `messages` — c'est le `proof-<n>.json` qui porte la
+preuve, pas le texte du rapport.
+
 ## 6. Ce que la carte parente NE prouve PAS (à écrire dans le rapport, jamais en vert)
 
 - **Kits Altium de référence absents** (`~/computer/pcbdoc-ref`, `~/computer/sch-ref`) :
