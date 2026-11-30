@@ -54,8 +54,11 @@ cas particulier.
 `sha256:7f86128b…23b5`). On le route avec `PCBROUTE NET NetD10_1 LAYER 1` (3 segments, 1 corner, 0.2000 mm
 venant de `PREFEREDWIDTH`) : `NET NetD10_1 objects=5 islands=1 edges=0 (complete)`, le board revient à
 **0 incomplete / 0 edge** et le digest **revient exactement au digest d'origine** — la preuve du round trip.
-`PCBDRC` reste à **0 violation**. Captures `1-before-routing.png` / `2-after-routing.png` (zoom sur le net,
-`ZOOM W`) : 2346 px changent (45 bp), l'arête verte a disparu, la piste rouge est là.
+`PCBDRC` reste à **0 violation**. La preuve est rejouable : **`scripts/pcb-ratsnest-proof.sh`** (GUI vivante
+pilotée en IPC, unité systemd et socket propres à l'exécution) refait ces trois états, capture
+`1-before-routing.png` / `2-after-routing.png` (zoom sur le net, `ZOOM W`) : 2346 px changent (45 bp),
+l'arête verte a disparu, la piste rouge est là. Il prouve aussi l'extinction E5 par les pixels : deux nets
+incomplets, on en surligne un (`XNET`), sa couleur reste (43 px) et celle de l'autre passe de 33 à 0 px.
 
 **Second board, pour ne pas ne prouver que sur un seul.** `S5M0PCBB1.PcbDoc` : **39 nets · 1 incomplet · 41
 îlots · 2 arêtes**, toutes deux sur GND et entre deux **régions** (îlots de pour non reliés, 0.648 mm et
