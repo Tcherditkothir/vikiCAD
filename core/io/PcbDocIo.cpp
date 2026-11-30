@@ -8,6 +8,8 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QVector>
 
 #include "doc/Annotations.h"
@@ -1084,6 +1086,36 @@ bool Reader::run(const altium::Cfb& cfb)
             QStringLiteral("design rules not filed under a rule set: %1").arg(addError));
     }
     m_doc->setPcbDesign(pcb::pcbDesignToJson(m_classes, m_res->ruleLibrary));
+
+    // E2 — the component table. Components6 states what no entity tag can: the
+    // FOOTPRINT (PATTERN) of a designator, its origin and its rotation. The
+    // inspector reads it back; a document imported before this table existed
+    // simply has none, and the inspector says "footprint unknown" instead of
+    // guessing it from pad shapes.
+    {
+        QJsonArray comps;
+        for (const Comp& c : m_comps) {
+            QJsonObject row{
+                {QStringLiteral("designator"), c.designator},
+                {QStringLiteral("pattern"), c.pattern},
+                {QStringLiteral("altiumLayer"), c.layer},
+                {QStringLiteral("x"), c.pos.x},
+                {QStringLiteral("y"), c.pos.y},
+                {QStringLiteral("rotation"),
+                 QString::number(c.rotation * 180.0 / M_PI, 'f', 4).toDouble()},
+            };
+            if (const auto it = m_layers.constFind(c.layer); it != m_layers.constEnd())
+                if (const Layer* l = m_doc->layer(it.value()))
+                    row[QStringLiteral("layer")] = l->name;
+            comps.append(row);
+        }
+        if (!comps.isEmpty()) {
+            m_doc->setPcbComponents(QJsonObject{
+                {QStringLiteral("version"), 1},
+                {QStringLiteral("components"), comps},
+            });
+        }
+    }
     return true;
 }
 

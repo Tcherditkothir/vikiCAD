@@ -18,6 +18,9 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QStatusBar>
+#include <QApplication>
+#include <QLineEdit>
+#include <QShortcut>
 #include <QToolBar>
 #include <QToolButton>
 #include <QAction>
@@ -60,6 +63,8 @@
 #include "panels/CommandBar.h"
 #include "panels/LayerPanel.h"
 #include "panels/PropertiesPanel.h"
+#include "pcb/Inspect.h"
+#include "query/Mask.h"
 #include "panels/TimelinePanel.h"
 #include "solid/FeatureParams.h"
 #include "solid/SolidEntity.h"
@@ -505,6 +510,45 @@ MainWindow::MainWindow()
     m_coordLabel->setMinimumWidth(160);
     statusBar()->addWidget(m_coordLabel);
 
+    // E2 — what is under the cursor. The text is the inspector's one-line
+    // summary (pcb/Inspect.h): role+pad · layer · net · component. It stays
+    // empty on a drawing that is not a board.
+    m_hoverLabel = new QLabel(this);
+    m_hoverLabel->setObjectName(QStringLiteral("hoverLabel"));
+    m_hoverLabel->setMinimumWidth(320);
+    statusBar()->addWidget(m_hoverLabel, 1);
+
+    // E2 — the M4 filter entry (Altium F12). One field, three gestures, all
+    // routed through the SAME command processor as the command bar:
+    //   Enter        QUERY FILTER <expr>  — the rest is dimmed and locked, the
+    //                                      matches become the selection
+    //   Ctrl+Enter   QUERY SELECT <expr>  — selection only, no mask
+    //   Escape       QUERY UNMASK         — back to the initial state
+    {
+        auto* filterBar = addToolBar(QStringLiteral("Filter"));
+        filterBar->setObjectName(QStringLiteral("filterBar"));
+        filterBar->setMovable(false);
+        auto* caption = new QLabel(QStringLiteral("  Filtre "), filterBar);
+        caption->setToolTip(QStringLiteral(
+            "Requête M4 : Enter = filtrer (le reste est atténué et verrouillé), "
+            "Ctrl+Enter = sélectionner, Échap = lever le masque"));
+        filterBar->addWidget(caption);
+        m_filterEdit = new QLineEdit(filterBar);
+        m_filterEdit->setObjectName(QStringLiteral("filterEdit"));
+        m_filterEdit->setPlaceholderText(
+            QStringLiteral("IsPad And InNet('GND')   — Enter filtre · Ctrl+Enter sélectionne · "
+                           "Échap lève"));
+        m_filterEdit->setMinimumWidth(420);
+        m_filterEdit->setClearButtonEnabled(true);
+        filterBar->addWidget(m_filterEdit);
+        m_filterClearBtn = new QPushButton(QStringLiteral("Lever le masque"), filterBar);
+        m_filterClearBtn->setObjectName(QStringLiteral("filterClear"));
+        filterBar->addWidget(m_filterClearBtn);
+        m_maskLabel = new QLabel(filterBar);
+        m_maskLabel->setObjectName(QStringLiteral("maskLabel"));
+        filterBar->addWidget(m_maskLabel);
+    }
+
     // While a sketch is open, its name stays visible here (transient
     // showMessage() texts would hide it).
     m_sketchLabel = new QLabel(this);
@@ -632,6 +676,30 @@ MainWindow::MainWindow()
                                   .arg(y * f, 0, 'f', inches ? 4 : 2)
                                   .arg(inches ? QStringLiteral("in") : QStringLiteral("mm")));
     });
+    // E2 — the hover readout (status bar) and the filter entry.
+    connect(m_canvas, &CanvasWidget::hoverChanged, this, &MainWindow::refreshHoverLabel);
+    connect(m_filterEdit, &QLineEdit::returnPressed, this, [this] {
+        // Ctrl+Enter = selection only; plain Enter = the full filter (dim+lock
+        // the rest, select the matches). Asked from the keyboard state rather
+        // than a second widget: one field, two intents, no extra button row.
+        applyFilterFromUi(QApplication::keyboardModifiers().testFlag(Qt::ControlModifier));
+    });
+    connect(m_filterClearBtn, &QPushButton::clicked, this, [this] { clearFilterFromUi(); });
+    // Escape inside the field lifts the mask and hands the keyboard back to the
+    // canvas: the F12 gesture is "on, look, off", not a mode you can be stuck in.
+    {
+        auto* esc = new QShortcut(QKeySequence(Qt::Key_Escape), m_filterEdit);
+        esc->setContext(Qt::WidgetShortcut);
+        connect(esc, &QShortcut::activated, this, [this] { clearFilterFromUi(); });
+        // Ctrl+F puts the caret in the filter field from anywhere in the
+        // window — Altium's F12 has no default shortcut here, and a filter you
+        // cannot reach with the keyboard is a filter nobody uses.
+        auto* focusFilter = new QShortcut(QKeySequence::Find, this);
+        connect(focusFilter, &QShortcut::activated, this, [this] {
+            m_filterEdit->setFocus(Qt::ShortcutFocusReason);
+            m_filterEdit->selectAll();
+        });
+    }
     connect(m_layerPanel, &LayerPanel::layersChanged, this, [this] {
         m_canvas->markDocumentDirty();
         m_propsPanel->refresh();
@@ -1153,6 +1221,15 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // means across a save, which the SQLite container cannot say.
             result[QStringLiteral("digest")] = queryjson::documentDigest(*m_doc);
         }
+        if (kind == QLatin1String("pick")) {
+            // E2 — the pick STACK at a world point, computed by the canvas
+            // itself: the same rule a real click uses, so a headless proof can
+            // say WHY the top-of-stack object was chosen (rank vs distance)
+            // instead of only which one it was.
+            result[QStringLiteral("pick")] =
+                m_canvas->pickJson(params.value(QStringLiteral("x")).toDouble(),
+                                   params.value(QStringLiteral("y")).toDouble());
+        }
         if (kind == QLatin1String("ui")) {
             // Layout self-description for the gui-smoke harness: the tool tab
             // strip and the tabified right-side docks.
@@ -1185,6 +1262,25 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                                         QStringLiteral("regions")})
                 objectTypes.insert(kind, m_canvas->objectKindVisible(kind));
             result[QStringLiteral("objectTypes")] = objectTypes;
+            // E2 — the selection, the filter entry, the mask and the status-bar
+            // readout, so the harness asserts on what the WINDOW shows rather
+            // than on what the command replies said.
+            QJsonArray selectionIds;
+            for (const EntityId id : m_selection.ids())
+                selectionIds.append(qint64(id));
+            result[QStringLiteral("selection")] = selectionIds;
+            result[QStringLiteral("filter")]
+                = m_filterEdit ? m_filterEdit->text() : QString();
+            result[QStringLiteral("mask")] = QJsonObject{
+                {QStringLiteral("count"), qint64(m_ctx ? m_ctx->mask().size() : 0)},
+                {QStringLiteral("digest"),
+                 m_ctx ? query::visibilityDigest(*m_doc, m_ctx->mask()) : QString()},
+            };
+            result[QStringLiteral("hover")] = QJsonObject{
+                {QStringLiteral("id"), qint64(m_canvas->hoveredEntity())},
+                {QStringLiteral("text"), m_hoverLabel ? m_hoverLabel->text() : QString()},
+            };
+            result[QStringLiteral("maskLabel")] = m_maskLabel ? m_maskLabel->text() : QString();
         }
         return result;
     }
@@ -1534,6 +1630,12 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     // (session state). Re-pointed on every document adoption for the same
     // reason the selection is.
     m_canvas->setMask(&m_ctx->mask());
+    // E2 — a new document starts with no filter, no mask and no hover readout:
+    // the entry describes THIS drawing, never the previous one.
+    if (m_filterEdit)
+        m_filterEdit->clear();
+    refreshMaskLabel();
+    refreshHoverLabel(kInvalidEntityId);
     if (m_occtView)
         m_occtView->attach(m_doc.get(), m_processor.get(), &m_selection);
     m_layerPanel->attach(m_doc.get());
@@ -1655,6 +1757,72 @@ void MainWindow::refreshPromptAndMessages()
                                  .arg(m_doc->entityCount())
                                  .arg(m_selection.size()),
                              2000);
+    refreshMaskLabel();
+}
+
+// E2 — the status-bar readout of the object under the cursor. The text is the
+// inspector's summary, so the bar and the Properties dock cannot disagree; on a
+// document that is not a board there is nothing board-shaped to say and the
+// label stays empty.
+void MainWindow::refreshHoverLabel(EntityId id)
+{
+    if (!m_hoverLabel)
+        return;
+    if (!m_doc || id == kInvalidEntityId || !m_doc->entity(id) || !pcb::isBoard(*m_doc)) {
+        m_hoverLabel->clear();
+        return;
+    }
+    m_hoverLabel->setText(pcb::inspectObject(*m_doc, id).summary());
+}
+
+void MainWindow::refreshMaskLabel()
+{
+    if (!m_maskLabel || !m_ctx)
+        return;
+    if (m_ctx->mask().isEmpty())
+        m_maskLabel->setText(QStringLiteral("aucun masque"));
+    else
+        m_maskLabel->setText(QStringLiteral("masque : %1 objet(s) atténué(s) et verrouillé(s)")
+                                 .arg(m_ctx->mask().size()));
+}
+
+// E2 — one field, three gestures, and every one of them goes through the shared
+// command processor: the GUI cannot invent an interpretation of the query
+// language that the CLI would not produce.
+void MainWindow::applyFilterFromUi(bool selectOnly)
+{
+    const QString expression = m_filterEdit ? m_filterEdit->text().trimmed() : QString();
+    if (expression.isEmpty()) {
+        m_commandBar->appendHistory(
+            QStringLiteral("filtre : tape une requête M4, p.ex. IsPad And InNet('GND')"));
+        return;
+    }
+    const QString line = QStringLiteral("%1 %2")
+                             .arg(selectOnly ? QStringLiteral("QUERY SELECT")
+                                             : QStringLiteral("QUERY FILTER"),
+                                  expression);
+    m_commandBar->appendHistory(QStringLiteral("> %1").arg(line));
+    const auto r = m_processor->submit(line, /*strict=*/true);
+    if (!r.ok)
+        m_commandBar->appendHistory(QStringLiteral("! %1").arg(r.error));
+    refreshPromptAndMessages();
+    m_canvas->markDocumentDirty();
+    m_propsPanel->refresh();
+    m_canvas->setFocus(Qt::OtherFocusReason);
+}
+
+void MainWindow::clearFilterFromUi()
+{
+    if (!m_ctx || m_ctx->mask().isEmpty()) {
+        m_commandBar->appendHistory(QStringLiteral("masque : il n'y en a pas à lever"));
+        return;
+    }
+    const auto r = m_processor->submit(QStringLiteral("QUERY UNMASK"), /*strict=*/true);
+    if (!r.ok)
+        m_commandBar->appendHistory(QStringLiteral("! %1").arg(r.error));
+    refreshPromptAndMessages();
+    m_canvas->markDocumentDirty();
+    m_canvas->setFocus(Qt::OtherFocusReason);
 }
 
 void MainWindow::updateSketchStatus()

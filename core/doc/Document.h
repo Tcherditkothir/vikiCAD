@@ -192,6 +192,18 @@ public:
     void setPcbDesign(const QJsonObject& d) { m_pcbDesign = d; }
     bool hasPcbDesign() const { return !m_pcbDesign.isEmpty(); }
 
+    // --- PCB component table (E2): the .PcbDoc's Components6 records —
+    // designator, footprint (PATTERN), layer, origin, rotation. The entity tags
+    // carry `pcb.comp` but never the FOOTPRINT, and "which footprint is this
+    // component" is not inferable from pad geometry: without this table the
+    // inspector could only say "unknown". Written by the .PcbDoc importer,
+    // persisted in the .vkd as the "pcb_components" meta object, read back by
+    // PCBINSPECT / the Properties dock. Not journaled (v1 choice, like the
+    // design model).
+    const QJsonObject& pcbComponents() const { return m_pcbComponents; }
+    void setPcbComponents(const QJsonObject& c) { m_pcbComponents = c; }
+    bool hasPcbComponents() const { return !m_pcbComponents.isEmpty(); }
+
     // --- the sheet's TITLE BLOCK (S3.4): title, revision, date, author, sheet
     // n/N and the page size. The field values are the truth; sch/TitleBlock
     // projects them into frame and box entities. Persisted in the .vkd as the
@@ -259,6 +271,7 @@ private:
     std::vector<DimStyle> m_dimStyles{DimStyle{}};
     ParamTable m_params;
     QJsonObject m_pcbDesign; // net classes + design rules of an imported board
+    QJsonObject m_pcbComponents; // Components6: designator -> footprint/layer/origin
     SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)
     QJsonObject m_savedQueries; // named filters carried by the .vkd (M4)
     LayerId m_currentLayer = 0;

@@ -53,6 +53,18 @@ public:
     // pointer belongs to the CommandContext; the canvas only reads it.
     void setMask(const query::MaskState* mask) { m_mask = mask; update(); }
 
+    // E2 — the object under the cursor. The status bar names it (type, layer,
+    // net, component) so a board is readable without clicking, exactly as a CAM
+    // tool shows the object it will act on. The pick uses the documented
+    // priority (render/HitTest.h): top of the layer stack first.
+    EntityId hoveredEntity() const { return m_hover; }
+    // The pick stack at a WORLD point, with the reason for each candidate — the
+    // headless face of a click (`query pick`), so a proof can say why an object
+    // was chosen instead of pointing at the answer.
+    QJsonObject pickJson(double x, double y) const;
+    // The canvas's own pick tolerance, in world units (6 px at the current zoom).
+    double pickToleranceWorld() const { return pickTolerance(); }
+
     // Overlay-free render of the committed document (no grid, no UCS icon,
     // no crosshair/snap/selection decorations): what the IPC screenshot verb
     // saves when asked for a clean capture, so image diffs against reference
@@ -99,6 +111,9 @@ signals:
     // Printable key typed on the canvas — route to the command bar
     // (the AutoCAD "just start typing" workflow).
     void typed(const QString& text);
+    // E2 — the object under the cursor changed (0 = nothing). MainWindow writes
+    // its type/layer/net/component into the status bar.
+    void hoverChanged(EntityId id);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
@@ -180,6 +195,14 @@ private:
     std::set<QString> m_hiddenKinds; // PCBVIS: hidden object families
     int m_lastPainted = 0;           // entities that survived culling
     double m_lastRebuildMs = 0.0;
+
+    // E2 — the object under the cursor, and the pick stack that produced it.
+    EntityId m_hover = kInvalidEntityId;
+    void updateHover(const Vec2d& world);
+    // The object a click at `world` would take: the first candidate of the pick
+    // stack that is actually reachable (family shown, layer unlocked, not
+    // masked). One function, so hover, click and `query pick` cannot disagree.
+    EntityId topPickable(const Vec2d& world) const;
 };
 
 } // namespace viki

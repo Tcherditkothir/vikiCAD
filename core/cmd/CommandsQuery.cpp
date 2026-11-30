@@ -18,7 +18,11 @@
 //   QUERY SELECT <expr>          replace the selection with the matches
 //   QUERY DESELECT <expr>        take the matches out of the selection
 //   QUERY ZOOM <expr>            frame the matches
-//   QUERY MASK <expr>            dim everything else and lock it (reversible)
+//   QUERY MASK <expr>            dim everything the expression MATCHES and lock it
+//   QUERY FILTER <expr>          the FILTER of Altium's F12: everything that does
+//                                NOT match is dimmed and locked, and the matches
+//                                become the selection (one gesture, reversible
+//                                with QUERY UNMASK)
 //   QUERY UNMASK                 lift the mask
 //   QUERY MASKSTATE              what is masked + the visibility digest
 //   QUERY USING SELECTED <expr>  run <expr> INSIDE the current selection — the
@@ -82,7 +86,8 @@ public:
         const QString head = words.value(0).toUpper();
         static const QStringList kActions = {
             QStringLiteral("SELECT"),    QStringLiteral("DESELECT"),  QStringLiteral("ZOOM"),
-            QStringLiteral("MASK"),      QStringLiteral("UNMASK"),    QStringLiteral("MASKSTATE"),
+            QStringLiteral("MASK"),      QStringLiteral("FILTER"),    QStringLiteral("UNMASK"),
+            QStringLiteral("MASKSTATE"),
             QStringLiteral("USING"),     QStringLiteral("OBJECTS"),   QStringLiteral("PREDICATES"),
             QStringLiteral("HISTORY"),   QStringLiteral("FAV"),       QStringLiteral("SAVE"),
         };
@@ -154,6 +159,8 @@ public:
             return zoom(ctx, r);
         if (head == QLatin1String("MASK"))
             return applyMask(ctx, r);
+        if (head == QLatin1String("FILTER"))
+            return applyFilter(ctx, r);
         if (head == QLatin1String("OBJECTS")) {
             QJsonObject out = query::resultToJson(r);
             out.insert(QStringLiteral("scope"),
@@ -242,6 +249,45 @@ private:
                                 "→ %3")
                      .arg(ctx.mask().size())
                      .arg(before.left(16), after.left(16)));
+        return Step::done();
+    }
+
+    // Altium's F12 filter, in one gesture: the MATCHES become the selection and
+    // everything else is dimmed AND locked (the complement of the result over
+    // the whole entity table — the same universe the query addresses). Lifting
+    // it with QUERY UNMASK brings the visibility digest back to where it was,
+    // which is exactly the round trip the M4 mask promises.
+    static Step applyFilter(CommandContext& ctx, const query::Result& r)
+    {
+        const QString before = query::visibilityDigest(ctx.doc(), ctx.mask());
+        std::vector<EntityId> matched;
+        matched.reserve(r.matches.size());
+        for (const query::Match& m : r.matches)
+            matched.push_back(m.id);
+        std::sort(matched.begin(), matched.end());
+        std::vector<EntityId> rest;
+        rest.reserve(ctx.doc().entityCount());
+        for (const EntityId id : ctx.doc().drawOrder())
+            if (!std::binary_search(matched.begin(), matched.end(), id))
+                rest.push_back(id);
+        const size_t matchedCount = matched.size();
+        ctx.mask().set(std::move(rest));
+        // Select AFTER masking: the matches are the only editable objects, so
+        // SELECT's own mask guard cannot drop any of them.
+        ctx.selection().clear();
+        for (const EntityId id : matched)
+            ctx.selection().add(id);
+        const QString after = query::visibilityDigest(ctx.doc(), ctx.mask());
+        ctx.info(QStringLiteral("filter: %1 object(s) match and are selected · %2 dimmed to "
+                                "non-editable · visibility digest %3 → %4")
+                     .arg(matchedCount)
+                     .arg(ctx.mask().size())
+                     .arg(before.left(16), after.left(16)));
+        if (matchedCount == 0)
+            ctx.info(QStringLiteral("  0 object(s) match — the whole drawing is now dimmed and "
+                                    "locked (QUERY UNMASK lifts it)"));
+        for (const QString& w : r.warnings)
+            ctx.info(QStringLiteral("  warning: %1").arg(w));
         return Step::done();
     }
 

@@ -11,6 +11,7 @@
 #include "doc/SelectionSet.h"
 
 class QLabel;
+class QLineEdit;
 class QPushButton;
 class QShortcut;
 class QStackedWidget;
@@ -141,6 +142,19 @@ private:
     TimelinePanel* m_timelinePanel = nullptr;
     QLabel* m_coordLabel = nullptr;
     QLabel* m_sketchLabel = nullptr; // "Sketch 'x' — SKETCH Close to finish"
+    // E2 — the object under the cursor, named in the status bar (type, layer,
+    // net, component) like a CAM tool: you know what a click will grab before
+    // you make it.
+    QLabel* m_hoverLabel = nullptr;
+    // E2 — the M4 filter entry (Altium's F12). Enter applies the filter (mask
+    // the rest, select the matches), Ctrl+Enter only selects, Esc lifts it.
+    QLineEdit* m_filterEdit = nullptr;
+    QPushButton* m_filterClearBtn = nullptr;
+    QLabel* m_maskLabel = nullptr; // "masque: N objet(s) atténué(s)"
+    void applyFilterFromUi(bool selectOnly);
+    void clearFilterFromUi();
+    void refreshHoverLabel(EntityId id);
+    void refreshMaskLabel();
     QPushButton* m_finishSketchBtn = nullptr; // corner of the tool tab strip
     bool m_sketchFrom3d = false; // face sketch: Finish returns to 3D
     QToolButton* m_unitsBtn = nullptr;

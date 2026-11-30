@@ -33,6 +33,7 @@ const QColor kSnapGlyph(80, 255, 120);
 const QColor kGrip(60, 130, 246);
 const QColor kRubberWindow(90, 140, 255);
 const QColor kRubberCrossing(90, 220, 120);
+const QColor kHover(255, 255, 255); // E2: the object a click would grab
 } // namespace
 
 CanvasWidget::CanvasWidget(QWidget* parent)
@@ -563,6 +564,24 @@ void CanvasWidget::paintEvent(QPaintEvent*)
     if (m_processor && !m_processor->hasActiveCommand())
         drawGrips(p);
 
+    // E2 — the hover highlight. A CAM tool answers the question "what would I
+    // grab here" before the click; the colour is distinct from the selection so
+    // hovering never looks like selecting.
+    if (m_doc && m_hover != kInvalidEntityId && m_hover != EntityId(-1) &&
+        !(m_selection && m_selection->contains(m_hover))) {
+        if (const Entity* e = m_doc->entity(m_hover)) {
+            RenderContext ctx;
+            ctx.chordTolerance = m_camera.pixelsToWorld(0.25);
+            ctx.pixelSize = m_camera.pixelsToWorld(1.0);
+            ctx.viewBox = BBox2d(m_camera.screenToWorld({0, double(height())}),
+                                 m_camera.screenToWorld({double(width()), 0}));
+            ctx.doc = m_doc;
+            PrimitiveList list;
+            e->buildPrimitives(ctx, list);
+            drawPrimitives(p, list, kHover);
+        }
+    }
+
     // Active-command preview, anchored at the effective (snapped) cursor.
     if (m_processor && m_processor->hasActiveCommand()) {
         PrimitiveList preview;
@@ -878,8 +897,102 @@ void CanvasWidget::mouseMoveEvent(QMouseEvent* event)
     m_effectiveCursor = effectivePoint(m_camera.screenToWorld(m_cursorPx));
     if (m_processor)
         m_processor->ctx().setPointerHint(m_effectiveCursor);
+    // E2 — the hover readout follows the raw cursor, not the snapped point: the
+    // status bar answers "what is under my mouse", the command preview answers
+    // "where would a point land".
+    updateHover(m_camera.screenToWorld(m_cursorPx));
     emit cursorMoved(m_effectiveCursor.x, m_effectiveCursor.y);
     update();
+}
+
+// E2 — the CAM-style pick: the candidate the RENDERER would have painted last
+// wins (hittest::pickStack), skipping what the view has taken out of reach —
+// a hidden object family, a locked layer, a masked object. The full stack is
+// kept for `query pick` so the answer can be justified, not just stated.
+EntityId CanvasWidget::topPickable(const Vec2d& world) const
+{
+    if (!m_doc)
+        return kInvalidEntityId;
+    const std::vector<hittest::PickHit> stack = hittest::pickStack(*m_doc, world, pickTolerance());
+    for (const hittest::PickHit& h : stack) {
+        const Entity* e = m_doc->entity(h.id);
+        if (!e || kindHidden(*e))
+            continue;
+        const Layer* layer = m_doc->layer(e->layerId());
+        if (layer && layer->locked)
+            continue;
+        if (m_mask && m_mask->masked(h.id))
+            continue;
+        return h.id;
+    }
+    return kInvalidEntityId;
+}
+
+void CanvasWidget::updateHover(const Vec2d& world)
+{
+    const EntityId id = topPickable(world);
+    if (id == m_hover)
+        return;
+    m_hover = id;
+    emit hoverChanged(id);
+}
+
+QJsonObject CanvasWidget::pickJson(double x, double y) const
+{
+    QJsonObject out;
+    if (!m_doc) {
+        out[QStringLiteral("count")] = 0;
+        return out;
+    }
+    const Vec2d world{x, y};
+    const double tol = pickTolerance();
+    const std::vector<hittest::PickHit> stack = hittest::pickStack(*m_doc, world, tol);
+    QJsonArray candidates;
+    EntityId chosen = kInvalidEntityId;
+    for (const hittest::PickHit& h : stack) {
+        const Entity* e = m_doc->entity(h.id);
+        const Layer* layer = e ? m_doc->layer(e->layerId()) : nullptr;
+        const bool hidden = e && kindHidden(*e);
+        const bool locked = layer && layer->locked;
+        const bool masked = m_mask && m_mask->masked(h.id);
+        const bool reachable = !hidden && !locked && !masked;
+        QJsonObject c{
+            {QStringLiteral("id"), qint64(h.id)},
+            {QStringLiteral("layer_rank"), h.layerRank},
+            {QStringLiteral("distance_mm"), h.distance},
+            {QStringLiteral("layer"), layer ? layer->name : QString()},
+            {QStringLiteral("hidden"), hidden},
+            {QStringLiteral("locked"), locked},
+            {QStringLiteral("masked"), masked},
+            {QStringLiteral("reachable"), reachable},
+        };
+        if (e) {
+            c[QStringLiteral("role")] =
+                e->extra().value(QStringLiteral("pcb.role")).toString();
+            c[QStringLiteral("net")] = e->extra().value(QStringLiteral("pcb.net")).toString();
+            c[QStringLiteral("component")] =
+                e->extra().value(QStringLiteral("pcb.comp")).toString();
+            c[QStringLiteral("pad")] = e->extra().value(QStringLiteral("pcb.pad")).toString();
+            c[QStringLiteral("type")] = QLatin1String(e->typeName());
+        }
+        if (chosen == kInvalidEntityId && reachable)
+            chosen = h.id;
+        c[QStringLiteral("chosen")] = (chosen == h.id);
+        candidates.append(c);
+    }
+    out[QStringLiteral("point")] = QJsonArray{x, y};
+    out[QStringLiteral("tolerance_mm")] = tol;
+    out[QStringLiteral("count")] = candidates.size();
+    out[QStringLiteral("candidates")] = candidates;
+    out[QStringLiteral("chosen")] = qint64(chosen);
+    out[QStringLiteral("selection")] = [&] {
+        QJsonArray ids;
+        if (m_selection)
+            for (const EntityId id : m_selection->ids())
+                ids.append(qint64(id));
+        return ids;
+    }();
+    return out;
 }
 
 void CanvasWidget::mouseReleaseEvent(QMouseEvent* event)
@@ -924,8 +1037,8 @@ void CanvasWidget::mouseDoubleClickEvent(QMouseEvent* event)
         return;
     }
     const Vec2d world = m_camera.screenToWorld(event->position());
-    const EntityId id = hittest::pick(*m_doc, world, pickTolerance());
-    if (id != kInvalidEntityId && !entityHidden(id))
+    const EntityId id = topPickable(world);
+    if (id != kInvalidEntityId)
         emit editEntityRequested(id);
 }
 
@@ -938,9 +1051,8 @@ void CanvasWidget::handleLeftClick(const Vec2d& world, Qt::KeyboardModifiers)
         m_processor->provideInput(InputValue::makePoint(world));
         break;
     case InputKind::EntitySet: {
-        const EntityId id =
-            hittest::pick(*m_doc, m_camera.screenToWorld(m_cursorPx), pickTolerance());
-        if (id != kInvalidEntityId && !entityHidden(id))
+        const EntityId id = topPickable(m_camera.screenToWorld(m_cursorPx));
+        if (id != kInvalidEntityId)
             m_processor->provideInput(InputValue::makeEntityRef(id));
         break;
     }
@@ -967,21 +1079,14 @@ void CanvasWidget::finishRubberBand(const QPointF& releasePos, Qt::KeyboardModif
     const bool keep = mods.testFlag(Qt::ShiftModifier);
 
     if (click) {
-        EntityId id =
-            hittest::pick(*m_doc, m_camera.screenToWorld(releasePos), pickTolerance());
-        if (id != kInvalidEntityId && entityHidden(id))
-            id = kInvalidEntityId; // PCBVIS: what is not painted is not clickable
+        // E2 — the CAM pick: top of the layer stack first (render/HitTest.h).
+        // topPickable() already skips what the view holds out of reach: a hidden
+        // object family (PCBVIS), a locked layer and an M4-masked object.
+        const EntityId id = topPickable(m_camera.screenToWorld(releasePos));
         if (!keep)
             m_selection->clear();
-        if (id != kInvalidEntityId) {
-            // Locked layers: visible but not selectable. Masked objects: ditto
-            // (M4 — the mask is dim AND out of reach, QUERY UNMASK lifts it).
-            const Entity* e = m_doc->entity(id);
-            const Layer* layer = e ? m_doc->layer(e->layerId()) : nullptr;
-            const bool masked = m_mask && m_mask->masked(id);
-            if ((!layer || !layer->locked) && !masked)
-                m_selection->toggle(id);
-        }
+        if (id != kInvalidEntityId)
+            m_selection->toggle(id);
     } else {
         const Vec2d a = m_camera.screenToWorld(m_rubberStart);
         const Vec2d b = m_camera.screenToWorld(releasePos);

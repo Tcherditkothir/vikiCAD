@@ -202,6 +202,13 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
     if (doc.hasPcbDesign())
         putMeta("pcb_design",
                 QString::fromUtf8(QJsonDocument(doc.pcbDesign()).toJson(QJsonDocument::Compact)));
+    // The component table of an imported board (E2): the footprint of every
+    // designator, which the entity tags do not carry. Travels with the drawing
+    // so PCBINSPECT and the Properties dock still answer after a save/reload.
+    if (doc.hasPcbComponents())
+        putMeta("pcb_components",
+                QString::fromUtf8(
+                    QJsonDocument(doc.pcbComponents()).toJson(QJsonDocument::Compact)));
     // The title block of a schematic sheet: five strings + sheet n/N + page size.
     if (doc.hasSheetInfo())
         putMeta("sheet_info",
@@ -440,12 +447,17 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
             else if (key == QLatin1String("workplane")) {
                 if (const auto wp = planeFromString(value))
                     documentWorkplane(*doc) = *wp;
-            } else if (key == QLatin1String("active_sketch"))
+            }
+            else if (key == QLatin1String("active_sketch"))
                 activeSketch = value.toLongLong();
             else if (key == QLatin1String("pcb_design")) {
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
                     doc->setPcbDesign(jd.object());
+            } else if (key == QLatin1String("pcb_components")) {
+                const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
+                if (jd.isObject())
+                    doc->setPcbComponents(jd.object());
             } else if (key == QLatin1String("sheet_info")) {
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())

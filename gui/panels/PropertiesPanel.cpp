@@ -1,5 +1,6 @@
 #include "PropertiesPanel.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include <QColorDialog>
@@ -18,6 +19,7 @@
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/RectProfile.h"
+#include "pcb/Inspect.h"
 #include "sch/Props.h"
 #include "solid/SolidEntity.h"
 
@@ -277,6 +279,65 @@ void PropertiesPanel::rebuildGeometryTable()
             const QJsonObject geom = e->toJson()[QStringLiteral("geom")].toObject();
             addRow(QStringLiteral("type"), QLatin1String(e->typeName()), false);
             addRow(QStringLiteral("id"), QString::number(e->id()), false);
+            // --- E2 — the PCB inspector: what the board model knows about this
+            // object, then what it belongs to. The role/layer/net/component rows
+            // come from pcb/Inspect (the same fields PCBINSPECT prints and the
+            // status bar summarises), and the two roll-ups answer the question a
+            // selection actually asks — "which net is this, and which footprint".
+            // READ-ONLY: connectivity is rebuilt from the tags, never edited here.
+            if (pcb::isBoard(*m_doc)) {
+                const pcb::ObjectInfo info = pcb::inspectObject(*m_doc, e->id());
+                if (info.valid && !info.role.isEmpty()) {
+                    addRow(QStringLiteral("pcb rôle"), info.role, false);
+                    addRow(QStringLiteral("pcb couche"),
+                           QStringLiteral("%1 (Altium %2, rang %3)")
+                               .arg(info.layerName,
+                                    info.layerNumber >= 0
+                                        ? QString::number(info.layerNumber)
+                                        : QStringLiteral("—"))
+                               .arg(info.layerRank),
+                           false);
+                    addRow(QStringLiteral("pcb net"),
+                           info.net.isEmpty() ? QStringLiteral("—") : info.net, false);
+                    if (!info.pad.isEmpty())
+                        addRow(QStringLiteral("pcb pastille"), info.pad, false);
+                    if (!info.component.isEmpty())
+                        addRow(QStringLiteral("pcb composant"), info.component, false);
+                    if (!info.text.isEmpty())
+                        addRow(QStringLiteral("pcb texte"), info.text, false);
+                    if (!info.net.isEmpty()) {
+                        const pcb::NetInfo net = pcb::inspectNet(*m_doc, info.net);
+                        addRow(QStringLiteral("net membres"), net.summary(), false);
+                        if (!net.padRefs.isEmpty()) {
+                            // A GND net has 47 pads: show the first 16 and say how
+                            // many are left, so the row stays readable and the
+                            // count is still exact. PCBINSPECT NET prints all.
+                            const int shown = int(std::min<qsizetype>(net.padRefs.size(), 16));
+                            QString pads = net.padRefs.mid(0, shown).join(QLatin1Char(' '));
+                            if (net.padRefs.size() > shown)
+                                pads += QStringLiteral(" … (+%1)")
+                                            .arg(net.padRefs.size() - shown);
+                            addRow(QStringLiteral("net pastilles"), pads, false);
+                        }
+                    }
+                    if (!info.component.isEmpty()) {
+                        const pcb::ComponentInfo comp =
+                            pcb::inspectComponent(*m_doc, info.component);
+                        addRow(QStringLiteral("composant empreinte"),
+                               comp.footprint.isEmpty()
+                                   ? QStringLiteral("inconnue (pas de table dans ce document)")
+                                   : comp.footprint,
+                               false);
+                        addRow(QStringLiteral("composant couche"),
+                               comp.layer.isEmpty() ? QStringLiteral("—") : comp.layer, false);
+                        addRow(QStringLiteral("composant pastilles"),
+                               QStringLiteral("%1 (%2)")
+                                   .arg(comp.padNames.size())
+                                   .arg(comp.padNames.join(QLatin1Char(' '))),
+                               false);
+                    }
+                }
+            }
             // --- Gerber/Excellon inspector (G2): a fab-file entity tells
             // its CAM story — D-code + aperture (from the layer's persisted
             // aperture table), polarity, drill tool + plating, layer role.

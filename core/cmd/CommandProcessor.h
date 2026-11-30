@@ -135,6 +135,8 @@ void registerPcbCommands(CommandProcessor& processor);
 void registerCrossSelectCommands(CommandProcessor& processor);
 // M4 — the filter language (QUERY / FILTER) and its mask (query/Query.h).
 void registerQueryCommands(CommandProcessor& processor);
+// E2 — board selection priority (PCBPICK) and inspection (PCBINSPECT).
+void registerPcbInspectCommands(CommandProcessor& processor);
 // M5c — constraints stated on the schematic and the headless Constraint
 // Manager (SCHCONSTRAINT, PCBCONSTRAINT).
 void registerConstraintCommands(CommandProcessor& processor);
