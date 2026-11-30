@@ -48,7 +48,11 @@ tip est nommé ci-dessous), pas re-fusionnées.
   `e4:` (E4) 34, `e6:`/`KEYS` (E6), `refdiff: 32/32` et `expdiff: 31/31` contre gerbv ;
 - `build/release` **reconstruit** (le lanceur du bureau exécute release, pas debug) : `gui/vikicad`
   sha256 `4fc2476dfc22a998…` (7 744 104 o), `cli/vikicad-cli` `feba6e9970553b8e…`, et le binaire répond
-  `{"ok":true,"occt":"7.9.2","occtSmoke":true,"version":"0.1.0"}`.
+  `{"ok":true,"occt":"7.9.2","occtSmoke":true,"version":"0.1.0"}`. Le release **sert les chiffres du
+  chantier**, pas seulement `--version` : sur `S5M0PCBA1.PcbDoc`, `PCBRULES` → 37 règles / 15 classes /
+  1 jeu appliqué, `PCBDRC` → 0 violation (largeur 400 objets, clearance 709 objets / 131 075 paires),
+  `PCBINSPECT NET V_batt` → 8 pastilles + 13 objets cuivre, 21 objets sur le net — identiques aux preuves
+  d'E4 et d'E2, mesurées en debug.
 
 **Ce que le parallélisme a réellement coûté** (mesuré, pas supposé) :
 
