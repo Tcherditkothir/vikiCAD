@@ -25,6 +25,8 @@ namespace viki {
 class CanvasWidget;
 class CommandBar;
 class OcctViewWidget;
+class BoardSetupPanel;
+class RuleInspectorPanel;
 class LayerPanel;
 class PropertiesPanel;
 class AssemblyPanel;
@@ -61,6 +63,9 @@ private slots:
     void toggleUnits();
 
 private:
+    // E4 — grab a panel (not the canvas) for a proof, with the room a reader needs.
+    bool capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
+                      const QSize& want);
     // Load any supported drawing by extension (.vkd/.dxf/.dwg/.step); a
     // DIRECTORY is opened as a Gerber kit. On failure, shows a dialog when
     // interactive, else logs to the command bar.
@@ -157,6 +162,8 @@ private:
     CanvasWidget* m_canvas = nullptr;
     CommandBar* m_commandBar = nullptr;
     LayerPanel* m_layerPanel = nullptr;
+    BoardSetupPanel* m_boardSetupPanel = nullptr;   // E4: the design model, editable
+    RuleInspectorPanel* m_ruleInspectorPanel = nullptr; // E4: the effective rules
     PropertiesPanel* m_propsPanel = nullptr;
     AssemblyPanel* m_assemblyPanel = nullptr;
     TimelinePanel* m_timelinePanel = nullptr;

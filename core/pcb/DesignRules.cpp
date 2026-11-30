@@ -234,6 +234,65 @@ const DesignRule* DesignRuleSet::byName(const QString& name) const
     return nullptr;
 }
 
+DesignRule* DesignRuleSet::byName(const QString& name)
+{
+    for (DesignRule& r : rules)
+        if (r.name == name)
+            return &r;
+    return nullptr;
+}
+
+QString ruleVerdictName(RuleVerdict v)
+{
+    switch (v) {
+    case RuleVerdict::Match:
+        return QStringLiteral("match");
+    case RuleVerdict::NoMatch:
+        return QStringLiteral("no-match");
+    case RuleVerdict::Unsupported:
+        return QStringLiteral("unsupported");
+    case RuleVerdict::Disabled:
+        return QStringLiteral("disabled");
+    case RuleVerdict::OtherKind:
+        return QStringLiteral("other-kind");
+    }
+    return QStringLiteral("other-kind");
+}
+
+std::vector<RuleVerdictRow> DesignRuleSet::verdicts(const QString& kind, const ScopeSubject& a,
+                                                    const ScopeSubject& b) const
+{
+    std::vector<RuleVerdictRow> out;
+    out.reserve(rules.size());
+    for (const DesignRule& r : rules) {
+        RuleVerdictRow row;
+        row.rule = &r;
+        if (r.kind.compare(kind, Qt::CaseInsensitive) != 0) {
+            row.verdict = RuleVerdict::OtherKind;
+            out.push_back(std::move(row));
+            continue;
+        }
+        if (!r.enabled) {
+            row.verdict = RuleVerdict::Disabled;
+            out.push_back(std::move(row));
+            continue;
+        }
+        // The SAME evaluator resolve() uses: one scope subset, one answer.
+        const ScopeMatch s1 = evaluateScope(r.scope1, a);
+        const ScopeMatch s2 = evaluateScope(r.scope2, b);
+        if (!s1.supported || !s2.supported) {
+            row.verdict = RuleVerdict::Unsupported;
+            row.unsupported = !s1.supported ? r.scope1 : r.scope2;
+        } else if (!s1.match || !s2.match) {
+            row.verdict = RuleVerdict::NoMatch;
+        } else {
+            row.verdict = RuleVerdict::Match;
+        }
+        out.push_back(std::move(row));
+    }
+    return out;
+}
+
 RuleResolution DesignRuleSet::resolve(const QString& kind, const ScopeSubject& a,
                                       const ScopeSubject& b) const
 {

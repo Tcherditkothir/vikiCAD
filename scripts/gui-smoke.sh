@@ -277,8 +277,10 @@ ui_json="$(rpc query ui)"
 assert_eq "ui: tool tab strip present" \
     "Draw,Modify,Annotate,Measure,Blocks,Solids,Views" \
     "$(jget "$ui_json" "','.join(d['result']['toolTabs'])")"
+# E4 added two tabs to the same strip (Board Setup, Effective rules): the dock
+# area is still ONE tabified strip, which is what this check is about.
 assert_eq "ui: right docks tabified" \
-    "Assembly,Layers,Properties" \
+    "Assembly,Board Setup,Effective rules,Layers,Properties" \
     "$(jget "$ui_json" "','.join(sorted(d['result']['tabbedDocks']))")"
 
 # --- 2D phase ---------------------------------------------------------------
@@ -1616,6 +1618,117 @@ if [[ -f "$PCBDOC" ]]; then
     gexec "pcb: ZOOM Extents refits the board" "ZOOM E"
 else
     record SKIP "pcb: canvas phase" "reference board absent: $PCBDOC"
+fi
+
+# ---- (4b) E4: Board Setup + the effective-rules inspector -------------------
+# The design model of a real board, on screen: 37 rules and 15 classes, the
+# counters the panel PRINTS must equal what `PCBRULES` prints in the same
+# document (both are read through `boardsetup state`, i.e. from the panel's own
+# label, not from a re-computation). Then the inspector answers for a named net,
+# and the CLI is asked the same question: same winner. Then one rule value is
+# edited: the design digest moves, the DRC verdict changes, and ONE undo puts
+# both back.
+PCBA1=/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+if [[ -f "$PCBA1" ]]; then
+    out="$(rpc open "$PCBA1")"
+    assert_eq "e4: open S5M0PCBA1 (IPC)" True "$(jget "$out" "d['result'].get('ok')")"
+
+    # --- the panel's own counters vs the command line's, same document
+    cli_model="$(VIKICAD_SOCKET= "$CLI" open "$PCBA1" --exec "PCBRULES" 2>/dev/null)"
+    cli_rules="$(jget "$cli_model" "([m for m in d['result']['messages'] if 'rules in force' in m][0]).split()[3]")"
+    cli_classes="$(jget "$cli_model" "([m for m in d['result']['messages'] if 'classes ' in m][0]).split()[1].rstrip(':')")"
+    st="$(rpc boardsetup state)"
+    assert_eq "e4: PCBRULES says 37 rules on this board" 37 "$cli_rules"
+    assert_eq "e4: Board Setup displays the SAME rule count" "$cli_rules" \
+        "$(jget "$st" "d['result']['rules']")"
+    assert_eq "e4: Board Setup displays the SAME class count" "$cli_classes" \
+        "$(jget "$st" "d['result']['classes']")"
+    assert_eq "e4: the panel header carries the counters" True \
+        "$(jget "$st" "'37 rule(s) in force' in d['result']['header'] and '15 class(es)' in d['result']['header']")"
+
+    # --- captures of the panel itself (not the canvas), one per question
+    pshot() { # name path [tab-index]  -> selects the tab, then captures the PANEL
+        local name="$1" path="$2" tab="${3:-}"
+        local out ok
+        [[ -n "$tab" ]] && rpc boardsetup tab "$tab" >/dev/null
+        out="$(rpc boardsetup capture "$path")"
+        ok="$(jget "$out" "d.get('ok')")"
+        if [[ "$ok" == "True" && -s "$path" ]]; then
+            record PASS "$name" "$(stat -c%s "$path") bytes"
+        else
+            record FAIL "$name" "boardsetup capture failed: $out"
+        fi
+    }
+    pshot "e4: capture Rule sets tab" "$TMP/e4_rules.png" 2
+    pshot "e4: capture Stack tab" "$TMP/e4_stack.png" 0
+    pshot "e4: capture Net classes tab" "$TMP/e4_classes.png" 1
+    width="$(jget "$(rpc boardsetup capture "$TMP/e4_rules2.png")" "d['result']['width']")"
+    assert_ge "e4: the panel renders at a readable width" "$width" 800
+
+    # --- the inspector answers for a named net; the CLI gives the same winner
+    net="$(jget "$(rpc query entities)" "([e['pcb.net'] for e in d['result']['entities'] if e.get('pcb.net')] or ['GND'])[0]")"
+    assert_ne "e4: a real net came out of the board" "" "$net"
+    gexec "e4: PCBRULE INSPECT NET $net" "PCBRULE INSPECT NET $net"
+    ins="$(rpc ruleinspector state)"
+    assert_ge "e4: the inspector lists the rules that apply" \
+        "$(jget "$ins" "d['result']['rows']")" 2
+    win_kind="$(jget "$ins" "d['result']['winners'][0].split(':')[0]")"
+    win_name="$(jget "$ins" "d['result']['winners'][0].split(':')[1]")"
+    win_set="$(jget "$ins" "d['result']['winners'][0].split(':')[2]")"
+    cli_net="$(rpc exec "PCBRULES NET $net")"
+    cli_net_log="$(jget "$cli_net" "'\n'.join(d['result']['messages'])")"
+    assert_eq "e4: the command line names the same winning rule" True \
+        "$(python3 -c 'import sys; log=sys.argv[1]; print(("rule %r priority" % sys.argv[3]) in log and ("set %r" % sys.argv[4]) in log)' "$cli_net_log" x "$win_name" "$win_set")"
+    assert_ge "e4: the inspector capture is a real picture" \
+        "$(rpc ruleinspector capture "$TMP/e4_inspector.png" >/dev/null; stat -c%s "$TMP/e4_inspector.png" 2>/dev/null || echo 0)" 2000
+
+    # --- a CONFLICT on screen: a schematic directive outranks the board rule
+    directive_note="$(rpc exec "SCHCONSTRAINT ADD WIDTH NET $net 5.00")"
+    assert_eq "e4: a width directive is stated on the schematic side" True \
+        "$(jget "$directive_note" "d['result'].get('ok')")"
+    sch="$(rpc boardsetup state)"
+    assert_eq "e4: the Board Setup counts the schematic directive apart" 1 \
+        "$(jget "$sch" "d['result']['schematicDirectives']")"
+    gexec "e4: inspect again with the directive in place" "PCBRULE INSPECT NET $net"
+    ins2="$(rpc ruleinspector state)"
+    assert_eq "e4: the conflict is reported as a conflict" True \
+        "$(jget "$ins2" "len(d['result']['conflicts']) >= 1")"
+    assert_eq "e4: the schematic side wins (one net is more specific than the board)" True \
+        "$(jget "$ins2" "'schema' in d['result']['summary'] or 'schematic directive' in d['result']['summary']")"
+    rpc ruleinspector capture "$TMP/e4_inspector_conflict.png" >/dev/null
+    pshot "e4: capture the schematic directives tab" "$TMP/e4_schema.png" 4
+    gexec "e4: remove the directive again" "SCHCONSTRAINT CLEAR"
+
+    # --- the matrix, edited in place: one entry, one undo
+    dig0="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    gexec "e4: author a clearance entry" "PCBCLEARANCE SET pad/track 0.20"
+    st2="$(rpc boardsetup state)"
+    assert_eq "e4: the matrix shows the entry in the pad/track cell" "0.200" \
+        "$(jget "$st2" "d['result']['matrix'][0][1]")"
+    pshot "e4: capture the Clearance matrix" "$TMP/e4_matrix.png" 3
+    gexec "e4: one undo takes the matrix entry back" "UNDO"
+    assert_eq "e4: the design digest is back to what it was" "$dig0" \
+        "$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+
+    # --- editing a rule VALUE: the digest moves, the DRC changes, ONE undo
+    dig0="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    width_rule="$(jget "$(rpc boardsetup state)" "([r['name'] for r in d['result']['selectedSetRules'] if r['kind']=='Width'][0])")"
+    drc0="$(jget "$(rpc exec "PCBDRC")" "'\n'.join(m for m in d['result']['messages'] if 'width ' in m)")"
+    gexec "e4: set the Width rule to 5 mm" "PCBRULE SET \"altium-import\" \"$width_rule\" MINLIMIT 5mm"
+    dig1="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    assert_ne "e4: the edit moved the design digest" "$dig0" "$dig1"
+    drc1="$(jget "$(rpc exec "PCBDRC")" "'\n'.join(m for m in d['result']['messages'] if 'width ' in m)")"
+    assert_ne "e4: the DRC verdict changed with the rule" "$drc0" "$drc1"
+    assert_eq "e4: the width rule now FAILS the board it passed" True \
+        "$(python3 -c 'import sys,re; m=re.search(r"([0-9]+) violation", sys.argv[1]); print(bool(m) and int(m.group(1)) > 0)' "$drc1")"
+    gexec "e4: ONE undo" "UNDO"
+    dig2="$(jget "$(rpc boardsetup state)" "d['result']['designSha256']")"
+    assert_eq "e4: one undo restores the initial design digest" "$dig0" "$dig2"
+    drc2="$(jget "$(rpc exec "PCBDRC")" "'\n'.join(m for m in d['result']['messages'] if 'width ' in m)")"
+    assert_eq "e4: and PCBDRC gives the verdict it gave before" "$drc0" "$drc2"
+    pshot "e4: capture the restored Rule sets tab" "$TMP/e4_rules_after_undo.png" 2
+else
+    record SKIP "e4: board setup phase" "reference board absent: $PCBA1"
 fi
 
 # ---- E5: the schematic↔PCB link (SKIPs when the sheet is absent) -------------

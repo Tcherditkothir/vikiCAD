@@ -917,6 +917,19 @@ int cmdConnect(const QStringList& args)
     }
     else if (method == QLatin1String("viewdir") && rest.size() > 1)
         params[QStringLiteral("name")] = rest[1]; // TOP/FRONT/.../ISO
+    // E4 — the Board Setup panel and the rules inspector, as a harness sees
+    // them: `boardsetup state|tab N|capture PATH`, `ruleinspector state|capture
+    // PATH`. The reply is the panel's OWN state (the numbers the screenshot
+    // shows), so a proof compares the screen with the command line instead of
+    // reading pixels.
+    else if ((method == QLatin1String("boardsetup") || method == QLatin1String("ruleinspector"))
+             && rest.size() > 1) {
+        params[QStringLiteral("action")] = rest[1];
+        if (rest[1] == QLatin1String("capture") && rest.size() > 2)
+            params[QStringLiteral("path")] = rest[2];
+        if (rest[1] == QLatin1String("tab") && rest.size() > 2)
+            params[QStringLiteral("index")] = rest[2].toInt();
+    }
     else if (method == QLatin1String("pick3d") && rest.size() > 2) {
         params[QStringLiteral("x")] = rest[1].toInt();
         params[QStringLiteral("y")] = rest[2].toInt();

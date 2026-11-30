@@ -6,6 +6,7 @@
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
 #include "pcb/CrossSelect.h"
+#include "pcb/EffectiveRules.h"
 #include "query/Query.h"
 
 namespace viki {
@@ -121,6 +122,12 @@ public:
     pcb::CrossSelection& crossSelection() { return m_crossSelection; }
     const pcb::CrossSelection& crossSelection() const { return m_crossSelection; }
 
+    // E4 — the subject the rules inspector is showing (net / pad / layer). Same
+    // kind of state as the mask and the cross-selection: SESSION only, set by
+    // `PCBRULE INSPECT`, read by the Board Setup panel, never persisted.
+    pcb::RuleInspection& ruleInspection() { return m_ruleInspection; }
+    const pcb::RuleInspection& ruleInspection() const { return m_ruleInspection; }
+
     // mm per display unit — input parsing multiplies bare numbers by this.
     double unitFactor() const
     {
@@ -185,6 +192,7 @@ private:
     std::vector<QString> m_messages;
     query::QueryUiState m_queryState; // M4: mask + favourites/history
     pcb::CrossSelection m_crossSelection; // M3: the ordered schematic↔board selection
+    pcb::RuleInspection m_ruleInspection; // E4: what the rules inspector is showing
 };
 
 } // namespace viki

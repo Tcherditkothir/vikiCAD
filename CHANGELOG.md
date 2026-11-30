@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+<<<<<<< HEAD
+- **PCB rules on screen (E4): Board Setup and the effective-rules inspector.**
+  The design model (`pcb_design`: net classes, rule sets, clearance matrix,
+  schematic directives) is now editable from the GUI and readable by an agent.
+  `Document::setPcbDesign` is JOURNALED inside an open transaction
+  (`Change::Kind::Design`), so a rule value, a set priority or a class
+  membership is undone by ONE undo — the design digest comes back identical
+  (`7c0422d9…` on S5M0PCBA1). New kernel surface: `core/pcb/RuleEdit.h`
+  (`setRuleParam`, `setRuleEnabled`, `setSetPriority`, `setSetApplied`,
+  `add/removeClassMember`, `designHash`; a parameter a rule does not carry is
+  refused with the ones that exist, never invented) and
+  `core/pcb/EffectiveRules.h` (`effectiveRuleRows`: every rule claiming a
+  subject, in resolution order, with its origin — pcb rule of a set, rule
+  applying through a net class, schematic directive — and the winner named by
+  `RuleLibrary::resolve`/`resolveConstraint`; a conflict stays a conflict).
+  `DesignRules::verdicts` exposes one verdict per rule so the rows and
+  `resolve()` cannot drift. New commands: `PCBRULE
+  LIST|SET|ENABLE|DISABLE|PRIORITY|INSPECT|DIGEST`, `PCBCLASS LIST|ADD|REMOVE`
+  (quote names with spaces); `RULESET APPLY|IMPORT` and `PCBCLEARANCE
+  SET|DEFAULT|CLEAR` now run in a transaction. GUI: a **Board Setup** dock
+  (stack, net classes with members, rule sets with an editable priority, the
+  clearance matrix as an editable 4×4 grid, schematic directives in italic) and
+  an **Effective rules** dock (ordered rows, winner in bold, conflicts in red),
+  every gesture routed through the single `CommandProcessor`; IPC
+  `boardsetup state|tab N|capture PATH` and `ruleinspector state|capture` expose
+  the panels' own numbers and capture the panel itself. Measured on S5M0PCBA1:
+  37 rules in force, 15 classes, 1 applied set — the same numbers `PCBRULES`
+  prints; the inspector's winner equals `PCBRULES NET`'s; setting the Width rule
+  to 5 mm turns `PCBDRC` from 0 into 400 violations and one undo restores both
+  the digest and the verdict. `gui-smoke.sh` is green (483/483 checks on the
+  merged base, 34 of them the new `e4:` block). Suite: 651 cases / 647 passed /
+  4 skipped / 12 714 assertions.
+=======
 - **Schematic↔PCB link, visible (E5).** The engine of M3 (`core/pcb/CrossSelect`)
   reported the link to a terminal; it is now a thing you SEE. The central area
   is a splitter: the edited document on the left, the other side beside it in a
@@ -32,6 +65,7 @@
   wins every tie. `gui-smoke.sh` / `gerber-ref-diff.sh` now use a per-run systemd
   unit (`vikicad-gui-$$`): a shared unit name made two harness runs on one
   machine kill each other's GUI.
+>>>>>>> origin/main
 - **PCB routing (E3): lay and edit copper, with the board's own rules as the only
   source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
   [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line

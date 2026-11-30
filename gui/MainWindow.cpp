@@ -61,7 +61,9 @@
 #include "render/HitTest.h"
 #include "panels/AssemblyPanel.h"
 #include "panels/CommandBar.h"
+#include "panels/BoardSetupPanel.h"
 #include "panels/LayerPanel.h"
+#include "panels/RuleInspectorPanel.h"
 #include "panels/PropertiesPanel.h"
 #include "panels/TimelinePanel.h"
 #include "solid/FeatureParams.h"
@@ -154,14 +156,42 @@ MainWindow::MainWindow()
                          QDockWidget::DockWidgetClosable);
     addDockWidget(Qt::RightDockWidgetArea, asmDock);
 
-    // The three right-side panels stack as TABS of one dock area instead of
-    // piling on top of each other; each can still be floated/closed on its
-    // own. Properties in front by default.
+    // E4 — Board Setup (the design model: stack, classes, rule sets, clearance
+    // matrix, schematic directives) and the EFFECTIVE RULES inspector. Both read
+    // the document; every edit they offer is submitted as the command line's own
+    // command through the shared processor, so a gesture is one transaction and
+    // one UNDO.
+    m_boardSetupPanel = new BoardSetupPanel(this);
+    auto* boardDock = new QDockWidget(QStringLiteral("Board Setup"), this);
+    boardDock->setObjectName(QStringLiteral("boardSetupDock"));
+    boardDock->setWidget(m_boardSetupPanel);
+    boardDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable
+                           | QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, boardDock);
+
+    m_ruleInspectorPanel = new RuleInspectorPanel(this);
+    auto* inspectorDock = new QDockWidget(QStringLiteral("Effective rules"), this);
+    inspectorDock->setObjectName(QStringLiteral("ruleInspectorDock"));
+    inspectorDock->setWidget(m_ruleInspectorPanel);
+    inspectorDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable
+                               | QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, inspectorDock);
+
+    // The right-side panels stack as TABS of one dock area instead of piling on
+    // top of each other; each can still be floated/closed on its own. Properties
+    // in front by default.
     tabifyDockWidget(layerDock, propsDock);
     tabifyDockWidget(propsDock, asmDock);
+    tabifyDockWidget(asmDock, boardDock);
+    tabifyDockWidget(boardDock, inspectorDock);
     // The layer rows are the board's stack: names must be readable without
     // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
     // the tabification, or the first dock's width is all the area gets.
+    // 505 px: what the E1 layer names need. The E4 panels live in the SAME dock
+    // area by design (one tab strip, not a second column), and they do not raise
+    // this minimum: the canvas would lose 55 px and every refdiff dhash moves with
+    // the fit zoom (measured: PCBA1.GBL 172 > 170, PCBB1.GBL 219 → 266). A capture
+    // asks for its own size instead (MainWindow::capturePanel).
     resizeDocks({layerDock}, {505}, Qt::Horizontal);
     propsDock->raise();
 
@@ -378,6 +408,21 @@ MainWindow::MainWindow()
     viewMenu0->addSeparator();
     viewMenu0->addAction(QStringLiteral("&Zoom..."), this,
                          [this] { onCommandEntered(QStringLiteral("ZOOM")); });
+    // E4 — the two panels that answer "where do I edit my DRC rules": the dock is
+    // closable, so the menu is how it comes back.
+    viewMenu0->addSeparator();
+    QDockWidget* boardDockRef = findChild<QDockWidget*>(QStringLiteral("boardSetupDock"));
+    if (boardDockRef) {
+        QAction* a = boardDockRef->toggleViewAction();
+        a->setText(QStringLiteral("&Board Setup"));
+        viewMenu0->addAction(a);
+    }
+    QDockWidget* inspectorDockRef = findChild<QDockWidget*>(QStringLiteral("ruleInspectorDock"));
+    if (inspectorDockRef) {
+        QAction* a = inspectorDockRef->toggleViewAction();
+        a->setText(QStringLiteral("&Effective rules"));
+        viewMenu0->addAction(a);
+    }
     // CAM stack presets — same BOARDVIEW command as typing it (processor
     // parity): TOP dims the bottom-side layers, BOTTOM dims the top side
     // AND mirrors the view left-right (solder side), ALL restores.
@@ -674,6 +719,15 @@ MainWindow::MainWindow()
     connect(m_layerPanel, &LayerPanel::layersChanged, this, [this] {
         m_canvas->markDocumentDirty();
         m_propsPanel->refresh();
+    });
+    // E4: a gesture in the Board Setup panel goes through the processor like a
+    // typed command, so its messages belong in the command bar and the inspector
+    // must re-answer with the new model.
+    connect(m_boardSetupPanel, &BoardSetupPanel::feedback, this,
+            [this](const QString& msg) { m_commandBar->appendHistory(msg); });
+    connect(m_boardSetupPanel, &BoardSetupPanel::designChanged, this, [this] {
+        m_ruleInspectorPanel->refresh();
+        m_canvas->markDocumentDirty();
     });
     // E1: the Layers panel is also the GUI face of the canvas RENDER filter
     // (PCBVIS object families) — one state, read and written by both.
@@ -1394,6 +1448,75 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                 {QStringLiteral("entityCount"),
                  qint64(m_doc->entityCount())},
                 {QStringLiteral("triangles"), triangles}};
+    }
+    if (method == QLatin1String("boardsetup")) {
+        // The Board Setup panel, for a harness: `state` returns the numbers the
+        // screenshot shows, `tab N` shows one tab, `capture` grabs the panel (not
+        // the canvas) to a PNG so a proof can cite the screen itself.
+        const QString action = params[QStringLiteral("action")].toString(
+            QStringLiteral("state"));
+        if (action == QLatin1String("state")) {
+            if (!m_doc->hasPcbDesign())
+                return {{QStringLiteral("ok"), false},
+                        {QStringLiteral("error"),
+                         QStringLiteral("the open document carries no design model")}};
+            m_boardSetupPanel->refresh();
+            return m_boardSetupPanel->stateJson();
+        }
+        if (action == QLatin1String("tab")) {
+            m_boardSetupPanel->showTab(params[QStringLiteral("index")].toInt());
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("tab"), params[QStringLiteral("index")].toInt()}};
+        }
+        if (action == QLatin1String("capture")) {
+            const QString path = params[QStringLiteral("path")].toString();
+            if (path.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("path required")}};
+            m_boardSetupPanel->refresh();
+            // A capture is evidence, so the panel gets the room a reader needs even
+            // when the session is a bare Xvfb (measured: docks lay out at 284x246
+            // there, and the matrix becomes a column of ellipses).
+            const QSize want(params[QStringLiteral("width")].toInt(900),
+                             params[QStringLiteral("height")].toInt(700));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("boardSetupDock"));
+            if (!capturePanel(m_boardSetupPanel, dock, path, want))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), m_boardSetupPanel->width()},
+                    {QStringLiteral("height"), m_boardSetupPanel->height()}};
+        }
+        return {{QStringLiteral("error"),
+                 QStringLiteral("unknown boardsetup action: %1 (state, tab, capture)")
+                     .arg(action)}};
+    }
+    if (method == QLatin1String("ruleinspector")) {
+        const QString action = params[QStringLiteral("action")].toString(
+            QStringLiteral("state"));
+        if (action == QLatin1String("state")) {
+            m_ruleInspectorPanel->refresh();
+            return m_ruleInspectorPanel->stateJson();
+        }
+        if (action == QLatin1String("capture")) {
+            const QString path = params[QStringLiteral("path")].toString();
+            if (path.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("path required")}};
+            m_ruleInspectorPanel->refresh();
+            const QSize want(params[QStringLiteral("width")].toInt(860),
+                             params[QStringLiteral("height")].toInt(320));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("ruleInspectorDock"));
+            if (!capturePanel(m_ruleInspectorPanel, dock, path, want))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("width"), m_ruleInspectorPanel->width()},
+                    {QStringLiteral("height"), m_ruleInspectorPanel->height()}};
+        }
+        return {{QStringLiteral("error"),
+                 QStringLiteral("unknown ruleinspector action: %1 (state, capture)")
+                     .arg(action)}};
     }
     if (method == QLatin1String("companion")) {
         // E5 — the visible half of M3: the OTHER side of the link, beside the
@@ -2130,12 +2253,16 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     if (m_occtView)
         m_occtView->attach(m_doc.get(), m_processor.get(), &m_selection);
     m_layerPanel->attach(m_doc.get());
+    m_boardSetupPanel->attach(m_doc.get(), m_ctx.get(), m_processor.get());
+    m_ruleInspectorPanel->attach(m_doc.get(), m_ctx.get());
     m_propsPanel->attach(m_doc.get(), &m_selection);
     m_assemblyPanel->attach(m_doc.get(), &m_selection);
     m_doc->addChangeListener([this] {
         m_docDirty3d = true; // the 3D scene needs a real rebuild on next sync
         m_layerPanel->refresh();
         m_assemblyPanel->refresh();
+        m_boardSetupPanel->refresh();
+        m_ruleInspectorPanel->refresh();
         updateSketchStatus(); // sketch open/close/rename fires this too
         updateWindowTitle();  // the "*" tracks every commit/undo/redo
     });
@@ -2235,6 +2362,9 @@ void MainWindow::onInteraction()
 {
     refreshPromptAndMessages();
     m_propsPanel->refresh();
+    // E4: the inspector answers for whatever is now selected on the board.
+    if (m_ruleInspectorPanel)
+        m_ruleInspectorPanel->refresh();
     // Mouse-driven commands mutate solids too (e.g. HOLE placed by a 3D
     // click): keep the 3D view in sync when it is the active view, and light
     // up the selected solid's row in the Assembly tree.
@@ -2242,6 +2372,26 @@ void MainWindow::onInteraction()
         sync3DView();
         m_assemblyPanel->refresh();
     }
+}
+
+// E4 — grab a PANEL (not the canvas) for a proof: give it the room a reader needs,
+// raise its dock, then capture. False when the pixmap cannot be written.
+bool MainWindow::capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
+                              const QSize& want)
+{
+    if (!panel)
+        return false;
+    if (width() < want.width() + 620)
+        resize(want.width() + 620, height());
+    if (height() < want.height() + 240)
+        resize(width(), want.height() + 240);
+    if (auto* dock = qobject_cast<QDockWidget*>(dockWidget)) {
+        dock->raise();
+        resizeDocks({dock}, {want.width()}, Qt::Horizontal);
+        resizeDocks({dock}, {want.height()}, Qt::Vertical);
+    }
+    QCoreApplication::processEvents();
+    return panel->grab().save(path);
 }
 
 void MainWindow::refreshPromptAndMessages()

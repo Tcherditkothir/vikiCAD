@@ -62,6 +62,14 @@ const NetClass* NetClassSet::byName(const QString& name) const
     return nullptr;
 }
 
+NetClass* NetClassSet::byName(const QString& name)
+{
+    for (NetClass& c : classes)
+        if (c.name == name)
+            return &c;
+    return nullptr;
+}
+
 // The built-in class of a family, i.e. the one the tool always provides
 // ("All Nets", "All Components", ...). Identified by SUPERCLASS, not by name:
 // a user may rename the class but not the flag.
