@@ -1210,6 +1210,58 @@ an assembly exploded across the scene).
   KiCad-side rule-set format (KiCad 9 has none to write to), and the scope-subset
   limitation of S6 is unchanged.
 
+- **The clearance matrix is one table by PAIR of object types, optionally per
+  layer, and it is the LAST link of the DRC (step M5b).**
+  `core/pcb/ClearanceMatrix.{h,cpp}` is the Altium `Clearance` matrix: one
+  distance per pair — `pad/pad`, `pad/track`, `pad/via`, `track/track`,
+  `track/via`, `via/via`, plus `fill`. The vocabulary is NOT invented: it is the
+  one the S5 reader already writes into `pcb.role`, with `arc` folded into
+  `track` exactly as `ScopeSubject::isTrack` already does. An entry may be
+  restricted to an exact copper layer (1..32) or to a KIND of layer — `surface`
+  is TOP **and** BOTTOM in ONE entry (`clearanceLayerMatches`), `inner` is 2..31,
+  `bottom` is BOTTOM only — so a pair whose answer does not depend on the layer is
+  written once and one pair can hold two distances on two layers. Specificity is
+  exact layer (3) > kind (2) > unrestricted (1); a tie at the winning rung is a
+  `conflict` with both entries named and `mm == 0` (never an average), and the
+  default is explicit and optional — `Matrix::resolve` on a pair the matrix does
+  not name returns `found == false`, so "no answer" stays distinguishable from
+  "zero".
+  **The chain is unchanged: specificity → rule-set priority → matrix.**
+  `runDrc(doc, classes, rules, matrix)` consults the matrix ONLY for a pair no
+  `Clearance` rule answered (no rule resolved, or the rule that did declares no
+  distance); `runDrc` without a matrix behaves exactly as before, which is why
+  the S6/M5a overload still hands back the same numbers. Wiring a matrix onto a
+  board that declares its own rule therefore cannot move a measurement —
+  measured: a matrix demanding 5 mm (default + pad/track + via/via on
+  `surface`) on both reference boards leaves **0 violation**, `131 075` /
+  `150 702` pairs, closest `0.1016 mm`, and **not one** pair from the matrix.
+  `DrcViolation` carries `pair`, `fromMatrix` and `ruleSet`, so a violation reads
+  `clearance pad/track 0.120000 mm < 0.200000 mm required by the clearance matrix:
+  U1.1 vs track on layer 1`, and the header names the closest pair's types too:
+  `closest 0.1016 mm between +3V3_reg / NetPIC24F_12 (track/via pair, layer 1)`.
+  `DrcReport` adds `matrixPairs`, `matrixConflicts` and `minClearancePair`; a run
+  that used the matrix says so in a `note:` line, so a matrix that never applies
+  is visible as a zero rather than as a silent pass.
+  **Persistence and authoring.** `meta.pcb_design` keeps the matrix under its own
+  `clearanceMatrix` key, written **only when the matrix is non-empty** — a
+  document without one keeps the exact shape written before M5b (`version` stays
+  2, the flat S6 `rules` array stays whole), and a write that is not about the
+  matrix (`RULESET APPLY`, …) carries it through untouched. `PCBCLEARANCE` on all
+  three channels: `SHOW` (entries, default, and the reminder that it only answers
+  what no rule answers), `SET pad/track <mm> [LAYER <n>|KIND surface|inner|bottom]`,
+  `DEFAULT <mm>`, `CLEAR <pair> [LAYER|KIND]` / `CLEAR ALL`.
+  **Measured** (`tests/test_pcb_clearance.cpp`, `[pcb][clearance]`): each of the
+  six pairs — and pad/fill — built at `0.12 mm` against a `0.20 mm` entry is
+  DETECTED and names its pair, the same geometry at `0.26 mm` is spared, and the
+  same violating geometry with no matrix produces nothing at all; the same pair at
+  `0.25 mm` gets three verdicts on three layers (`surface` 0.30 → violation on TOP
+  and on BOTTOM from one entry, `inner` 0.10 → clean on layer 2, exact layer 1 0.05
+  → clean, outranking the kind). Suite after the change: **572 cases · 563 passed
+  · 9 skipped · 10 931 assertions · 0 failure** (M5a baseline 566 · 557 · 9 ·
+  10 780), no existing assertion touched. Not done, and named: the matrix is a
+  last link, not a first one, so it never overrides a rule; the scope subset is
+  still S6's; pours are still outlines only.
+
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable

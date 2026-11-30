@@ -4,6 +4,92 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit) — M5b : matrice de clearance par paires d'objets + par couche, dernier maillon du DRC (reste de M5, écart 2/3) ✅ (399f741)
+
+**Périmètre.** Carte `t_6495b723`, branche `bigb/pcb-clearance-matrix`. Deuxième des trois écarts que R1
+(`docs/manques-altium-vs-kicad9-2026-11-29.md`, M5) nomme encore ouverts face à KiCad 9 : **la matrice de
+clearance par paires de types d'objets, et la clearance conditionnée à la couche**. Altium : une seule règle
+`Clearance` porte pad/pad, pad/piste, pad/via, piste/piste, piste/via, via/via, plus des valeurs par couche ;
+KiCad 9 : une clearance globale et des règles custom à écrire une par une, pas de matrice. Rien de CAM/Gerber,
+rien de l'éditeur de schéma, aucun `.PcbDoc` écrit.
+
+**Livrable.** `core/pcb/ClearanceMatrix.{h,cpp}`. Le vocabulaire des types n'est pas inventé : c'est celui que
+le lecteur `.PcbDoc` écrit déjà dans `pcb.role` — `pad`, `track` (et `arc`, replié sur `track` comme le fait
+déjà `ScopeSubject::isTrack` du DRC), `via`, `fill`. Une entrée = (paire, distance, restriction de couche) ;
+la restriction est une couche cuivre exacte (1..32), ou un **type** de couche — `surface` (TOP **et** BOTTOM d'un
+seul coup), `inner` (2..31), `bottom` — donc une entrée couvre plusieurs couches sans dupliquer la table.
+Spécificité : couche exacte > type > sans restriction ; une égalité au rang gagnant est **nommée** (les deux
+entrées listées) et rien n'est moyenné ; le défaut est explicite et optionnel — une paire que la matrice ne
+nomme pas n'est pas répondue, elle ne l'est pas à zéro.
+
+**Branchement DRC — l'ordre de la carte, tenu.** `runDrc` gagne une surcharge prenant la matrice ; l'ordre reste
+`spécificité → priorité de jeu → matrice`, donc la matrice ne parle que pour une paire **qu'aucune règle
+Clearance n'a répondue** (aucune règle résolue, ou règle résolue sans distance). C'est ce qui rend la
+non-régression structurelle et pas accidentelle : brancher une matrice sur une carte qui déclare sa propre
+règle ne peut pas déplacer une mesure. `DrcViolation` porte désormais la **paire** (`pair`) et l'origine de la
+distance (`fromMatrix`, `ruleSet`), et le rapport nomme la paire aussi pour la plus proche :
+`closest 0.1016 mm between +3V3_reg / NetPIC24F_12 (track/via pair, layer 1)`. Une violation se lit
+`clearance pad/track 0.120000 mm < 0.200000 mm required by the clearance matrix: U1.1 vs track on layer 1`.
+
+**Document et commande.** `pcbDesignToJson/FromJson` transportent la matrice sous sa propre clé
+`clearanceMatrix`, **écrite seulement si la matrice n'est pas vide** : un document sans matrice garde la forme
+exacte d'avant (`version` reste 2, le tableau plat `rules` de S6 reste intact — 37 règles sur PCBA1). Une
+écriture qui ne parle pas de la matrice (`RULESET APPLY` et consorts) la transporte intacte. `PCBCLEARANCE`
+l'auteurise sur les trois canaux : `SHOW`, `SET pad/track <mm> [LAYER <n>|KIND surface|inner|bottom]`,
+`DEFAULT <mm>`, `CLEAR <pair>|ALL`.
+
+**Preuves brutes.**
+- *Les paires, une par une* (`tests/test_pcb_clearance.cpp`, six paires + pad/fill) : chaque paire construite à
+  **0,12 mm** contre une entrée à **0,20 mm** est détectée et nommée ; la même à **0,26 mm** ne l'est pas ; et
+  la même géométrie fautive **sans** matrice ne produit rien du tout (donc c'est bien la matrice qui détecte).
+  Table réelle, sortie de `vikicad-tests "PCB clearance matrix: every named pair*" -s` :
+  ```
+  pair        | violating geometry | margin geometry
+  pad/pad     | detected           | spared
+  pad/track   | detected           | spared
+  pad/via     | detected           | spared
+  track/track | detected           | spared
+  track/via   | detected           | spared
+  via/via     | detected           | spared
+  pad/fill    | detected           | spared
+  ```
+- *Par couche* : même paire, même distance (0,25 mm), trois verdicts — `surface` = 0,30 mm (violation sur TOP
+  **et** sur BOTTOM, une seule entrée), `inner` = 0,10 mm (pas de violation sur la couche 2), couche 1 exacte
+  = 0,05 mm qui bat le type (pas de violation). Une égalité au même rang (pad/track 0,20 et track/pad 0,40 en
+  `surface`) donne `conflict`, `mm == 0`, les deux nommées — jamais 0,30.
+- *Le message* : `CHECK(text.contains("clearance pad/track 0.120000 mm < 0.200000 mm"))` et
+  `"required by the clearance matrix"` sur `drcToText`, plus l'en-tête `closest … (pad/track pair, layer 1)`.
+- *Non-régression, par la commande* : matrice gloutonne (défaut 5 mm + pad/track 5 + via/via 5 `surface`)
+  appliquée à PCBA1 puis à PCBB1 par le CLI, `PCBDRC` ensuite — **0 violation** dans les deux cas,
+  `131075` / `150702` paires, `closest 0.1016 mm`, `width 400 / 361`, et **aucune** mention
+  `pair(s) from the clearance matrix` : pas une paire n'est retombée sur la matrice. Le chiffre de 4 mil n'a
+  pas bougé, la sémantique non plus.
+- *Persistance, sur un vrai `.vkd`* : `PCBCLEARANCE SET/DEFAULT` puis `--save`, réouverture, `PCBCLEARANCE` →
+  les deux entrées et le défaut sont là. Contenu de `meta.pcb_design` lu hors de mon code (sqlite + json) :
+  `['classes','clearanceMatrix','ruleSets','rules','version']`,
+  `{"default":{"mm":5},"entries":[{"a":"pad","b":"track","layer":0,"mm":5},{"a":"via","b":"via","kind":"surface","layer":0,"mm":5}]}`,
+  `rules` = **37**, jeux = `['altium-import']`. La clé ajoutée est ignorée par un lecteur antérieur : les deux
+  lecteurs du modèle sont pilotés par les clés qu'ils connaissent (`ruleLibraryFromJson` itère sur `ruleSets`,
+  `designRulesFromJson` sur `rules`) — vérifié par lecture du code, pas par un binaire M5a reconstruit.
+- *Suite.* Baseline M5a : **566 cas · 557 verts · 9 sautés · 10 780 assertions · 0 échec**. Après :
+  **572 cas · 563 verts · 9 sautés · 10 931 assertions · 0 échec** — +6 cas, +151 assertions, aucune assertion
+  existante touchée, les 9 sautés sont les mêmes (kits absents).
+
+**Pièges consignés.** (1) `QString::arg(a, b)` remplit les deux **plus petits** numéros de placeholders encore
+libres : après `.arg(gone)`, il remplit `%2` et `%3` — un `%3` collé sans « on » a produit
+`of pad/track any layer removed`, trouvé par le test, pas par relecture. (2) Une commande qui **s'explique**
+puis s'annule renvoie `ok:true` (le garde-fou `guardSilentCancellation` ne vise que l'annulation **muette**) :
+un test de refus doit affirmer sur le message et sur l'état laissé, jamais sur le retour — deux `CHECK_FALSE`
+écrits par réflexe sont tombés là-dessus. (3) `storeDesign` réécrivait `pcb_design` en oubliant la matrice :
+l'effacement a été fermé avant d'exister (la surcharge 2-arg relit la matrice du document), et le test
+`the document keeps it, and a rules-only write does not erase it` passe par `RULESET APPLY` pour le tenir.
+
+**Reste.** M5c (contraintes définies depuis le schéma) est la dernière carte du reste de M5. Limites nommées
+ici : la matrice ne remplace jamais une règle (elle est le dernier maillon, pas un premier), le sous-ensemble
+de scopes évalué reste celui de S6, et l'arpentage des pours reste exclu du DRC.
+
+---
+
 ## 2026-11-29 (nuit) — M5a : jeux de règles réutilisables + priorité entre jeux (reste de M5, écart 1/3) ✅ (43740f4, fusion 485fb6f)
 
 **Périmètre.** Carte `t_71134efb`, branche `bigb/pcb-rulesets`. Premier des trois écarts que R1
