@@ -36,6 +36,11 @@ bool isCopperLayer(int layer);
 // "OVERLAY_TOP", ... Empty for a number this table does not know.
 QString pcbLayerField(int layer);
 
+// The inverse: "TOP" -> 1, "BOTTOM" -> 32, "MID3" -> 4, "PLANE1" -> 39, or a
+// decimal number read as the Altium layer code itself. 0 when the token names no
+// layer — a caller that has to refuse must be able to say so.
+int pcbLayerFromField(const QString& field);
+
 // Finds the document layer for an Altium layer number, creating it (with its
 // palette colour and paint rank) when the document does not carry it yet. This
 // is what makes a NEW track land on a layer the layer panel already knows,

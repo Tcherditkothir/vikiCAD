@@ -83,6 +83,41 @@ QString pcbLayerField(int layer)
     return QString();
 }
 
+int pcbLayerFromField(const QString& field)
+{
+    const QString f = field.trimmed().toUpper();
+    if (f.isEmpty())
+        return 0;
+    bool numeric = false;
+    const int asNumber = f.toInt(&numeric);
+    if (numeric)
+        return (asNumber > 0 && asNumber <= 1024) ? asNumber : 0;
+    if (f == QLatin1String("TOP"))
+        return 1;
+    if (f == QLatin1String("BOTTOM"))
+        return 32;
+    if (f.startsWith(QLatin1String("MID"))) {
+        bool ok = false;
+        const int n = f.mid(3).toInt(&ok);
+        return (ok && n >= 1 && n <= 30) ? n + 1 : 0;
+    }
+    if (f.startsWith(QLatin1String("PLANE"))) {
+        bool ok = false;
+        const int n = f.mid(5).toInt(&ok);
+        return (ok && n >= 1 && n <= 16) ? n + 38 : 0;
+    }
+    // The full field name of every other layer ("OVERLAY_TOP", "MECH13", ...):
+    // walk the table once rather than duplicate its numbering here.
+    static const int kCandidates[] = {33, 34, 35, 36, 37, 38, 55, 56, 73, 74, 75};
+    for (const int layer : kCandidates)
+        if (pcbLayerField(layer) == f)
+            return layer;
+    for (int layer = 57; layer <= 72; ++layer)
+        if (pcbLayerField(layer) == f)
+            return layer;
+    return 0;
+}
+
 LayerId ensureBoardLayer(Document& doc, int layer)
 {
     const PcbLayerInfo info = pcbLayerInfo(layer);

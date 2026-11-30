@@ -97,6 +97,16 @@ struct PcbDocStats {
     int components = 0;     // Components6 records
     int pads = 0;
     int padsWithoutNet = 0; // net code 0xFFFF
+    // M9 — the per-layer table (Pads6 sub-record 6, see io/PcbDocPadStack.h).
+    // `padInnerTables` counts the records that carried the 29-layer table at all
+    // (52 on S5M0PCBA1), `padStacks` those whose table said something the drawn
+    // size does not (0 on both reference boards — measured, and the reason their
+    // digests do not move). `padShapeDiffs` counts pads whose per-layer SHAPE
+    // differs: read, counted, NOT applied (this model carries dimensions).
+    int padInnerTables = 0;
+    int padStacks = 0;
+    int padShapeDiffs = 0;
+    int padStacksUnreadable = 0;
     int tracks = 0;
     int arcs = 0;
     int vias = 0;

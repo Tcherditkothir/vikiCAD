@@ -67,6 +67,7 @@ add_library(vikicore STATIC
     cmd/CommandsConstraints.cpp
     cmd/CommandsPcbRules.cpp
     cmd/CommandsPcbEco.cpp
+    cmd/CommandsPcbPadStack.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
@@ -95,6 +96,7 @@ add_library(vikicore STATIC
     pcb/Drc.cpp
     pcb/Eco.cpp
     pcb/LayerTable.cpp
+    pcb/PadStack.cpp
     pcb/Route.cpp
     pcb/Drag.cpp
     pcb/Polygon.cpp
@@ -134,6 +136,7 @@ add_library(vikicore STATIC
     io/SchDocIo.cpp
     io/KicadSchIo.cpp
     io/PcbDocIo.cpp
+    io/PcbDocPadStack.cpp
     io/PcbDocWriter.cpp
     io/altium/Cfb.cpp
     io/altium/CfbWriter.cpp

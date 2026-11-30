@@ -15,8 +15,10 @@
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "io/PcbDocPadStack.h"
 #include "io/altium/Cfb.h"
 #include "pcb/LayerTable.h"
+#include "pcb/PadStack.h"
 
 // Format reference (read, not guessed — no code copied): KiCad 9.0's GPLv3+
 // Altium importer, which is also this reader's independent judge.
@@ -198,8 +200,9 @@ private:
     // geometry helpers
     EntityId addStroke(const std::vector<Vec2d>& pts, bool closed, double width, int layer,
                        const char* role, int netIndex);
-    void addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
-                int layer, int netIndex, int compIndex, const QString& padName);
+    EntityId addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
+                    int layer, int netIndex, int compIndex, const QString& padName,
+                    const pcb::PadStack& stack);
     void addArc(const QByteArray& sub, int layer, int netIndex);
 
     void nets(const QByteArray& data);
@@ -315,74 +318,56 @@ EntityId Reader::addStroke(const std::vector<Vec2d>& pts, bool closed, double wi
 // R102.2 of S5M0PCBA1, that is 0.15 mm of phantom copper, which is more than
 // the board's whole 4 mil clearance rule. So it is drawn as what it is: a
 // stadium (a capsule) whose core is a segment along the long axis.
-void Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
-                    int layer, int netIndex, int compIndex, const QString& padName)
+//
+// THE OUTLINE ITSELF lives in pcb/PadStack.h (padGeometry) since M9: the DRC and
+// the per-layer commands build a pad at another size with the SAME function, so
+// "this pad on this layer" cannot mean two different outlines depending on who
+// asks. What stays here is the reader's own decision about WHICH shape a code
+// means, including the historic one this file has always taken: a round pad is
+// drawn as a circle whatever its code says, except a rectangular one.
+EntityId Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
+                        int layer, int netIndex, int compIndex, const QString& padName,
+                        const pcb::PadStack& stack)
 {
     const QString ref = compIndex >= 0 && compIndex < m_comps.size()
                             ? m_comps.at(compIndex).designator
                             : QString();
     EntityId id = kInvalidEntityId;
     const bool onNet = netIndex >= 0 && netIndex < m_netNames.size();
+
+    pcb::PadShape pshape = pcb::PadShape::Rect;
+    if (shape == 1)
+        pshape = pcb::PadShape::Circle;
+    else if (shape == 3)
+        pshape = pcb::PadShape::Octagon;
     const bool round = std::abs(size.x - size.y) < 1e-9;
-    if ((shape == 1 && round) || (round && shape != 2)) {
-        const double r = std::max(size.x, size.y) / 2.0;
-        auto c = std::make_unique<CircleEntity>(center, r);
+    if (round && pshape != pcb::PadShape::Rect)
+        pshape = pcb::PadShape::Circle;
+
+    const pcb::PadGeometry g =
+        pcb::padGeometry(center, pcb::PadSize{size.x, size.y}, rotationRad, pshape);
+    if (g.circle) {
+        auto c = std::make_unique<CircleEntity>(g.centre, g.radius);
         id = add(std::move(c), layer, "pad", netIndex);
         if (onNet) {
             // A circle's ring is not walked by addStroke, so its extent has to
             // be taken here or the copper bounds would stop at the centre.
-            noteBounds(Vec2d{center.x - r, center.y - r});
-            noteBounds(Vec2d{center.x + r, center.y + r});
+            const double r = g.radius;
+            noteBounds(Vec2d{g.centre.x - r, g.centre.y - r});
+            noteBounds(Vec2d{g.centre.x + r, g.centre.y + r});
         }
     } else {
-        const double hx = size.x / 2.0;
-        const double hy = size.y / 2.0;
-        const double cs = std::cos(rotationRad), sn = std::sin(rotationRad);
-        const auto push = [&](std::vector<Vec2d>& pts, double x, double y) {
-            pts.push_back(Vec2d{center.x + x * cs - y * sn, center.y + x * sn + y * cs});
-        };
-        std::vector<Vec2d> pts;
-        if (shape == 1) {
-            // Oval: a capsule around the long axis, sixteen segments per cap.
-            // Each cap bulges OUTWARD from its end of the core segment, so the
-            // outline reaches +/- the full side on both axes: a 60x40 mil pad
-            // spans 60 mil along its long axis, not 40.
-            const bool alongX = size.x >= size.y;
-            const double r = alongX ? hy : hx;             // half the SHORT side
-            const double half = (alongX ? hx : hy) - r;    // half the core segment
-            constexpr int kSegments = 16;
-            for (int i = 0; i <= kSegments; ++i) { // far cap, -90..+90 around (+half,0)
-                const double a = -M_PI / 2.0 + M_PI * double(i) / double(kSegments);
-                const double u = half + std::cos(a) * r, v = std::sin(a) * r;
-                if (alongX)
-                    push(pts, u, v);
-                else
-                    push(pts, v, u);
-            }
-            for (int i = 0; i <= kSegments; ++i) { // near cap, +90..+270 around (-half,0)
-                const double a = M_PI / 2.0 + M_PI * double(i) / double(kSegments);
-                const double u = -half + std::cos(a) * r, v = std::sin(a) * r;
-                if (alongX)
-                    push(pts, u, v);
-                else
-                    push(pts, v, u);
-            }
-        } else if (shape == 3) {
-            const double k = 0.41421356237309503; // tan(22.5 deg) octagon corner cut
-            const double cx = hx * k, cy = hy * k;
-            push(pts, -hx + cx, -hy); push(pts, hx - cx, -hy);
-            push(pts, hx, -hy + cy); push(pts, hx, hy - cy);
-            push(pts, hx - cx, hy); push(pts, -hx + cx, hy);
-            push(pts, -hx, hy - cy); push(pts, -hx, -hy + cy);
-        } else {
-            push(pts, -hx, -hy); push(pts, hx, -hy); push(pts, hx, hy); push(pts, -hx, hy);
-        }
-        id = addStroke(pts, true, 0.0, layer, "pad", netIndex);
+        id = addStroke(g.outline, true, 0.0, layer, "pad", netIndex);
     }
     if (Entity* e = m_doc->entity(id)) {
         e->setExtraValue(QStringLiteral("pcb.comp"), ref);
         e->setExtraValue(QStringLiteral("pcb.pad"), padName);
+        // The per-layer table, when the record states one that DIFFERS from the
+        // drawn size. An all-equal table is not written: it would be the same
+        // pad stored twice and would move the board's digest for nothing.
+        pcb::setPadStack(*e, stack);
     }
+    return id;
 }
 
 void Reader::addArc(const QByteArray& sub, int layer, int netIndex)
@@ -745,7 +730,26 @@ void Reader::pads(const QByteArray& data)
         if (net == kNoNet)
             m_res->stats.padsWithoutNet += 1;
 
-        addPad(pos, topSize, rotation, shape, layer, net, comp, padName);
+        // The per-layer table (M9). Read for every pad, kept only when it says
+        // something the drawing does not: see PcbDocPadStack.h for the layout
+        // and for what is measured on the two reference boards.
+        const io::PadStackRead table = io::readPadStackTable(sub5, sub6, kUnitMm);
+        if (table.unreadable) {
+            warn(QStringLiteral("Pads6: pad %1: %2 — the pad is drawn at its top-layer size, its "
+                                "per-layer table is DROPPED (a refusal, not a silent read)")
+                     .arg(padName, table.error));
+            m_res->stats.padStacksUnreadable += 1;
+        } else if (!table.error.isEmpty()) {
+            warn(QStringLiteral("Pads6: pad %1: %2").arg(padName, table.error));
+        }
+        if (table.hasInnerTable)
+            m_res->stats.padInnerTables += 1;
+        if (table.shapeDiffers)
+            m_res->stats.padShapeDiffs += 1;
+        if (!table.stack.empty())
+            m_res->stats.padStacks += 1;
+
+        addPad(pos, topSize, rotation, shape, layer, net, comp, padName, table.stack);
     }
 }
 
