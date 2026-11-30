@@ -8,9 +8,12 @@
 
 #include "doc/Entity.h"
 #include "io/PcbDocIo.h"
+#include "io/QueryJson.h"
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
+#include "pcb/Gloss.h"
 #include "pcb/RuleSets.h"
+#include "query/Query.h"
 
 // PCBINFO — raw counters of an Altium PCB (.PcbDoc), "diagnostic for a human".
 //
@@ -1123,7 +1126,192 @@ public:
 };
 
 std::unique_ptr<Command> makePcbrules() { return std::make_unique<PcbrulesCommand>(); }
+// ----------------------------------------------------------------- PCBGLOSS
+
+// M7 — gloss / retracing of a route SELECTION (R1, item M7 of
+// docs/manques-altium-vs-kicad9-2026-11-29.md). The command is the CLI/IPC face
+// of pcb/Gloss.h: it decides WHAT is in scope (the selection, or a query), wraps
+// the whole gloss in ONE transaction so a single UNDO restores the document, and
+// publishes the before/after pair the card demands — segments, corners, length
+// and the DRC verdict — around the mutation.
+//
+//   PCBGLOSS [MERGE] [DEV <mm>] [WHERE <query>] [blank = the current selection]
+//
+// MERGE restricts the gloss to collinear joints (length-preserving tidy-up);
+// without it, bending nodes are replaced by their chord (a retrace that
+// shortens). DEV caps how far a chord may stray from the corner it replaces
+// (default 1 mm; 0 = no cap). Masked objects are non-editable (M4) and are
+// refused by name.
+class PcbglossCommand : public Command {
+public:
+    const char* name() const override { return "PCBGLOSS"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("PCBGLOSS [MERGE] [DEV <mm>] [WHERE <query>] [blank = the "
+                                         "current selection]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        pcb::GlossOptions options;
+        options.straightenCorners = true;
+
+        QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        QString expression;
+        for (int i = 0; i < words.size(); ++i) {
+            const QString w = words.at(i);
+            const QString upper = w.toUpper();
+            if (upper == QLatin1String("MERGE")) {
+                options.straightenCorners = false;
+                continue;
+            }
+            if (upper == QLatin1String("WHERE")) {
+                expression = words.mid(i + 1).join(QLatin1Char(' ')).trimmed();
+                break;
+            }
+            if (upper == QLatin1String("DEV")) {
+                if (i + 1 >= words.size()) {
+                    ctx.info(QStringLiteral("PCBGLOSS DEV: give a distance in mm (0 = no cap)"));
+                    return Step::cancelled();
+                }
+                bool ok = false;
+                const double mm = words.at(i + 1).toDouble(&ok);
+                if (!ok || mm < 0.0) {
+                    ctx.info(QStringLiteral("PCBGLOSS DEV: '%1' is not a distance >= 0 mm")
+                                 .arg(words.at(i + 1)));
+                    return Step::cancelled();
+                }
+                options.maxDeviation = mm;
+                ++i;
+                continue;
+            }
+            ctx.info(QStringLiteral("PCBGLOSS: '%1' is not an option — MERGE, WHERE <query>, or "
+                                    "nothing for the current selection")
+                         .arg(w));
+            return Step::cancelled();
+        }
+
+        // ------------------------------------------------------------- scope
+        std::vector<EntityId> ids;
+        QString source;
+        if (!expression.isEmpty()) {
+            const query::Parsed parsed = query::parse(expression);
+            if (!parsed.ok()) {
+                ctx.info(QStringLiteral("PCBGLOSS: %1").arg(parsed.error.toString()));
+                return Step::cancelled();
+            }
+            const query::Result r = query::run(ctx.doc(), parsed, query::Domain::Auto);
+            if (!r.ok) {
+                ctx.info(QStringLiteral("PCBGLOSS: %1").arg(r.error.toString()));
+                return Step::cancelled();
+            }
+            ids.reserve(r.matches.size());
+            for (const query::Match& m : r.matches)
+                ids.push_back(m.id);
+            source = QStringLiteral("the query '%1' (%2 object(s))").arg(expression).arg(ids.size());
+        } else {
+            ids = ctx.selection().ids();
+            source = QStringLiteral("the selection (%1 object(s))").arg(ids.size());
+        }
+
+        int masked = 0;
+        if (!ids.empty()) {
+            std::vector<EntityId> editable;
+            editable.reserve(ids.size());
+            for (const EntityId id : ids) {
+                if (ctx.mask().editable(id))
+                    editable.push_back(id);
+                else
+                    ++masked;
+            }
+            ids.swap(editable);
+        }
+        if (ids.empty()) {
+            ctx.info(QStringLiteral("PCBGLOSS: nothing to gloss in %1%2 — build a selection with "
+                                    "QUERY SELECT <expression>, or name one with WHERE")
+                         .arg(source)
+                         .arg(masked > 0 ? QStringLiteral(" (%1 object(s) masked and therefore "
+                                                          "non-editable)")
+                                              .arg(masked)
+                                        : QString()));
+            return Step::cancelled();
+        }
+
+        // ------------------------------------------------------- design model
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        pcb::ClearanceMatrix matrix;
+        const QJsonObject design = ctx.doc().pcbDesign();
+        if (!design.isEmpty())
+            pcb::pcbDesignFromJson(design, classes, lib, matrix);
+
+        const pcb::DrcReport drcBefore = pcb::runDrc(ctx.doc(), classes, lib, matrix);
+        const QString digestBefore = queryjson::documentDigest(ctx.doc());
+
+        // --------------------------------------------------------- the gloss
+        pcb::GlossReport rep;
+        {
+            TransactionScope tx(ctx.doc(), QStringLiteral("PCBGLOSS"));
+            rep = pcb::glossBoard(ctx.doc(), ids, classes, lib, matrix, options);
+            if (rep.merges + rep.straightenings > 0)
+                tx.commit();
+            else
+                tx.rollback(); // nothing changed: no empty step in the journal
+        }
+        for (const EntityId gone : rep.deleted)
+            ctx.selection().remove(gone);
+
+        const pcb::DrcReport drcAfter = pcb::runDrc(ctx.doc(), classes, lib, matrix);
+        const QString digestAfter = queryjson::documentDigest(ctx.doc());
+
+        // ------------------------------------------------------------ report
+        if (masked > 0)
+            ctx.info(QStringLiteral("PCBGLOSS: %1 masked object(s) are non-editable and were left "
+                                    "out of the scope")
+                         .arg(masked));
+        for (const QString& line : pcb::glossToText(rep, source).split(QLatin1Char('\n')))
+            ctx.info(line);
+
+        // The guardrail, published as the card asks: 0 before AND 0 after.
+        ctx.info(QStringLiteral("  DRC         %1 violation(s) before → %2 after "
+                                "(width %3/%4, clearance %5/%6; closest %7 mm)")
+                     .arg(drcBefore.totalViolations())
+                     .arg(drcAfter.totalViolations())
+                     .arg(drcBefore.widthViolations)
+                     .arg(drcAfter.widthViolations)
+                     .arg(drcBefore.clearanceViolations)
+                     .arg(drcAfter.clearanceViolations)
+                     .arg(drcAfter.minClearance, 0, 'f', 4));
+        if (drcBefore.totalViolations() == 0 && drcAfter.totalViolations() == 0)
+            ctx.info(QStringLiteral("  the gloss introduced no DRC violation (0 before, 0 after)"));
+        else if (drcAfter.totalViolations() > drcBefore.totalViolations())
+            ctx.info(QStringLiteral("  WARNING: the gloss ADDED %1 violation(s) — this is a bug, "
+                                    "run PCBDRC to name them")
+                         .arg(drcAfter.totalViolations() - drcBefore.totalViolations()));
+
+        const bool changed = rep.merges + rep.straightenings > 0;
+        ctx.info(QStringLiteral("  document    %1 → %2  (%3)")
+                     .arg(digestBefore.left(16),
+                          changed ? digestAfter.left(16) : digestBefore.left(16),
+                          changed ? QStringLiteral("one transaction 'PCBGLOSS': a single UNDO "
+                                                   "restores the document")
+                                  : QStringLiteral("unchanged — nothing was journaled")));
+        return Step::done();
+    }
+};
+
 std::unique_ptr<Command> makePcbdrc() { return std::make_unique<PcbdrcCommand>(); }
+std::unique_ptr<Command> makePcbgloss() { return std::make_unique<PcbglossCommand>(); }
 std::unique_ptr<Command> makeRuleset() { return std::make_unique<RulesetCommand>(); }
 std::unique_ptr<Command> makePcbclearance() { return std::make_unique<PcbclearanceCommand>(); }
 
@@ -1134,6 +1322,7 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makePcbinfo);
     p.registerCommand(&makePcbrules);
     p.registerCommand(&makePcbdrc);
+    p.registerCommand(&makePcbgloss);
     p.registerCommand(&makeRuleset);
     p.registerCommand(&makePcbclearance);
 }
