@@ -154,9 +154,31 @@ bool loadDesign(CommandContext& ctx, pcb::NetClassSet& classes, pcb::RuleLibrary
     return true;
 }
 
+// The same, with the clearance matrix that sits beside the sets under the same
+// `pcb_design` object.
+bool loadDesign(CommandContext& ctx, pcb::NetClassSet& classes, pcb::RuleLibrary& lib,
+                pcb::ClearanceMatrix& matrix)
+{
+    const QJsonObject design = ctx.doc().pcbDesign();
+    if (design.isEmpty())
+        return false;
+    pcb::pcbDesignFromJson(design, classes, lib, matrix);
+    return true;
+}
+
 void storeDesign(CommandContext& ctx, const pcb::NetClassSet& classes, const pcb::RuleLibrary& lib)
 {
-    ctx.doc().setPcbDesign(pcb::pcbDesignToJson(classes, lib));
+    // A write that is not ABOUT the matrix must not erase it: the matrix of the
+    // document is carried through a rules-only rewrite untouched.
+    const pcb::ClearanceMatrix keep = pcb::ClearanceMatrix::fromJson(
+        ctx.doc().pcbDesign().value(QStringLiteral("clearanceMatrix")).toObject());
+    ctx.doc().setPcbDesign(pcb::pcbDesignToJson(classes, lib, keep));
+}
+
+void storeDesign(CommandContext& ctx, const pcb::NetClassSet& classes,
+                 const pcb::RuleLibrary& lib, const pcb::ClearanceMatrix& matrix)
+{
+    ctx.doc().setPcbDesign(pcb::pcbDesignToJson(classes, lib, matrix));
 }
 
 // "1 applied" / "1 applied, 1 staged" — the state of the library in words.
@@ -811,6 +833,238 @@ private:
     }
 };
 
+// ------------------------------------------------------------ PCBCLEARANCE
+
+// The clearance matrix of the document: one distance per PAIR of object types
+// (pad/pad, pad/track, pad/via, track/track, track/via, via/via…), each entry
+// optionally restricted to an exact layer or to a KIND of layer. Authored here;
+// PCBDRC consults it as the LAST link of the chain, so a pair the board's own
+// Clearance rule already answers is never re-answered.
+class PcbclearanceCommand : public Command {
+public:
+    const char* name() const override { return "PCBCLEARANCE"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(
+            InputKind::Text,
+            QStringLiteral("PCBCLEARANCE [SHOW | SET pad/track <mm> [LAYER <n>|KIND "
+                           "surface|inner|bottom] | DEFAULT <mm> | CLEAR pad/track "
+                           "[LAYER <n>|KIND <k>] | CLEAR ALL] [blank = show]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        QStringList args = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        QString verb = args.isEmpty() ? QStringLiteral("SHOW") : args.takeFirst().toUpper();
+
+        pcb::NetClassSet classes;
+        pcb::RuleLibrary lib;
+        pcb::ClearanceMatrix matrix;
+        // A board that carries no design model can still be given a matrix: an
+        // empty model is written back with it.
+        loadDesign(ctx, classes, lib, matrix);
+
+        if (verb == QLatin1String("SHOW"))
+            return show(ctx, matrix);
+
+        if (verb == QLatin1String("SET")) {
+            pcb::ClearanceEntry e;
+            if (!parseEntry(ctx, args, e))
+                return Step::cancelled();
+            if (!(e.mm > 0.0)) {
+                ctx.info(QStringLiteral("PCBCLEARANCE SET: the distance must be > 0 mm"));
+                return Step::cancelled();
+            }
+            matrix.set(e.a, e.b, e.mm, e.layer, e.layerKind);
+            storeDesign(ctx, classes, lib, matrix);
+            ctx.info(QStringLiteral("PCBCLEARANCE SET: %1  %2 mm  on %3")
+                         .arg(e.pair())
+                         .arg(e.mm, 0, 'f', 4)
+                         .arg(where(e.layer, e.layerKind)));
+            ctx.info(QStringLiteral("  in force for pairs no Clearance rule answers; "
+                                    "%1 entr(ies) in the matrix")
+                         .arg(matrix.size()));
+            return Step::done();
+        }
+
+        if (verb == QLatin1String("DEFAULT")) {
+            if (args.isEmpty()) {
+                ctx.info(QStringLiteral("PCBCLEARANCE DEFAULT: give a distance in mm"));
+                return Step::cancelled();
+            }
+            bool ok = false;
+            const double mm = args.first().toDouble(&ok);
+            if (!ok || mm <= 0.0) {
+                ctx.info(QStringLiteral("PCBCLEARANCE DEFAULT: '%1' is not a distance > 0 mm")
+                             .arg(args.first()));
+                return Step::cancelled();
+            }
+            matrix.hasDefault = true;
+            matrix.defaultMm = mm;
+            storeDesign(ctx, classes, lib, matrix);
+            ctx.info(QStringLiteral("PCBCLEARANCE DEFAULT: %1 mm for every pair the matrix does "
+                                    "not name").arg(mm, 0, 'f', 4));
+            return Step::done();
+        }
+
+        if (verb == QLatin1String("CLEAR")) {
+            if (args.isEmpty()) {
+                ctx.info(QStringLiteral("PCBCLEARANCE CLEAR: give pad/track (optionally LAYER "
+                                        "or KIND), or ALL"));
+                return Step::cancelled();
+            }
+            if (args.first().compare(QLatin1String("ALL"), Qt::CaseInsensitive) == 0) {
+                const int was = matrix.size();
+                const bool hadDefault = matrix.hasDefault;
+                matrix.clear();
+                storeDesign(ctx, classes, lib, matrix);
+                ctx.info(QStringLiteral("PCBCLEARANCE CLEAR ALL: %1 entr(ies)%2 removed")
+                             .arg(was)
+                             .arg(hadDefault ? QStringLiteral(" and the default") : QString()));
+                return Step::done();
+            }
+            pcb::ClearanceEntry e;
+            if (!parsePair(ctx, args, e))
+                return Step::cancelled();
+            const int gone = matrix.remove(e.a, e.b, e.layer > 0 ? e.layer : -1, e.layerKind);
+            if (gone == 0) {
+                ctx.info(QStringLiteral("PCBCLEARANCE CLEAR: no entry for %1 %2")
+                             .arg(e.pair(), where(e.layer, e.layerKind)));
+                return Step::cancelled();
+            }
+            storeDesign(ctx, classes, lib, matrix);
+            ctx.info(QStringLiteral("PCBCLEARANCE CLEAR: %1 entr(ies) of %2 on %3 removed")
+                         .arg(gone)
+                         .arg(e.pair(), where(e.layer, e.layerKind)));
+            return Step::done();
+        }
+
+        ctx.info(QStringLiteral("PCBCLEARANCE: '%1' is not a verb — SHOW, SET, DEFAULT, CLEAR")
+                     .arg(verb));
+        return Step::cancelled();
+    }
+
+private:
+    static QString where(int layerIn, const QString& kind)
+    {
+        if (layerIn > 0)
+            return QStringLiteral("layer %1").arg(layerIn);
+        if (!kind.isEmpty())
+            return QStringLiteral("%1 layers").arg(kind);
+        return QStringLiteral("any layer");
+    }
+
+    static Step show(CommandContext& ctx, const pcb::ClearanceMatrix& matrix)
+    {
+        if (matrix.empty()) {
+            ctx.info(QStringLiteral("Clearance matrix: none — the DRC answers every pair from the "
+                                    "Clearance rule alone"));
+            ctx.info(QStringLiteral("  PCBCLEARANCE SET pad/track 0.2 [KIND surface] adds one"));
+            return Step::done();
+        }
+        ctx.info(QStringLiteral("Clearance matrix of the open document (%1 entr(ies)%2)")
+                     .arg(matrix.size())
+                     .arg(matrix.hasDefault ? QStringLiteral(", default %1 mm")
+                                                  .arg(matrix.defaultMm, 0, 'f', 4)
+                                            : QStringLiteral(", no default")));
+        for (const QString& line : matrix.describe())
+            ctx.info(QStringLiteral("  %1").arg(line));
+        ctx.info(QStringLiteral("  consulted by PCBDRC only for pairs no Clearance rule "
+                                "answers (specificity → set priority → matrix)"));
+        return Step::done();
+    }
+
+    // "pad/track" (or "PAD/PAD"), then the distance when `withMm`, then the
+    // optional LAYER <n> / KIND <surface|inner|bottom> restriction.
+    static bool parsePair(CommandContext& ctx, const QStringList& args, pcb::ClearanceEntry& out)
+    {
+        if (args.isEmpty()) {
+            ctx.info(QStringLiteral("PCBCLEARANCE: give a pair, e.g. pad/track"));
+            return false;
+        }
+        const QStringList two = args.first().split(QLatin1Char('/'));
+        if (two.size() != 2 || !pcb::clearanceObjectFromName(two.at(0), out.a)
+            || !pcb::clearanceObjectFromName(two.at(1), out.b)) {
+            ctx.info(QStringLiteral("PCBCLEARANCE: '%1' is not a pair — the object types are pad, "
+                                    "track (arc), via, fill, written pad/track")
+                         .arg(args.first()));
+            return false;
+        }
+        return true;
+    }
+
+    static bool parseRestriction(CommandContext& ctx, const QStringList& args, int from,
+                                  pcb::ClearanceEntry& out)
+    {
+        for (int i = from; i < args.size(); ++i) {
+            const QString key = args.at(i).toUpper();
+            if (key == QLatin1String("LAYER")) {
+                if (i + 1 >= args.size()) {
+                    ctx.info(QStringLiteral("PCBCLEARANCE: LAYER needs a copper layer number"));
+                    return false;
+                }
+                bool ok = false;
+                const int n = args.at(i + 1).toInt(&ok);
+                if (!ok || n < 1 || n > 32) {
+                    ctx.info(QStringLiteral("PCBCLEARANCE: '%1' is not a copper layer (1..32)")
+                                 .arg(args.at(i + 1)));
+                    return false;
+                }
+                out.layer = n;
+                out.layerKind.clear();
+                ++i;
+            } else if (key == QLatin1String("KIND")) {
+                if (i + 1 >= args.size()) {
+                    ctx.info(QStringLiteral("PCBCLEARANCE: KIND needs surface, inner or bottom"));
+                    return false;
+                }
+                const QString k = args.at(i + 1).toLower();
+                if (k != QLatin1String("surface") && k != QLatin1String("inner")
+                    && k != QLatin1String("bottom")) {
+                    ctx.info(QStringLiteral("PCBCLEARANCE: '%1' is not a layer kind — surface, "
+                                            "inner, bottom").arg(args.at(i + 1)));
+                    return false;
+                }
+                out.layer = 0;
+                out.layerKind = k;
+                ++i;
+            } else {
+                ctx.info(QStringLiteral("PCBCLEARANCE: '%1' is not a restriction — LAYER <n> or "
+                                        "KIND <surface|inner|bottom>").arg(args.at(i)));
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool parseEntry(CommandContext& ctx, const QStringList& args, pcb::ClearanceEntry& out)
+    {
+        if (!parsePair(ctx, args, out))
+            return false;
+        if (args.size() < 2) {
+            ctx.info(QStringLiteral("PCBCLEARANCE SET: give a distance in mm"));
+            return false;
+        }
+        bool ok = false;
+        out.mm = args.at(1).toDouble(&ok);
+        if (!ok) {
+            ctx.info(QStringLiteral("PCBCLEARANCE SET: '%1' is not a distance in mm")
+                         .arg(args.at(1)));
+            return false;
+        }
+        return parseRestriction(ctx, args, 2, out);
+    }
+};
+
 // ------------------------------------------------------------------ PCBDRC
 
 // Minimal DRC: the chain net → class → rule → measurement, on two checks.
@@ -853,14 +1107,15 @@ public:
 
         pcb::NetClassSet classes;
         pcb::RuleLibrary lib;
+        pcb::ClearanceMatrix matrix;
         const QJsonObject design = ctx.doc().pcbDesign();
         if (design.isEmpty()) {
             ctx.info(QStringLiteral("PCBDRC: the open document carries no design model — open a "
                                     ".PcbDoc, or use PCBDRC FILE <board.PcbDoc>"));
             return Step::cancelled();
         }
-        pcb::pcbDesignFromJson(design, classes, lib);
-        const pcb::DrcReport rep = pcb::runDrc(ctx.doc(), classes, lib);
+        pcb::pcbDesignFromJson(design, classes, lib, matrix);
+        const pcb::DrcReport rep = pcb::runDrc(ctx.doc(), classes, lib, matrix);
         for (const QString& line : pcb::drcToText(rep, QStringLiteral("the open board")).split(QLatin1Char('\n')))
             ctx.info(line);
         return Step::done();
@@ -870,6 +1125,7 @@ public:
 std::unique_ptr<Command> makePcbrules() { return std::make_unique<PcbrulesCommand>(); }
 std::unique_ptr<Command> makePcbdrc() { return std::make_unique<PcbdrcCommand>(); }
 std::unique_ptr<Command> makeRuleset() { return std::make_unique<RulesetCommand>(); }
+std::unique_ptr<Command> makePcbclearance() { return std::make_unique<PcbclearanceCommand>(); }
 
 } // namespace
 
@@ -879,6 +1135,7 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makePcbrules);
     p.registerCommand(&makePcbdrc);
     p.registerCommand(&makeRuleset);
+    p.registerCommand(&makePcbclearance);
 }
 
 } // namespace viki

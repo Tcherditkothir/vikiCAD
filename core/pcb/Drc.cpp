@@ -110,9 +110,36 @@ QString padLabel(const Entity& e)
     return QStringLiteral("%1.%2").arg(comp, pad);
 }
 
+// The matrix vocabulary is the reader's own `pcb.role` vocabulary: an arc is a
+// track, exactly as ScopeSubject::isTrack already says.
+ClearanceObject typeOfRole(const QString& role)
+{
+    if (role == QLatin1String("via"))
+        return ClearanceObject::Via;
+    if (role == QLatin1String("track") || role == QLatin1String("arc"))
+        return ClearanceObject::Track;
+    if (role == QLatin1String("fill"))
+        return ClearanceObject::Fill;
+    return ClearanceObject::Pad;
+}
+
+QString pairName(ClearanceObject a, ClearanceObject b)
+{
+    ClearanceEntry e;
+    e.a = a;
+    e.b = b;
+    return e.pair();
+}
+
 } // namespace
 
 DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules)
+{
+    return runDrc(doc, classes, rules, ClearanceMatrix());
+}
+
+DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibrary& rules,
+                 const ClearanceMatrix& matrix)
 {
     DrcReport rep;
 
@@ -308,22 +335,40 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                 sb.isFill = ob.role == QLatin1String("fill");
 
                 const RuleResolution res = rules.resolve(QStringLiteral("Clearance"), sa, sb);
-                if (!res.found) {
+                double gap = -1.0;
+                bool fromMatrix = false;
+                if (res.found) {
+                    if (res.conflict)
+                        rep.ambiguousRules += 1;
+                    rep.clearanceRule = res.ruleName;
+                    rep.clearanceRuleSet = res.ruleSet;
+                    if (const DesignRule* rule = ruleOf(res)) {
+                        gap = rule->mm(QStringLiteral("GAP"), -1.0);
+                        if (gap < 0.0)
+                            gap = rule->mm(QStringLiteral("GENERICCLEARANCE"), 0.0);
+                    }
+                } else {
                     rep.excludedRules = std::max(rep.excludedRules, int(res.excluded.size()));
-                    continue;
                 }
-                if (res.conflict)
-                    rep.ambiguousRules += 1;
-                rep.clearanceRule = res.ruleName;
-                rep.clearanceRuleSet = res.ruleSet;
-                const DesignRule* rule = ruleOf(res);
-                if (!rule)
-                    continue;
-                double gap = rule->mm(QStringLiteral("GAP"), -1.0);
-                if (gap < 0.0)
-                    gap = rule->mm(QStringLiteral("GENERICCLEARANCE"), 0.0);
-                if (gap <= 0.0)
-                    continue;
+
+                // THE LAST LINK: a pair no rule answered is measured against the
+                // clearance matrix (pair of object types, optionally per layer).
+                // A pair a rule DID answer is never re-answered here, so a matrix
+                // cannot move a measurement the board's own rules already made.
+                const ClearanceObject ta = typeOfRole(oa.role);
+                const ClearanceObject tb = typeOfRole(ob.role);
+                if (gap <= 0.0) {
+                    const ClearanceMatrix::Match m = matrix.resolve(ta, tb, it.key());
+                    if (m.conflict) {
+                        rep.matrixConflicts += 1;
+                        rep.ambiguousRules += 1;
+                    }
+                    if (!m.found || m.conflict || m.mm <= 0.0)
+                        continue;
+                    gap = m.mm;
+                    fromMatrix = true;
+                    rep.matrixPairs += 1;
+                }
 
                 const double d = objDistance(oa, ob);
                 if (d < bestClearance) {
@@ -331,13 +376,17 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                     rep.minClearance = d;
                     rep.minClearanceNets = QStringLiteral("%1 / %2").arg(oa.net, ob.net);
                     rep.minClearanceLayer = it.key();
+                    rep.minClearancePair = pairName(ta, tb);
                 }
                 if (d < gap - kEps) {
                     rep.clearanceViolations += 1;
                     if (int(rep.violations.size()) < 20) {
                         DrcViolation v;
                         v.check = QStringLiteral("clearance");
-                        v.rule = res.ruleName;
+                        v.rule = fromMatrix ? QString() : res.ruleName;
+                        v.ruleSet = fromMatrix ? QString() : res.ruleSet;
+                        v.pair = pairName(ta, tb);
+                        v.fromMatrix = fromMatrix;
                         v.netA = oa.net;
                         v.netB = ob.net;
                         v.layer = it.key();
@@ -372,6 +421,15 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
         rep.warnings.append(QStringLiteral("%1 resolution(s) tied on priority — the winning rule is "
                                            "not decided")
                                 .arg(rep.ambiguousRules));
+    if (rep.matrixPairs > 0)
+        rep.warnings.append(
+            QStringLiteral("%1 pair(s) answered by the clearance matrix (no Clearance rule resolved "
+                           "for them)")
+                .arg(rep.matrixPairs));
+    if (rep.matrixConflicts > 0)
+        rep.warnings.append(QStringLiteral("%1 pair(s) tied inside the clearance matrix — no "
+                                           "distance was chosen for them")
+                                .arg(rep.matrixConflicts));
     return rep;
 }
 
@@ -384,7 +442,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const DesignRu
     single.applied = true;
     single.rules = rules;
     lib.sets.push_back(std::move(single));
-    DrcReport rep = runDrc(doc, classes, lib);
+    DrcReport rep = runDrc(doc, classes, lib, ClearanceMatrix());
     // This overload never reported a set name; callers that expect none still
     // get none, so nothing they assert on moves.
     rep.widthRuleSet.clear();
@@ -408,14 +466,18 @@ QString drcToText(const DrcReport& r, const QString& source)
                .arg(r.widthViolations)
                .arg(r.narrowestTrack, 0, 'f', 4);
     out << QStringLiteral("  clearance  %1 object(s), %2 pair(s) of different nets, %3 violation(s); "
-                          "rule '%4'")
+                          "rule '%4'%5")
                .arg(r.clearanceObjects)
                .arg(r.clearancePairs)
                .arg(r.clearanceViolations)
-               .arg(named(r.clearanceRule, r.clearanceRuleSet));
-    out << QStringLiteral("  closest    %1 mm between %2 (layer %3)")
+               .arg(named(r.clearanceRule, r.clearanceRuleSet))
+               .arg(r.matrixPairs > 0
+                        ? QStringLiteral(", %1 pair(s) from the clearance matrix").arg(r.matrixPairs)
+                        : QString());
+    out << QStringLiteral("  closest    %1 mm between %2 (%3 pair, layer %4)")
                .arg(r.minClearance, 0, 'f', 4)
                .arg(r.minClearanceNets.isEmpty() ? QStringLiteral("—") : r.minClearanceNets)
+               .arg(r.minClearancePair.isEmpty() ? QStringLiteral("unknown") : r.minClearancePair)
                .arg(r.minClearanceLayer);
     for (const DrcViolation& v : r.violations) {
         if (v.check == QLatin1String("width")) {
@@ -426,10 +488,17 @@ QString drcToText(const DrcReport& r, const QString& source)
                        .arg(v.upper ? v.limit : v.required, 0, 'f', 4)
                        .arg(v.detail, v.netA);
         } else {
-            out << QStringLiteral("  clearance %1 mm < %2 mm required by '%3': %4")
+            // A clearance violation names WHICH PAIR it came from and where the
+            // required distance came from — a distance alone is not a diagnosis.
+            const QString pair = v.pair.isEmpty() ? QStringLiteral("pair") : v.pair;
+            const QString by = v.fromMatrix
+                                   ? QStringLiteral("the clearance matrix")
+                                   : QStringLiteral("'%1'").arg(named(v.rule, v.ruleSet));
+            out << QStringLiteral("  clearance %1 %2 mm < %3 mm required by %4: %5")
+                       .arg(pair)
                        .arg(v.measured, 0, 'f', 6)
                        .arg(v.required, 0, 'f', 6)
-                       .arg(v.rule, v.detail);
+                       .arg(by, v.detail);
         }
     }
     if (r.violationsNotListed > 0)
