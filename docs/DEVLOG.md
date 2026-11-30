@@ -35,10 +35,14 @@ B2, B3, B4, B5, B6 — soit l'éditeur qui *mesure*, *dessine*, *édite*, *route
   25 FAIL fantômes dans le bloc `pcb2` (survol, clic, filtre tapé), tous disparus au run suivant.
   **Toujours** `xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/gui-smoke.sh`.
 
-**Le binaire que le lanceur exécute.** Le raccourci du bureau lance `build/release/gui/vikicad` : un
-release périmé est un jalon non livré. `build/release` a été **reconstruit** (2026-11-30 10:47) et ses
-trois binaires ont été identifiés par leur sha256 ; sa suite rend les **mêmes** chiffres que le debug
-(768 · 764 · 4 · 19 405 · 0).
+**Le binaire que le lanceur exécute.** Le raccourci du bureau (`~/.local/share/applications/vikicad.desktop`,
+`Exec=vikicad %F`) résout `vikicad` sur `/home/lex/.local/bin/vikicad`, et `readlink -f` sur
+**`/home/lex/projects/vikiCAD/build/release/gui/vikicad`** : c'est bien le release qui est lancé, jamais le
+debug, donc un release périmé est un jalon non livré. `build/release` a été **reconstruit**
+(2026-11-30 10:47) et ses trois binaires ont été identifiés par leur sha256 ; sa suite rend les **mêmes**
+chiffres que le debug (768 · 764 · 4 · 19 405 · 0). Un processus déjà ouvert **garde l'inode supprimé** :
+mesuré ici, la fenêtre vivante de Lex (pid 1047201) pointe encore sur `build/release/gui/vikicad (deleted)`
+— il faut **fermer puis relancer** l'application pour obtenir le binaire du 10:47.
 
 | binaire | sha256 |
 |---|---|
