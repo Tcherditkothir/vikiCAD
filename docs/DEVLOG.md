@@ -76,8 +76,8 @@ plutôt que « prend des points » va dans le même sens : c'est la question que
 la carte demandait d'arrêter de recopier une comparaison de chaîne.
 
 **Poussé.** Branche `bigb/pcb-activeroute-guide`, commits `a9ba384` (le geste, le prédicat, la keymap, le
-harnais) et `2723175` (doc, DEVLOG, CHANGELOG) ; fusion `--no-ff` `cfa9336` sur `main`, `origin/main` =
-`cfa9336`, suite rejouée sur la base fusionnée (797 / 793 / 4 / 19 891 / 0).
+harnais) et `2723175` (doc, DEVLOG, CHANGELOG), fusionnés `--no-ff` sur `main` ; suite rejouée sur la base
+fusionnée (797 cas / 793 verts / 4 sautés / 19 891 assertions / 0 échec).
 
 **Hors périmètre, constaté.** `scripts/check-menu-coverage.sh` est **déjà rouge** sur `main` et l'était avant
 cette carte : il cherche des noms de commandes en dur dans `ToolPanels.cpp`/`MainWindow.cpp` et n'y trouve ni
