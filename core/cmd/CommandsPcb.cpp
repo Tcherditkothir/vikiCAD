@@ -6,13 +6,16 @@
 #include <QFile>
 #include <QFileInfo>
 
+#include "doc/EntitiesEx.h"
 #include "doc/Entity.h"
 #include "io/PcbDocIo.h"
 #include "io/QueryJson.h"
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
 #include "pcb/Gloss.h"
+#include "pcb/LayerTable.h"
 #include "pcb/ObjectTypes.h"
+#include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 #include "query/Query.h"
 
@@ -1483,6 +1486,709 @@ std::unique_ptr<Command> makePcbvis() { return std::make_unique<PcbvisCommand>()
 
 } // namespace
 
+
+// ------------------------------------------------------------------ PCBROUTE
+
+// E3 — the ROUTING gesture. This command is the CLI/IPC face of pcb/Route.h: it
+// decides WHERE the copper goes (the points), asks the board's own design model
+// for HOW (width, corner mode, via size) and lays it through the ONE
+// CommandProcessor, inside ONE transaction — a route of three segments costs a
+// single UNDO, which is what a hand-drawn route has to cost.
+//
+//   PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] [FORCE]
+//            [VIA <layer>] <x,y> [<x,y> ...]
+//
+// With points on the line, the whole route is laid at once (the headless form).
+// With no points, the command becomes the interactive gesture: a start point, a
+// point per click, Enter (or a double-click) to end, Escape to abandon — the
+// same state machine LINE uses, so the canvas, the command bar and the CLI all
+// drive it unchanged.
+//
+//   NET      the net to route. Omitted = ADOPTED from the pad, via or track the
+//            route starts on: clicking a pad IS naming its net.
+//   LAYER    the Altium copper layer number (1 = top, 32 = bottom). Default 1.
+//   ANGLE    the elbow mode; omitted = the board's RoutingCorners rule.
+//   WIDTH    an explicit override, judged against the rule's own range.
+//   FORCE    write the segments the clearance probe refused; PCBDRC then names
+//            the violation. Without it a refused segment writes nothing.
+//   VIA      after the last point, change to that layer and continue: a via is
+//            put down at the point the route has reached, sized by the
+//            RoutingVias rule. In the interactive gesture the same thing is typed
+//            at a point prompt as "VIA <layer>", and "BACK" takes back the last
+//            segment laid.
+class PcbrRouteCommand : public Command {
+public:
+    const char* name() const override { return "PCBROUTE"; }
+
+    Step start(CommandContext& ctx) override
+    {
+        m_haveModel = loadDesign(ctx, m_classes, m_lib, m_matrix);
+        return Step::cont(
+            InputKind::Text,
+            QStringLiteral("PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] "
+                           "[FORCE] [VIA <layer>] <x,y> [<x,y> ...]  [blank = pick points]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+
+        if (!m_parsed) {
+            const QString text = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
+            if (v.kind != InputValue::Kind::Text && v.kind != InputValue::Kind::Finish)
+                return Step::cancelled();
+            if (!parseOptions(ctx, text))
+                return Step::cancelled();
+            m_parsed = true;
+            if (m_req.points.size() >= 2)
+                return runInline(ctx);
+            if (m_req.points.size() == 1) {
+                m_prev = m_req.points.front().pos;
+                m_hasPrev = true;
+            }
+            if (!requireModel(ctx))
+                return Step::cancelled();
+            ctx.info(interactiveHelp());
+            return Step::cont(InputKind::Point,
+                              m_hasPrev ? QStringLiteral("Next point or [VIA <layer>/BACK]:")
+                                        : QStringLiteral("Start point on a pad, a track end or a "
+                                                         "via:"));
+        }
+
+        // ------------------------------------------------------ the gesture
+        if (v.kind == InputValue::Kind::Keyword) {
+            const QString k = v.text.toUpper();
+            if (k == QLatin1String("BACK") || k == QLatin1String("U") || k == QLatin1String("UNDO"))
+                return back(ctx);
+            if (k == QLatin1String("VIA") || k == QLatin1String("L") || k == QLatin1String("LAYER")) {
+                m_pendingLayer = true;
+                return Step::cont(InputKind::Text,
+                                  QStringLiteral("Layer to change to (Altium number, 1 = top, "
+                                                 "32 = bottom):"));
+            }
+            if (k == QLatin1String("END") || k == QLatin1String("DONE"))
+                return finish(ctx);
+            ctx.info(QStringLiteral("\"%1\" is not an option here — VIA <layer>, BACK, or Enter to "
+                                    "end").arg(v.text));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        if (m_pendingLayer) {
+            // The Text input that follows a VIA keyword: the target layer.
+            m_pendingLayer = false;
+            bool ok = false;
+            const int layer = v.kind == InputValue::Kind::Text ? v.text.trimmed().toInt(&ok) : 0;
+            if (!ok || !pcb::isCopperLayer(layer)) {
+                ctx.info(QStringLiteral("PCBROUTE VIA: '%1' is not a copper layer number (1..32)")
+                             .arg(v.kind == InputValue::Kind::Text ? v.text : QString()));
+                return Step::cont(InputKind::Point, prompt());
+            }
+            return changeLayer(ctx, layer);
+        }
+        if (v.kind == InputValue::Kind::Finish)
+            return finish(ctx);
+        if (v.kind != InputValue::Kind::Point) {
+            ctx.info(QStringLiteral("PCBROUTE: a point, VIA <layer>, BACK, or Enter to end"));
+            return Step::cont(InputKind::Point, prompt());
+        }
+
+        if (!m_hasPrev) {
+            m_prev = v.point;
+            m_hasPrev = true;
+            ctx.setLastPoint(v.point);
+            const pcb::CopperPick pick = pcb::copperAt(ctx.doc(), v.point, 0.0);
+            if (m_req.net.isEmpty() && pick.found && !pick.net.isEmpty()) {
+                m_req.net = pick.net;
+                ctx.info(QStringLiteral("PCBROUTE: net %1 adopted from %2").arg(pick.net, pick.label));
+            }
+            if (pick.found)
+                ctx.info(QStringLiteral("PCBROUTE: starting on %1 (%2)")
+                             .arg(pick.label, pick.net.isEmpty() ? QStringLiteral("no net")
+                                                                 : pick.net));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        return layHop(ctx, v.point);
+    }
+
+    // The pending segment, drawn as a rubber band: the elbow the angle mode will
+    // insert, in the route layer's own colour — or RED when the clearance probe
+    // already knows this segment would be refused, which is the "signalé AVANT
+    // validation" half of the gesture.
+    void previewAt(CommandContext& ctx, const Vec2d& cursor, PrimitiveList& out) override
+    {
+        if (!m_hasPrev || !m_parsed)
+            return;
+        const std::vector<Vec2d> pts = pcb::elbow(m_prev, cursor, currentAngle(ctx));
+        Vec2d from = m_prev;
+        for (const Vec2d& to : pts) {
+            StrokePrimitive s;
+            s.points = {from, to};
+            // The pending segment is drawn at the width it WILL have: the canvas
+            // turns a world width into pixels, so the rubber band is the copper.
+            s.width = currentWidth(ctx);
+            s.rgb = 0xFFFFFF;
+            if (m_haveModel && !m_req.net.isEmpty()) {
+                const pcb::ClearanceProbe probe =
+                    pcb::probeSegment(ctx.doc(), from, to, currentWidth(ctx), m_req.net,
+                                      m_req.layer, m_classes, m_lib, m_matrix);
+                if (probe.measured && probe.margin < -1e-6)
+                    s.rgb = 0xFF00FF; // MAGENTA: no layer of the CAM palette uses it,
+                                      // so a capture can count these pixels and the
+                                      // refusal is visible without a legend
+            }
+            out.strokes.push_back(std::move(s));
+            from = to;
+        }
+    }
+
+private:
+    bool requireModel(CommandContext& ctx)
+    {
+        if (m_haveModel)
+            return true;
+        ctx.info(QStringLiteral("PCBROUTE: the open document carries no design model — open a "
+                                ".PcbDoc first. The width, the corner mode and the via size all "
+                                "come from it; nothing here is hard-coded."));
+        return false;
+    }
+
+    QString prompt() const
+    {
+        return QStringLiteral("Next point on %1/%2 or [VIA <layer>/BACK]:")
+            .arg(m_req.net.isEmpty() ? QStringLiteral("(no net)") : m_req.net)
+            .arg(pcb::pcbLayerField(m_req.layer));
+    }
+
+    QString interactiveHelp() const
+    {
+        return QStringLiteral("PCBROUTE: click the start point, then one point per corner. Enter "
+                              "or a double-click ends the route, Escape abandons it; VIA <layer> "
+                              "changes layer (a via is put down), BACK takes back the last "
+                              "segment. The whole route is ONE transaction: one undo takes it "
+                              "all back.");
+    }
+
+    int currentAngle(CommandContext& ctx)
+    {
+        if (m_req.angle == 45 || m_req.angle == 90)
+            return m_req.angle;
+        if (!m_styleResolved) {
+            m_style = pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
+            m_styleResolved = true;
+        }
+        return m_style.cornerAngle;
+    }
+
+    double currentWidth(CommandContext& ctx)
+    {
+        if (m_req.width > 0.0)
+            return m_req.width;
+        if (!m_styleResolved) {
+            m_style = pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
+            m_styleResolved = true;
+        }
+        return m_style.width;
+    }
+
+    void reportStyle(CommandContext& ctx)
+    {
+        if (!m_styleResolved) {
+            m_style = pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
+            m_styleResolved = true;
+        }
+        ctx.info(QStringLiteral("PCBROUTE: net %1 on layer %2 (%3) · width %4 mm from %5%6")
+                     .arg(m_req.net)
+                     .arg(m_req.layer)
+                     .arg(pcb::pcbLayerField(m_req.layer))
+                     .arg(m_req.width > 0.0 ? m_req.width : m_style.width, 0, 'f', 4)
+                     .arg(m_req.width > 0.0 ? QStringLiteral("the WIDTH override")
+                                            : (m_style.widthParam.isEmpty()
+                                                   ? QStringLiteral("the rules")
+                                                   : m_style.widthParam),
+                          m_style.widthRule.isEmpty()
+                              ? QString()
+                              : QStringLiteral(" (rule '%1')").arg(m_style.widthRule)));
+        for (const QString& w : m_style.warnings)
+            ctx.info(QStringLiteral("  note: %1").arg(w));
+        for (const QString& w : m_style.via.warnings)
+            ctx.info(QStringLiteral("  note: %1").arg(w));
+    }
+
+    bool parseOptions(CommandContext& ctx, const QString& text)
+    {
+        QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        for (int i = 0; i < words.size(); ++i) {
+            const QString w = words.at(i);
+            const QString upper = w.toUpper();
+            const auto need = [&](const char* what) -> bool {
+                if (i + 1 < words.size())
+                    return true;
+                ctx.info(QStringLiteral("PCBROUTE %1: missing value").arg(QLatin1String(what)));
+                return false;
+            };
+            if (upper == QLatin1String("NET")) {
+                if (!need("NET"))
+                    return false;
+                m_req.net = words.at(++i);
+                continue;
+            }
+            if (upper == QLatin1String("LAYER")) {
+                if (!need("LAYER"))
+                    return false;
+                bool ok = false;
+                const int layer = words.at(++i).toInt(&ok);
+                if (!ok || !pcb::isCopperLayer(layer)) {
+                    ctx.info(QStringLiteral("PCBROUTE LAYER: '%1' is not a copper layer number "
+                                            "(1..32, 1 = top, 32 = bottom)")
+                                 .arg(words.at(i)));
+                    return false;
+                }
+                m_req.layer = layer;
+                continue;
+            }
+            if (upper == QLatin1String("ANGLE")) {
+                if (!need("ANGLE"))
+                    return false;
+                bool ok = false;
+                const int a = words.at(++i).toInt(&ok);
+                if (!ok || (a != 45 && a != 90)) {
+                    ctx.info(QStringLiteral("PCBROUTE ANGLE: '%1' is not 45 or 90")
+                                 .arg(words.at(i)));
+                    return false;
+                }
+                m_req.angle = a;
+                continue;
+            }
+            if (upper == QLatin1String("WIDTH")) {
+                if (!need("WIDTH"))
+                    return false;
+                bool ok = false;
+                const double mm = words.at(++i).toDouble(&ok);
+                if (!ok || mm <= 0.0) {
+                    ctx.info(QStringLiteral("PCBROUTE WIDTH: '%1' is not a width in mm")
+                                 .arg(words.at(i)));
+                    return false;
+                }
+                m_req.width = mm;
+                continue;
+            }
+            if (upper == QLatin1String("FORCE")) {
+                m_req.force = true;
+                continue;
+            }
+            if (upper == QLatin1String("VIA")) {
+                if (!need("VIA"))
+                    return false;
+                bool ok = false;
+                const int layer = words.at(++i).toInt(&ok);
+                if (!ok || !pcb::isCopperLayer(layer)) {
+                    ctx.info(QStringLiteral("PCBROUTE VIA: '%1' is not a copper layer number")
+                                 .arg(words.at(i)));
+                    return false;
+                }
+                // A layer change is a POINT on the route: the next coordinates
+                // land on the new layer.
+                m_pendingViaLayer = layer;
+                continue;
+            }
+            const auto pt = parsePointToken(w, ctx.lastPoint(), ctx.unitFactor());
+            if (!pt) {
+                ctx.info(QStringLiteral("PCBROUTE: '%1' is neither an option nor a point (x,y)")
+                             .arg(w));
+                return false;
+            }
+            pcb::RoutePoint rp;
+            rp.pos = *pt;
+            if (m_pendingViaLayer > 0) {
+                rp.layer = m_pendingViaLayer;
+                m_pendingViaLayer = 0;
+            }
+            m_req.points.push_back(rp);
+        }
+        if (!m_req.net.isEmpty() || !m_req.points.empty())
+            return true;
+        return true;
+    }
+
+    Step runInline(CommandContext& ctx)
+    {
+        if (!requireModel(ctx))
+            return Step::cancelled();
+        pcb::RouteReport rep;
+        {
+            TransactionScope tx(ctx.doc(), QStringLiteral("PCBROUTE"));
+            rep = pcb::traceRoute(ctx.doc(), m_req, m_classes, m_lib, m_matrix);
+            if (rep.segments > 0)
+                tx.commit();
+            else
+                tx.rollback();
+        }
+        for (const QString& line :
+             pcb::routeToText(rep, QStringLiteral("the open board")).split(QLatin1Char('\n')))
+            ctx.info(line);
+        if (!rep.ok) {
+            ctx.info(QStringLiteral("PCBROUTE: nothing was written%1")
+                         .arg(rep.error.isEmpty() ? QString() : QStringLiteral(" — %1").arg(rep.error)));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("PCBROUTE: run PCBDRC to check the board with the rules in force"));
+        return Step::done();
+    }
+
+    Step layHop(CommandContext& ctx, const Vec2d& to)
+    {
+        if (m_req.net.isEmpty()) {
+            const pcb::CopperPick pick = pcb::copperAt(ctx.doc(), m_prev, 0.0);
+            if (!pick.found || pick.net.isEmpty()) {
+                ctx.info(QStringLiteral("PCBROUTE: no net — the start point is on nothing that "
+                                        "carries one. Start on a pad, a via or a track, or name "
+                                        "the net in the command line."));
+                return Step::cont(InputKind::Point, prompt());
+            }
+            m_req.net = pick.net;
+            m_styleResolved = false;
+            ctx.info(QStringLiteral("PCBROUTE: net %1 adopted from %2").arg(pick.net, pick.label));
+        }
+        reportStyle(ctx);
+
+        if (!ctx.doc().inTransaction())
+            ctx.doc().beginTransaction(QStringLiteral("PCBROUTE"));
+
+        pcb::RouteRequest one = m_req;
+        one.points.clear();
+        one.points.push_back(pcb::RoutePoint{m_prev, 0});
+        one.points.push_back(pcb::RoutePoint{to, 0});
+        const pcb::RouteReport hop =
+            pcb::traceRoute(ctx.doc(), one, m_classes, m_lib, m_matrix);
+
+        m_lastHopFrom = m_prev;
+        for (const QString& m : hop.messages) {
+            // The style notes repeat on every hop; keep the ones that matter.
+            if (m.contains(QLatin1String("refused")) || m.contains(QLatin1String("FORCED")))
+                ctx.info(QStringLiteral("  %1").arg(m));
+        }
+        if (hop.segments == 0) {
+            ctx.info(QStringLiteral("PCBROUTE: segment (%1, %2) → (%3, %4) not laid%5")
+                         .arg(m_prev.x, 0, 'f', 3)
+                         .arg(m_prev.y, 0, 'f', 3)
+                         .arg(to.x, 0, 'f', 3)
+                         .arg(to.y, 0, 'f', 3)
+                         .arg(hop.error.isEmpty() ? QString() : QStringLiteral(" — %1").arg(hop.error)));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        m_segments += hop.segments;
+        m_vias += hop.vias;
+        for (EntityId id : hop.created)
+            m_laid.push_back(id);
+        m_refused += hop.refused;
+        m_prev = to;
+        m_hasPrev = true;
+        ctx.setLastPoint(to);
+        ctx.info(QStringLiteral("PCBROUTE: %1 segment(s) laid, %2 mm of copper, width %3 mm · "
+                                "Enter ends the route, VIA <layer> changes layer, BACK undoes the "
+                                "last segment")
+                     .arg(hop.segments)
+                     .arg(hop.length, 0, 'f', 3)
+                     .arg(hop.width, 0, 'f', 4));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    Step changeLayer(CommandContext& ctx, int layer)
+    {
+        if (layer == m_req.layer) {
+            ctx.info(QStringLiteral("PCBROUTE: already on layer %1").arg(layer));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        if (!m_hasPrev) {
+            m_req.layer = layer;
+            m_styleResolved = false;
+            ctx.info(QStringLiteral("PCBROUTE: starting layer %1 (%2) — no via is needed until "
+                                    "copper exists")
+                         .arg(layer)
+                         .arg(pcb::pcbLayerField(layer)));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        if (!ctx.doc().inTransaction())
+            ctx.doc().beginTransaction(QStringLiteral("PCBROUTE"));
+        const pcb::RouteStyle style =
+            pcb::resolveRouteStyle(ctx.doc(), m_classes, m_lib, m_req.net, m_req.layer);
+        const pcb::ViaPlacement vp =
+            pcb::placeVia(ctx.doc(), m_prev, m_req.net, m_req.layer, layer, style.via, m_classes,
+                          m_lib, m_matrix, m_req.force);
+        if (!vp.accepted) {
+            ctx.info(QStringLiteral("PCBROUTE VIA: refused at (%1, %2) — %3")
+                         .arg(m_prev.x, 0, 'f', 3)
+                         .arg(m_prev.y, 0, 'f', 3)
+                         .arg(vp.detail));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        m_vias += 1;
+        m_laid.push_back(vp.id);
+        m_req.layer = layer;
+        m_styleResolved = false;
+        ctx.info(QStringLiteral("PCBROUTE: %1").arg(vp.detail));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    Step back(CommandContext& ctx)
+    {
+        if (m_laid.empty()) {
+            ctx.info(QStringLiteral("PCBROUTE BACK: nothing has been laid yet"));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        const EntityId id = m_laid.back();
+        const Entity* e = ctx.doc().entity(id);
+        QString what = QStringLiteral("object");
+        if (e) {
+            what = e->extra().value(QStringLiteral("pcb.role")).toString();
+            if (const auto* p = dynamic_cast<const PolylineEntity*>(e)) {
+                if (p->vertices().size() == 2) {
+                    m_prev = p->vertices().front().pos;
+                    m_hasPrev = true;
+                    ctx.setLastPoint(m_prev);
+                }
+            }
+        }
+        ctx.doc().removeEntity(id);
+        m_laid.pop_back();
+        if (what == QLatin1String("via"))
+            m_vias = std::max(0, m_vias - 1);
+        else
+            m_segments = std::max(0, m_segments - 1);
+        ctx.info(QStringLiteral("PCBROUTE BACK: the last %1 was taken back — the route is back at "
+                                "(%2, %3)")
+                     .arg(what)
+                     .arg(m_prev.x, 0, 'f', 3)
+                     .arg(m_prev.y, 0, 'f', 3));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    Step finish(CommandContext& ctx)
+    {
+        if (m_segments == 0) {
+            ctx.info(QStringLiteral("PCBROUTE: no segment was laid — nothing to keep"));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("PCBROUTE: route of %1 segment(s) and %2 via(s) laid on net %3 — "
+                                "ONE undo takes the whole route back. Run PCBDRC to check it "
+                                "against the rules in force.")
+                     .arg(m_segments)
+                     .arg(m_vias)
+                     .arg(m_req.net));
+        if (m_refused > 0)
+            ctx.info(QStringLiteral("  %1 segment(s) were refused by the clearance probe and were "
+                                    "never written")
+                         .arg(m_refused));
+        return Step::done();
+    }
+
+    bool m_haveModel = false;
+    bool m_parsed = false;
+    bool m_styleResolved = false;
+    bool m_hasPrev = false;
+    bool m_pendingLayer = false;
+    int m_pendingViaLayer = 0;
+    Vec2d m_prev;
+    Vec2d m_lastHopFrom;
+    pcb::NetClassSet m_classes;
+    pcb::RuleLibrary m_lib;
+    pcb::ClearanceMatrix m_matrix;
+    pcb::RouteStyle m_style;
+    pcb::RouteRequest m_req;
+    int m_segments = 0;
+    int m_vias = 0;
+    int m_refused = 0;
+    std::vector<EntityId> m_laid;
+};
+
+// ------------------------------------------------------------- PCBTRACKDEL
+
+// E3 — deleting copper, at the SEGMENT or at the NET.
+//
+//   PCBTRACKDEL [NET <name>] [<id> ...]      blank = the current selection
+//
+// NET widens the scope from the ids handed in to every track, arc and via of
+// that net: "take this route away" is one gesture, and it is one transaction, so
+// it is one undo. Pads are never deleted — the footprint is not the route.
+class PcbtrackdelCommand : public Command {
+public:
+    const char* name() const override { return "PCBTRACKDEL"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("PCBTRACKDEL [NET <name>] [<id> ...]  [blank = the "
+                                         "current selection]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        QString net;
+        std::vector<EntityId> ids = ctx.selection().ids();
+        QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (!words.isEmpty()) {
+            ids.clear();
+            for (int i = 0; i < words.size(); ++i) {
+                const QString w = words.at(i);
+                if (w.compare(QLatin1String("NET"), Qt::CaseInsensitive) == 0) {
+                    if (i + 1 >= words.size()) {
+                        ctx.info(QStringLiteral("PCBTRACKDEL NET: give a net name"));
+                        return Step::cancelled();
+                    }
+                    net = words.at(++i);
+                    continue;
+                }
+                bool ok = false;
+                const qlonglong id = w.toLongLong(&ok);
+                if (!ok) {
+                    ctx.info(QStringLiteral("PCBTRACKDEL: '%1' is neither NET <name> nor an id")
+                                 .arg(w));
+                    return Step::cancelled();
+                }
+                ids.push_back(EntityId(id));
+            }
+        }
+
+        if (ids.empty() && net.isEmpty()) {
+            ctx.info(QStringLiteral("PCBTRACKDEL: nothing named — give ids, NET <name>, or build a "
+                                    "selection first (QUERY SELECT ...)"));
+            return Step::cancelled();
+        }
+        if (!net.isEmpty() && ids.empty()) {
+            // NET alone: the whole route of that net.
+        }
+        pcb::DeleteReport rep;
+        {
+            TransactionScope tx(ctx.doc(), QStringLiteral("PCBTRACKDEL"));
+            rep = pcb::deleteCopper(ctx.doc(), ids, net, !net.isEmpty());
+            if (rep.removed > 0)
+                tx.commit();
+            else
+                tx.rollback();
+        }
+        for (const QString& w : rep.warnings)
+            ctx.info(QStringLiteral("  %1").arg(w));
+        if (rep.removed == 0) {
+            ctx.info(QStringLiteral("PCBTRACKDEL: nothing was deleted"));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("PCBTRACKDEL: %1 copper object(s) deleted%2 — one undo puts them "
+                                "back")
+                     .arg(rep.removed)
+                     .arg(rep.vias > 0 ? QStringLiteral(" (%1 via(s))").arg(rep.vias)
+                                       : QString()));
+        ctx.selection().clear();
+        return Step::done();
+    }
+};
+
+// ------------------------------------------------------------ PCBTRACKMOVE
+
+// E3 — moving a track's END, and dragging everything that ends there.
+//
+//   PCBTRACKMOVE <fromX,fromY> <toX,toY>
+//
+// The first point picks the track (the nearest endpoint of the track under it);
+// the second is where that endpoint goes. Every track of the SAME net and layer
+// that ends at the same node moves with it, so a route bends instead of tearing.
+// Pure geometry: the caller runs PCBDRC after, which is what a move has to be
+// answerable to.
+class PcbtrackmoveCommand : public Command {
+public:
+    const char* name() const override { return "PCBTRACKMOVE"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Point,
+                          QStringLiteral("Pick the track END to move (click it):"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        if (v.kind == InputValue::Kind::Point) {
+            if (!m_hasFrom) {
+                m_from = v.point;
+                m_hasFrom = true;
+                ctx.setLastPoint(v.point);
+                return Step::cont(InputKind::Point, QStringLiteral("Move that end to:"));
+            }
+            return apply(ctx, v.point);
+        }
+        if (v.kind == InputValue::Kind::Finish)
+            return Step::cancelled();
+        return Step::cont(InputKind::Point, QStringLiteral("Move that end to:"));
+    }
+
+    void previewAt(CommandContext& ctx, const Vec2d& cursor, PrimitiveList& out) override
+    {
+        if (!m_hasFrom)
+            return;
+        StrokePrimitive s;
+        s.points = {m_from, cursor};
+        out.strokes.push_back(std::move(s));
+        (void)ctx;
+    }
+
+private:
+    Step apply(CommandContext& ctx, const Vec2d& to)
+    {
+        const double tol = std::max(ctx.pickTolerance(), 1e-3);
+        // The track under the first point: its role and net decide the drag set.
+        const pcb::CopperPick pick = pcb::copperAt(ctx.doc(), m_from, tol);
+        EntityId track = pick.found && pick.role == QLatin1String("track") ? pick.id
+                                                                           : kInvalidEntityId;
+        if (track == kInvalidEntityId) {
+            ctx.info(QStringLiteral("PCBTRACKMOVE: no track under (%1, %2)")
+                         .arg(m_from.x, 0, 'f', 3)
+                         .arg(m_from.y, 0, 'f', 3));
+            return Step::cancelled();
+        }
+        const Entity* e = ctx.doc().entity(track);
+        const QString net = e->extra().value(QStringLiteral("pcb.net")).toString();
+        const int layer = e->extra().value(QStringLiteral("pcb.layer")).toInt(0);
+
+        pcb::MoveReport rep;
+        {
+            TransactionScope tx(ctx.doc(), QStringLiteral("PCBTRACKMOVE"));
+            rep = pcb::moveTrackEnd(ctx.doc(), track, m_from, to, tol, net, layer);
+            if (rep.ok)
+                tx.commit();
+            else
+                tx.rollback();
+        }
+        if (!rep.ok) {
+            ctx.info(QStringLiteral("PCBTRACKMOVE: %1").arg(rep.error));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("PCBTRACKMOVE: end of the track moved (%1, %2) → (%3, %4); %5 "
+                                "segment(s) of net %6 followed it — run PCBDRC")
+                     .arg(rep.from.x, 0, 'f', 3)
+                     .arg(rep.from.y, 0, 'f', 3)
+                     .arg(to.x, 0, 'f', 3)
+                     .arg(to.y, 0, 'f', 3)
+                     .arg(rep.dragged)
+                     .arg(net));
+        return Step::done();
+    }
+
+    bool m_hasFrom = false;
+    Vec2d m_from;
+};
+
+std::unique_ptr<Command> makePcbrRoute() { return std::make_unique<PcbrRouteCommand>(); }
+std::unique_ptr<Command> makePcbtrackdel() { return std::make_unique<PcbtrackdelCommand>(); }
+std::unique_ptr<Command> makePcbtrackmove() { return std::make_unique<PcbtrackmoveCommand>(); }
+
 void registerPcbCommands(CommandProcessor& p)
 {
     p.registerCommand(&makePcbinfo);
@@ -1492,6 +2198,9 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makeRuleset);
     p.registerCommand(&makePcbclearance);
     p.registerCommand(&makePcbvis);
+    p.registerCommand(&makePcbrRoute);
+    p.registerCommand(&makePcbtrackdel);
+    p.registerCommand(&makePcbtrackmove);
     registerPcbRulesCommands(p);
 }
 

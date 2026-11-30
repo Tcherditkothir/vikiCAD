@@ -40,6 +40,17 @@ public:
         (void)kind;
         return true;
     }
+    // Object snap — the SNAP status-bar toggle. A DRAFTING AID, not a document
+    // property: it changes where a click lands, never what the document holds.
+    // The routing gesture needs it as a command because "click the pad's centre"
+    // is only a reproducible measurement when snap is out of the way (E3's
+    // harness drives real clicks through xdotool).
+    virtual bool setObjectSnapEnabled(bool on)
+    {
+        (void)on;
+        return false;
+    }
+    virtual bool objectSnapEnabled() const { return true; }
 
 };
 
