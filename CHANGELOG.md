@@ -2,7 +2,6 @@
 
 ## Unreleased
 
-<<<<<<< HEAD
 - **PCB selection, inspection and the F12 filter (E2).** A click on a board now
   takes what the renderer painted last — layer rank, then a pad, then a stroke
   before an area, then distance, then draw order (`render/HitTest.h`, one rule
@@ -20,7 +19,7 @@
   digest. New GUI: a status-bar readout of the object under the cursor, a filter
   entry above the canvas (Enter / Ctrl+Enter / Escape), and `query ui` exposing
   selection, hover, filter, mask count + digest and the widget rectangles.
-=======
+
 - **Keyboard: one declarative keymap aligned on Altium 18, and no combination inside a
   widget (E6).** `core/cmd/Keymap.{h,cpp}` holds the only chord literals in the program;
   it is seeded on first run to `~/.config/VikiCAD/keymap.json` (or `$VIKICAD_KEYMAP`),
@@ -46,8 +45,6 @@
   the window says instead of screenshotting it. Measured with real X11 keystrokes
   (`scripts/pcb-keymap-bench.sh`): 35 checks, all green. Reference table for humans:
   `docs/KEYMAP.md`.
-
->>>>>>> origin/main
 
 - **PCB rules on screen (E4): Board Setup and the effective-rules inspector.**
   The design model (`pcb_design`: net classes, rule sets, clearance matrix,
@@ -111,10 +108,7 @@
   wins every tie. `gui-smoke.sh` / `gerber-ref-diff.sh` now use a per-run systemd
   unit (`vikicad-gui-$$`): a shared unit name made two harness runs on one
   machine kill each other's GUI.
-<<<<<<< HEAD
-=======
 
->>>>>>> origin/main
 - **PCB routing (E3): lay and edit copper, with the board's own rules as the only
   source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
   [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line
