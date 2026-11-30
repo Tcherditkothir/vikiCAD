@@ -4,6 +4,71 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-WDOC2 : `Classes6` et `Nets6` entrent dans l'écriture `.PcbDoc`, et une perte silencieuse est refermée ✅
+
+**Mandat.** Carte `t_8cd310fa`, suite de PCB-J1 (`t_74b93377`, point 4 du « reste ouvert ») : les trois
+streams que A2 portait sans les écrire — `Classes6` (appartenance des nets aux classes), `Polygons6`
+(définitions de zone) et la table des nets `Nets6`.
+
+**Ce qui a été mesuré AVANT de coder, et qui a décidé du périmètre.**
+
+- `PCBCLASS ADD S5M0PCBA1 <membre>` est un geste **journalisé** (`TransactionScope` + `storeModel`,
+  `core/cmd/CommandsPcbRules.cpp`) : l'appartenance vit dans le modèle `pcb_design`, donc l'écrire est
+  possible **sans inventer** — le modèle est la vérité, le record suit. 15 records sur les deux boards,
+  clés `M0…Mn` contiguës et **terminées juste devant `|SELECTED=`** (mesuré sur les 15).
+- `ECO APPLY net.add:STOF_AvC` (feuille 36 nets vs carte 32) met un net sur **2 pastilles que le fichier
+  n'a pas**. Export de ce board, **avant** cette carte : `107 (107 carry the source's bytes unchanged)`,
+  `sha256 27f4719…` — c'est-à-dire **le fichier d'origine, réécrit à l'identique**. L'affectation était
+  perdue **en silence**, pour deux raisons cumulées : `Nets6` n'a pas de record pour ce net, et
+  **l'index de net d'une pastille n'était jamais écrit** (`patchPad` ne réécrivait que la position).
+  C'est le vrai contenu de la carte : « la table des nets » sans l'index de la pastille ne prouve rien.
+- `Polygons6` : le document **ne porte aucune définition de polygone** (`pcb/Polygon.h` : le contour d'un
+  pour importé n'existe que dans ce record, l'éditeur travaille le cuivre `Regions6`), et **aucun geste**
+  n'édite un record `Polygons6` (les 20 commandes PCB n'en ont pas). Écrire ce stream demanderait de
+  porter le contour dans le document — c'est la carte « reconstruire un pour importé » (point 3 du reste
+  ouvert), pas celle-ci. Le stream reste porté à l'octet près, et l'écart est désormais **dit avec sa
+  raison mesurée** au lieu d'un « pas encore écrit ».
+
+**Livré.**
+
+- `Classes6` : `patchClasses` reconstruit le bloc `M0…Mn` **en place**, devant l'ancre `|SELECTED=` que
+  le fichier écrit lui-même — donc ajouter le **premier** membre d'une classe vide et retirer le dernier
+  passent tous les deux, sans choisir une position qu'Altium n'écrit pas. Un record déjà conforme reste
+  **à l'octet près** (c'est pourquoi un board non touché reste à 107/107). Refus nommés : classe
+  ajoutée/retirée du modèle, classe dont le `NAME` n'est pas celui de son index, record sans ancre
+  `|SELECTED=`, membre hors Latin-1 ou portant `|`/`=`.
+- `Nets6` : `createNets` **ajoute** un record pour un net que le document nomme et que le fichier n'a
+  pas — jamais inséré, donc **aucun index existant ne bouge** — construit sur le **squelette** du stream
+  (les clés sur lesquelles tous ses records s'accordent, dans l'ordre où il les écrit) et **non** sur un
+  clone de donneur : un clone aurait donné deux fois le même `UNIQUEID` et les largeurs manuelles du
+  donneur. L'`UNIQUEID` est **dérivé** de sha256(source + nom + sel), donc un board exporté deux fois est
+  le même fichier ; l'export le dit (`N net record(s) CREATED in Nets6 …`). Le `Header` du storage suit.
+- `patchPad` réécrit l'**index de net** (sous-record 5, u16 à 3) quand le document l'a déplacé ; un index
+  inconnu est un **refus nommé** (0xFFFF déconnecterait la pastille en silence).
+- Refus neufs : un net que seul un **arc** (jamais patché) ou une **région** (`Regions6` porté tel quel)
+  porte.
+
+**Preuve — `scripts/pcbdoc-write-proof.sh`, deux étages neufs (41 PASS, 0 FAIL, ALL GREEN).**
+
+| | |
+|---|---|
+| `PCBCLASS ADD "All Nets" GND` | `106/107 streams unchanged` · **1** record `Classes6` modifié · `record 13 (All Nets): 0 -> 1 member key(s), every other key byte-identical; M keys: M0=GND` · design sha256 `7c0422d9…` → `473a16e3…` **égal avant/après le disque** |
+| `ECO APPLY net.add:STOF_AvC net.add:+3V3_esp` | `2 net record(s) CREATED` · `2 record(s) APPENDED (Header states 34, 32 before)` · les 32 records existants **à l'octet près**, aucun `*_MRWIDTH` emprunté, `UNIQUEID` neufs · les pastilles portent les index 32/33 **dans le fichier** · réimport : 34 nets, `199 pad(s), same net on both sides`, **content digest `8d688654…` identique** |
+
+Les étages A2 restent verts : 107/107 et 109/109 streams, digests de document et gerbers identiques,
+`PCBROUTE`/`PCBTRACKDEL`/`PCBGLOSS`/`REPOSITION` inchangés. Suite complète sous `xvfb-run -a` :
+**771 cas · 767 verts · 4 sautés · 19 470 assertions · 0 échec** (les 4 sautés sont les mêmes : kits
+absents). Trois cas neufs dans `tests/test_pcbdoc_write.cpp` : un net absent créé sur le board
+synthétique (sans kit), la pastille d'un net absent sur S5M0PCBA1 (`WDOC2_NET`), et `Classes6` sur
+S5M0PCBA1 (ajout du premier membre + **refus** d'une classe ajoutée au modèle, aucun fichier écrit).
+
+**Reste ouvert, nommé.** `Polygons6` : il faut d'abord porter le **contour** d'un pour dans le document
+(carte « reconstruire/nidifier une zone importée »), sinon il n'y a rien à écrire. Et la suppression d'un
+record `Nets6` reste refusée par construction : elle exigerait de **renuméroter** tous les index de tous
+les streams de cuivre — aucun geste ne crée ce cas aujourd'hui.
+
+---
+
 ## 2026-11-30 — PCB-J1 / Jalon : « l'éditeur PCB productif » est clos — 13 cartes, vérif fraîche, release du lanceur, ménage ✅
 
 **Mandat.** Carte `t_74b93377`. Aucune ligne de code de fonctionnalité : cette entrée **vérifie l'état

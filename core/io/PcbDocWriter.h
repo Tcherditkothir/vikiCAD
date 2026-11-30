@@ -30,11 +30,13 @@
 //
 //  2. EDITS ARE WRITTEN. For the record kinds whose fields are invertible, the
 //     record is patched in place from the document: a track's layer/net/ends/
-//     width, a via's net/position/diameter/layer range, a pad's POSITION, a
-//     text's position/height/rotation/string, a component's X/Y ORIGIN and
-//     rotation, and a design rule's parameters, scope, priority and flag. A
-//     moved part moves its origin, because `pcb_components` carries the origin
-//     the record names and the editor keeps it with the copper.
+//     width, a via's net/position/diameter/layer range, a pad's POSITION and its
+//     NET INDEX, a text's position/height/rotation/string, a component's X/Y
+//     ORIGIN and rotation, a design rule's parameters, scope, priority and flag,
+//     and a net class's MEMBERSHIP (the M0…Mn keys, rebuilt in place in front of
+//     the '|SELECTED=' anchor the stream itself writes). A moved part moves its
+//     origin, because `pcb_components` carries the origin the record names and
+//     the editor keeps it with the copper.
 //
 //  3. RECORDS ARE CREATED AND DELETED. Records and objects are paired by what
 //     they MEAN, not by their position in the file: a record whose drawn object
@@ -64,7 +66,12 @@
 //   * a file whose `FileHeaderSix` is not the measured PCB 6.0 frame: REFUSED
 //     (an older/newer frame is not guessed);
 //   * a document whose design model lost a rule parameter the file has (it
-//     would be dropped) — REFUSED naming the parameter.
+//     would be dropped) — REFUSED naming the parameter;
+//   * a class ADDED or REMOVED in the design model, or a class record with no
+//     '|SELECTED=' anchor to insert the M keys in front of — REFUSED by name;
+//   * a net that only an ARC or a REGION carries and the file does not have:
+//     neither stream's net index is rewritten, so the copper would come back on
+//     the wrong net — REFUSED by name.
 //
 // NET RENAMES. A net is not renamed by writing a name somewhere: every copper
 // record refers to it by INDEX. So the writer reads the rename off the objects
@@ -73,8 +80,20 @@
 // meaning. Two different names claimed for one index (or one name for two
 // indices) is ambiguous and REFUSED.
 //
-// NOT CARRIED YET, and said out loud in every export: the Classes6 membership
-// and the Polygons6 pour definitions. They ride along byte-identical.
+// NET RECORDS ARE APPENDED. A net the document names and the file does not have
+// (what `ECO APPLY net.add:<net>` leaves behind) gets a record at the END of
+// Nets6, so no existing index moves, plus its index on the objects that carry
+// it. The record is the stream's own SKELETON — the keys every net record agrees
+// on — never a donor clone, whose UNIQUEID and per-net width table would be the
+// donor's; the new UNIQUEID is derived (sha256 of the source and the net name)
+// and the export says so.
+//
+// NOT CARRIED YET, and said out loud in every export: the Polygons6 pour
+// DEFINITIONS. They ride along byte-identical, and that is not a shortcut: the
+// document holds no polygon definition (an imported pour's outline lives only in
+// that record), so there is nothing to write from. Their NET indices stay true
+// under a rename and under an appended net, because the file refers to nets by
+// index.
 //
 // SAFETY. The source path is opened READ-ONLY and is never written: an export
 // onto the source itself is refused (`the source is never written`). No `.bak`

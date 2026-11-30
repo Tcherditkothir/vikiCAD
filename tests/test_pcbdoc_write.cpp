@@ -1119,3 +1119,291 @@ TEST_CASE("pcbdoc write on S5M0PCBA1: an edited design rule comes back from the 
     CHECK(second.stats.tracks == first.stats.tracks);
     CHECK(second.stats.pads == first.stats.pads);
 }
+
+// ---------------------------------------------------------------------------
+// PCB-WDOC2 — the two streams A2 left carried: the NET TABLE (`Nets6`, with the
+// pad's net index) and the class MEMBERSHIP (`Classes6`).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Every record of an ASCII stream, framed by its own u32 length.
+QVector<QByteArray> asciiRecords(const QByteArray& stream)
+{
+    QVector<QByteArray> out;
+    int off = 0;
+    while (off + 4 <= stream.size()) {
+        const int n = int(quint32(quint8(stream.at(off)))
+                          | (quint32(quint8(stream.at(off + 1))) << 8)
+                          | (quint32(quint8(stream.at(off + 2))) << 16)
+                          | (quint32(quint8(stream.at(off + 3))) << 24));
+        off += 4;
+        if (n <= 0 || off + n > stream.size())
+            return {};
+        out.append(stream.mid(off, n));
+        off += n;
+    }
+    return out;
+}
+
+QByteArray streamOf(const QString& path, const QString& storage)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    altium::Cfb cfb;
+    QString err;
+    if (!cfb.open(f.readAll(), err))
+        return {};
+    return cfb.stream(storage);
+}
+
+// "|KEY=VALUE|..." — one value, or empty when the key is absent.
+QByteArray propOf(const QByteArray& record, const char* key)
+{
+    const QByteArray needle = QByteArray("|") + key + "=";
+    int at = int(record.indexOf(needle));
+    if (at < 0)
+        return {};
+    at += needle.size();
+    int end = at;
+    while (end < record.size() && record.at(end) != '|' && record.at(end) != '\0')
+        ++end;
+    return record.mid(at, end - at);
+}
+
+const Entity* padOf(const Document& doc, const QString& comp, const QString& pad)
+{
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e || e->extra().value(QStringLiteral("pcb.role")).toString()
+                      != QLatin1String("pad"))
+            continue;
+        if (e->extra().value(QStringLiteral("pcb.comp")).toString() == comp
+            && e->extra().value(QStringLiteral("pcb.pad")).toString() == pad)
+            return e;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("pcbdoc write: a net the document names and the file lacks gets a record of its own",
+          "[pcb][a2]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString src = dir.filePath(QStringLiteral("board.PcbDoc"));
+    const QString out = dir.filePath(QStringLiteral("board-vcc.PcbDoc"));
+    writeBytes(src, syntheticBoard());
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    REQUIRE(first.stats.nets == 2); // GND, SIG — and nothing else
+
+    LayerId top = -1;
+    for (const EntityId id : doc.drawOrder())
+        if (doc.entity(id)->extra().value(QStringLiteral("pcb.layer")).toInt() == 1) {
+            top = doc.entity(id)->layerId();
+            break;
+        }
+    REQUIRE(top != LayerId(-1));
+    // A route on a net the FILE has never heard of: the shape `ECO APPLY
+    // net.add:<net>` leaves behind (the sheet names 36 nets, the board 32).
+    addTrack(doc, QStringLiteral("VCC"), 1, top, Vec2d{0.0, grid(6000000)},
+             Vec2d{grid(5000000), grid(6000000)}, grid(100000));
+    const QString afterEdit = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    // ONE record for the net, ONE for the track that sits on it.
+    CHECK(w.recordsCreated == 2);
+    CHECK(w.recordsUpdated == 0);
+    CHECK(headerCount(out, QStringLiteral("Nets6")) == 3);
+    CHECK(headerCount(out, QStringLiteral("Tracks6")) == 3);
+
+    const QVector<QByteArray> nets = asciiRecords(streamOf(out, QStringLiteral("Nets6/Data")));
+    REQUIRE(nets.size() == 3);
+    // APPEND-ONLY: the two nets the file had keep their slot, so every index the
+    // copper already wrote still means the same net.
+    CHECK(propOf(nets.at(0), "NAME") == QByteArray("GND"));
+    CHECK(propOf(nets.at(1), "NAME") == QByteArray("SIG"));
+    CHECK(propOf(nets.at(2), "NAME") == QByteArray("VCC"));
+    // The creation is SAID, not silent.
+    const QString named = w.named.join(QLatin1Char('\n'));
+    CHECK(named.contains(QLatin1String("net record(s) CREATED in Nets6")));
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    CHECK(second.stats.nets == 3);
+    CHECK(queryjson::contentDigest(*second.document) == afterEdit);
+    bool found = false;
+    for (const EntityId id : second.document->drawOrder()) {
+        const Entity* e = second.document->entity(id);
+        if (e->extra().value(QStringLiteral("pcb.net")).toString() != QLatin1String("VCC"))
+            continue;
+        found = true;
+        CHECK(e->extra().value(QStringLiteral("pcb.role")).toString() == QLatin1String("track"));
+    }
+    CHECK(found);
+}
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: a pad's net that the file did not have is APPENDED to "
+          "Nets6 and written on the pad",
+          "[pcb][a2][board]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("net-added.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    const int netsBefore = first.stats.nets;
+
+    // The gesture: a pad that carried no net takes one the file does not have —
+    // exactly what `ECO APPLY net.add:<net>` writes into the document.
+    QString comp, pad;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e || e->extra().value(QStringLiteral("pcb.role")).toString()
+                      != QLatin1String("pad"))
+            continue;
+        if (!e->extra().value(QStringLiteral("pcb.net")).toString().isEmpty())
+            continue;
+        comp = e->extra().value(QStringLiteral("pcb.comp")).toString();
+        pad = e->extra().value(QStringLiteral("pcb.pad")).toString();
+        break;
+    }
+    REQUIRE_FALSE(comp.isEmpty());
+    {
+        Entity* e = const_cast<Entity*>(padOf(doc, comp, pad));
+        REQUIRE(e != nullptr);
+        const EntityId id = e->id();
+        TransactionScope tx(doc, QStringLiteral("assign a net the file lacks"));
+        doc.entity(id)->setExtraValue(QStringLiteral("pcb.net"), QStringLiteral("WDOC2_NET"));
+        tx.commit();
+    }
+    const QString afterEdit = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsCreated == 1); // the net record; the pad's record is REWRITTEN
+    CHECK(w.recordsUpdated >= 1); // of which the pad
+    CHECK(headerCount(out, QStringLiteral("Nets6")) == quint32(netsBefore + 1));
+
+    const QVector<QByteArray> nets = asciiRecords(streamOf(out, QStringLiteral("Nets6/Data")));
+    REQUIRE(nets.size() == netsBefore + 1);
+    CHECK(propOf(nets.last(), "NAME") == QByteArray("WDOC2_NET"));
+    // The new record is the stream's SKELETON, not a donor's per-net widths, and
+    // its id is derived — no other record may carry it.
+    CHECK_FALSE(nets.last().contains("MRWIDTH"));
+    const QByteArray newId = propOf(nets.last(), "UNIQUEID");
+    CHECK(newId.size() == 8);
+    int collisions = 0;
+    for (int i = 0; i < nets.size() - 1; ++i)
+        if (propOf(nets.at(i), "UNIQUEID") == newId)
+            collisions += 1;
+    CHECK(collisions == 0);
+
+    // The pad's OWN record now names the appended index — judged where it lands:
+    // the re-import below reads the pad back on the net, and the content digest
+    // says the rest of the board did not move.
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    CHECK(second.stats.nets == netsBefore + 1);
+    const Entity* back = padOf(*second.document, comp, pad);
+    REQUIRE(back != nullptr);
+    CHECK(back->extra().value(QStringLiteral("pcb.net")).toString()
+          == QLatin1String("WDOC2_NET"));
+    CHECK(queryjson::contentDigest(*second.document) == afterEdit);
+}
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: a class's MEMBERSHIP is written, and a class added to "
+          "the model is refused",
+          "[pcb][a2][board]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("class.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    const QByteArray original = streamOf(src, QStringLiteral("Classes6/Data"));
+    const QVector<QByteArray> before = asciiRecords(original);
+    REQUIRE(before.size() == 15);
+
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // The gesture: the built-in net class gains its FIRST member. That is the
+    // hard shape — the M block has to be INSERTED before the '|SELECTED=' anchor
+    // the file itself writes, not appended to an existing one.
+    pcb::NetClass* all = classes.byName(QStringLiteral("All Nets"));
+    REQUIRE(all != nullptr);
+    REQUIRE(all->members.isEmpty());
+    all->members.append(QStringLiteral("GND"));
+    doc.setPcbDesign(pcb::pcbDesignToJson(classes, lib, matrix));
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsUpdated == 1);
+    CHECK(w.carried.join(QLatin1Char('\n')).contains(QLatin1String("Classes6/Data: 1 of 15")));
+
+    const QVector<QByteArray> after = asciiRecords(streamOf(out, QStringLiteral("Classes6/Data")));
+    REQUIRE(after.size() == 15);
+    int changed = 0;
+    int which = -1;
+    for (int i = 0; i < after.size(); ++i)
+        if (after.at(i) != before.at(i)) {
+            changed += 1;
+            which = i;
+        }
+    CHECK(changed == 1); // exactly the class edited, nothing else in the stream
+    REQUIRE(which >= 0);
+    CHECK(propOf(after.at(which), "NAME") == QByteArray("All Nets"));
+    CHECK(after.at(which).contains("|M0=GND|SELECTED="));
+    // Every other key of that record — UNIQUEID included — is the file's own.
+    CHECK(propOf(after.at(which), "UNIQUEID") == propOf(before.at(which), "UNIQUEID"));
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    const pcb::NetClass* back = second.classSet.byName(QStringLiteral("All Nets"));
+    REQUIRE(back != nullptr);
+    CHECK(back->members == QStringList{QStringLiteral("GND")});
+    CHECK(second.stats.classes == 15);
+    // The rest of the board did not move: one stream differs, the others are the
+    // source's bytes.
+    const StreamDiff diff = compareStreams(src, out);
+    CHECK(diff.different == QStringList{QStringLiteral("Classes6/Data")});
+
+    // A class the FILE does not have cannot be written: refused by name, no file.
+    pcb::NetClass extraClass;
+    extraClass.name = QStringLiteral("WDOC2_EXTRA");
+    extraClass.code = 1;
+    extraClass.kind = pcb::ClassKind::Component;
+    classes.classes.push_back(extraClass);
+    doc.setPcbDesign(pcb::pcbDesignToJson(classes, lib, matrix));
+    const QString refused = dir.filePath(QStringLiteral("refused.PcbDoc"));
+    const PcbDocWriteResult w2 = exportPcbDoc(doc, src, refused);
+    CHECK_FALSE(w2.ok);
+    CHECK(w2.error.contains(QLatin1String("REFUSED")));
+    CHECK(w2.error.contains(QLatin1String("16")));
+    CHECK_FALSE(QFileInfo::exists(refused));
+}

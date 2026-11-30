@@ -2611,9 +2611,12 @@ Le contrat a trois étages :
    stream). Réimporté, le fichier rend le **même digest de document** (entités, ordre de dessin, tags,
    nets, règles, classes, table des composants) et les **mêmes gerbers**.
 2. **Les modifications sortent.** Sont réécrits dans leur record : une piste (couche/net/extrémités/
-   largeur), un via (net/position/diamètre/couches), une **pastille** (position — c'est ce que déplace un
-   `REPOSITION`), un texte (position/hauteur/rotation/chaîne), une **règle** (champs + paramètres) et
-   l'**origine `Components6`** d'une part déplacée (`X`/`Y` en mil, `ROTATION`). L'écriture est
+   largeur), un via (net/position/diamètre/couches), une **pastille** (position **et index de net** — c'est
+   ce que déplace un `REPOSITION`, et ce qu'assigne un `ECO APPLY net.add:<net>`), un texte
+   (position/hauteur/rotation/chaîne), une **règle** (champs + paramètres), l'**origine `Components6`**
+   d'une part déplacée (`X`/`Y` en mil, `ROTATION`) et l'**appartenance d'une classe** (`Classes6`, les clés
+   `M0…Mn` reconstruites **en place** devant l'ancre `|SELECTED=` que le fichier écrit lui-même — ajouter le
+   premier membre d'une classe vide et retirer le dernier passent donc tous les deux). L'écriture est
    chirurgicale : le record garde son ordre de clés et tout ce que le modèle ne nomme pas (`UNIQUEID`,
    table de largeurs par couche, …) survit tel quel. `REPOSITION` déplace l'origine **dans le document**
    (`Document::setPcbComponents` est journalisé : un seul undo remet la géométrie *et* l'origine).
@@ -2629,17 +2632,30 @@ Le contrat a trois étages :
    créé n'est possible que dans un stream qui a déjà un record à cloner. Un **renommage de net** se lit
    sur les objets déjà appariés (si tout ce qui était sur le net 7 s'appelle désormais `VCC_3V3`, le
    record `Nets6` 7 prend ce nom et l'index garde son sens) ; deux noms pour un index sont un refus.
+4. **La table des nets suit le document (`Nets6`).** Un net n'existe dans le fichier que si `Nets6` a son
+   record : tout objet le désigne par **index**. Un net que le document nomme et que le fichier n'a pas —
+   ce que laisse `ECO APPLY net.add:<net>` (la feuille nomme 36 nets, la carte 32) — reçoit donc un record
+   **AJOUTÉ en fin de table**, jamais inséré : aucun index existant ne bouge et rien n'est renuméroté. Le
+   record n'est pas un clone (il copierait l'`UNIQUEID` du donneur et sa table de largeurs manuelles) mais
+   le **squelette** du stream — les clés sur lesquelles tous ses records s'accordent, dans l'ordre où il les
+   écrit — plus ce net ; l'`UNIQUEID` est **dérivé** de sha256(source + nom + sel) et l'export le dit. Le
+   `Header` du storage suit. Sans l'autre moitié, l'ajout serait une perte silencieuse : l'**index de net
+   de la pastille** est réécrit lui aussi (sous-record 5, u16 à 3).
 
-**Ce qui n'est pas porté est nommé à chaque export** : l'appartenance `Classes6` et les définitions de
-pour `Polygons6` (portées à l'octet près), et un arc qui n'est jamais *patché* — un arc édité est refusé
-(le lecteur n'a qu'une polyligne à 16 segments) mais un arc supprimé suit son net. Et ce qui ne *peut pas*
-être porté est un **refus nommé**, pas une perte : une pastille ou un texte ajouté/supprimé (une empreinte
-n'est pas une route : seuls les records de cuivre — piste/via/arc/fill — sont créés et supprimés), un
-redimensionnement de pastille, une chaîne hors Latin-1, un paramètre de règle absent du record, un objet
-auquel aucun record ne peut être bâti (une `LineEntity` taguée « track » n'a pas de largeur), et un
-`FileHeaderSix` qui n'est pas la trame mesurée « PCB 6.0 Binary File » (une autre version n'est pas
-devinée). Un export refusé **n'écrit aucun fichier**. La source est ouverte en lecture seule : un export sur
-sa propre source est refusé, aucun `.bak`.
+**Ce qui n'est pas porté est nommé à chaque export** : les **définitions de zone `Polygons6`** (portées à
+l'octet près — le document ne porte aucune définition de polygone : le contour d'un pour importé n'existe
+que dans ce record, l'éditeur travaille le cuivre `Regions6` ; leurs index de net sont donc portés, ce qui
+reste vrai sous un renommage et sous un net ajouté après eux), et un arc qui n'est jamais *patché* — un arc
+édité est refusé (le lecteur n'a qu'une polyligne à 16 segments) mais un arc supprimé suit son net. Et ce
+qui ne *peut pas* être porté est un **refus nommé**, pas une perte : une pastille ou un texte
+ajouté/supprimé (une empreinte n'est pas une route : seuls les records de cuivre — piste/via/arc/fill — sont
+créés et supprimés), une **classe ajoutée ou retirée du modèle** (aucun geste n'en crée, et un record que le
+fichier n'a pas n'a pas de squelette à cloner), un net que seul un **arc** ou une **région** porte (ni l'un ni
+l'autre ne voit son index réécrit), un redimensionnement de pastille, une chaîne hors Latin-1, un paramètre
+de règle absent du record, un membre de classe hors Latin-1, un objet auquel aucun record ne peut être bâti
+(une `LineEntity` taguée « track » n'a pas de largeur), et un `FileHeaderSix` qui n'est pas la trame mesurée
+« PCB 6.0 Binary File » (une autre version n'est pas devinée). Un export refusé **n'écrit aucun fichier**. La
+source est ouverte en lecture seule : un export sur sa propre source est refusé, aucun `.bak`.
 
 **Résolution, nommée.** L'unité du format est 1/10 000 mil = 2,54e-6 mm. Une position hors de cette grille
 est écrite à l'unité la plus proche et le réimport la relit telle quelle (1,0 mm devient 1,000000254 mm) ;
@@ -2653,7 +2669,8 @@ $CLI open ~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc --exec "EXPORTPCBDOC /tmp/A1.Pc
 #   records       0 rewritten from the document
 #   bytes         2634240 · sha256 27f47192…
 #   named gaps (carried unchanged, not written back):
-#     Classes6/Data: 15 record(s) carried unchanged — a net-class membership edit …
+#     Classes6/Data: 15 record(s) carried unchanged — the class membership already matches…
+#     Polygons6/Data: 2 record(s) carried unchanged — the document holds no polygon DEFINITION…
 $CLI open /tmp/A1.PcbDoc --save-as /tmp/A1.vkd && $CLI query /tmp/A1.vkd --digest
 # le digest du board d'origine : 6d3805503dca1e58a47c96d52379e01e0fad7065a5d3529e8d37ca52e640b8c3
 
@@ -2680,8 +2697,15 @@ grille du fichier** et chaque `Header` dit le compte de ses records ; `PCBTRACKD
 deux records, le réimport a le **même content digest** et le net revient dans `PCBRATSNEST` avec la même
 arête ; `PCBGLOSS` réécrit 85 records et en supprime 126 dans le même export, et le board réimporté tient les
 mêmes entités ; `REPOSITION` de R104 d'un mil déplace le `X` de `Components6` **dans le fichier** de exactement
-1,0000 mil. Les refus (autre version, écriture sur la source) sont exercés. `gerber-ref-diff.sh` est rejoué
-dans la même passe.
+1,0000 mil. Depuis PCB-WDOC2 la même passe juge les deux streams que A2 portait : `PCBCLASS ADD "All Nets"
+GND` (la classe réseau intégrée est VIDE dans le fichier — le bloc `M` doit être **inséré** devant l'ancre
+`|SELECTED=`) donne 106/107 streams intacts, **un** record `Classes6` modifié dont le seul écart est
+`|M0=GND`, et le **même design sha256** avant/après le disque ; `ECO APPLY net.add:STOF_AvC net.add:+3V3_esp`
+(la feuille a 36 nets, la carte 32) donne **2 records ajoutés** à `Nets6` — `Header` à 34, les 32 records
+existants à l'octet près, aucun `*_MRWIDTH` emprunté, `UNIQUEID` neufs — et les pastilles de ces nets portent
+leur index **dans le fichier** ; réimporté, le board rend les mêmes pastilles sur les mêmes nets et le **même
+content digest**. Les refus (autre version, écriture sur la source) sont exercés. `gerber-ref-diff.sh` est
+rejoué dans la même passe.
 
 ### 7b. Measuring on gerbers (G2): MINDIST + DIM, CAM semantics
 
