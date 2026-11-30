@@ -46,7 +46,7 @@ seul `UNDO` ramène le digest et les sommets. Côté fenêtre : `scripts/pcb-c1-
 (Xvfb, socket privé, IPC) lit dans `query ui` le menu Route « Cycle the conflict resolution mode
 Shift+R » **actif**, le mode dans le journal du canevas, et vérifie que `UNDO` ramène le digest.
 Suite complète : **721 cas · 712 verts · 9 sautés · 14 721 assertions · 0 échec**, en debug et en
-release ; rien d'existant n'a été affaibli.
+release ; rien d'existant n'a été affaibli. Fusionné et poussé, `origin/main = 2d7c5f8`.
 
 **Le piège qui a failli rendre la carte vide de sens.** Le fichier `~/.config/VikiCAD/keymap.json`
 est la **vérité de l'application**, pas la table compilée : semé avant cette carte, il contenait
