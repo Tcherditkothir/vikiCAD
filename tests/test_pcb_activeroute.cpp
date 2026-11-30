@@ -143,6 +143,27 @@ pcb::RuleLibrary libraryWith(double widthMm, double gapMm)
     return lib;
 }
 
+// The same board rules, plus the one a layer change needs: the RoutingVias rule
+// states the barrel's outer diameter and its drill, and NOTHING in this file ever
+// types a via size — the engine asks the rule (PCB-M8v).
+pcb::RuleLibrary libraryWithVia(double widthMm, double gapMm, double viaDia, double viaHole)
+{
+    pcb::RuleLibrary lib = libraryWith(widthMm, gapMm);
+    pcb::DesignRule via = rule(QStringLiteral("RoutingVias"), 1, QStringLiteral("WIDTH"),
+                               QString::number(viaDia, 'f', 4) + QStringLiteral("mm"));
+    via.params.push_back(pcb::makeRuleParam(QStringLiteral("HOLEWIDTH"),
+                                            QString::number(viaHole, 'f', 4)
+                                                + QStringLiteral("mm")));
+    via.params.push_back(pcb::makeRuleParam(QStringLiteral("VIASTYLE"),
+                                            QStringLiteral("Through Hole")));
+    // libraryWith() hands back a library holding ONE set; add the rule to it.
+    for (pcb::RuleSet& s : lib.sets) {
+        if (s.name == QLatin1String("board"))
+            s.rules.rules.push_back(via);
+    }
+    return lib;
+}
+
 // Three nets leaving one row of pads at y = 10 and reaching the other at y = 0.
 // Pads 0.3 mm wide on a 0.5 mm pitch: the pads keep the 0.2 mm the rules ask,
 // and three 0.2 mm lanes fit between them only because the pitch is measured.
@@ -212,6 +233,57 @@ pcb::ActiveRouteOptions toyBundle()
     o.guide = {Vec2d{0.0, 10.0}, Vec2d{0.0, 0.0}};
     o.layer = 1;
     o.mode = pcb::ConflictMode::Stop;
+    return o;
+}
+
+// PCB-M8v — THE SAME BUNDLE, WITH A STACK: the pads are THROUGH-HOLE (layer code
+// 74, so they carry copper on both layers) and the guide has three points, so one
+// lane can dive between two of them and still land on copper that exists there.
+// Pads 0.6 mm apart: the tracks alone would keep 0.4 mm of pitch, which the
+// 0.7000 mm barrel cannot — that is what makes the barrel's pitch measurable.
+struct ViaToy {
+    Document doc;
+    SelectionSet selection;
+    CommandContext ctx{doc, selection};
+    CommandProcessor processor{ctx};
+    ViaToy()
+    {
+        registerBuiltinCommands(processor);
+        doc.setPcbDesign(
+            pcb::pcbDesignToJson(allNetsClassSet(), libraryWithVia(0.2, 0.2, 0.7, 0.3)));
+        OpenTx tx(doc);
+        const double xs[3] = {-0.6, 0.0, 0.6};
+        for (int i = 0; i < 3; ++i) {
+            const QString net = QStringLiteral("N%1").arg(i + 1);
+            addRectPad(doc, Vec2d{xs[i], 10.0}, 0.3, 74, net, QStringLiteral("J1"),
+                       QString::number(i + 1));
+            addRectPad(doc, Vec2d{xs[i], 0.0}, 0.3, 74, net, QStringLiteral("J2"),
+                       QString::number(i + 1));
+        }
+    }
+    CommandProcessor::Result run(const QString& line, bool strict = true)
+    {
+        ctx.clearMessages();
+        return processor.submit(line, strict);
+    }
+    QString log() const
+    {
+        return QStringList(ctx.messages().begin(), ctx.messages().end()).join(QLatin1Char('\n'));
+    }
+};
+
+pcb::ActiveRouteOptions viaBundle()
+{
+    pcb::ActiveRouteOptions o;
+    o.nets = {QStringLiteral("N1"), QStringLiteral("N2"), QStringLiteral("N3")};
+    o.guide = {Vec2d{0.0, 10.0}, Vec2d{0.0, 6.0}, Vec2d{0.0, 0.0}};
+    o.layer = 1;
+    o.mode = pcb::ConflictMode::Stop;
+    pcb::LaneStack stack;
+    stack.net = QStringLiteral("N2");
+    stack.to = 32;
+    stack.changeAt = 1; // guide point 2 as typed: (0, 6)
+    o.stacks.push_back(stack);
     return o;
 }
 
@@ -639,6 +711,184 @@ TEST_CASE("ACTIVEROUTE routes a six-pad net as a chain of five lanes", "[pcb][ac
     CHECK(pcb::runDrc(toy.doc, classes, lib, matrix).totalViolations() == 0);
 }
 
+// ------------------------------------------------------------ the stack (M8v)
+
+TEST_CASE("ACTIVEROUTE dives at a guide point: one via, both layers, one undo",
+          "[pcb][activeroute]")
+{
+    ViaToy toy;
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(toy.doc.pcbDesign(), classes, lib, matrix);
+    REQUIRE(pcb::runDrc(toy.doc, classes, lib, matrix).totalViolations() == 0);
+
+    const QString before = queryjson::documentDigest(toy.doc);
+    const int undoBefore = toy.doc.undoDepth();
+
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(toy.doc, viaBundle(), classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("toy")).toStdString());
+    REQUIRE(rep.ok);
+    CHECK(rep.netsRouted == 3);
+    CHECK(rep.connectionsRouted == 3);
+
+    // ONE barrel, measured before it was written, and placed.
+    CHECK(rep.measuredVias == 1);
+    CHECK(rep.refusedVias == 0);
+    CHECK(rep.vias == 1);
+    REQUIRE(rep.viasCreated.size() == 1);
+
+    // The lane that asked for the change is the one that got it — and the others
+    // did not. The size is the board's, not a constant.
+    REQUIRE(rep.laneDetail.size() == 3);
+    const pcb::ActiveRouteNet& n2 = rep.laneDetail.at(1);
+    CHECK(n2.name == QLatin1String("N2"));
+    CHECK(n2.changeLayer == 32);
+    CHECK(n2.changeAt == 2);                       // guide point 2, counted from 1
+    CHECK(n2.layer == 1);
+    CHECK(n2.vias == 1);
+    CHECK(n2.viaDiameter == Approx(0.7).margin(1e-9));
+    CHECK(n2.viaHole == Approx(0.3).margin(1e-9));
+    CHECK(n2.viaRule == QLatin1String("RoutingVias"));
+    CHECK(n2.connected);
+    CHECK(n2.edgesAfter == 0);
+    CHECK(rep.laneDetail.at(0).changeLayer == 0);
+    CHECK(rep.laneDetail.at(2).changeLayer == 0);
+    // A lane carrying a barrel is NOT glossed, and the report says so.
+    CHECK(rep.glossSkipped == 1);
+    CHECK(rep.glossRan);
+
+    // THE COPPER IS ON BOTH LAYERS: the second half of N2 is on layer 32, and the
+    // other two lanes never leave layer 1.
+    CHECK(trackLength(toy.doc, QStringLiteral("N2"), 1) > 3.0);
+    CHECK(trackLength(toy.doc, QStringLiteral("N2"), 32) > 3.0);
+    CHECK(trackLength(toy.doc, QStringLiteral("N1"), 32) == 0.0);
+    CHECK(trackLength(toy.doc, QStringLiteral("N3"), 32) == 0.0);
+
+    // The barrel is a circle of the rule's diameter, at the change point, joining
+    // the two layers — and it sits on a node of the lane's own polyline.
+    const Entity* via = toy.doc.entity(rep.viasCreated.front());
+    REQUIRE(via);
+    CHECK(via->extra().value(QStringLiteral("pcb.role")).toString() == QLatin1String("via"));
+    CHECK(via->extra().value(QStringLiteral("pcb.via_layers")).toString() == QLatin1String("1-32"));
+    CHECK(via->extra().value(QStringLiteral("pcb.net")).toString() == QLatin1String("N2"));
+    const auto* circle = dynamic_cast<const CircleEntity*>(via);
+    REQUIRE(circle);
+    CHECK(circle->radius() == Approx(0.35).margin(1e-9));
+    CHECK(circle->center().x == Approx(n2.viaAt.x).margin(1e-9));
+    CHECK(circle->center().y == Approx(n2.viaAt.y).margin(1e-9));
+    CHECK(circle->center().y == Approx(6.0).margin(1e-6)); // the middle guide point
+
+    // ... AND THE DRC SEES THE BARREL ON BOTH LAYERS (the M8v fix): a via it cannot
+    // see on layer 32 would make the bottom half of this lane unprovable.
+    const pcb::DrcReport drc = pcb::runDrc(toy.doc, classes, lib, matrix);
+    CHECK(drc.viaLayers == 1);
+    CHECK(drc.totalViolations() == 0);
+
+    // ONE undo takes the tracks AND the barrel back.
+    CHECK(toy.doc.undoDepth() == undoBefore + 1);
+    toy.doc.undo();
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+}
+
+TEST_CASE("ACTIVEROUTE spaces the bundle by the BARREL where it dives, not by the track",
+          "[pcb][activeroute]")
+{
+    ViaToy toy;
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(toy.doc.pcbDesign(), classes, lib, matrix);
+
+    // (a) The same three lanes, NO stack: seeded on their own pads, 0.6 mm apart,
+    //     because the tracks' own pitch is only 0.4000 mm.
+    pcb::ActiveRouteOptions flat = viaBundle();
+    flat.stacks.clear();
+    flat.guide = {Vec2d{0.0, 10.0}, Vec2d{0.0, 0.0}};
+    pcb::ActiveRouteReport plain;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        plain = pcb::activeRoute(toy.doc, flat, classes, lib, matrix);
+        tx.rollback(); // measured, then taken back: the board stays as it was
+    }
+    REQUIRE(plain.ok);
+    REQUIRE(plain.laneDetail.size() == 3);
+    const double plainStep1 = plain.laneDetail.at(1).offset - plain.laneDetail.at(0).offset;
+    const double plainStep2 = plain.laneDetail.at(2).offset - plain.laneDetail.at(1).offset;
+    CHECK(plainStep1 == Approx(0.6).margin(1e-6));
+    CHECK(plainStep2 == Approx(0.6).margin(1e-6));
+
+    // (b) With the dive, the same pair of lanes MUST keep 0.7000/2 + 0.2000 +
+    //     0.2000/2 = 0.6500 mm — the barrel's radius, not the track's.
+    pcb::ActiveRouteReport dived;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        dived = pcb::activeRoute(toy.doc, viaBundle(), classes, lib, matrix);
+        tx.rollback();
+    }
+    REQUIRE(dived.ok);
+    const double divedStep1 = dived.laneDetail.at(1).offset - dived.laneDetail.at(0).offset;
+    const double divedStep2 = dived.laneDetail.at(2).offset - dived.laneDetail.at(1).offset;
+    CHECK(divedStep1 == Approx(0.65).margin(1e-6));
+    CHECK(divedStep2 == Approx(0.65).margin(1e-6));
+    CHECK(divedStep1 > plainStep1); // the barrel is what widened the bundle
+    CHECK(pcb::activeRouteToText(dived, QStringLiteral("toy"))
+              .contains(QStringLiteral("the pitch is the BARREL's")));
+}
+
+TEST_CASE("ACTIVEROUTE refuses the barrel by name when it does not fit, writing nothing",
+          "[pcb][activeroute]")
+{
+    ViaToy toy;
+    {
+        OpenTx tx(toy.doc);
+        // A wall of ANOTHER net on the BOTTOM layer, close to where N2 would put
+        // its barrel but clear of the 0.2000 mm track that runs down there: the
+        // barrel (0.3500 mm of radius) does not fit, the track does.
+        addTrack(toy.doc, Vec2d{0.6, 6.0}, Vec2d{2.5, 6.0}, 0.2, 32, QStringLiteral("WALL"));
+    }
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(toy.doc.pcbDesign(), classes, lib, matrix);
+
+    const QString before = queryjson::documentDigest(toy.doc);
+    const int undoBefore = toy.doc.undoDepth();
+
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(toy.doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(toy.doc, viaBundle(), classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("toy")).toStdString());
+    CHECK_FALSE(rep.ok);
+    CHECK_FALSE(rep.written);
+    CHECK(rep.measuredVias == 1);
+    CHECK(rep.refusedVias == 1);
+    CHECK(rep.vias == 0);
+    CHECK(rep.created.empty());
+    CHECK(rep.viasCreated.empty());
+    // The refusal NAMES the lane, the guide point, the obstacle and both distances.
+    CHECK(rep.error.contains(QStringLiteral("the via of the lane does not fit at guide point 2")));
+    CHECK(rep.error.contains(QStringLiteral("WALL")));
+    CHECK(rep.error.contains(QStringLiteral("required by the rules")));
+    CHECK(rep.error.contains(QStringLiteral("STOP")));
+    // Nothing was written and nothing was journaled.
+    CHECK(queryjson::documentDigest(toy.doc) == before);
+    CHECK(toy.doc.undoDepth() == undoBefore);
+}
 TEST_CASE("ACTIVEROUTE is a command: ONE transaction, one line per lane, one UNDO",
           "[pcb][activeroute]")
 {

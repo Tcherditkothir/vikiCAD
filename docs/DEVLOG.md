@@ -4,6 +4,79 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-M8v : `ACTIVEROUTE` change de couche par voie, et le DRC voit un via sur ses deux couches ✅
+
+**Mandat.** Deuxième maillon mesuré de `ACTIVEROUTE` (parent `t_fb746c52`, enfant `t_10639aa2`) : le geste
+posait tout le paquet sur **une** couche (`ActiveRoute.h:92`, `int layer = 1`) et n'avait aucun via dans ses
+options. Sur `S5M0PCBA1`, **22 nets sur 32** portent du cuivre sur les deux couches (227 pistes dessus, 173
+dessous) : un paquet mono-couche ne peut pas exprimer la carte. Et un via du fichier (113, en trois tailles)
+n'était mesuré **que sur la couche 1**, donc une piste du dessous pouvait longer un fût et lire « clean ».
+
+**Livré.** Quatre pièces, chacune mesurée :
+
+1. **La pile par voie.** `ActiveRouteOptions::stacks` (`LaneStack` : net, connexion, couche cible, sommet du
+   guide), et la grammaire `ACTIVEROUTE … CHANGE <net|*> <couche> AT <point>`, point compté **à partir de 1**
+   comme le rapport l'imprime. Pile vide = le geste historique, au bit près : tous les états 1–4 de la preuve
+   B6/M8c sortent inchangés.
+2. **Le changement lui-même.** À ce sommet, la voie coupe sa polyligne en deux : cuivre d'avant sur `LAYER`,
+   d'après sur la couche visée, **un** via traversant au nœud. Le diamètre vient de la règle `RoutingVias`
+   (`resolveRouteStyle` → `ViaStyle`), jamais d'une constante ; le fût est mesuré **avant** écriture sur les
+   deux couches jointes, par la **même** fonction que celle qui écrit (`probeVia`), et posé dans la **même**
+   `TransactionScope` : un `UNDO` défait pistes **et** vias.
+3. **La mesure traverse le changement.** `pcb/Drc` mesure un via sur **chaque** couche cuivre qu'il joint
+   (`pcb.via_layers`) : `rep.viaLayers` le compte et le rapport imprime `via barrel 113 via(s) measured on
+   every copper layer they join`. Conséquence mesurée sur la carte de référence : objets de clearance
+   **709 → 822** (+113), paires **131 075 → 159 904** (+28 829), **0 violation** conservée, et la paire la
+   plus proche passe de la couche 1 à la **couche 32** (`0,1016 mm`, `+5V_reg / NetL_AVG_2`).
+4. **Le pas au droit d'un changement est celui du fût.** 0,7 contre 0,2 mm, 3,5× : le pas d'une paire de voies
+   est le plus grand que le couloir exige, piste/piste **et** fût/fût ou fût/piste sur chaque couche que les
+   deux voies partagent au point de changement, clearance demandée à `requiredClearance` (matrice M5b
+   comprise). Mesuré sur `S5M0PCBA1` : `0,5516 mm` = 0,35 (rayon du fût) + 0,1016 (règle) + 0,10 (piste).
+
+**Deux pièges mesurés, et ce qu'ils ont changé.**
+
+- **Une capsule d'un micron n'est pas un disque.** Le probe d'un via était `probeSegment` sur une capsule de
+  1 µm de long : exact le long d'un cuivre parallèle, mais faux de **0,5 µm aux extrémités**. Or le pas de ce
+  module place le fût **exactement** à la clearance de règle : mesuré sur le banc jouet, `0,1995 mm` contre
+  `0,2000` exigés → le via était refusé pour un demi-micron. Livré : `probeDisk` (un point, un rayon), et la
+  boucle de mesure factorisée en `probeShapes` pour que capsule et disque ne puissent pas diverger.
+- **Un via écrit sans être relu n'est pas un via.** `EXPORTPCBDOC` puis réouverture : 114 vias, celui de
+  `NetD10_2` avec **ses deux couches** (`1-32`), lien toujours `edges=0`, DRC 0 avec les 114 fûts mesurés sur
+  les deux couches. Un via qui ne relit pas serait un trou que la session suivante ne voit pas.
+- **Le gloss et un fût sont incompatibles.** `pcb/Gloss` fusionne des joints et remplace un coin par sa
+  corde ; il ignore qu'un fût est cloué à un nœud. Une voie qui plonge n'est donc **pas** glossée — compté
+  (`gloss skip 1 lane(s) changing layer`), jamais silencieux.
+
+**Décision ouverte, documentée et non tranchée.** La taille du via reste **celle de la règle** ; le fichier de
+la carte en porte trois (0,4064 ×49, 0,5000 ×36, 0,6000 ×28) et **113/113** diffèrent donc de la règle
+(0,7000). Reproduire un board existant demanderait un `VIA <mm>` d'instance dans la grammaire : le moteur
+prend déjà le diamètre en paramètre (`ActiveRouteOptions::viaDiameter`), la grammaire ne l'écrit pas. C'est à
+Lex de trancher ; le changement ne toucherait que la grammaire.
+
+**Preuve, sur le binaire release (`dd25aeda…`, `e284cedb…`), `scripts/pcb-activeroute-proof.sh` étendu à
+cinq états — 43 vérifications, rc=0 :**
+
+- états 1–4 : inchangés (paquet LED 12,2026 mm contre 12,5731 mm d'Altium, DRC 0→0, un UNDO ; `NetD10_3`
+  refusé nommément ; `NetPIC24F_17` routé entier en deux voies de 11,1032 et 20,8000 mm) ;
+- état 5, nouveau : le paquet LED est recoupé et routé **guide inversé** (il monte des résistances vers la
+  LED, pour que la voie qui plonge **arrive** sur une pastille traversante de `D10` — condition d'un
+  `edges=0` honnête) avec `CHANGE NetD10_2 32 AT 2` → 3 nets `connected`, `vias 1 barrel(s) placed · 1
+  measured before writing · 0 refused`, `QUERY SELECT IsVia` **113 → 114** et `IsVia And InNet('NetD10_2')`
+  **0 → 1**, via `0.7000 mm (drill 0.3000 mm)` de la règle `RoutingVias`, `layer 1→32`, pas du fût 0,5516 mm
+  des deux côtés, DRC **0 → 0**, un seul UNDO : le rapport suivant réimprime le digest de départ
+  (`491536dd62e5d772`) ; round trip `EXPORTPCBDOC` → 114 vias relus, celui du net avec `1-32` ; et un
+  changement demandé **hors de la tranche** que la voie parcourt est refusé nommément, `journal 4 → 4`.
+
+Tests unitaires : **790 cas · 786 verts · 4 sautés · 19 826 assertions · 0 échec** sous Xvfb (release
+790/781/9/19 546 sans GL). Quatre cas neufs — le plongeon d'une voie (via, deux couches, un UNDO), le pas du
+fût contre celui de la piste sur le même paquet, le refus nommé du fût qui ne tient pas, et le DRC qui mesure
+un via sur les deux couches (deux passes à 0,1 mm près : 0,1000 mm = violation sur la couche 32, 0,2000 mm =
+propre). Un contrat mis à jour **sans affaiblir aucune assertion** : `test_pcb_padstack` épingle les compteurs
+du DRC sur `S5M0PCBA1`, et `709 → 822` / `131 075 → 159 904` est **dérivé** (709 + 113 fûts vus une seconde
+fois), pas re-épinglé ; `viaLayers == 113` est ajouté.
+
+---
+
 ## 2026-11-30 — PCB-M8c : `ACTIVEROUTE` route un net à plusieurs îlots ✅
 
 **Mandat.** Troisième manque mesuré de `ACTIVEROUTE` (carte mère `t_463b3213`, issue de PCB-J1) : le

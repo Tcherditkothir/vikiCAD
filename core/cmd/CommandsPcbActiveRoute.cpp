@@ -14,6 +14,14 @@
 //
 //   ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … [LAYER <n>]
 //               [MODE STOP|WALKAROUND|PUSHSHOVE|CROSS|IGNORE] [GAP <mm>] [NOGLOSS]
+//               [CHANGE <net|*> <layer> AT <guide point>] …
+//
+// PCB-M8v — `CHANGE` is the lane's STACK: at guide point `<point>` (counted from
+// 1, the points as typed) that lane's copper moves from `LAYER` to `<layer>` and
+// ONE through via joins the two, sized by the board's own RoutingVias rule. No
+// diameter is typed here: a hard-coded via would be a value the board never
+// stated. `*` names every lane of the bundle; a net name restricts it, and a
+// later clause overrides an earlier one for the lanes they share.
 //
 // A NET names a net, not a connection: a net whose copper sits in N islands
 // misses N-1 connections and takes N-1 lanes (PCB-M8c). One NET is therefore a
@@ -39,7 +47,8 @@ public:
     {
         return Step::cont(InputKind::Text,
                           QStringLiteral("ACTIVEROUTE NET <name> NET <name> … GUIDE <x,y> <x,y> … "
-                                         "[LAYER <n>] [MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] "
+                                         "[LAYER <n>] [CHANGE <net|*> <layer> AT <point>] "
+                                         "[MODE STOP|WALKAROUND|PUSHSHOVE|IGNORE] "
                                          "[GAP <mm>] [NOGLOSS]:"));
     }
 
@@ -106,6 +115,43 @@ public:
                 options.layer = layer;
                 continue;
             }
+            if (key == QLatin1String("CHANGE")) {
+                // PCB-M8v — CHANGE <net|*> <layer> AT <guide point>, the point
+                // counted from 1 as typed (the report prints the same number).
+                if (i + 4 >= words.size()) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: give CHANGE <net|*> <layer> AT "
+                                            "<guide point> — the point counted from 1"));
+                    return Step::cancelled();
+                }
+                pcb::LaneStack st;
+                const QString who = words.at(++i);
+                st.net = who == QLatin1String("*") ? QString() : who;
+                bool okLayer = false;
+                st.to = words.at(++i).toInt(&okLayer);
+                if (!okLayer || st.to < 1 || st.to > 32) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a copper layer number "
+                                            "(1..32)")
+                                 .arg(words.at(i)));
+                    return Step::cancelled();
+                }
+                if (words.at(++i).toUpper() != QLatin1String("AT")) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: expected AT before the guide point, "
+                                            "got '%1'")
+                                 .arg(words.at(i)));
+                    return Step::cancelled();
+                }
+                bool okPoint = false;
+                const int point = words.at(++i).toInt(&okPoint);
+                if (!okPoint || point < 1) {
+                    ctx.info(QStringLiteral("ACTIVEROUTE CHANGE: '%1' is not a guide point (counted "
+                                            "from 1)")
+                                 .arg(words.at(i)));
+                    return Step::cancelled();
+                }
+                st.changeAt = point - 1;
+                options.stacks.push_back(st);
+                continue;
+            }
             if (key == QLatin1String("MODE")) {
                 if (i + 1 >= words.size()) {
                     ctx.info(QStringLiteral("ACTIVEROUTE MODE: STOP, WALKAROUND, PUSHSHOVE or "
@@ -140,7 +186,8 @@ public:
                 continue;
             }
             ctx.info(QStringLiteral("ACTIVEROUTE: '%1' is not an argument — NET <name>, GUIDE "
-                                    "<x,y> …, LAYER <n>, MODE <mode>, GAP <mm>, NOGLOSS")
+                                    "<x,y> …, LAYER <n>, CHANGE <net|*> <layer> AT <point>, "
+                                    "MODE <mode>, GAP <mm>, NOGLOSS")
                          .arg(words.at(i)));
             return Step::cancelled();
         }

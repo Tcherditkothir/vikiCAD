@@ -113,6 +113,13 @@ struct DrcReport {
     int padsWithStack = 0;
     int clearancePerLayer = 0;
     int planePads = 0;
+    // A VIA is a plated barrel: it carries copper on EVERY copper layer it joins
+    // (`pcb.via_layers`, "1-32"), not only on the one it is drawn from. This
+    // counts the barrels measured that way. Before PCB-M8v a 1-32 via was
+    // invisible to the check on layer 32, so a track on the bottom could sit on
+    // a barrel and read "clean" — the count is how a board proves the path is
+    // open instead of assuming it.
+    int viaLayers = 0;
 
     // Schematic-stated constraints (pcb/Constraints.h): how many objects were
     // measured against a value that came from the SCHEMATIC side, and how many
@@ -178,6 +185,15 @@ struct ClearanceProbe {
 ClearanceProbe probeSegment(const Document& doc, const Vec2d& a, const Vec2d& b, double width,
                             const QString& net, int layer, const NetClassSet& classes,
                             const RuleLibrary& rules, const ClearanceMatrix& matrix);
+
+// PCB-M8v — THE BARREL IS A DISK, SO IT IS MEASURED AS ONE. A via used to be
+// probed as a one-micron capsule of the via's diameter: exact alongside, but it
+// errs by half a micron at the capsule's ENDS, which is enough to refuse a via
+// placed exactly at the clearance the rules ask — precisely where a bundle's
+// pitch puts its barrels. A circle has no such ambiguity: one point, one radius.
+ClearanceProbe probeDisk(const Document& doc, const Vec2d& p, double diameter, const QString& net,
+                         int layer, const NetClassSet& classes, const RuleLibrary& rules,
+                         const ClearanceMatrix& matrix);
 
 // One copper object a candidate segment would break clearance against, WITH its
 // EntityId. `probeSegment` answers "how much, against which net" and stops

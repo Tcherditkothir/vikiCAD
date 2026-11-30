@@ -661,9 +661,16 @@ TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[pads
     const pcb::DrcReport rep = pcb::runDrc(*imp.document, classes, lib, matrix);
     CHECK(rep.widthChecked == 400);
     CHECK(rep.widthViolations == 0);
-    CHECK(rep.clearanceObjects == 709);
-    CHECK(rep.clearancePairs == 131075);
+    // PCB-M8v — THE 113 BARRELS ARE NOW MEASURED ON BOTH LAYERS THEY JOIN. The
+    // count is derived, not re-pinned: 709 objects before (each via on layer 1
+    // only) + 113 vias seen a second time on layer 32 = 822, and the pairs grow
+    // accordingly (131 075 → 159 904, +28 829). The violations stay at ZERO: the
+    // board was clean before, and it is clean with the bottom-layer copper of the
+    // barrels finally measured.
+    CHECK(rep.clearanceObjects == 822);
+    CHECK(rep.clearancePairs == 159904);
     CHECK(rep.clearanceViolations == 0);
+    CHECK(rep.viaLayers == 113);
     CHECK(rep.minClearance == Catch::Approx(0.1016).margin(1e-5));
     CHECK(rep.padsWithStack == 0);
     CHECK(rep.clearancePerLayer == 0);
