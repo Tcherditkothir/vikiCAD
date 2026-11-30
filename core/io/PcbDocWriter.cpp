@@ -448,14 +448,54 @@ Plan planRecords(const Stream& s, const QVector<const Entity*>& objs, Rec kind, 
 
     const bool invertible = kind == Rec::Track || kind == Rec::Via;
     if (invertible) {
-        const int pair = std::min(int(freeRecords.size()), int(freeObjects.size()));
-        for (int k = 0; k < pair; ++k) {
-            const int i = freeRecords.at(k), j = freeObjects.at(k);
-            entityOf[i] = j;
-            recordOf[j] = i;
+        // The leftovers are an EDIT (a record whose object changed, so their keys
+        // no longer agree) or a DELETION on one side only. Pairing them blindly in
+        // order is what broke `PCBGLOSS` on S5M0PCBA1: with 30 records deleted and
+        // 5 objects edited, the first five records are not the five edited ones, and
+        // a record of net 13 was rewritten with the geometry of an object of net 15.
+        // So they are paired WITHIN ONE NET, in order: a glide keeps its net, and a
+        // deletion leaves nothing to pair with.
+        const auto recordNet = [&s, kind](int i) {
+            const QByteArray& sub = s.subs.at(i).at(0);
+            if (kind == Rec::Track && sub.size() >= 5)
+                return int(rd16(sub, 3));
+            if (kind == Rec::Via && sub.size() >= 5)
+                return int(rd16(sub, 3));
+            return int(kNoNet);
+        };
+        const auto objectNet = [&objs, &ctx](int j) {
+            const QString name = extraString(*objs.at(j), "pcb.net");
+            if (name.isEmpty())
+                return int(kNoNet);
+            const auto it = ctx.netIndex.constFind(name);
+            return it == ctx.netIndex.constEnd() ? -2 : *it; // -2: a net the file lacks
+        };
+        QHash<int, QVector<int>> recordsByNet;
+        for (int i : freeRecords)
+            recordsByNet[recordNet(i)].append(i);
+        QHash<int, QVector<int>> objectsByNet;
+        for (int j : freeObjects)
+            objectsByNet[objectNet(j)].append(j);
+        QVector<int> stillFreeRecords;
+        for (auto it = recordsByNet.constBegin(); it != recordsByNet.constEnd(); ++it) {
+            QVector<int>& pool = objectsByNet[it.key()];
+            int taken = 0;
+            for (int i : it.value()) {
+                if (taken >= pool.size()) {
+                    stillFreeRecords.append(i); // the object is gone: a deletion
+                    continue;
+                }
+                const int j = pool.at(taken++);
+                entityOf[i] = j;
+                recordOf[j] = i;
+            }
+            pool = pool.mid(taken);
         }
-        freeRecords = freeRecords.mid(pair);
-        freeObjects = freeObjects.mid(pair);
+        freeRecords = stillFreeRecords;
+        freeObjects.clear();
+        for (auto it = objectsByNet.constBegin(); it != objectsByNet.constEnd(); ++it)
+            freeObjects += it.value();
+        std::sort(freeObjects.begin(), freeObjects.end());
     } else if (kind == Rec::Fill) {
         // A fill can be BUILT from a clone (a new record), and a deleted one takes
         // its record away. An EDITED one is refused: the reader keeps only the
