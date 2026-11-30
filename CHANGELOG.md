@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **A route can now cross an obstacle instead of stopping at it (PCB-RT1).** The
+  practitioner's hand test named one blocking gesture: « croisement d'obstacle
+  (ACROSS) ». `WALKAROUND` draws ONE dogleg and refuses when that single run
+  lands in other copper; `PUSHSHOVE` refuses an obstacle running ACROSS the
+  candidate, because a perpendicular displacement can never clear a crossing.
+  `CONFLICT CROSS` (a fifth state of `Shift+R`, after `PUSHSHOVE` — the first two
+  steps do not move, IGNORE stays last) takes the hop THROUGH: the dogleg is
+  retried on both sides at 1x/1.5x/2x/3x/4x the envelope the rules imply (never
+  past the 25 mm limit), and when no lateral offset is free the hop dives through
+  a via pair and runs on another copper layer of the board — the gesture a hand
+  makes in Altium, automated. Every piece and both barrels are measured before
+  the first one is written, so a crossing that cannot be measured is refused by
+  name (object, layer, distance, rule) and the board is left exactly as it was:
+  no half hop, no orphan barrel. Measured on S5M0PCBA1, of the 507 hops that
+  `STOP` and `WALKAROUND` both refuse, 38 are clearable by a layer change, 34 by
+  a wider detour, and 435 are refused by name. The route report counts the two
+  apart (`crossed … WIDER detour` / `crossed … THROUGH by a layer change`) and
+  the continuity is proved by the ratsnest, not by "copper was written".
+
 - **A board selection is now enough to place parts (issue #15).** `QUERY SELECT
   BelongsToComponent('D10')` followed by `REPOSITION 130,13` used to be refused
   with "the cross-selection is empty — build it with SELECTPCB …": REPOSITION

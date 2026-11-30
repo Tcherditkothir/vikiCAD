@@ -68,6 +68,8 @@ Suite complète : **784 cas · 775 verts · 9 sautés · 19 389 assertions · 0 
 2026-11-30) — avant : 778 · 769 · 9 · 19 278. Aucune assertion existante affaiblie : la seule mise à
 jour de contrat est le cycle de `Shift+R`, qui passe de 4 à 5 états et reste asserté état par état.
 
+**Livraison.** Branche `bigb/pcb-cross` (commit `2a1319e`), fusionnée dans `main` : **`2a13a10`**.
+
 **Limites nommées, dans le code.** Le via de franchissement est un via **traversant** (le document ne
 porte pas de borgne/enterré) ; les stations sont reculées d'au plus deux diamètres de via (un
 environnement plus serré est un refus, pas une recherche) ; les **pours (`region`/`region_hole`) ne sont
