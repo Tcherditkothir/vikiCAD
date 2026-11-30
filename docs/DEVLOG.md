@@ -4,6 +4,94 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 (nuit, 3) — INT : l'arbre joint du chantier PCB, inventorié et vérifié ✅
+
+**Mandat.** Carte `t_19433652`. Le dispatcher a *claim* **quatre cartes du même profil à la même seconde**
+(23:35:23 : E2 `t_3c40ab23`, E3 `t_950e8f51`, E4 `t_23169433`, E5 `t_24d19b60`) sur **le même checkout**
+`/home/lex/projects/vikiCAD`, pendant qu'E6 `t_e940d551` démarrait à 00:04 et que B2 se terminait à 23:48. Les
+`parents=[...]` qui devaient les sérialiser ont été posés **une minute après** le claim et n'ont rien empêché.
+Cette carte devait rendre l'arbre cohérent, une branche à la fois, avec build + suite après chaque fusion.
+
+**Constat : l'intégration était déjà faite — par les cartes elles-mêmes.** C'est le seul point qui a sauvé le
+travail : chacune a tenu sa branche, poussé tôt, et fusionné dans `main` quand son build était vert. À 01:43,
+`git fetch` puis inventaire : **les douze branches `bigb/pcb-*` et `bigb/refdiff-pcbb1` sont des ancêtres de
+`main`** (`git rev-list --count main..origin/<branche>` = 0 pour chacune) et **aucune branche, locale ou
+distante, ne porte de commit hors de `main`**. Re-fusionner aurait produit douze merges vides ou des conflits
+artificiels : les branches fusionnées sont donc *archivées* (leur contenu est dans l'histoire de `main`, leur
+tip est nommé ci-dessous), pas re-fusionnées.
+
+| Branche | tip | entrée dans `main` |
+|---|---|---|
+| `bigb/pcb-canvas` (E1) | `b3ded9c` | merge `d9589a0` |
+| `bigb/pcb-clearance-matrix` (M5b) | `1539751` | merge `134d646` |
+| `bigb/pcb-gloss` | `cacae6e` | avance directe de `main` |
+| `bigb/pcb-query` (M4) | `50bc5e5` | merge `98c2937` |
+| `bigb/pcb-rulesets` (M5a) | `43740f4` | merge `485fb6f` |
+| `bigb/pcb-netclass-rules` (S6) | `5376ef3` | merge `1c96bf8` |
+| `bigb/pcb-silk-alignment` | `3ea86ba` | merge `039b297` |
+| `bigb/pcb-routing` (E3) | `722792e` | merge `72a2316` (via `bigb/pcb-rules-ui`) |
+| `bigb/pcb-rules-ui` (E4) | `a4b3e4a` | merge `425a930` |
+| `bigb/pcb-keymap` (E6) | `4bc7e72` | merge `4bf7a28` |
+| `bigb/pcb-select-inspect` (E2) | `f9fec95` | avance directe de `main` (puis `126ec44`) |
+| `bigb/refdiff-pcbb1` | `bb293a3` | merge `c160022` |
+
+`origin/main` = `126ec44` (E2), arbre propre, `HEAD` = `origin/main`.
+
+**Preuves sur l'arbre joint** — c'est là que se joue la cohérence, pas dans l'ordre des merges :
+
+- `cmake --build build/debug -j12` → 199 cibles, 1 min 05, rc=0 ;
+- `xvfb-run -a env QT_QPA_PLATFORM=xcb ./build/debug/tests/vikicad-tests` → **665 cas · 661 verts · 4 sautés ·
+  13 156 assertions · 0 échec** ; les 4 sautés sont les échantillons du vault absents de cette machine, pas
+  des régressions ;
+- `xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/gui-smoke.sh` (socket `vikicad-smoke-$$`, unité
+  `vikicad-gui-$$`) → **ALL GREEN, 537 vérifications**, dont `link:` (E5) 25 lignes, `e2:` (E2) 49,
+  `e4:` (E4) 34, `e6:`/`KEYS` (E6), `refdiff: 32/32` et `expdiff: 31/31` contre gerbv ;
+- `build/release` **reconstruit** (le lanceur du bureau exécute release, pas debug) : `gui/vikicad`
+  sha256 `4fc2476dfc22a998…` (7 744 104 o), `cli/vikicad-cli` `feba6e9970553b8e…`, et le binaire répond
+  `{"ok":true,"occt":"7.9.2","occtSmoke":true,"version":"0.1.0"}`.
+
+**Ce que le parallélisme a réellement coûté** (mesuré, pas supposé) :
+
+1. **Un nom d'unité systemd partagé** : deux `gui-smoke.sh` simultanés arrêtaient la fenêtre de l'autre →
+   **349 lignes FAIL fantômes `E_CONNECT`** ; un des runs d'E6 a rendu 31/417 pour cette raison et le même
+   binaire a rendu 483/483 seul. Corrigé à la racine dans le harnais : unité `vikicad-gui-$$` et
+   `VIKICAD_SOCKET=vikicad-smoke-$$`, et les cartes E2/E4/E6 l'ont chacune documenté de leur côté.
+2. **`build/release` périmé** dans le checkout partagé : le lanceur du bureau a continué d'exécuter le
+   binaire d'avant E3 pendant deux heures. Reconstruit ici.
+3. **Deux workers dans les mêmes fichiers** (`render/HitTest.*`, remplissage des pads) : le défaut « un pad
+   n'est pas cliquable en son milieu » a été trouvé **deux fois indépendamment** (`0c8eb47` par E5, puis par
+   E2) et réconcilié à la main dans `0d878f5`. Aucune assertion affaiblie, mais deux fois le travail.
+4. **Une résolution de merge bâclée a été *committée*** : `3cfafac` (le merge `origin/main` d'E2) a laissé
+   **deux blocs de marqueurs de conflit** dans `CHANGELOG.md` (lignes 5/23/50 et 114/117), dont un bloc aux
+   deux côtés vides. La suite ne lit pas le CHANGELOG, donc rien ne l'a signalé : un `git grep` de l'arbre
+   joint l'a trouvé. Corrigé ici en gardant **les deux intentions** (l'entrée E2 et l'entrée E6, l'ordre
+   antéchronologique du fichier respecté) — c'est la résolution que la fusion aurait dû produire.
+
+**Leçon d'ordonnancement, à appliquer pour le prochain chantier parallèle.**
+
+1. **Un profil, une carte à la fois.** Chaîner **à la création** avec `parents=[...]` — un bloc
+   `kanban_block(kind="dependency")` posé après le claim ne retient rien : le claim a déjà eu lieu.
+2. **Une carte qui écrit du code a son worktree.** `git worktree add /home/lex/wt/<carte>` ; le checkout
+   partagé `/home/lex/projects/vikiCAD` sert à l'intégration et au `build/release` du lanceur, pas aux
+   cartes qui compilent. (`/home/lex/wt/e2` et `/home/lex/wt/pcb-keymap` en sont la trace.)
+3. **Tout harnais GUI est instance-scopé** : unité systemd et socket nommés par PID, jamais
+   `vikicad-gui`/`vikicad` en dur.
+4. **`build/release` est reconstruit avant de fermer une carte GUI**, pas « au prochain rebuild ».
+5. **La fusion appartient à la carte, en séquence** : `pull --ff-only`, `merge --no-ff`, build + suite,
+   puis la suivante. C'est ce que les cartes ont fait ; l'incident n'a pas produit de corruption, il a produit
+   du travail refait et deux heures de binaire périmé.
+
+**Décision laissée à Lex (une seule).** Les douze branches fusionnées sont toujours sur `origin`. Les
+**supprimer** (`git push origin --delete …`) allège l'inventaire de chaque session, mais touche des refs
+partagées avec l'autre clone et rend le tip inaccessible par nom (le sha reste dans `main` et dans le tableau
+ci-dessus). Je ne l'ai pas fait : aucune carte ne le nomme. Recommandation : supprimer les douze, une fois
+`refdiff-pcbb1` et `pcb-select-inspect` confirmés par une session de l'autre clone.
+
+**Livré.** `CHANGELOG.md` (les marqueurs de conflit retirés, les deux entrées conservées) et `docs/DEVLOG.md`
+(cette entrée). Aucun code modifié : le code des cinq cartes est déjà dans `main` et l'arbre joint est vert.
+
+---
+
 ## 2026-11-30 (nuit, 2) — E2 : sélection, inspection et filtre dans l'éditeur PCB ✅
 
 **Mandat.** Carte `t_3c40ab23`, deuxième carte du chantier « éditeur PCB », après E1. Rendre la carte
