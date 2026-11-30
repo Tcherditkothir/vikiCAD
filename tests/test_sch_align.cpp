@@ -340,7 +340,7 @@ TEST_CASE("align: an arrangement that would break the wiring is REFUSED, naming 
     REQUIRE_FALSE(rig.ctx.messages().empty());
     const QString text = rig.joined();
     CHECK(text.contains(QStringLiteral("REFUSED")));
-    CHECK(text.contains(QStringLiteral("break the wiring")));
+    CHECK(text.contains(QStringLiteral("CHANGE the wiring")));
     // Named: the pins AND the nets, not "something would break".
     CHECK(text.contains(QStringLiteral("R1/2")));
     CHECK(text.contains(QStringLiteral("R2/1")));

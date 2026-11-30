@@ -854,8 +854,9 @@ Outcome applyPlan(Document& doc, const Plan& plan, bool checkWiring)
             if (before.lines != after.lines) {
                 tx.rollback();
                 out.refusal = QStringLiteral(
-                                  "%1 REFUSED — it would break the wiring. Nothing was written: "
-                                  "the move was applied, %2 re-read, and the signature differed.")
+                                  "%1 REFUSED — it would CHANGE the wiring (a connection lost or "
+                                  "one made by contact). Nothing was written: the move was "
+                                  "applied, %2 re-read, and the signature differed.")
                                   .arg(plan.name,
                                        board ? QStringLiteral("the ratsnest")
                                              : QStringLiteral("the netlist"));
