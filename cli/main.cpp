@@ -1333,6 +1333,7 @@ int main(int argc, char** argv)
     if (verb == QLatin1String("--version"))
         return emitOk(QJsonObject{{QStringLiteral("app"), QStringLiteral("vikicad-cli")},
                                   {QStringLiteral("version"), QLatin1String(versionString())},
+                                  {QStringLiteral("sha"), QLatin1String(versionSha())},
                                   {QStringLiteral("occt"), QLatin1String(occtVersionString())},
                                   {QStringLiteral("occtSmoke"), occtSmokeTest()}});
     if (verb == QLatin1String("--help"))

@@ -4,6 +4,49 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PRODUIT : `--version` dérive du CMake et nomme le commit compilé ✅
+
+**Le défaut.** `vikicad-cli --version` répondait `0.1.0`, constante tapée à la main dans
+`core/Version.cpp`, alors que `CMakeLists.txt` déclare `0.2.0` (ligne 4). Trois passes du
+2026-11-30 s'y sont cassé les dents : un binaire de six heures et un binaire frais
+répondaient la même chose, et la preuve d'une build a dû se rabattre sur la DATE des trois
+binaires — ce que `scripts/vikicad-maj.sh` fait toujours, à juste titre.
+
+**Livré — une seule source de vérité, dérivée.** Aucune version n'est plus recopiée :
+
+- `core/VersionInfo.h.in` → `build/debug/generated/vikicad/VersionInfo.h`, produit par
+  `configure_file` dans le CMake racine : `VIKICAD_VERSION` = `PROJECT_VERSION`,
+  `VIKICAD_GIT_SHA` = `git rev-parse --short=7 HEAD` (`unknown` hors dépôt git).
+- `core/Version.cpp` ne contient plus aucune version : `versionString()` et
+  `versionSha()` lisent le header généré ; `core/Version.h` déclare `versionSha()`.
+- `vikicad-cli --version` garde sa forme JSON et gagne une clé :
+  `{"ok":true,"result":{"app":"vikicad-cli","occt":"7.9.2","occtSmoke":true,"sha":"98fe222","version":"0.2.0"}}`.
+- La boîte About de la GUI affiche le même SHA (`Build 98fe222`) ; le titre de fenêtre est
+  inchangé (gui-smoke le lit).
+- Le SHA est re-estampé quand le commit change : `.git/HEAD` et la ref locale sont dans
+  `CMAKE_CONFIGURE_DEPENDS`. Un `git fetch` seul ne déclenche rien (il ne bouge que
+  `refs/remotes/*`), donc `ninja -n` reste honnête et le mode `--verify` de la passe ne
+  voit pas d'étape fantôme.
+- Les en-têtes Gerber/Excellon (`G04 … exported by VikiCAD x.y.z`) suivent la même source :
+  ils disent désormais `0.2.0` au lieu de `0.1.0`.
+
+**Le test qui rend la dérive impossible** (`tests/test_version.cpp`, 3 cas / 19 assertions) :
+il lit la ligne `VERSION` dans `CMakeLists.txt` **au moment du test**, compare
+`viki::versionString()`, puis lance le VRAI `build/debug/cli/vikicad-cli --version` et compare
+`version` ET `sha`. Preuve RED→GREEN mesurée : avec `return "0.1.0";` remis dans
+`Version.cpp`, 2 cas tombent (`rc=42`, `"0.1.0" == "0.2.0"`) —
+`/tmp/t_84c86f43/preuve-red.txt` ; code restauré, 19/19 assertions vertes —
+`/tmp/t_84c86f43/preuve-green.txt`.
+
+**Docs.** `docs/AGENT.md` §1d (le piège devient un correctif documenté, avec ce qu'il ne
+prouve toujours pas) et §1e ; `docs/GABARIT-carte-prealable.md` §6 ; en-tête et phase 5 de
+`scripts/vikicad-maj.sh` — la phrase « 0.1.0 codé en dur » devient fausse et est remplacée.
+
+**Limite nommée.** `--version` dit QUEL commit est dans le binaire, pas QUAND il a été
+compilé : la fraîcheur reste prouvée par la DATE des trois binaires (rc=8 sinon).
+
+---
+
 ## 2026-11-30 — OUTILLAGE (3/3) : le GABARIT de la carte parente « PRÉALABLE » ✅
 
 **Ce qui manquait.** La passe `scripts/vikicad-maj.sh` existe et est prouvée, mais chaque test

@@ -68,8 +68,9 @@
 #   7 preuve métier muette · 8 binaires périmés / arbre non compilé · 9 verrou tenu
 #
 # PIÈGES ENCODÉS (mesurés sur la machine d'origine, 2026-11-30)
-#   * `vikicad-cli --version` renvoie 0.1.0 codé en dur : la preuve d'une build est la
-#     DATE des trois binaires (et l'inode de l'image chargée par la GUI), jamais --version.
+#   * `vikicad-cli --version` nomme la version du projet + le SHA compilé (dérivés du CMake
+#     depuis t_84c86f43), mais il ne DATE pas la build : la preuve de fraîcheur reste la
+#     DATE des trois binaires (et l'inode de l'image chargée par la GUI).
 #   * amont réécrit -> `fatal: Not possible to fast-forward` : branche de secours
 #     horodatée AVANT tout `reset --keep`, et comparaison des fichiers non suivis
 #     (nom, taille, mtime) avant/après.
@@ -700,7 +701,7 @@ else
 fi
 
 # ==========================================================================
-# 5. Binaires : la DATE est la seule preuve (--version renvoie 0.1.0 en dur)
+# 5. Binaires : la DATE prouve la fraîcheur (--version ne nomme que la source)
 # ==========================================================================
 sec "5. BINAIRES"
 BIN_CLI_MTIME="$(stat -c '%y' "$CLI" 2>/dev/null)"
@@ -709,7 +710,7 @@ BIN_TESTS_MTIME="$(stat -c '%y' "$TESTS_BIN" 2>/dev/null)"
 note "vikicad-cli   : $(stat -c '%s o %y' "$CLI" 2>/dev/null)"
 note "vikicad (gui) : $(stat -c '%s o %y' "$GUI_BIN" 2>/dev/null)"
 note "vikicad-tests : $(stat -c '%s o %y' "$TESTS_BIN" 2>/dev/null)"
-note "(--version est codé en dur à 0.1.0 : il ne prouve RIEN sur l'état de la build)"
+note "(--version nomme la version + le SHA compilés ; la DATE ci-dessus prouve la fraîcheur)"
 
 STALE_BIN=""
 for b in "$CLI" "$GUI_BIN" "$TESTS_BIN"; do

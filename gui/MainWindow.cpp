@@ -677,7 +677,7 @@ MainWindow::MainWindow()
             this, QStringLiteral("About VikiCAD"),
             QStringLiteral(
                 "<h3>VikiCAD %1</h3>"
-                "<p>A 2D/3D CAD application — DXF/DWG drafting and "
+                "<p>Build %3 — a 2D/3D CAD application — DXF/DWG drafting and "
                 "OpenCASCADE solid modeling (built against OCCT %2).</p>"
                 "<p>Copyright © 2026 Lex Richer.<br>"
                 "Developed with Claude (Anthropic). Built on Qt, "
@@ -693,7 +693,8 @@ MainWindow::MainWindow()
                 "<a href=\"https://www.gnu.org/licenses/gpl-3.0.html\">"
                 "https://www.gnu.org/licenses/gpl-3.0.html</a>.</p>")
                 .arg(QString::fromLatin1(versionString()),
-                     QString::fromLatin1(occtVersionString())));
+                     QString::fromLatin1(occtVersionString()),
+                     QString::fromLatin1(versionSha())));
     });
     helpMenu->addAction(QStringLiteral("About &Qt"),
                         this, [this] { QMessageBox::aboutQt(this); });

@@ -156,6 +156,9 @@ if(VIKICAD_HAS_DXF)
 endif()
 
 target_include_directories(vikicore PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+# Generated version identity (VersionInfo.h): project version + short commit SHA,
+# configured by the top-level CMakeLists.txt. Never a hand-typed constant.
+target_include_directories(vikicore PUBLIC ${CMAKE_BINARY_DIR}/generated/vikicad)
 
 # The symbol library shipped with the repository (share/symbols: .vkd files plus
 # index.json). Compiled in so a build-tree binary finds it without an install

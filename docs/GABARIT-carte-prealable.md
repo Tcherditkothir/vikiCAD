@@ -171,10 +171,12 @@ preuve, pas le texte du rapport.
   « aucune mutation » ne veut pas dire « tout revérifié ».
 - **La relance d'une GUI vivante** n'est exercée que si une GUI tournait ; sinon le rapport
   dit « aucune GUI ne tournait : rien à relancer » (c'est un constat, pas une preuve).
-- **`--version` ne prouve RIEN** : `vikicad-cli --version` renvoie `0.1.0` codé en dur. La
-  preuve d'une build est la DATE des trois binaires (`build/debug/cli/vikicad-cli`,
-  `build/debug/gui/vikicad`, `build/debug/tests/vikicad-tests`) comparée à la source la plus
-  récente.
+- **`--version` nomme la source, il ne la date pas** : `vikicad-cli --version` renvoie la
+  version du projet CMake et le SHA court du commit compilé (dérivés depuis `t_84c86f43` ;
+  avant, il répondait `0.1.0` codé en dur). Il dit donc QUEL commit est dans le binaire,
+  jamais s'il est plus récent que les sources. La preuve d'une build à jour reste la DATE des
+  trois binaires (`build/debug/cli/vikicad-cli`, `build/debug/gui/vikicad`,
+  `build/debug/tests/vikicad-tests`) comparée à la source la plus récente.
 - La parente ne dit rien de l'**ergonomie** : c'est le travail de la fille, avec un humain
   devant l'écran.
 

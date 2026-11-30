@@ -197,13 +197,31 @@ sync: they are never silently replaced.
 | 8 | STALE BINARIES | a binary is older than the newest source, or the tree is not compiled |
 | 9 | LOCKED | another pass holds `/tmp/vikicad-maj.lock` (`--lock-wait SEC`, default 1800) |
 
-**The trap this section exists to kill**: `vikicad-cli --version` prints `0.1.0`,
-hard-coded — that is not the version of the checkout, and it is not evidence of anything.
-The proof that a build is current is the DATE of the three binaries
-(`build/debug/cli/vikicad-cli`, `build/debug/gui/vikicad`,
-`build/debug/tests/vikicad-tests`): each must be NEWER than the newest source file. The
-script prints all three mtimes, compares them to the newest `.cpp/.h/.ui/CMakeLists.txt`
-and refuses with rc=8 when one loses. Never quote `--version` as a build proof.
+**The trap this section exists to kill — and how it was killed.** `vikicad-cli --version`
+used to answer `0.1.0`, typed by hand in `core/Version.cpp` while `CMakeLists.txt` declared
+`0.2.0`: the flag named nothing, and a six-hour-old binary answered exactly like a fresh one.
+It is derived now. `project(VikiCAD VERSION …)` is the single source of truth; CMake stamps
+it, together with the short commit SHA of the tree, into
+`build/debug/generated/vikicad/VersionInfo.h` (template `core/VersionInfo.h.in`), so no
+constant can drift and nothing is copied by hand:
+
+```sh
+$ vikicad-cli --version
+{"ok":true,"result":{"app":"vikicad-cli","occt":"7.9.2","occtSmoke":true,
+                     "sha":"98fe222","version":"0.2.0"}}
+```
+
+`version` is the project version, `sha` the commit the binary was compiled from (`unknown`
+outside a git checkout), and the GUI About box prints the same SHA. `tests/test_version.cpp`
+enforces the link: it reads the `VERSION` line out of `CMakeLists.txt` at test time and runs
+the real `vikicad-cli --version`, failing if either disagrees with the binary.
+
+What it still does NOT prove is that the binary is newer than the sources: `--version`
+identifies the commit, not the moment of compilation. The proof that a build is current is
+still the DATE of the three binaries (`build/debug/cli/vikicad-cli`,
+`build/debug/gui/vikicad`, `build/debug/tests/vikicad-tests`): each must be NEWER than the
+newest source file. The script prints all three mtimes, compares them to the newest
+`.cpp/.h/.ui/CMakeLists.txt` and refuses with rc=8 when one loses.
 
 Invocation for a test card — the report path is the deliverable to cite:
 
@@ -263,7 +281,8 @@ different reports); it is now a template, versioned next to the script:
 Two traps the template records, both measured: a regex wide enough to match the import
 message (`net\(s\)`) does not prove the command ran — on `P0005P`, `edge\(s\)` does; and the
 report prints only the FIRST `messages` line, so the full proof is the `proof-<n>.json` in
-the run's `logs_dir`. Never quote `--version` as build evidence (§1d).
+the run's `logs_dir`. `--version` names the commit a binary was built from, never how fresh
+it is (§1d).
 
 ---
 

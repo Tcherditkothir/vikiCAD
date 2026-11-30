@@ -111,6 +111,17 @@ add_executable(vikicad-tests
 target_compile_definitions(vikicad-tests PRIVATE
     VIKICAD_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
 
+# test_version.cpp compares the binary's version identity to the project VERSION
+# declared in the top-level CMakeLists.txt (drift is then impossible), and runs
+# the real CLI to check that --version answers it.
+target_compile_definitions(vikicad-tests PRIVATE
+    VIKICAD_CMAKE_LISTS="${CMAKE_SOURCE_DIR}/CMakeLists.txt")
+if(TARGET vikicad-cli)
+    target_compile_definitions(vikicad-tests PRIVATE
+        VIKICAD_CLI_BIN="$<TARGET_FILE:vikicad-cli>")
+    add_dependencies(vikicad-tests vikicad-cli)
+endif()
+
 if(VIKICAD_HAS_DXF)
     target_sources(vikicad-tests PRIVATE test_dxf_import.cpp test_dxf_roundtrip.cpp
                    test_dwg_export.cpp)

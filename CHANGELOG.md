@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **`vikicad-cli --version` reports the project version instead of a hard-coded `0.1.0`.**
+  The string sat in `core/Version.cpp` while `CMakeLists.txt` declared `0.2.0`, so the flag
+  named nothing: a six-hour-old binary and a fresh one answered alike. The project VERSION is
+  now the single source of truth (`configure_file` → `build/debug/generated/vikicad/
+  VersionInfo.h`, template `core/VersionInfo.h.in`), joined by the short commit SHA the
+  binary was compiled from — `{"…","sha":"98fe222","version":"0.2.0"}`. The GUI About box
+  prints the same SHA. `tests/test_version.cpp` reads the `VERSION` line out of
+  `CMakeLists.txt` and runs the real CLI, so a hand-typed version fails the suite.
+
 - **A route can now cross an obstacle instead of stopping at it (PCB-RT1).** The
   practitioner's hand test named one blocking gesture: « croisement d'obstacle
   (ACROSS) ». `WALKAROUND` draws ONE dogleg and refuses when that single run
