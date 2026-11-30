@@ -15,6 +15,7 @@
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QLabel>
+#include <QKeySequence>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -37,6 +38,7 @@
 
 #include "Version.h"
 #include "canvas/CanvasWidget.h"
+#include "cmd/Keymap.h"
 #ifdef VIKICAD_HAS_DXF
 #include "io/DwgExporter.h"
 #include "io/DxfExporter.h"
@@ -405,6 +407,65 @@ MainWindow::MainWindow()
     connect(delAct, &QAction::triggered, this,
             [this] { onCommandEntered(QStringLiteral("ERASE")); });
 
+    // --- Route menu (E6): the keymap's routing actions, chords visible.
+    // Built FROM the table (cmd/Keymap.cpp), never from a list typed here, so a
+    // rebind in ~/.config/VikiCAD/keymap.json shows up in this menu at the next
+    // start — and so the menu can never disagree with what the keys do. A
+    // gesture action is listed with its chord in the shortcut column and greyed
+    // outside a route; a window-wide one is a real shortcut on the QAction.
+    auto* routeMenu = menuBar()->addMenu(QStringLiteral("&Route"));
+    {
+        QString lastGroup;
+        for (const KeyBinding& b : Keymap::active().bindings()) {
+            if (b.status != KeyStatus::Implemented || b.chord.isEmpty())
+                continue;
+            if (b.installedBy != QLatin1String("keymap"))
+                continue; // the standard File/Edit keys are already in those menus
+            if (!lastGroup.isEmpty() && b.group != lastGroup)
+                routeMenu->addSeparator();
+            lastGroup = b.group;
+            if (b.scope == KeyScope::Global) {
+                QAction* act = routeMenu->addAction(b.label);
+                act->setShortcut(QKeySequence(b.chord));
+                act->setShortcutContext(Qt::ApplicationShortcut);
+                const QString command = b.command;
+                connect(act, &QAction::triggered, this, [this, command] {
+                    if (m_processor && m_processor->hasActiveCommand()) {
+                        m_commandBar->appendHistory(
+                            QStringLiteral("! a command is running — finish it (Enter) or "
+                                           "cancel it (Esc) before starting another"));
+                        return;
+                    }
+                    onCommandEntered(command);
+                });
+            } else {
+                QAction* act =
+                    routeMenu->addAction(QStringLiteral("%1\t%2").arg(b.label, b.chord));
+                const QString action = b.action;
+                const QString chord = b.chord;
+                connect(act, &QAction::triggered, this, [this, action, chord] {
+                    if (!m_canvas->routeGestureAction(action))
+                        m_commandBar->appendHistory(
+                            QStringLiteral("! %1 is a routing-gesture key — start a route "
+                                           "first (Ctrl+W), then press %2")
+                                .arg(action, chord));
+                });
+            }
+        }
+        // The écarts, in the menu: Altium has them, vikiCAD does not, and the reason
+        // is one hover away instead of being known only to whoever wrote the code.
+        QMenu* gaps = routeMenu->addMenu(QStringLiteral("Altium has them, vikiCAD does not"));
+        for (const KeyBinding& b : Keymap::active().bindings()) {
+            if (b.status != KeyStatus::Gap)
+                continue;
+            QAction* act =
+                gaps->addAction(QStringLiteral("%1\t%2").arg(b.label, b.altiumChord));
+            act->setEnabled(false);
+            act->setToolTip(b.note);
+            act->setStatusTip(b.note);
+        }
+    }
+
     viewMenu0->addSeparator();
     viewMenu0->addAction(QStringLiteral("&Zoom..."), this,
                          [this] { onCommandEntered(QStringLiteral("ZOOM")); });
@@ -683,6 +744,9 @@ MainWindow::MainWindow()
     // --- wiring
     connect(m_commandBar, &CommandBar::commandEntered, this, &MainWindow::onCommandEntered);
     connect(m_canvas, &CanvasWidget::interaction, this, &MainWindow::onInteraction);
+    // E6: the canvas context menu runs a command (Ctrl+W, Ctrl+M, SNAP TOGGLE) — it
+    // goes through the same entry point as a typed line, history and prompt included.
+    connect(m_canvas, &CanvasWidget::commandRequested, this, &MainWindow::onCommandEntered);
     // Type on the canvas -> characters land in the command bar (empty text
     // = Enter with nothing active = repeat last command).
     connect(m_canvas, &CanvasWidget::typed, this, [this](const QString& text) {
@@ -1302,6 +1366,36 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // query (the committed-entity layer is rebuilt), so a latency
             // claim always comes with the camera it was measured at.
             result[QStringLiteral("canvas")] = m_canvas->renderStatsJson();
+            // E6: the MENUS as the window really built them (title, text, shortcut,
+            // enabled). "Every action reachable by a shortcut shows that shortcut in
+            // its menu entry" is a claim, and a claim about a menu is only proven by
+            // reading the menu — not by reading the table it was built from.
+            QJsonArray menus;
+            for (const QAction* topAct : menuBar()->actions()) {
+                const QMenu* m = topAct->menu();
+                if (!m)
+                    continue;
+                QJsonArray entries;
+                for (const QAction* a : m->actions()) {
+                    QJsonObject row{{QStringLiteral("text"), a->text()},
+                                    {QStringLiteral("enabled"), a->isEnabled()}};
+                    const QKeySequence sc = a->shortcut();
+                    if (!sc.isEmpty())
+                        row[QStringLiteral("shortcut")] = sc.toString(QKeySequence::PortableText);
+                    if (a->menu())
+                        row[QStringLiteral("submenu")] = true;
+                    entries.append(row);
+                }
+                menus.append(QJsonObject{{QStringLiteral("title"), m->title()},
+                                         {QStringLiteral("entries"), entries}});
+            }
+            result[QStringLiteral("menus")] = menus;
+            // E6: what is typed in the command bar right now — the proof that a key
+            // which is not a shortcut reached the input field instead of a gesture.
+            result[QStringLiteral("commandBar")] = m_commandBar->inputText();
+            result[QStringLiteral("prompt")] = m_commandBar->promptText();
+            result[QStringLiteral("log")] = QJsonArray::fromStringList(
+                m_commandBar->historyTail(12));
             // The five object-family switches, read from the view itself (the
             // LayerPanel checkboxes mirror this; an agent asserts on it).
             QJsonObject objectTypes;

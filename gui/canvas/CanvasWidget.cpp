@@ -4,17 +4,22 @@
 #include <set>
 #include <unordered_map>
 
+#include <QContextMenuEvent>
+#include <QCursor>
 #include <QFontMetrics>
 #include <QImage>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QWheelEvent>
 
+#include "cmd/Keymap.h"
+#include "pcb/LayerTable.h"
 #include "render/HitTest.h"
 #include "pcb/ObjectTypes.h"
 
@@ -1150,6 +1155,13 @@ void CanvasWidget::wheelEvent(QWheelEvent* event)
 
 void CanvasWidget::keyPressEvent(QKeyEvent* event)
 {
+    // E6: while the routing gesture runs, the keymap owns the keys it names for that
+    // stage (Backspace, Shift+W, Shift+Space, Tab, numpad + - *, Ctrl+L, Shift+E,
+    // Shift+F1). Tried BEFORE the printable-character hand-off, so 'Tab' or '3'
+    // reach the route instead of the command bar — and ONLY while a route is
+    // running, which is what keeps them from stealing ordinary typing.
+    if (handleKeymapKey(event))
+        return;
     if (event->key() == Qt::Key_Escape) {
         if (m_processor && m_processor->hasActiveCommand())
             m_processor->cancelActive();
@@ -1206,6 +1218,194 @@ void CanvasWidget::keyReleaseEvent(QKeyEvent* event)
         return;
     }
     QWidget::keyReleaseEvent(event);
+}
+
+// ---------------------------------------------------------------- E6: the keymap
+
+QString CanvasWidget::eventChord(const QKeyEvent* event) const
+{
+    QString out;
+    const Qt::KeyboardModifiers m = event->modifiers();
+    if (m.testFlag(Qt::ControlModifier))
+        out += QStringLiteral("Ctrl+");
+    if (m.testFlag(Qt::AltModifier))
+        out += QStringLiteral("Alt+");
+    if (m.testFlag(Qt::ShiftModifier))
+        out += QStringLiteral("Shift+");
+    if (m.testFlag(Qt::MetaModifier))
+        out += QStringLiteral("Meta+");
+    // Qt cannot express a numeric-keypad key inside a QKeySequence, so the canonical
+    // form keeps the keypad as a prefix: "Numpad+", "Numpad-", "Numpad*". This is what
+    // lets Altium's "+/*/-" live in the keymap file like any other chord.
+    if (m.testFlag(Qt::KeypadModifier))
+        out += QStringLiteral("Numpad");
+    out += QKeySequence(event->key()).toString(QKeySequence::PortableText);
+    return out;
+}
+
+bool CanvasWidget::handleKeymapKey(QKeyEvent* event)
+{
+    if (!m_processor || !m_processor->hasActiveCommand())
+        return false;
+    const Command* active = m_processor->activeCommand();
+    if (!active || qstrcmp(active->name(), "PCBROUTE") != 0)
+        return false; // the routing gesture is the only stage the keymap binds keys for
+    const Keymap& map = Keymap::active();
+    const KeyBinding* b = map.byChord(eventChord(event));
+    if (!b) {
+        // X11 does not always report the numeric keypad as a keypad: without NumLock
+        // a KP_Add arrives as a plain '+' with no KeypadModifier. Altium's binding IS
+        // the keypad ("+ or * (numeric keypad) … dropping a via"), so during a route
+        // the bare key is accepted as its keypad twin. Outside a route nothing is
+        // stolen: this fallback only runs with the gesture active.
+        const QString plain = QKeySequence(event->key()).toString(QKeySequence::PortableText);
+        if (plain == QLatin1String("+") || plain == QLatin1String("-")
+            || plain == QLatin1String("*"))
+            b = map.byChord(QStringLiteral("Numpad") + plain);
+    }
+    if (!b || b->scope != KeyScope::Route || b->status != KeyStatus::Implemented)
+        return false;
+    return routeGestureAction(b->action);
+}
+
+bool CanvasWidget::routeGestureAction(const QString& action)
+{
+    if (!m_processor)
+        return false;
+    const bool routing = m_processor->hasActiveCommand()
+                         && qstrcmp(m_processor->activeCommand()->name(), "PCBROUTE") == 0;
+    const auto feed = [this](const QString& keyword, const QString& value = QString()) {
+        m_processor->provideInput(InputValue::makeKeyword(keyword));
+        if (!value.isEmpty())
+            m_processor->provideInput(InputValue::makeText(value));
+        emit interaction();
+        markDocumentDirty();
+    };
+
+    if (action == QLatin1String("pcb.route.snap")) {
+        // A view toggle, not a document edit: Altium's Shift+E flips which objects
+        // pull the cursor. It must NOT go through the processor — a command line
+        // would be swallowed as input by the running route.
+        m_snapSettings.enabled = !m_snapSettings.enabled;
+        emit interaction();
+        update();
+        return true;
+    }
+    if (!routing) {
+        // Reached from the Route menu while nothing is being routed: the caller says
+        // so in the command history. A keyword fed here would land in the void (or in
+        // whatever command happens to be running).
+        return false;
+    }
+    if (action == QLatin1String("pcb.route.back"))
+        feed(QStringLiteral("BACK"));
+    else if (action == QLatin1String("pcb.route.layer.next")
+             || action == QLatin1String("pcb.route.layer.next.alias"))
+        feed(QStringLiteral("NEXTLAYER"));
+    else if (action == QLatin1String("pcb.route.layer.prev"))
+        feed(QStringLiteral("PREVLAYER"));
+    else if (action == QLatin1String("pcb.route.layer.choose"))
+        showRouteLayerMenu();
+    else if (action == QLatin1String("pcb.route.corner"))
+        feed(QStringLiteral("ANGLE"), QStringLiteral("NEXT")); // cycle in one keystroke
+    else if (action == QLatin1String("pcb.route.width"))
+        feed(QStringLiteral("WIDTH")); // opens the width prompt, like Altium's dialog
+    else if (action == QLatin1String("pcb.route.width.mode"))
+        feed(QStringLiteral("WIDTH"), QStringLiteral("NEXT")); // Altium's `3`
+    else if (action == QLatin1String("pcb.route.props"))
+        feed(QStringLiteral("PROPS"));
+    else if (action == QLatin1String("pcb.route.hotkeys"))
+        feed(QStringLiteral("HOTKEYS"));
+    else
+        return false;
+    return true;
+}
+
+void CanvasWidget::showRouteLayerMenu()
+{
+    if (!m_processor || !m_doc)
+        return;
+    // The board's OWN copper: a two-layer board offers TOP and BOTTOM, a four-layer
+    // board offers its two inner layers too. Nothing is invented for a layer the
+    // document does not carry.
+    std::vector<int> layers;
+    for (int n = 1; n <= 32; ++n)
+        if (m_doc->layerByName(pcb::pcbLayerInfo(n).name))
+            layers.push_back(n);
+    if (layers.size() < 2) {
+        layers = {1, 32};
+    }
+    QMenu menu(this);
+    menu.addAction(QStringLiteral("Routing layer (Altium Ctrl+L)"))->setEnabled(false);
+    menu.addSeparator();
+    for (const int n : layers) {
+        QAction* a = menu.addAction(QStringLiteral("%1  (%2)")
+                                        .arg(pcb::pcbLayerField(n))
+                                        .arg(n));
+        connect(a, &QAction::triggered, this, [this, n] {
+            // The same two inputs the "VIA <layer>" keyword takes: a layer change in
+            // the middle of a route IS a via at the point the route has reached.
+            m_processor->provideInput(InputValue::makeKeyword(QStringLiteral("VIA")));
+            m_processor->provideInput(InputValue::makeText(QString::number(n)));
+            emit interaction();
+            markDocumentDirty();
+        });
+    }
+    menu.exec(QCursor::pos());
+}
+
+void CanvasWidget::contextMenuEvent(QContextMenuEvent* event)
+{
+    // Right CLICK means Enter on this canvas (the AutoCAD gesture S3.3 and E3 rely
+    // on, and that mousePressEvent already handles). The context MENU is therefore
+    // the keyboard one — the Menu key or Shift+F10 — and it shows the keymap for
+    // where you actually are: the routing actions mid-gesture, the window-wide ones
+    // otherwise. Every entry carries its chord, because a shortcut that appears
+    // nowhere is a shortcut nobody finds.
+    if (event->reason() != QContextMenuEvent::Keyboard)
+        return;
+    const Keymap& map = Keymap::active();
+    const bool routing = m_processor && m_processor->hasActiveCommand()
+                         && qstrcmp(m_processor->activeCommand()->name(), "PCBROUTE") == 0;
+
+    QMenu menu(this);
+    menu.addAction(routing ? QStringLiteral("Routing — while the route runs")
+                           : QStringLiteral("PCB commands"))
+        ->setEnabled(false);
+    menu.addSeparator();
+    int shown = 0;
+    for (const KeyBinding& b : map.bindings()) {
+        if (b.status != KeyStatus::Implemented || b.chord.isEmpty())
+            continue;
+        if (b.installedBy != QLatin1String("keymap"))
+            continue; // the standard File/Edit keys live in those menus already
+        if (routing && b.scope != KeyScope::Route)
+            continue;
+        QAction* a = nullptr;
+        if (routing) {
+            a = menu.addAction(QStringLiteral("%1\t%2").arg(b.label, b.chord));
+            const QString id = b.action;
+            connect(a, &QAction::triggered, this, [this, id] { routeGestureAction(id); });
+        } else if (!b.command.isEmpty()) {
+            // Outside a gesture the menu runs the COMMAND the same action stands for
+            // (Ctrl+W starts the route, Shift+E flips snapping); identical behaviour,
+            // different entry point.
+            a = menu.addAction(QStringLiteral("%1\t%2").arg(b.label, b.chord));
+            const QString command = b.command;
+            connect(a, &QAction::triggered, this, [this, command] {
+                emit commandRequested(command);
+            });
+        } else {
+            // A gesture-only action keeps its row, greyed, with its chord: you can see
+            // that Shift+W exists before you are inside a route.
+            a = menu.addAction(QStringLiteral("%1  (during a route)\t%2").arg(b.label, b.chord));
+            a->setEnabled(false);
+        }
+        ++shown;
+    }
+    if (shown == 0)
+        menu.addAction(QStringLiteral("(the keymap binds nothing at this stage)"))->setEnabled(false);
+    menu.exec(event->globalPos());
 }
 
 } // namespace viki

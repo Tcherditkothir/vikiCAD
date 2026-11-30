@@ -111,6 +111,7 @@ wiring — that File>Open still asks for a multi-selection and hands it to
 | File > Save / Save As… | `connect save OUT.vkd` / `--save-as` |
 | View > Board view, Zoom… | `connect exec "BOARDVIEW TOP"`, `ZOOM …` |
 | File > Preferences… | **no command**: the dialog writes `~/.config/VikiCAD/prefs.json` and `shortcuts.json`, which an agent edits directly (applied at the next start) |
+| Route (menu), every keyboard shortcut | `KEYS` lists the table, `KEYS <action>` one row; the file is `~/(config)/VikiCAD/keymap.json`, re-read with `KEYS RELOAD` |
 
 ### 1c. The reply wait window: `--timeout` / `VIKICAD_CONNECT_TIMEOUT`
 
@@ -1677,6 +1678,50 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2
   generated (a route is straight segments); a via is always a through via spanning the
   two layers it joins; and the pad approximations are the DRC's (top-layer size, holes
   not modelled).
+
+- **Keyboard: one declarative keymap, aligned on Altium 18, and no combination in a
+  widget (step E6).** `core/cmd/Keymap.{h,cpp}` is the ONLY place a chord is written.
+  It is seeded on first run to `~/.config/VikiCAD/keymap.json` (or `$VIKICAD_KEYMAP`),
+  editable by hand, and read by the command layer, the canvas and the menus — so
+  rebinding `pcb.route.width` moves the key, the menu entry and the gesture together,
+  with no recompile. Each row carries the Altium page it was read from:
+
+  ```sh
+  $CLI open S5M0PCBA1.PcbDoc --exec "KEYS"          # the table, then the load issues
+  $CLI open S5M0PCBA1.PcbDoc --exec "KEYS pcb.route.corner"   # one row, with its source
+  $CLI open S5M0PCBA1.PcbDoc --exec "KEYS RELOAD"   # re-read the file without restarting
+  #   keymap: 32 action(s) · 21 bound · 11 gap(s) · 0 issue(s) · ~/.config/VikiCAD/keymap.json
+  ```
+
+  **A collision is refusED by name**: two actions on one chord lose it together and the
+  error quotes both (`'Ctrl+L' is claimed by … — refused: …`, because two QActions on
+  one combination fire NEITHER, the historic dead Ctrl+Z). A row Altium documents but
+  vikiCAD cannot honour is a `gap` with its reason — `KEYS` prints it, the Route menu
+  lists it under *Altium has them, vikiCAD does not* — never a key that moves in
+  silence. Outside the routing gesture, the only global shortcuts are `Ctrl+W`
+  (`PCBROUTE`), `Ctrl+M` (`DIST`) and `Shift+E` (object snapping); **no bare letter is a
+  shortcut**, because the command bar owns those (`L` is the LINE alias) and that is
+  what keeps typing intact.
+
+  **The routing gesture's keys** are fed to `PCBROUTE` as keywords, so the canvas never
+  names a key: `Backspace` → `BACK`, numpad `+`/`*` → `NEXTLAYER`, numpad `-` →
+  `PREVLAYER`, `Ctrl+L` → the board's own copper list (a layer change IS a via),
+  `Shift+Space` → `ANGLE` (cycles 45/90; arcs are not built), `Shift+W` → `WIDTH`
+  (mm, or `MIN`/`PREF`/`MAX`), `3` → the width SOURCE cycle (User → Rule Minimum →
+  Rule Preferred → Rule Maximum, measured on the laid track), `Tab` → `PROPS`
+  (properties without leaving the route), `Shift+E` → object snapping on/off,
+  `Shift+F1` → `HOTKEYS`, the list read from the keymap file. The context menu is the
+  keyboard one (Menu key / Shift+F10 — a right CLICK stays Enter) and shows the actions
+  valid at the stage you are at, chords included; `query ui` returns `menus`,
+  `prompt`, `commandBar` and `log` so a harness reads the menu and the history instead
+  of screenshotting them. Measured with real X11 keystrokes
+  (`scripts/pcb-keymap-bench.sh`, private socket, Xvfb): `Shift+W` + `0.35` lays a
+  **0.3500 mm** track (read from the entity), numpad `+` puts a **1-32 via** and the
+  next segment is on layer 32, `Backspace` takes it back, numpad `-` puts the second
+  via, `Shift+Space` turns the next hop into **two axis-aligned** segments, `3` moves
+  the width source to the rule's **0.1016 mm**, typing `3` OUTSIDE a route lands in the
+  command bar, the Route menu shows its chords, `KEYS` reports 0 issue, and ONE undo
+  restores the digest — 35 checks, all green.
 
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in

@@ -56,6 +56,8 @@ add_library(vikicore STATIC
     cmd/CommandsHierarchy.cpp
     cmd/CommandsSchGateways.cpp
     cmd/CommandsPcb.cpp
+    cmd/Keymap.cpp
+    cmd/CommandsKeys.cpp
     cmd/CommandsConstraints.cpp
     cmd/CommandsPcbRules.cpp
     sch/Geometry.cpp

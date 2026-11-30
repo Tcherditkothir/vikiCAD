@@ -698,11 +698,16 @@ public:
                          .arg(onOff(ctx.view()->objectSnapEnabled())));
             return Step::done();
         }
-        if (text != QLatin1String("ON") && text != QLatin1String("OFF")) {
-            ctx.info(QStringLiteral("SNAP: '%1' is neither ON nor OFF").arg(text));
+        if (text != QLatin1String("ON") && text != QLatin1String("OFF") &&
+            text != QLatin1String("TOGGLE")) {
+            ctx.info(QStringLiteral("SNAP: '%1' is neither ON, OFF nor TOGGLE").arg(text));
             return Step::cancelled();
         }
-        const bool on = text == QLatin1String("ON");
+        // TOGGLE is what Altium's Shift+E (cycle the object-snap modes) means here:
+        // the keymap binds a GLOBAL action, so the command has to be able to flip the
+        // state it is in instead of being told which state to enter.
+        const bool on = text == QLatin1String("TOGGLE") ? !ctx.view()->objectSnapEnabled()
+                                                       : text == QLatin1String("ON");
         ctx.view()->setObjectSnapEnabled(on);
         ctx.info(QStringLiteral("object snap %1").arg(onOff(on)));
         return Step::done();
@@ -761,6 +766,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerDescribeCommands(p);
     registerSchCommands(p);
     registerPcbCommands(p);
+    registerKeymapCommands(p);
     registerCrossSelectCommands(p);
     registerQueryCommands(p);
     registerConstraintCommands(p);

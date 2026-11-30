@@ -1,0 +1,174 @@
+# Le clavier de vikiCAD — table de référence (alignée sur Altium 18)
+
+> Document de référence pour Lex. **La source de vérité reste la commande `KEYS`**, qui lit
+> la table réellement chargée : `KEYS` (toute la table), `KEYS <action>` (une ligne avec sa
+> source), `KEYS RELOAD` (relire le fichier sans redémarrer). Si ce document et `KEYS`
+> divergent, c'est `KEYS` qui a raison et ce document qu'il faut corriger.
+
+## Pourquoi
+
+Demande de Lex, 2026-11-29 : « j'avais surtout au routage l'habitude d'utiliser les raccourcis
+clavier Altium 18 qui fonctionnent en menu ; si tu es capable de t'aligner sur presque les
+mêmes, ce serait super, ma mémoire musculaire va m'aider à reprendre la main. »
+
+Trois règles ont guidé le travail :
+
+1. **Aucune combinaison n'est codée dans un widget.** La table vit dans
+   `core/cmd/Keymap.cpp` (défauts livrés) et dans `~/.config/VikiCAD/keymap.json`
+   (modifiable par Lex). Le canevas, les menus et la commande `KEYS` lisent la même table :
+   rebinder une touche déplace la touche, l'entrée de menu et le geste ensemble, sans
+   recompiler.
+2. **La liste de référence est lue dans la documentation Altium**, pas récitée de mémoire.
+   Chaque ligne cite la page et la combinaison exacte qu'Altium imprime.
+3. **Ce qui ne peut pas être repris est un écart nommé, pas un silence.** Une combinaison
+   Altium qui n'a pas d'équivalent ici apparaît comme `gap` avec sa raison, dans `KEYS` et
+   dans le menu *Route ▸ Altium has them, vikiCAD does not*.
+
+## Le fichier
+
+```
+~/.config/VikiCAD/keymap.json          (ou $VIKICAD_KEYMAP)
+```
+
+Semé au premier lancement avec les lignes modifiables. Format : un tableau `bindings`, chaque
+entrée portant `action` et `key`. `"key": ""` débinde volontairement une action.
+
+```json
+{
+  "version": 2,
+  "bindings": [
+    { "action": "pcb.route.width",  "key": "Ctrl+Alt+W" },
+    { "action": "pcb.route.props",  "key": "" }
+  ]
+}
+```
+
+Il n'y a **pas** d'ajout d'action depuis le fichier : on rebinde ce que la table connaît, on
+n'invente pas une action qui n'aurait pas de comportement derrière. Une action inconnue est
+refusée en la nommant.
+
+### Collisions : refus explicite, jamais « le dernier gagne »
+
+Deux actions sur la même combinaison **perdent toutes les deux** la combinaison, et l'erreur
+cite les deux (ou les trois) actions :
+
+```
+! keymap: 'Ctrl+L' is claimed by 'Take back the last segment' (pcb.route.back) and
+  'Cycle the corner mode (45 / 90)' (pcb.route.corner) and 'Choose the routing layer
+  (pop-up list)' (pcb.route.layer.choose) — refused: pcb.route.back, pcb.route.corner,
+  pcb.route.layer.choose. Two actions on one combination fire NEITHER, so nothing is bound
+  until the file gives one of them another key.
+```
+
+La raison de cette sévérité est historique : deux `QAction` sur une même combinaison font que
+Qt déclare le raccourci ambigu et **n'en déclenche aucun**. C'est le « Ctrl+Z mort » du début
+du projet ; une combinaison qui ne fait rien du tout est pire qu'une combinaison absente.
+
+## Les touches
+
+### Pendant le tracé d'une piste (`PCBROUTE` actif)
+
+Ces touches ne s'appliquent **que** pendant le geste : hors geste, elles repartent vers la
+barre de commande comme n'importe quel caractère. C'est ce qui permet à `L` de rester l'alias
+de `LINE` et à la saisie de ne jamais être cassée.
+
+| Touche | Action | Effet mesuré | Altium | État |
+|---|---|---|---|---|
+| `Backspace` | Retirer le dernier segment | le dernier objet posé est retiré, la route continue | Backspace | implémenté |
+| `+` / `*` (pavé) | Couche suivante, **avec un via** | via 1-32 posé, segment suivant sur la couche 32 | `+ or * (numeric keypad)` | implémenté |
+| `-` (pavé) | Couche précédente, avec un via | second via 1-32, retour sur TOP | `- (numeric keypad)` | implémenté |
+| `Ctrl+L` | Choisir la couche de routage | menu des couches cuivre **du tableau**, le choix pose le via | `Ctrl+L` | implémenté |
+| `Shift+Space` | Mode d'angle | le hop suivant devient deux segments alignés sur les axes | `Shift+Spacebar` | implémenté (45/90 ; voir écarts) |
+| `Shift+W` | Largeur de piste | la piste posée fait 0,3500 mm (lu dans l'entité) | `Shift+W` | implémenté |
+| `3` | Source de la largeur | passe à Rule Minimum : 0,1016 mm (la valeur de la règle) | `3` | implémenté |
+| `Tab` | Propriétés sans quitter le geste | largeur / angle / couche / net réglables, la route continue | `Tab` | implémenté |
+| `Shift+E` | Snap électrique | bascule le collage aux objets | `Shift+E` | implémenté |
+| `Shift+F1` | Liste des touches valides à cette étape | lit la table chargée, donc un rebind s'y voit | `Shift+F1` | implémenté |
+
+Le clavier d'un portable n'a pas de pavé numérique : sans Verr. Num, X11 livre `KP_Add`
+comme un `+` ordinaire. Pendant un geste, vikiCAD accepte donc `+`, `-`, `*` comme leurs
+jumeaux du pavé — la mémoire musculaire passe, et hors geste rien n'est volé.
+
+### Partout dans la fenêtre
+
+| Touche | Action | Altium | État |
+|---|---|---|---|
+| `Ctrl+W` | Démarrer un routage (`PCBROUTE`) | `Ctrl+W` | implémenté |
+| `Ctrl+M` | Mesurer une distance (`DIST`) | `Ctrl+M` | implémenté |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo | `Ctrl+Z` / `Ctrl+Y` | déjà en place (menu Edit) |
+| `Ctrl+X` / `Ctrl+C` / `Ctrl+V` | Couper / copier / coller | idem | déjà en place |
+| `Suppr` | Effacer la sélection | `Delete` | déjà en place |
+| `Échap` | Annuler le geste en cours | `Esc (or Right-Click)` | déjà en place |
+
+Les touches du menu Edit restent installées par `MainWindow` (elles y sont listées dans la
+table pour que `KEYS` soit complet et pour qu'un rebind dessus soit refusé **en nommant
+l'action qui les possède**, au lieu de produire un raccourci mort).
+
+### Le menu
+
+- **Route** — toutes les actions ci-dessus, avec leur combinaison dans la colonne de droite.
+  Les actions de geste y sont grisées tant qu'aucune route ne tourne (le message dit alors
+  « démarrez une route avec Ctrl+W »).
+- **Altium has them, vikiCAD does not** (sous-menu de Route) — les écarts, grisés, avec la
+  raison en infobulle.
+- **Menu contextuel** — la touche Menu ou `Shift+F10` dans le canevas ouvre le menu des
+  actions valides **à l'étape où vous êtes**, combinaisons affichées. Le clic droit, lui,
+  reste « Entrée » (le geste AutoCAD que le schéma et le routage utilisent) : le menu
+  contextuel est celui du clavier, pas celui de la souris.
+
+## Écarts assumés
+
+Ces combinaisons existent dans Altium et **ne sont pas** reprises ici. Chacune est dans
+`KEYS` et dans le menu Route avec la raison ci-dessous.
+
+| Altium | Ce que ça fait dans Altium | Pourquoi pas ici |
+|---|---|---|
+| `2` | Poser un via **sans** changer de couche | un via de vikiCAD **est** un changement de couche (`pcb::placeVia` joint deux couches) ; un via qui joint une couche à elle-même n'a pas de sens dans le modèle |
+| `4` | Cyclage des tailles de via (Min/Préf/Max/User) | la règle `RoutingVias` résout **un** diamètre et **un** perçage ; ses bornes Min/Max ne sont pas exposées par `pcb::ViaStyle`, donc il n'y a pas de source à cycler |
+| `6` | Cyclage des types de via (aveugle/enterré) | vikiCAD ne pose que des vias traversants (`pcb/Route.h`), la pile de couches ne modélise pas les autres |
+| `Espace` | Basculer le sens de l'épaulement | sur ce canevas `Espace` = « accepter / terminer l'étape » (le contrat AutoCAD que S3.3 et E3 testent) ; le retirer casserait la saisie et la fin de commande. Cliquer le point suivant du côté voulu |
+| `1` | Mode « look-ahead » | le routeur engage un point par clic et dessine son aperçu dans une autre couleur ; il n'y a pas de second segment sous le curseur à regarder |
+| `Shift+R` | Mode de résolution de conflit (push/walkaround) | pas de push-and-shove ni de contournement : la sonde de clearance **refuse** au lieu de négocier |
+| `Shift+D` | Suppression automatique des boucles | aucune passe de suppression de boucles |
+| `Ctrl+Shift+G` | Effort de glossing en direct | le glossing existe comme commande `PCBGLOSS` sur du cuivre posé, pas comme réglage du routeur en cours |
+| `L` | Panneau View Configuration | une **lettre seule** appartient à la barre de commande : `L` est l'alias de `LINE`. Le lier volerait `L` à la saisie. Le même panneau est le dock Couches (menu View) |
+| `L` | Retourner l'objet en cours de pose | même conflit de lettre seule, et il n'y a pas de « mode pose » hors commande |
+| `Espace` (schéma) | Faire tourner l'objet en cours de pose | `Espace` répète la dernière commande / accepte l'étape ; la rotation est la commande `ROTATE`. L'édition en place de S3.3 et `Ctrl+Z` sont inchangés |
+
+## Sources
+
+Les combinaisons ont été **lues** (2026-11-30), pas récitées :
+
+1. <https://www.altium.com/documentation/altium-designer/shortcut-keys/pcb-editors>
+   — table « PCB Editor & PCB Library Editor Shortcuts » : *Layer Switching* (`+`, `-`,
+   `*` du pavé, `Shift+Ctrl+Mouse Wheel`), *Routing* (`Shift+R`, `Shift+D`, `Ctrl+W`,
+   `Shift+W`, `Shift+V`, `3`, `4`, `+`/`*`/`-` « dropping a via », `Ctrl+L`, `1-9`, `2`, `6`,
+   `8`, `Tab`, `Backspace`, `1`, `Shift+F1`, `Ctrl+M`, `F1`), *Placing* (`Shift+Spacebar`,
+   corner modes), *General Editing* (`Ctrl+Z`, `Ctrl+Y`, `Delete`), *Miscellaneous*
+   (`Tab`, `Esp`/clic droit, `Espace`).
+2. <https://www.altium.com/documentation/altium-designer/pcb/routing/interactive>
+   — *Interactive Routing* : § « Snapping to Objects » (`Shift+E` cycle les trois états du
+   snap objet), § « Changing the Routing Layer » (le changement de couche **pose un via**),
+   § « How the router forms the corners » (`Shift+Spacebar` cycle les cinq styles).
+
+> La documentation Altium n'est plus versionnée depuis AD18 ; les pages lues sont la
+> documentation courante, qui a conservé ces combinaisons. C'est écrit ici plutôt que de
+> laisser croire à une page AD18 qui n'existe plus.
+
+## Preuves
+
+- **Table** : `tests/test_keymap.cpp` — 5 cas : chaque ligne livrée cite une URL Altium,
+  aucune combinaison n'est réclamée deux fois, les orthographes d'Altium (`Spacebar`, `Esc`,
+  `keypad +`, `num*`) sont lues, une collision est refusée en nommant les deux actions et
+  **ni l'une ni l'autre ne garde la touche**, un rebind/un débind s'appliquent, une action
+  inconnue est nommée, une combinaison illisible est nommée avec le texte fautif, une touche
+  de menu ne peut pas être volée.
+- **Geste** : `tests/test_pcb_route.cpp` — `WIDTH`, `WIDTH NEXT`, `ANGLE`, `PROPS`,
+  `HOTKEYS`, `NEXTLAYER` mesurés sur le document (largeur de l'entité, nombre de segments,
+  alignement sur les axes, via 1-32, couche du segment), et le refus nommé d'une carte à une
+  seule couche de cuivre.
+- **Gestes réels** : `scripts/pcb-keymap-bench.sh` (Xvfb, socket IPC privé, `xdotool`) —
+  35 vérifications vertes, dont sept touches réellement enfoncées dans la fenêtre, chacune
+  vérifiée sur l'**état du document** (`query entities` : largeur, couche, via, nombre de
+  segments) et non sur une capture. Le harnais lit aussi `query ui` pour le prompt, la barre
+  de commande, le journal et les **menus** tels que la fenêtre les a construits.
