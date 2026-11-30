@@ -1494,6 +1494,67 @@ an assembly exploded across the scene).
   inherits the DRC's declared limits — pours are outlines, pad holes are not
   modelled, arcs are 16-segment polylines.
 
+- **Routing: lay and edit copper, with the board's own rules as the only source of
+  numbers (step E3).** `core/pcb/Route.{h,cpp}` is the gesture, `PCBROUTE` its CLI/IPC
+  face. Three numbers drive a route and **all three are asked for, by net and by
+  layer**, through the same chain `PCBDRC` uses (rule scope → applied set priority →
+  rule parameter → clearance matrix): the WIDTH is the Width rule's
+  `PREFEREDWIDTH` (Altium's own spelling, one R; per layer with
+  `MIDLAYERn_PREFWIDTH` for inner copper, and `MINLIMIT` — named as such — on a board
+  that states no preferred width); the CORNER mode is the RoutingCorners rule's
+  `CORNERSTYLE`; the VIA is the RoutingVias rule's `WIDTH`/`HOLEWIDTH`, sanity-checked
+  against the HoleSize rule. Nothing remembers "the last width used". **Every
+  candidate segment is measured before it is written** by `pcb::probeSegment`, so a
+  segment that would break clearance is refused with its numbers (distance, required
+  gap, the net it came too close to) and **nothing is mutated** — the document digest
+  does not move; `FORCE` writes it anyway and the report says the DRC now owns the
+  violation, which is how the guardrail is proved instead of asserted. One
+  `TransactionScope` around the whole gesture means a route of n segments costs ONE
+  undo. The canvas draws the pending segment at the width it will have, and in
+  MAGENTA (`0xFF00FF`, a colour no CAM layer uses) when the probe already knows it
+  would be refused — the "signalled before validation" half, countable in a capture.
+
+```sh
+# a net between two pads of S5M0PCBA1, in one transaction (headless)
+$CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.795,54.0 137.3,52.15"
+#   net NetD10_1 · layer 1 (TOP) · width 0.2000 mm from PREFEREDWIDTH · rule 'Width' [altium-import]
+#   angle 45° (rule 'RoutingCorners' CORNERSTYLE = 45-Degree) · 3 segment(s), 1 corner(s), 4.255 mm
+#   ends start pad D10.1 · end pad R114.1     (both on the net: the copper lands ON the pads)
+#   closest 0.5184 mm to net NetD10_2
+$CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.3,52.15 VIA 32 137.3,53.0"
+#   4 segments, 1 via: "via 0.7000 mm (drill 0.3000 mm) joining layers 1-32"
+$CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2 137.9,50"
+#   error: width 0.0500 mm is narrower than the rule allows (0.1016 mm) — nothing written
+```
+
+  With no points on the line the same command IS the interactive gesture — a start
+  point, a point per click, `Enter` (or a double-click) to end, `Escape` to abandon,
+  `VIA <layer>` to change layer (a via goes down at the point reached) and `BACK` to
+  take back the last segment; the whole gesture stays inside ONE open transaction, so
+  Escape rolls it all back. The net is **adopted from the copper under the first
+  point** when the caller does not name it: clicking a pad IS naming its net. The
+  first click also answers the options prompt ("no option, pick points"), so the
+  route starts on the click that lands on the pad. Editing is two more commands on
+  the same model: `PCBTRACKDEL [NET <name>] [<id>…]` (a segment, or every track, arc
+  and via of a net — pads are never deleted) and `PCBTRACKMOVE <from> <to>` (moves one
+  track END and drags every segment of the same net and layer that ends at that
+  node, so a route bends instead of tearing). `SNAP ON|OFF` was added beside `GRID`
+  for the same reason: it is view state, and a measurement of a geometric gesture has
+  to be able to say "click the pad's centre, exactly".
+  **Measured by real X11 clicks** (`scripts/pcb-route-bench.sh`, private socket,
+  xdotool under Xvfb): `SNAP OFF`, eight wheel notches to 37.532 px/mm, then three
+  clicks and a double-click in the window → `NET NetD10_1 pads=2 copper=3 (t3 a0 v0)`,
+  `PCBDRC` 0 violation with 401 width objects (398 + the 3 new segments), the laid
+  track changes 1249 canvas pixels and **one undo restores the capture to 0 changed
+  pixels** and the digest to its value before the route, while a pending segment
+  aimed through a neighbouring net's pad is painted in magenta (239 magenta pixels in
+  the capture) and Escape leaves the digest untouched. Suite after the change:
+  **636 cases · 632 passed · 4 skipped · 12 449 assertions · 0 failure**. Not done,
+  and named: no push-and-shove, no autorouter, no zones or fills; arcs are not
+  generated (a route is straight segments); a via is always a through via spanning the
+  two layers it joins; and the pad approximations are the DRC's (top-layer size, holes
+  not modelled).
+
 - **IGES imports as surfaces, on purpose.** `$CLI import model.igs
   --save-as out.vkd` uses the same XCAF pipeline as STEP, but IGES files in
   the wild are trimmed surfaces: a solid-free file arrives as ONE viewable

@@ -4,6 +4,111 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit, 3) — E3 : tracer et éditer le cuivre, la largeur demandée aux règles ✅
+
+**Mandat.** Carte `t_950e8f51`, troisième du chantier « éditeur PCB » : « tracer et éditer pistes et vias,
+largeur issue des règles, DRC en garde-fou ». E2 (sélection/inspection) tournait en parallèle sur le même
+checkout : le travail a été fait dans un **worktree privé** (`/home/lex/projects/vikiCAD-e3`, branche
+`bigb/pcb-routing`), et il ne dépend d'aucune ligne de E2 — le geste de routage ne touche ni la sélection ni
+l'inspection.
+
+**Ce qui manquait.** Le modèle PCB savait mesurer (`PCBDRC`, M5b/M5c), glosser (M7), afficher et filtrer (E1).
+Il ne savait pas **poser** de cuivre : aucune commande ne créait une piste ou un via, la largeur d'une piste
+n'existait qu'en lecture, et rien n'empêchait un tracé de passer à travers le net voisin.
+
+**Livré (trois commits, `53694bb` + `ee7aeb3` + le présent).**
+
+1. **`core/pcb/Route.{h,cpp}`** — le geste, en fonctions pures du document et du modèle de règles. **Aucun
+   nombre n'est écrit en dur** : les trois qui pilotent une piste sont **demandés**, par net *et par couche*,
+   par la même chaîne que `PCBDRC` (portée de règle → priorité du jeu appliqué → paramètre → matrice de
+   clearance) :
+   - **largeur** : `PREFEREDWIDTH` de la règle `Width` (l'orthographe d'Altium, un seul R ; `MIDLAYERn_PREFWIDTH`
+     pour le cuivre interne ; `MINLIMIT` — nommé comme tel — sur une carte qui ne déclare aucune largeur
+     préférée). Le rapport dit **quel** paramètre a répondu, donc « la dernière largeur utilisée » ne peut pas
+     se faire passer pour une règle ; et une directive de largeur venue du **schéma** (M5c), si elle est plus
+     stricte, élargit la piste et le rapport cite son origine ;
+   - **angle** : `CORNERSTYLE` de la règle `RoutingCorners` (`45-Degree` sur les deux cartes S5M0) ;
+   - **via** : `WIDTH`/`HOLEWIDTH` de la règle `RoutingVias`, recoupés avec les bornes `MINLIMIT`/`MAXLIMIT` de
+     `HoleSize` ; sans règle de via, **aucun via n'est inventé** et le changement de couche est refusé.
+2. **Mesuré AVANT d'écrire.** Chaque segment candidat passe par `pcb::probeSegment` (la même chaîne, la même
+   distance, la même tolérance que le DRC) ; un segment qui violerait la clearance est **refusé avec ses
+   chiffres** (distance, gap requis, net trop proche) et **rien n'est muté** — le digest ne bouge pas.
+   `FORCE` l'écrit quand même et le rapport dit que la violation appartient désormais au DRC : c'est ce qui
+   rend le garde-fou **prouvable** au lieu d'affirmé.
+3. **Commandes** : `PCBROUTE [NET <net>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`
+   (avec des points = tracé d'un coup, sans point = **le geste** : un point de départ, un point par clic,
+   Entrée ou double-clic pour finir, Échap pour abandonner, `VIA <layer>` pour changer de couche avec pose du
+   via, `BACK` pour retirer le dernier segment) ; `PCBTRACKDEL [NET <name>] [<id>…]` (un segment, ou tout le
+   net — les pads ne sont jamais supprimés) ; `PCBTRACKMOVE <from> <to>` (déplace une **extrémité** et entraîne
+   les segments du même net et de la même couche qui s'y terminent : la piste **se plie** au lieu de se
+   déchirer). Le **net est adopté** du cuivre sous le premier point quand l'appelant ne le nomme pas : cliquer
+   un pad, c'est nommer son net.
+4. **Une transaction par geste** : le tracé entier (n segments + vias) vit dans un seul `TransactionScope`, donc
+   **un seul undo** le reprend — prouvé au digest *et* aux pixels.
+5. **Le signal avant validation, visible** : le canevas dessine le segment en cours **à la largeur qu'il aura**
+   (le canevas convertit une largeur monde en pixels), et en **magenta** `0xFF00FF` — couleur qu'aucune couche
+   de la palette CAM n'utilise — dès que la sonde sait qu'il serait refusé. Deux changements de canevas
+   l'accompagnent : un **double-clic termine** une commande qui demande un point, et un **clic répond à un
+   prompt d'options** par son défaut (même règle que le prompt mot-clé), pour que « PCBROUTE puis clic sur le
+   pad » démarre le tracé.
+6. **`SNAP ON|OFF`**, à côté de `GRID` et pour la même raison : le snap est de l'état de **vue**, et une mesure
+   de geste géométrique doit pouvoir dire « clique le centre du pad, exactement » (avec le snap actif, un clic
+   à 0,3 mm du milieu d'un bord de pad est déplacé dessus : on mesurerait le snap, pas le geste).
+7. **La table des couches Altium déménage** dans `core/pcb/LayerTable.h` : le lecteur la partage désormais avec
+   le routeur, qui doit poser une piste neuve sur la couche que l'utilisateur a nommée (une seule source de
+   vérité au lieu de deux).
+
+**Preuves brutes.**
+
+*Headless, sur `S5M0PCBA1` (`NetD10_1`, D10.1 ↔ R114.1), une seule invocation :*
+
+```
+PCBTRACKDEL NET NetD10_1                     → 2 copper object(s) deleted
+PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.795,54.0 137.3,52.15
+  width 0.2000 mm from PREFEREDWIDTH · rule 'Width' [altium-import]
+  angle 45° (rule 'RoutingCorners' CORNERSTYLE = 45-Degree)
+  written 3 segment(s), 1 corner(s), 0 via(s) · 4.255 mm
+  ends start pad D10.1 (NetD10_1) · end pad R114.1 (NetD10_1)
+  closest 0.5184 mm to net NetD10_2
+PCBDRC   → width 401 objets (398 + 3), 0 violation ; clearance 131 556 paires, 0 violation
+```
+Avec `VIA 32` : `4 segments, 1 via — « via 0.7000 mm (drill 0.3000 mm) joining layers 1-32 »`.
+Avec `WIDTH 0.05` : refusé avant tout cuivre — « 0.0500 mm is narrower than the rule allows (0.1016 mm) ».
+Changer la règle change la largeur : un jeu `tight` en priorité 1 disant `PREFEREDWIDTH 0.4mm` fait poser
+0,4000 mm sur le même net (cas de test dédié).
+
+*Le geste, par de VRAIS clics X11* (`scripts/pcb-route-bench.sh`, socket privé, xdotool sous Xvfb, **24/24 vert
+en debug et en release**) : `SNAP OFF`, huit crans de molette à **37,532 px/mm**, puis trois clics et un
+double-clic dans la fenêtre →
+`NET NetD10_1 pads=2 copper=3 (t3 a0 v0)` · `PCBDRC` **0 violation**, 401 objets de largeur · la piste posée
+change **1249 pixels** de canevas, **un seul UNDO rend la capture identique (0 pixel changé)** et le digest
+égal à sa valeur d'avant le tracé (`9607607f…`) · un segment en cours pointé à travers le pad du net voisin est
+peint en magenta (**239 pixels** magenta comptés dans la capture) et **Échap laisse le digest intact**.
+Captures dans `/home/lex/computer/captures/e3-pcb-routing/` : `e3-01-avant.png`, `e3-02-pendant.png` (bande de
+routage), `e3-03-apres.png` (la piste), `e3-04-undo.png` (identique à 01), `e3-05-refus-magenta.png`. Les
+captures debug et release sont **bit-identiques** (md5 `607ec861…` pour `e3-03`), et la release a été
+reconstruite (`build/release/gui/vikicad` 23h59) : c'est le binaire que lance le lanceur.
+
+*Suite* : **636 cas · 632 verts · 4 sautés · 12 449 assertions · 0 échec** (avant : 621/617/4/12 274 ; les 15 cas
+neufs de `tests/test_pcb_route.cpp` ajoutent 169 assertions). Aucune assertion existante touchée.
+
+*`gui-smoke.sh`* : **416 PASS / 1 FAIL sur 417**. Le FAIL est **préexistant et nommé** — `refdiff: layers vs
+gerbv`, `S5M0PCBB1.GBL` (dhash 219) et `.GTL` (228), exactement les deux lignes et les deux chiffres qu'a
+laissés E1 ; c'est la carte B2 `t_d8d506b1`, pas cette livraison.
+
+**Pièges consignés.**
+- **`connect exec "PCBROUTE"` ne démarre pas un geste** : l'IPC passe la ligne en mode strict, les Finishes
+  implicites referment la commande. Un geste se démarre donc **au clavier dans la fenêtre** (c'est ce que fait
+  le harnais, et c'est plus honnête : l'IPC ne dessine pas).
+- **Un clic ne fournit pas de point à un prompt Text** : la commande à options restait muette au premier clic.
+  Corrigé (clic = défaut du prompt), et c'est ce qui rend « PCBROUTE puis clic sur le pad » vrai.
+- **Une règle Width en deux objets de même nom** (`MINLIMIT` dans l'un, `PREFEREDWIDTH` dans l'autre) fait
+  répondre le premier du fichier : le fixture de test a dû être écrit en **une** règle portant les deux
+  paramètres. Le modèle ne fusionne pas deux règles homonymes, et c'est voulu.
+- **Le garde-fou « transaction ouverte » du module est réel** : trois des premiers cas de test échouaient
+  parce qu'ils appelaient `traceRoute` hors transaction — le module refusait d'écrire, ce qui est exactement
+  le comportement demandé.
+
 ## 2026-11-29 (nuit, 2) — E1 : le PCB s'ouvre enfin comme un PCB ✅
 
 **Mandat.** Carte `t_4a7949f3` (socle du chantier « éditeur PCB »). Déclencheur, mot pour mot : « je ne vois pas

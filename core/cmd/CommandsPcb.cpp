@@ -1592,14 +1592,18 @@ public:
         for (const Vec2d& to : pts) {
             StrokePrimitive s;
             s.points = {from, to};
-            s.width = 0.0;
+            // The pending segment is drawn at the width it WILL have: the canvas
+            // turns a world width into pixels, so the rubber band is the copper.
+            s.width = currentWidth(ctx);
             s.rgb = 0xFFFFFF;
             if (m_haveModel && !m_req.net.isEmpty()) {
                 const pcb::ClearanceProbe probe =
                     pcb::probeSegment(ctx.doc(), from, to, currentWidth(ctx), m_req.net,
                                       m_req.layer, m_classes, m_lib, m_matrix);
                 if (probe.measured && probe.margin < -1e-6)
-                    s.rgb = 0xE53935; // the same red the copper-top layer paints in
+                    s.rgb = 0xFF00FF; // MAGENTA: no layer of the CAM palette uses it,
+                                      // so a capture can count these pixels and the
+                                      // refusal is visible without a legend
             }
             out.strokes.push_back(std::move(s));
             from = to;
