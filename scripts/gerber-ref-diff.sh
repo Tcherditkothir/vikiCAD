@@ -61,8 +61,9 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 CLI="$ROOT/build/debug/cli/vikicad-cli"
 GUI="$ROOT/build/debug/gui/vikicad"
-# Instance-scoped: a second harness run must not stop this one's GUI.
-UNIT="vikicad-refdiff-gui-$$"
+# Own unit unless the caller (gui-smoke.sh) already opened one: two harnesses on
+# one machine must not stop each other's GUI.
+UNIT="${VIKICAD_GUI_UNIT:-vikicad-gui-$$}"
 # Instance-scoped IPC (see AGENT.md §1b): this script starts its own unit, so
 # it must give it a socket name of its own. With the shared default name, the
 # unit could not bind while the user's window owned "vikicad" — and a second

@@ -678,6 +678,51 @@ et la taille du plus gros footprint — car le rectangle borne les centres, pas 
 `PCBDRC`. Depuis E4 ce modèle est **journalisé** quand une transaction est ouverte (voir la section
 « The rules are EDITABLE and INSPECTABLE from the screen ») : un geste, un undo.
 
+### E5 — le lien schéma↔PCB, visible (vue compagne, sélection croisée, net, navigation)
+
+M3 savait dire le lien ; il ne le **montrait** pas. E5 ouvre l'autre côté **à côté** du document édité :
+le canevas central est un `QSplitter`, la vue compagne est une seconde `CanvasWidget` en **lecture seule**
+sur un second `Document` (pas de second `CommandProcessor`, pas de seconde fenêtre, rien de persistant).
+La correspondance reste entièrement dans `core/pcb/CrossSelect` ; l'interface ne recalcule rien.
+
+```
+XLINK [<sch.vkd|.SchDoc|.PcbDoc>]   le diagnostic en mots : appariés, feuille-seule, carte-seule,
+                                    paires même-part-deux-graphies, nets de même nom, digest courant
+XSELECT REFS <ref> … | WHERE <q>   sélection ordonnée construite sur le document OUVERT, miroir des
+                                    deux côtés (le même entonnoir que le clic)
+XNET <nom>                         allume UN net des deux côtés ; les chiffres sont ceux de NETLIST PCB
+XGOTO <ref>                        centre les deux vues sur un composant (aller et retour)
+```
+
+**Le geste décide, la règle est en core.** `pcb::linkPick(doc, id)` dit ce qu'un clic signifie : un **pin**,
+un désignateur ou une légende désignent leur **composant** (le pin est la seule partie d'un symbole Altium
+que l'importeur tague) ; tout autre conducteur — fil, étiquette, port, entrée de feuille, et côté carte
+pad/piste/via/fill/région — désigne son **net**. Un pad porte les deux : c'est le net qui gagne, parce que
+« cliquer un pad pour allumer le net » est le geste quotidien. Le nom du net s'affiche dans les **deux**
+légendes ; le double-clic fait l'inverse (il va au composant de l'autre côté).
+
+**L'écart saute aux yeux, il ne reste pas dans un log.** Les désignateurs qu'un dessin a et que l'autre n'a
+pas sont peints en orange dans la légende de **chaque** vue, avec la graphie de l'autre côté quand ce n'est
+qu'un tiret contre un souligné :
+`⚠ 1 sans empreinte: VREG-5V  (= VREG_5V sur l'autre vue)` côté feuille,
+`⚠ 6 sans symbole: C105 C106 R103 R104 …` côté carte.
+
+**Ce que l'IPC ajoute pour prouver tout ça** (un pilote headless rejoue le GESTE, jamais l'état interne) :
+`companion <fichier>` ouvre / `companion -` ferme la vue compagne, `pick2d X Y [companion] [shift] [double]`
+clique à un point du monde (même hit-test, mêmes règles de sélection, même propagation),
+`query pick X Y [companion]` dit ce que ce clic toucherait, `screenshot <png> window` capture la fenêtre
+entière (les deux vues et leurs légendes), et `query ui` publie `link{...}` : côtés, fichiers, refs, **deux
+digests** (celui de chaque vue, calculé sur les entités qu'elle a réellement sélectionnées), net courant,
+écart nommé, caméras des deux vues.
+
+**Deux corrections de racine trouvées en chemin.** (1) `hittest::pick` ne mesurait que la distance au
+**contour** : cliquer au centre d'un pad de 1,5 mm ne sélectionnait rien, et un tracé sans net passant
+dessous gagnait l'égalité. L'intérieur d'un cuivre fermé (pad/fill/région) vaut désormais distance 0, et un
+pad gagne toute égalité — les cercles/rectangles de CAO, eux, restent piqués par leur contour.
+(2) Le harnais `gui-smoke.sh` et `gerber-ref-diff.sh` partageaient l'unité systemd `vikicad-gui` : deux runs
+sur la même machine se tuaient mutuellement. Une unité par exécution (`vikicad-gui-$$`, exportée par le
+harnais à son sous-script) est la règle.
+
 ### M7 — gloss / retracing d'une sélection de routes
 
 Altium : Ctrl+Alt+G sur une sélection réduit les coins, raccourcit la route et répare les entrées de

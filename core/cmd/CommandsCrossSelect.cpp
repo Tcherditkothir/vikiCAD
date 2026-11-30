@@ -8,9 +8,11 @@
 
 #include "io/FileOpen.h"
 #include "pcb/ClearanceMatrix.h"
+#include "pcb/Connectivity.h"
 #include "pcb/CrossSelect.h"
 #include "pcb/RuleSets.h"
 #include "query/Query.h"
+#include "sch/Netlist.h"
 
 // M3 — cross-select between a schematic sheet and a board, and the placement it
 // drives (R1, docs/manques-altium-vs-kicad9-2026-11-29.md, item M3).
@@ -906,11 +908,473 @@ public:
     }
 };
 
+// =================================================================== E5 — the link
+//
+// M3 built the correspondence and could only report it to a terminal. E5 is the
+// same correspondence made VISIBLE: the sheet and the board side by side, one
+// click travelling both ways, a net lit on both, and the parts that do not meet
+// named in both views. The GUI owns the second canvas; these four commands are
+// the vocabulary, and every correspondence they print comes from
+// core/pcb/CrossSelect — the view copies, it never recomputes.
+
+namespace {
+
+// Which of the two documents is the sheet and which is the board, named. `error`
+// says why there is no link instead of letting a caller silently link a board to
+// a board.
+struct LinkedDocs {
+    const Document* sheet = nullptr;
+    const Document* board = nullptr;
+    QString error;
+};
+
+LinkedDocs classifyLink(const Document& primary, const Document* companion)
+{
+    LinkedDocs out;
+    const pcb::DocSide ps = pcb::sideOf(primary);
+    const pcb::DocSide cs = companion ? pcb::sideOf(*companion) : pcb::DocSide::None;
+    if (!companion) {
+        out.error = QStringLiteral("no companion view is open — open the other side first "
+                                   "(Companion <file>), or give the file: XLINK <file>");
+        return out;
+    }
+    if (ps == pcb::DocSide::Sheet && cs == pcb::DocSide::Board) {
+        out.sheet = &primary;
+        out.board = companion;
+    } else if (ps == pcb::DocSide::Board && cs == pcb::DocSide::Sheet) {
+        out.board = &primary;
+        out.sheet = companion;
+    } else {
+        out.error = QStringLiteral("a link needs one sheet and one board: the open document is a "
+                                   "%1 and the companion is a %2")
+                        .arg(QLatin1String(pcb::sideName(ps)),
+                             QLatin1String(pcb::sideName(cs)));
+    }
+    return out;
+}
+
+// The gap, printed once so both channels (command bar, CLI) read the same thing.
+void reportGap(CommandContext& ctx, const pcb::LinkGap& gap)
+{
+    ctx.info(QStringLiteral("  designators: %1 on the sheet, %2 on the board — %3 matched exactly")
+                 .arg(gap.sheetRefs)
+                 .arg(gap.boardRefs)
+                 .arg(gap.matched));
+    ctx.info(QStringLiteral("  drawn on the sheet, absent from the board (%1): %2")
+                 .arg(gap.sheetOnly.size())
+                 .arg(gap.sheetOnly.isEmpty() ? QStringLiteral("—")
+                                              : gap.sheetOnly.join(QLatin1Char(' '))));
+    ctx.info(QStringLiteral("  drawn on the board, absent from the sheet (%1): %2")
+                 .arg(gap.boardOnly.size())
+                 .arg(gap.boardOnly.isEmpty() ? QStringLiteral("—")
+                                              : gap.boardOnly.join(QLatin1Char(' '))));
+    if (!gap.nearMisses.empty()) {
+        QStringList pairs;
+        for (const pcb::LinkGapPair& p : gap.nearMisses)
+            pairs << QStringLiteral("%1 (sheet) = %2 (board)").arg(p.sheet, p.board);
+        ctx.info(QStringLiteral("  the same part spelled differently (%1): %2 — the gap is real "
+                                "until one drawing is fixed; nothing here guesses")
+                     .arg(gap.nearMisses.size())
+                     .arg(pairs.join(QStringLiteral(" · "))));
+    }
+}
+
+// The one funnel every selection goes through: the ordered designators, the
+// entities they own on the open document (mirrored into the ordinary selection
+// so the canvas paints them), and the same refs handed to the view for the
+// companion side. Returns how many entities the OPEN document highlighted.
+int applyLinkedSelection(CommandContext& ctx, const QStringList& refs)
+{
+    ctx.crossSelection().set(refs);
+    ctx.selection().clear();
+    int n = 0;
+    for (const QString& ref : ctx.crossSelection().refs()) {
+        for (const EntityId id : pcb::entitiesOfComponent(ctx.doc(), ref)) {
+            ctx.selection().add(id);
+            ++n;
+        }
+    }
+    if (ctx.link())
+        ctx.link()->linkSelect(ctx.crossSelection().refs());
+    return n;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ XLINK
+class XlinkCommand : public Command {
+public:
+    const char* name() const override { return "XLINK"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("XLINK [<sch.vkd|.SchDoc|.PcbDoc>] "
+                                         "[blank = the open document and its companion]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        std::unique_ptr<Document> other;
+        const Document* companion = nullptr;
+        if (!text.isEmpty()) {
+            OpenFileResult opened = openFileAny(text);
+            if (!opened.ok || !opened.document) {
+                ctx.info(QStringLiteral("XLINK: cannot read %1: %2").arg(text, opened.error));
+                return Step::cancelled();
+            }
+            other = std::move(opened.document);
+            companion = other.get();
+        } else if (ctx.link()) {
+            companion = ctx.link()->linkCompanion();
+        }
+
+        const LinkedDocs pair = classifyLink(ctx.doc(), companion);
+        if (!pair.error.isEmpty()) {
+            ctx.info(QStringLiteral("XLINK: %1").arg(pair.error));
+            return Step::cancelled();
+        }
+
+        const pcb::LinkGap gap = pcb::linkGap(*pair.sheet, *pair.board);
+        ctx.info(QStringLiteral("XLINK: sheet ↔ board, read from the drawings' own tags"));
+        reportGap(ctx, gap);
+
+        // The nets, counted by the builders the two NETLIST modes use: nothing
+        // is recalculated here that a report already prints.
+        const sch::Netlist nl = sch::buildNetlist(*pair.sheet);
+        const pcb::Connectivity cn = pcb::buildConnectivity(*pair.board);
+        QStringList boardNets;
+        for (const pcb::NetNode& n : cn.nets)
+            boardNets.push_back(n.name);
+        int common = 0;
+        QStringList commonNames;
+        for (const sch::NetEntry& n : nl.nets) {
+            if (boardNets.contains(n.name)) {
+                ++common;
+                commonNames.push_back(n.name);
+            }
+        }
+        ctx.info(QStringLiteral("  nets: %1 on the sheet, %2 on the board, %3 with the same name "
+                                "on both")
+                     .arg(nl.stats.nets)
+                     .arg(cn.nets.size())
+                     .arg(common));
+        if (common > 0)
+            ctx.info(QStringLiteral("  shared names (first 12): %1")
+                         .arg(QStringList(commonNames.mid(0, 12)).join(QLatin1Char(' '))));
+
+        const pcb::CrossSelection& sel = ctx.crossSelection();
+        if (!sel.empty()) {
+            ctx.info(QStringLiteral("  cross-selection: %1 component(s), digest %2")
+                         .arg(sel.size())
+                         .arg(sel.digest()));
+        } else {
+            ctx.info(QStringLiteral("  cross-selection: empty — XSELECT builds it from a click's "
+                                    "worth of designators"));
+        }
+        ctx.info(QStringLiteral("  the gap is what both views badge: it is reported here, painted in "
+                                "each canvas, and readable through `query ui`"));
+        return Step::done();
+    }
+};
+
+// ----------------------------------------------------------------- XSELECT
+class XselectCommand : public Command {
+public:
+    const char* name() const override { return "XSELECT"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("XSELECT REFS <ref> … | WHERE <query> | "
+                                         "[blank = the current cross-selection]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString text;
+        if (v.kind == InputValue::Kind::Text)
+            text = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        if (text.isEmpty())
+            return SelectpcbCommand::reportState(ctx, "XSELECT");
+
+        QStringList words = text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QString verb = words.takeFirst().toUpper();
+        QStringList refs;
+        QString summary;
+        if (verb == QLatin1String("REFS")) {
+            refs = words;
+            summary = QStringLiteral("%1 name(s) given").arg(refs.size());
+        } else if (verb == QLatin1String("WHERE")) {
+            const QString expression = words.join(QLatin1Char(' ')).trimmed();
+            if (expression.isEmpty()) {
+                ctx.info(QStringLiteral("XSELECT WHERE: give a query, e.g. IsPin And InNet('GND')"));
+                return Step::cancelled();
+            }
+            const query::Parsed parsed = query::parse(expression);
+            if (!parsed.ok()) {
+                ctx.info(QStringLiteral("XSELECT: %1").arg(parsed.error.toString()));
+                return Step::cancelled();
+            }
+            const query::Result r = query::run(ctx.doc(), parsed, query::Domain::Auto);
+            if (!r.ok) {
+                ctx.info(QStringLiteral("XSELECT: %1").arg(r.error.toString()));
+                return Step::cancelled();
+            }
+            std::vector<EntityId> ids;
+            for (const query::Match& m : r.matches)
+                ids.push_back(m.id);
+            refs = pcb::designatorsOf(ctx.doc(), ids); // sch.comp
+            if (refs.isEmpty()) {
+                QStringList named;
+                for (const EntityId id : ids) {
+                    const QString ref = pcb::componentOfEntity(ctx.doc(), id);
+                    if (!ref.isEmpty() && !named.contains(ref))
+                        named.push_back(ref);
+                }
+                refs = named; // a board query (pcb.comp)
+            }
+            summary = QStringLiteral("%1 object(s) matched, %2 component(s) named")
+                          .arg(r.matches.size())
+                          .arg(refs.size());
+        } else {
+            ctx.info(QStringLiteral("XSELECT: expected REFS <ref> … or WHERE <query> (got '%1')")
+                         .arg(verb));
+            return Step::cancelled();
+        }
+
+        if (refs.isEmpty()) {
+            ctx.info(QStringLiteral("XSELECT: nothing selected — the query named no component"));
+            return Step::cancelled();
+        }
+
+        const int primary = applyLinkedSelection(ctx, refs);
+        ctx.info(QStringLiteral("XSELECT: %1").arg(summary));
+        ctx.info(QStringLiteral("  selection order: %1")
+                     .arg(ctx.crossSelection().refs().join(QLatin1Char(' '))));
+        ctx.info(QStringLiteral("  selection digest %1").arg(ctx.crossSelection().digest()));
+        ctx.info(QStringLiteral("  on the open %1: %2 entit(ies) highlighted")
+                     .arg(QLatin1String(pcb::sideName(pcb::sideOf(ctx.doc()))))
+                     .arg(primary));
+
+        if (const LinkHook* hook = ctx.link()) {
+            if (const Document* other = hook->linkCompanion()) {
+                int n = 0;
+                QStringList missing;
+                for (const QString& ref : ctx.crossSelection().refs()) {
+                    const std::vector<EntityId> ids = pcb::entitiesOfComponent(*other, ref);
+                    if (ids.empty())
+                        missing.push_back(ref);
+                    n += int(ids.size());
+                }
+                const pcb::DocSide os = pcb::sideOf(*other);
+                ctx.info(QStringLiteral("  on the companion %1: %2 entit(ies) highlighted")
+                             .arg(QLatin1String(pcb::sideName(os)))
+                             .arg(n));
+                // The designator that only one side spells is exactly the gap of
+                // the card, so a selection is where it becomes impossible to miss.
+                if (!missing.isEmpty())
+                    ctx.info(QStringLiteral("  the companion %1 does not draw (%2): %3 — this is the "
+                                            "link gap, not a selection bug")
+                                 .arg(QLatin1String(pcb::sideName(os)))
+                                 .arg(missing.size())
+                                 .arg(missing.join(QLatin1Char(' '))));
+            }
+        } else {
+            ctx.info(QStringLiteral("  no companion view: the selection is built and reported; the "
+                                    "other side follows when one is open"));
+        }
+        return Step::done();
+    }
+};
+
+// -------------------------------------------------------------------- XNET
+class XnetCommand : public Command {
+public:
+    const char* name() const override { return "XNET"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("XNET <net name> [blank = clear the highlight]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QString name;
+        if (v.kind == InputValue::Kind::Text)
+            name = v.text.trimmed();
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        if (name.isEmpty()) {
+            ctx.selection().clear();
+            if (ctx.link())
+                ctx.link()->linkNet(QString(), 0, 0);
+            ctx.info(QStringLiteral("XNET: highlight cleared"));
+            return Step::done();
+        }
+
+        const pcb::DocSide ps = pcb::sideOf(ctx.doc());
+        if (ps == pcb::DocSide::None) {
+            ctx.info(QStringLiteral("XNET: the open document is neither a sheet nor a board"));
+            return Step::cancelled();
+        }
+
+        auto hitOf = [](const Document& doc, const QString& net) {
+            return pcb::sideOf(doc) == pcb::DocSide::Sheet ? pcb::netOnSheet(doc, net)
+                                                          : pcb::netOnBoard(doc, net);
+        };
+
+        const pcb::NetHit primary = hitOf(ctx.doc(), name);
+        if (!primary.found) {
+            ctx.info(QStringLiteral("XNET: no net named '%1' on the open %2")
+                         .arg(name, QLatin1String(pcb::sideName(ps))));
+            return Step::cancelled();
+        }
+
+        ctx.selection().clear();
+        for (const EntityId id : primary.entities)
+            ctx.selection().add(id);
+
+        const Document* other = ctx.link() ? ctx.link()->linkCompanion() : nullptr;
+        pcb::NetHit companionHit;
+        if (other)
+            companionHit = hitOf(*other, primary.name);
+
+        ctx.info(QStringLiteral("XNET '%1' — %2 · %3 object(s) highlighted")
+                     .arg(primary.name, QLatin1String(pcb::sideName(ps)))
+                     .arg(primary.objects()));
+        if (ps == pcb::DocSide::Sheet)
+            ctx.info(QStringLiteral("  sheet side: %1 pin(s), %2 wire(s)")
+                         .arg(primary.pins)
+                         .arg(primary.wires));
+        else
+            ctx.info(QStringLiteral("  board side: %1 pad(s), %2 copper object(s) — the same "
+                                    "counts NETLIST PCB prints for this net")
+                         .arg(primary.pads)
+                         .arg(primary.copper));
+
+        if (!other) {
+            ctx.info(QStringLiteral("  no companion view: the net is highlighted on this side only"));
+            return Step::done();
+        }
+        const pcb::DocSide os = pcb::sideOf(*other);
+        if (companionHit.found) {
+            ctx.info(QStringLiteral("  companion %1: '%2' → %3 object(s) (%4 pad(s), %5 copper, "
+                                    "%6 pin(s), %7 wire(s)) highlighted")
+                         .arg(QLatin1String(pcb::sideName(os)), companionHit.name)
+                         .arg(companionHit.objects())
+                         .arg(companionHit.pads)
+                         .arg(companionHit.copper)
+                         .arg(companionHit.pins)
+                         .arg(companionHit.wires));
+        } else {
+            ctx.info(QStringLiteral("  companion %1: no net named '%2' — the name is a link gap on "
+                                    "this pair (the two drawings name their nets differently)")
+                         .arg(QLatin1String(pcb::sideName(os)), primary.name));
+        }
+        if (ctx.link())
+            ctx.link()->linkNet(primary.name, primary.objects(), companionHit.objects());
+        return Step::done();
+    }
+};
+
+// ------------------------------------------------------------------- XGOTO
+class XgotoCommand : public Command {
+public:
+    const char* name() const override { return "XGOTO"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("XGOTO <ref> — centre both views on that component:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        if (v.kind != InputValue::Kind::Text && v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+        const QString ref = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
+        if (ref.isEmpty()) {
+            ctx.info(QStringLiteral("XGOTO: name a designator, e.g. XGOTO C1"));
+            return Step::cancelled();
+        }
+        return run(ctx, ref);
+    }
+
+    static Step run(CommandContext& ctx, const QString& ref)
+    {
+        const std::vector<EntityId> here = pcb::entitiesOfComponent(ctx.doc(), ref);
+        const BBox2d hereBox = pcb::boundsOfEntities(ctx.doc(), here);
+        const pcb::DocSide ps = pcb::sideOf(ctx.doc());
+
+        const Document* other = ctx.link() ? ctx.link()->linkCompanion() : nullptr;
+        std::vector<EntityId> there;
+        BBox2d thereBox;
+        if (other) {
+            there = pcb::entitiesOfComponent(*other, ref);
+            thereBox = pcb::boundsOfEntities(*other, there);
+        }
+
+        if (here.empty() && there.empty()) {
+            ctx.info(QStringLiteral("XGOTO: '%1' is drawn neither on the open %2 nor on the "
+                                    "companion — nothing to centre on")
+                         .arg(ref, QLatin1String(pcb::sideName(ps))));
+            return Step::cancelled();
+        }
+
+        const bool centred = ctx.link() ? ctx.link()->linkFocus(ref) : false;
+        ctx.info(QStringLiteral("XGOTO '%1' — %2").arg(ref, centred ? QStringLiteral("both views centred")
+                                                                   : QStringLiteral("no view to centre")));
+        if (!here.empty())
+            ctx.info(QStringLiteral("  open %1: %2 entit(ies), centre %3")
+                         .arg(QLatin1String(pcb::sideName(ps)))
+                         .arg(here.size())
+                         .arg(pointText(hereBox.center())));
+        else
+            ctx.info(QStringLiteral("  open %1: not drawn (link gap)")
+                         .arg(QLatin1String(pcb::sideName(ps))));
+        if (other) {
+            if (!there.empty())
+                ctx.info(QStringLiteral("  companion %1: %2 entit(ies), centre %3")
+                             .arg(QLatin1String(pcb::sideName(pcb::sideOf(*other))))
+                             .arg(there.size())
+                             .arg(pointText(thereBox.center())));
+            else
+                ctx.info(QStringLiteral("  companion %1: not drawn (link gap)")
+                             .arg(QLatin1String(pcb::sideName(pcb::sideOf(*other)))));
+        }
+        return Step::done();
+    }
+};
+
 std::unique_ptr<Command> makeSelectpcb() { return std::make_unique<SelectpcbCommand>(); }
 std::unique_ptr<Command> makeSelectsch() { return std::make_unique<SelectschCommand>(); }
 std::unique_ptr<Command> makeReposition() { return std::make_unique<RepositionCommand>(); }
 std::unique_ptr<Command> makeArrange() { return std::make_unique<ArrangeCommand>(); }
 std::unique_ptr<Command> makeClasspcb() { return std::make_unique<ClasspcbCommand>(); }
+std::unique_ptr<Command> makeXlink() { return std::make_unique<XlinkCommand>(); }
+std::unique_ptr<Command> makeXselect() { return std::make_unique<XselectCommand>(); }
+std::unique_ptr<Command> makeXnet() { return std::make_unique<XnetCommand>(); }
+std::unique_ptr<Command> makeXgoto() { return std::make_unique<XgotoCommand>(); }
 
 } // namespace
 
@@ -921,6 +1385,12 @@ void registerCrossSelectCommands(CommandProcessor& p)
     p.registerCommand(&makeReposition);
     p.registerCommand(&makeArrange);
     p.registerCommand(&makeClasspcb);
+    // E5 — the visible link: report it, select across it, light a net on both
+    // sides, and centre both views on one component.
+    p.registerCommand(&makeXlink);
+    p.registerCommand(&makeXselect);
+    p.registerCommand(&makeXnet);
+    p.registerCommand(&makeXgoto);
 }
 
 } // namespace viki

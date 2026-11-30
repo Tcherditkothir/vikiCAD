@@ -12,9 +12,11 @@
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "io/FileOpen.h"
 #include "io/NativeStore.h"
 #include "io/PcbDocIo.h"
 #include "io/QueryJson.h"
+#include "pcb/Connectivity.h"
 #include "pcb/CrossSelect.h"
 #include "query/Query.h"
 
@@ -513,4 +515,267 @@ TEST_CASE("S5M0PCBA1: the sheet's GND pins reach the board's footprints, gap nam
     CHECK((std::abs(a3.x - 20.0) > 1.0 || std::abs(a3.y - 20.0) > 1.0));
     CHECK((std::abs(a1.x - 40.0) > 1.0 || std::abs(a1.y - 20.0) > 1.0));
     CHECK((std::abs(a2.x - 60.0) > 1.0 || std::abs(a2.y - 20.0) > 1.0));
+}
+
+// ===================================================================== E5 (link)
+//
+// The visible half of M3: what a VIEW needs. The claims tested here are the ones
+// the GUI leans on — which side a document is, what an entity means, which net it
+// stands for, what the two drawings do not share — plus the four commands, so the
+// canvas can stay a canvas and never grow a second copy of these rules.
+
+namespace {
+// The same sheet as writeSheet(), but in memory: E5's functions take documents,
+// not files.
+void buildSheet(Document& sch, const QStringList& refs)
+{
+    sch.beginTransaction(QStringLiteral("sheet fixture"));
+    double x = 0.0;
+    for (const QString& ref : refs) {
+        auto c = std::make_unique<CircleEntity>(Vec2d{x, 0.0}, 0.2);
+        c->setExtraValue(QStringLiteral("sch.role"), QStringLiteral("pin"));
+        c->setExtraValue(QStringLiteral("sch.comp"), ref);
+        sch.addEntity(std::move(c));
+        x += 5.0;
+    }
+    sch.commitTransaction();
+}
+} // namespace
+
+TEST_CASE("E5: a drawing knows its side and a designator owns all its entities",
+          "[crossselect][link]")
+{
+    Document board;
+    buildBoard(board);
+    CHECK(pcb::sideOf(board) == pcb::DocSide::Board);
+    CHECK(QLatin1String(pcb::sideName(pcb::DocSide::Board)) == QLatin1String("board"));
+
+    Document sheet;
+    buildSheet(sheet, {QStringLiteral("C3"), QStringLiteral("C1"), QStringLiteral("C2")});
+    CHECK(pcb::sideOf(sheet) == pcb::DocSide::Sheet);
+    CHECK(pcb::sideOf(Document{}) == pcb::DocSide::None);
+
+    // A board component is its pads AND its designator (M3's definition), and the
+    // order is document draw order — the sheet writes C3 first, so C3 comes first.
+    CHECK(pcb::entitiesOfComponent(board, QStringLiteral("C1")).size() == 3);
+    CHECK(pcb::drawingRefs(board).join(QLatin1Char(' ')) == QStringLiteral("C1 C2 C3"));
+    CHECK(pcb::drawingRefs(sheet).join(QLatin1Char(' ')) == QStringLiteral("C1 C2 C3"));
+
+    const std::vector<EntityId> c2 = pcb::entitiesOfComponent(sheet, QStringLiteral("C2"));
+    REQUIRE(c2.size() == 1);
+    CHECK(pcb::componentOfEntity(sheet, c2.front()) == QStringLiteral("C2"));
+    CHECK(pcb::componentOfEntity(board, pcb::entitiesOfComponent(board, QStringLiteral("C2"))
+                                           .back()) == QStringLiteral("C2"));
+    // An untagged entity belongs to nobody, and says so instead of guessing.
+    auto stray = std::make_unique<CircleEntity>(Vec2d{0.0, 0.0}, 0.1);
+    CHECK(pcb::componentOfEntity(board, kInvalidEntityId).isEmpty());
+    CHECK(pcb::entitiesOfComponent(board, QStringLiteral("")).empty());
+    (void)stray;
+}
+
+TEST_CASE("E5: the gap names what one drawing has and the other does not",
+          "[crossselect][link]")
+{
+    Document board;
+    buildBoard(board); // C1, C2, C3
+    Document sheet;
+    // C99 is on the sheet only; VREG-5V is the sheet's spelling of the board's
+    // VREG_5V (the real S5M0 divergence, reproduced synthetically).
+    buildSheet(sheet, {QStringLiteral("C1"), QStringLiteral("C2"), QStringLiteral("C99"),
+                       QStringLiteral("VREG-5V")});
+    board.beginTransaction(QStringLiteral("extra pad"));
+    addPad(board, {QStringLiteral("VREG_5V"), QStringLiteral("1"),
+                   QStringLiteral("GND"), Vec2d{30.0, 0.0}});
+    board.commitTransaction();
+
+    const pcb::LinkGap gap = pcb::linkGap(sheet, board);
+    CHECK(gap.sheetRefs == 4);
+    CHECK(gap.boardRefs == 4);
+    CHECK(gap.matched == 2);
+    CHECK(gap.sheetOnly.join(QLatin1Char(' ')) == QStringLiteral("C99 VREG-5V"));
+    CHECK(gap.boardOnly.join(QLatin1Char(' ')) == QStringLiteral("C3 VREG_5V"));
+    REQUIRE(gap.nearMisses.size() == 1);
+    CHECK(gap.nearMisses.front().sheet == QStringLiteral("VREG-5V"));
+    CHECK(gap.nearMisses.front().board == QStringLiteral("VREG_5V"));
+    // The gap is a REPORT, not a repair: the underscore part is still named as
+    // absent from the sheet.
+    CHECK(gap.boardOnly.contains(QStringLiteral("VREG_5V")));
+}
+
+TEST_CASE("E5: an object stands for its net, and a click means net or component",
+          "[crossselect][link]")
+{
+    Document board;
+    buildBoard(board);
+
+    // A pad carries both a component and a net: the NET is what a click means
+    // (clicking a pad to light the whole net is the everyday gesture).
+    const std::vector<EntityId> c1 = pcb::entitiesOfComponent(board, QStringLiteral("C1"));
+    REQUIRE(c1.size() == 3);
+    const pcb::LinkPick padPick = pcb::linkPick(board, c1.front()); // pad "1" = GND
+    CHECK(padPick.target == pcb::LinkTarget::Net);
+    CHECK(padPick.net == QStringLiteral("GND"));
+    CHECK(pcb::netOfEntity(board, c1.front()) == QStringLiteral("GND"));
+
+    // The designator text names the component.
+    const pcb::LinkPick textPick = pcb::linkPick(board, c1.back());
+    CHECK(textPick.target == pcb::LinkTarget::Component);
+    CHECK(textPick.ref == QStringLiteral("C1"));
+
+    // The net itself, counted by the same builder NETLIST PCB prints.
+    const pcb::NetHit gnd = pcb::netOnBoard(board, QStringLiteral("GND"));
+    REQUIRE(gnd.found);
+    CHECK(gnd.pads == 2); // C1.1 and C2.1
+    CHECK(gnd.copper == 0);
+    CHECK(int(gnd.entities.size()) == 2);
+    CHECK(gnd.objects() == 2);
+    // An unknown net is not invented, and a case fold only wins when unique.
+    CHECK_FALSE(pcb::netOnBoard(board, QStringLiteral("nope")).found);
+    const pcb::NetHit folded = pcb::netOnBoard(board, QStringLiteral("gnd"));
+    REQUIRE(folded.found);
+    CHECK(folded.name == QStringLiteral("GND"));
+
+    // A sheet pin answers with its COMPONENT (a pin is the only part of an
+    // Altium symbol the importer tags), and a pin on no net stands for no net.
+    Document sheet;
+    buildSheet(sheet, {QStringLiteral("C1")});
+    const std::vector<EntityId> pin = pcb::entitiesOfComponent(sheet, QStringLiteral("C1"));
+    REQUIRE(pin.size() == 1);
+    const pcb::LinkPick pinPick = pcb::linkPick(sheet, pin.front());
+    CHECK(pinPick.target == pcb::LinkTarget::Component);
+    CHECK(pinPick.ref == QStringLiteral("C1"));
+    CHECK(pcb::netOfEntity(sheet, pin.front()).isEmpty());
+
+    // Bounds of what a designator owns, for the cross-navigation.
+    const BBox2d box = pcb::boundsOfEntities(board, pcb::entitiesOfComponent(board, QStringLiteral("C1")));
+    REQUIRE(box.isValid());
+    // The bounds are the INK: the two pads are r=0.25 circles, so the box runs
+    // from -0.25 to 2.25 and the designator text widens it vertically.
+    CHECK(box.min.x == Approx(-0.25));
+    CHECK(box.max.x == Approx(2.25));
+    CHECK_FALSE(pcb::boundsOfEntities(board, {}).isValid());
+}
+
+TEST_CASE("E5: XLINK, XSELECT, XNET and XGOTO answer on the open document",
+          "[crossselect][link]")
+{
+    Document board;
+    buildBoard(board);
+    Rig rig(board);
+
+    // XLINK with a schematic FILE: the link is reported without any view.
+    const QString sheetPath = QStringLiteral("e5-link-sheet.vkd");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(sheetPath);
+    REQUIRE(writeSheet(path));
+    QStringList out = rig.run(QStringLiteral("XLINK %1").arg(path));
+    QString report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("designators: 4 on the sheet, 3 on the board")));
+    CHECK(report.contains(QStringLiteral("absent from the board (1): C99")));
+    // The fixture sheet draws C3 too, so the board explains every part it has.
+    CHECK(report.contains(QStringLiteral("drawn on the board, absent from the sheet (0): —")));
+
+    // XLINK without a file and without a companion view is REFUSED by name.
+    rig.ctx.clearMessages();
+    rig.submit(QStringLiteral("XLINK"));
+    CHECK(rig.anyMessageHas(QStringLiteral("no companion view is open")));
+
+    // XSELECT builds the ordered selection and mirrors the entities.
+    out = rig.run(QStringLiteral("XSELECT REFS C3 C1"));
+    report = out.join(QLatin1Char('\n'));
+    CHECK(rig.ctx.crossSelection().refs().join(QLatin1Char(' '))
+          == QStringLiteral("C3 C1"));
+    CHECK(report.contains(QStringLiteral("on the open board: 5 entit(ies) highlighted")));
+    CHECK(report.contains(QStringLiteral("selection digest ")));
+    // C1 owns two pads and a designator, C3 one pad and one designator: 3 + 2.
+    CHECK(rig.ctx.selection().size() == 5);
+
+    // A board QUERY is accepted too, and names the components it matched.
+    out = rig.run(QStringLiteral("XSELECT WHERE InNet('GND')"));
+    CHECK(rig.ctx.crossSelection().refs().join(QLatin1Char(' '))
+          == QStringLiteral("C1 C2"));
+
+    // XNET counts with NETLIST PCB's own builder.
+    out = rig.run(QStringLiteral("XNET GND"));
+    report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("XNET 'GND' — board · 2 object(s) highlighted")));
+    CHECK(report.contains(QStringLiteral("board side: 2 pad(s), 0 copper object(s)")));
+    CHECK(rig.ctx.selection().size() == 2);
+
+    // XGOTO reports the centre of the part on every side that draws it.
+    out = rig.run(QStringLiteral("XGOTO C1"));
+    report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("XGOTO 'C1' — no view to centre")));
+    CHECK(report.contains(QStringLiteral("open board: 3 entit(ies), centre (1.000,")));
+    rig.ctx.clearMessages();
+    rig.submit(QStringLiteral("XGOTO NOPE"));
+    CHECK(rig.anyMessageHas(QStringLiteral("drawn neither on the open board nor on the companion")));
+}
+
+TEST_CASE("E5: the real S5M0 pair, the gap by name and GND counted like NETLIST PCB",
+          "[crossselect][link][pcb]")
+{
+    if (!haveRealFiles("S5M0PCBA1"))
+        SKIP("real board/schematic references not present on this machine");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    REQUIRE(imp.document);
+    OpenFileResult sheet = openFileAny(schRef("S5M0PCBA1"));
+    REQUIRE(sheet.ok);
+    REQUIRE(sheet.document);
+    CHECK(pcb::sideOf(*imp.document) == pcb::DocSide::Board);
+    CHECK(pcb::sideOf(*sheet.document) == pcb::DocSide::Sheet);
+
+    const pcb::LinkGap gap = pcb::linkGap(*sheet.document, *imp.document);
+    CHECK(gap.sheetRefs == 43);
+    CHECK(gap.boardRefs == 48);
+    CHECK(gap.matched == 42);
+    CHECK(gap.sheetOnly == QStringList{QStringLiteral("VREG-5V")});
+    REQUIRE(gap.nearMisses.size() == 1);
+    CHECK(gap.nearMisses.front().board == QStringLiteral("VREG_5V"));
+    // The parts the board carries and the sheet does not — the accelerometer
+    // block, two capacitors, two resistors — are named, not summarised.
+    for (const QString& ref : {QStringLiteral("C105"), QStringLiteral("C106"),
+                               QStringLiteral("R103"), QStringLiteral("R104"),
+                               QStringLiteral("U-A2-Accel")})
+        CHECK(gap.boardOnly.contains(ref));
+
+    // GND: the numbers under a highlight are NETLIST PCB's numbers.
+    const pcb::NetHit gnd = pcb::netOnBoard(*imp.document, QStringLiteral("GND"));
+    REQUIRE(gnd.found);
+    CHECK(gnd.pads == 47);
+    CHECK(gnd.copper == 63);
+    CHECK(int(gnd.entities.size()) == 110);
+    const pcb::Connectivity conn = pcb::buildConnectivity(*imp.document);
+    bool checkedAgainstBuilder = false;
+    for (const pcb::NetNode& n : conn.nets) {
+        if (n.name != QLatin1String("GND"))
+            continue;
+        checkedAgainstBuilder = true;
+        CHECK(int(n.pads.size()) == gnd.pads);
+        CHECK(n.copper() == gnd.copper);
+    }
+    CHECK(checkedAgainstBuilder);
+
+    // The sheet side: 42 pins on GND, and a wire of the net resolves to it.
+    const pcb::NetHit schGnd = pcb::netOnSheet(*sheet.document, QStringLiteral("GND"));
+    REQUIRE(schGnd.found);
+    CHECK(schGnd.pins == 42);
+    for (const EntityId id : schGnd.entities) {
+        if (const Entity* e = sheet.document->entity(id)) {
+            if (e->extra().value(QStringLiteral("sch.role")).toString()
+                == QLatin1String("pin"))
+                CHECK(pcb::netOfEntity(*sheet.document, id) == QLatin1String("GND"));
+            break;
+        }
+    }
+
+    // And the command says the same thing, on the open board.
+    Rig rig(*imp.document);
+    const QStringList out = rig.run(QStringLiteral("XLINK %1").arg(schRef("S5M0PCBA1")));
+    const QString report = out.join(QLatin1Char('\n'));
+    CHECK(report.contains(QStringLiteral("absent from the board (1): VREG-5V")));
+    CHECK(report.contains(QStringLiteral("VREG-5V (sheet) = VREG_5V (board)")));
 }

@@ -128,6 +128,76 @@ nouvelle, pas un relâchement.
 une règle (seulement modifier une valeur existante) ; aucun `.PcbDoc` n'est écrit — le modèle vit dans le
 `.vkd` ; et le sous-ensemble de portée reste celui de S6.
 
+## 2026-11-30 (nuit) — E5 : le lien schéma↔PCB se voit, et il se mesure ✅
+
+**Mandat.** Carte `t_24d19b60`. Question de Lex, mot pour mot : « je ne vois pas comment je peux faire le
+lien entre le schéma et le PCB ». M3 avait le moteur (`core/pcb/CrossSelect` : sélection ordonnée, digest,
+`SELECTPCB`/`SELECTSCH`/`REPOSITION`) et ne le montrait nulle part : aucun panneau, aucune vue compagne,
+aucun état de lien dans la GUI.
+
+**Livré.** Le canevas central est un `QSplitter` : le document édité à gauche, l'autre côté **à côté** à
+droite, dans une seconde `CanvasWidget` **en lecture seule** sur un second `Document` (pas de second
+`CommandProcessor`, pas de seconde fenêtre). Un seul entonnoir — `MainWindow::applyCrossSelection(refs)` —
+alimenté par le clic des deux côtés comme par les commandes ; la correspondance reste en core, l'interface
+copie.
+
+1. **Sélection croisée bidirectionnelle.** Cliquer une broche/un désignateur dans la feuille surligne
+   l'empreinte entière dans la carte (pads + soie), et réciproquement. La règle du geste est en core
+   (`pcb::linkPick`) : pin/légende → **composant**, pad/piste/via/fill/région/fil/étiquette/port → **net**.
+2. **Surbrillance de net des deux côtés**, nom affiché dans **les deux légendes**, chiffres identiques à
+   `NETLIST PCB` par construction (`netOnBoard` réutilise `buildConnectivity`).
+3. **Navigation croisée** aller-retour : `XGOTO <ref>` cadre les deux vues sur le composant ; le double-clic
+   sur un objet de la carte va au symbole, et l'inverse depuis la feuille.
+4. **Diagnostic visible** : les désignateurs présents d'un côté et pas de l'autre sont peints en orange dans
+   la légende de chaque vue, avec la graphie adverse quand ce n'est qu'un tiret contre un souligné.
+5. **Ce que l'IPC ajoute** : `companion <fichier>` / `companion -`, `pick2d X Y [companion|shift|double]`
+   (le geste, pas l'état interne), `query pick X Y`, `screenshot … window` (fenêtre entière, légendes
+   comprises) et `query ui` → `link{…}` avec **les deux digests** (celui que chaque vue calcule sur ses
+   propres entités), le net, l'écart nommé et les caméras des deux vues.
+
+**Preuves, sur le binaire release (celui du lanceur), socket privé, `xvfb-run -a env QT_QPA_PLATFORM=xcb`.**
+
+| preuve | mesure |
+|---|---|
+| 3 symboles cliqués dans la feuille | refs `C1 C2 C3` · digest carte **2c9ffc22ff7a…9fc2** = digest feuille **2c9ffc22ff7a…9fc2** · 12 entités carte, 15 feuille |
+| net `GND` allumé des deux côtés | carte **110** = `pads=47 copper=63` de `NETLIST PCB` · feuille **52** (42 broches + 10 fils) |
+| clic sur le pad C1 | net `V_batt`, **21** = `pads=8 copper=13` · feuille **11** |
+| navigation `XGOTO C1` | carte (136.438,33.056) → (141.532,41.329) · feuille (190.500,120.033) → (220.997,46.990) |
+| retour par geste (double-clic sur le pad C1) | carte recentrée sur (141.532,41.329) |
+| écart nommé | 43 désignateurs feuille / 48 carte, **42 appariés**, feuille-seule `VREG-5V`, carte-seule `C105 C106 R103 R104 U-A2-Accel VREG_5V`, paire `VREG-5V (sheet) = VREG_5V (board)` |
+
+Captures (fenêtre entière, deux vues + légendes) : `/home/lex/computer/captures/e5-sch-pcb-link/`
+`e5-1-three-symbols.png`, `e5-2-net-gnd.png`, `e5-3-goto-C1.png`, `e5-3b-back-from-pad.png`.
+
+`gui-smoke.sh`, sur l'arbre fusionné avec `origin/main` : **ALL GREEN, 449 vérifications** (rc=0) — dont
+les 32 `link:`. (Le run d'avant fusion laissait un FAIL, le `refdiff` GBL/GTL que E1 avait nommé ; B2 a
+corrigé l'instrument entre-temps : il mesure désormais son propre anticrénelage, et la couche passe.)
+Suite complète sur l'arbre fusionné : **644 cas · 640 verts · 4 sautés · 12 561 assertions · 0 échec**
+(avant E5 : 621/617/4/12 274 ; les +5 cas et +102 assertions d'E5 incluent les 8 assertions que les
+4 commandes neuves ajoutent à la table d'alias). Aucune assertion affaiblie.
+
+**Pièges consignés.**
+- **`hittest::pick` ne mesurait que le contour.** Cliquer au centre d'un pad de 1,5 mm ne sélectionnait
+  rien (tolérance 6 px = 0,69 mm au zoom d'ajustement), et là où un pad était atteint, un tracé **sans net**
+  passant dessous gagnait l'égalité — mesuré sur `S5M0PCBA1`, pad `V_batt` de C1 : `pick` rendait un
+  `track` sans net, donc « cliquer le pad pour allumer son net » n'allumait rien. Corrigé en core :
+  l'intérieur d'un cuivre fermé (pad/fill/région) vaut distance 0, et un pad gagne toute égalité. Les
+  cercles et rectangles de CAO restent piqués par leur contour (`PolylineEntity` émet `closed=false` et
+  **ajoute** le segment de fermeture : la boucle se reconnaît à `premier == dernier`).
+- **Un `QLabel` au-dessus du canevas ne survit pas à une capture de canevas.** Toute la légende est donc
+  **peinte** dans le canevas (côté, fichier, sélection, net, écart, texte ellipsé) : elle voyage avec
+  l'image.
+- **Deux runs de harnais se tuaient.** `gui-smoke.sh` et `gerber-ref-diff.sh` partageaient l'unité systemd
+  `vikicad-gui` ; quatre cartes de mon profil tournaient en parallèle (wt/e2, wt/pcb-rules-ui, vikiCAD-e3,
+  la mienne) et l'arrêt de l'unité par l'un tuait la GUI de l'autre : **349 faux FAIL, tous `E_CONNECT`**,
+  mesurés au premier run. Une unité par exécution (`vikicad-gui-$$`, exportée par le harnais à son
+  sous-script) est désormais la règle.
+- **Un prédicat de schéma ne tourne pas sur la carte ouverte** (`IsPin is a schematic predicate…`) : les
+  coordonnées de clic côté feuille se lisent avec le CLI headless sur le fichier, pas par `exec` sur la
+  carte.
+
+---
+
 ## 2026-11-29 (nuit, 4) — E3 : tracer et éditer le cuivre, la largeur demandée aux règles ✅
 
 **Mandat.** Carte `t_950e8f51`, troisième du chantier « éditeur PCB » : « tracer et éditer pistes et vias,
