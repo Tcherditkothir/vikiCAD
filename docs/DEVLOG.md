@@ -58,9 +58,10 @@ AVEC décors pendant le glissement (`a3-02-pendant.png`, 205 103 octets) et la m
 (seuil exigé 500) — le composant peint là où il allait atterrir, à caméra et réticule identiques. Un dhash 8×8 valait 0 pour ces deux images : trop grossier pour un fantôme de composant,
 d'où le comptage de pixels au seuil de 12 niveaux.
 
-**Compteurs.** Suite debug **689 cas · 680 verts · 9 sautés · 13 208 assertions · 0 échec** (avant :
-682 / 673 / 9 / 13 120 ; +7 cas, +86 assertions, et +2 assertions de la table d'alias qui parcourt le
-registre des commandes). Release : **689 cas · 680 verts · 9 sautés · 13 210 assertions · 0 échec**.
+**Compteurs.** Suite **689 cas · 680 verts · 9 sautés · 13 210 assertions · 0 échec**, mesurée à
+l'identique en debug et en release sur l'arbre fusionné (avant : 682 / 673 / 9 / 13 120 ; +7 cas,
++86 assertions dans `tests/test_pcb_drag.cpp`, et +4 assertions de la table d'alias qui parcourt le
+registre des commandes — `PCBDRAG` et `GRIDSNAP` y ajoutent deux entrées).
 `build/release` reconstruit (la carte exige que le lanceur du bureau, qui exécute release, porte le
 geste). Harnais `pcb-drag-proof.sh` : **50/50 vertes en debug ET en release** (mêmes chiffres, mêmes
 captures).
