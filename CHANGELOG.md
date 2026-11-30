@@ -30,8 +30,9 @@
   37 rules in force, 15 classes, 1 applied set — the same numbers `PCBRULES`
   prints; the inspector's winner equals `PCBRULES NET`'s; setting the Width rule
   to 5 mm turns `PCBDRC` from 0 into 400 violations and one undo restores both
-  the digest and the verdict. Suite: 628 cases / 624 passed / 4 skipped /
-  12 427 assertions.
+  the digest and the verdict. `gui-smoke.sh` is green (451/451 checks, 34 of them
+  the new `e4:` block). Suite: 643 cases / 639 passed / 4 skipped / 12 604
+  assertions.
 - **PCB routing (E3): lay and edit copper, with the board's own rules as the only
   source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
   [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line
