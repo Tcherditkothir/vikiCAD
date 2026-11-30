@@ -120,7 +120,11 @@ QString keymapChord(const QString& text)
             rest = key.mid(3);
         if (!rest.isEmpty()) {
             keypad = true;
-            while (rest.startsWith(QLatin1Char('+')) || rest.startsWith(QLatin1Char('-')))
+            // "-" and "+" ARE the key when they stand alone: only strip a separator
+            // when something follows it ("numpad-plus", "numpad--"). Stripping the
+            // lone one made "Numpad-" an unreadable chord that vanished silently.
+            while (rest.size() > 1
+                   && (rest.startsWith(QLatin1Char('+')) || rest.startsWith(QLatin1Char('-'))))
                 rest = rest.mid(1);
             if (rest.compare(QLatin1String("plus"), Qt::CaseInsensitive) == 0)
                 rest = QStringLiteral("+");
@@ -204,7 +208,11 @@ KeyBinding owned(const char* action, const char* label, const char* chord, const
 Keymap Keymap::builtin()
 {
     Keymap k;
-    auto add = [&k](KeyBinding b) { if (!b.chord.isEmpty() || b.status == KeyStatus::Gap) k.m_bindings.push_back(std::move(b)); };
+    // EVERY row is kept, even one whose chord could not be read: a row that
+    // disappears because its combination was unparsable is a shortcut that is missing
+    // without anyone saying so. A built-in with an empty chord on an implemented row
+    // is reported below, and the unit tests refuse it outright.
+    auto add = [&k](KeyBinding b) { k.m_bindings.push_back(std::move(b)); };
 
     // ------------------------------------------------ standard editor keys (MainWindow)
     add(owned("editor.new", "New", "Ctrl+N", "NEW", "File"));
@@ -533,8 +541,14 @@ QString Keymap::report() const
                      .arg(b.altiumChord,
                           (b.status == KeyStatus::Gap
                                ? QStringLiteral("  GAP — %1").arg(b.note)
-                               : (b.note.isEmpty() ? QString()
-                                                   : QStringLiteral("  note — %1").arg(b.note))));
+                               : (b.chord.isEmpty()
+                                      ? QStringLiteral("  UNREADABLE — the combination '%1' "
+                                                       "could not be read: this shortcut is NOT "
+                                                       "bound")
+                                            .arg(b.altiumChord)
+                                      : (b.note.isEmpty()
+                                             ? QString()
+                                             : QStringLiteral("  note — %1").arg(b.note)))));
     }
     if (!m_issues.empty()) {
         lines << QStringLiteral("issues:");

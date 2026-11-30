@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **Keyboard: one declarative keymap aligned on Altium 18, and no combination inside a
+  widget (E6).** `core/cmd/Keymap.{h,cpp}` holds the only chord literals in the program;
+  it is seeded on first run to `~/.config/VikiCAD/keymap.json` (or `$VIKICAD_KEYMAP`),
+  editable by hand, and read by the command layer, the canvas and the menus — a rebind
+  moves the key, the menu entry and the gesture together, no recompile. Each row cites
+  the Altium documentation page it was read from. Two actions on one chord are **refused
+  by name** and both lose the combination (two QActions on one chord fire neither — the
+  historic dead Ctrl+Z); a row Altium documents but vikiCAD cannot honour is a `gap` with
+  its reason, listed by `KEYS` and in the Route menu, never a key that moves in silence.
+  `KEYS` (the table), `KEYS <action>` (one row, with its source) and `KEYS RELOAD`
+  (re-read the file without restarting). `PCBROUTE` gains the mid-gesture keywords the
+  Altium keys feed — `NEXTLAYER`/`PREVLAYER` (step the board's own copper, dropping a
+  via), `ANGLE`, `WIDTH` (mm, or the rule's `MIN`/`PREF`/`MAX` sources), `PROPS` and
+  `HOTKEYS` — and `SNAP` accepts `TOGGLE`. In the GUI: `Shift+W` width, `Shift+Space`
+  corner mode, `3` width source, `Tab` properties, `Backspace` take-back, numpad `+`/`-`/`*`
+  layer change with via (a bare `+`/`-`/`*` is accepted too, X11 does not always report the
+  keypad), `Ctrl+L` the board's copper list, `Shift+E` object snapping, `Shift+F1` the
+  shortcuts valid at this stage, outside a gesture `Ctrl+W` routing and `Ctrl+M` distance.
+  No bare letter is a shortcut (`L` stays the `LINE` alias), so typing is never stolen. A
+  `Route` menu built from the table shows every chord, the écarts included, and the
+  context menu is the keyboard one (Menu key / Shift+F10 — a right click stays Enter).
+  `query ui` now returns `menus`, `prompt`, `commandBar` and `log` so a harness reads what
+  the window says instead of screenshotting it. Measured with real X11 keystrokes
+  (`scripts/pcb-keymap-bench.sh`): 35 checks, all green. Reference table for humans:
+  `docs/KEYMAP.md`.
+
 - **PCB routing (E3): lay and edit copper, with the board's own rules as the only
   source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
   [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line

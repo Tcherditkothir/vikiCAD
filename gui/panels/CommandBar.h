@@ -24,6 +24,18 @@ public:
     void setCompletions(const QStringList& names);
     // AutoCAD-style: typing anywhere lands here (focus + insert the chars).
     void beginTyping(const QString& seed);
+    // What is currently typed in the input field. Read-only, for the keyboard
+    // harness: "a key that is not a shortcut landed in the command bar" is a claim
+    // that needs the field, not a screenshot of it.
+    QString inputText() const;
+    // The prompt line the active command is asking at ("Next point on ..."). A
+    // keyboard harness needs to know WHICH stage a key landed in; reading it off a
+    // screenshot is guessing.
+    QString promptText() const;
+    // The last `n` lines of the command history — what the program SAID, read
+    // rather than screenshotted. A refusal ("segment not laid — …") is a message;
+    // a harness that cannot read it can only guess why nothing happened.
+    QStringList historyTail(int n) const;
     // When the predicate returns true, Space submits like Enter (it stays a
     // real space while a command is asking for free text).
     void setSpaceSubmits(std::function<bool()> predicate)
