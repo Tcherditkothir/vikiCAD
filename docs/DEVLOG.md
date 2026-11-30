@@ -4,6 +4,53 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — OUTILLAGE : la passe de mise à jour entre dans le dépôt (`scripts/`) ✅
+
+**Ce qui manquait.** La passe reproductible (`pull` → build → suite → gui-smoke → fraîcheur des
+binaires → preuve métier → rapport) existait et était prouvée, mais elle vivait dans
+`~/.local/bin` : rien de versionné, donc rien pour `bigb-programmer-vikicad-02`, et une
+réinstallation l'efface. Elle est maintenant dans le dépôt, à côté de `scripts/gui-smoke.sh`.
+
+**Le portage, mesuré.**
+
+- Défaut `--repo` = la racine du clone qui CONTIENT le script (`scripts/..`) : plus aucun chemin
+  de home dans le fichier (`grep -c '/home/lex' scripts/vikicad-maj.sh` → 0).
+- Document témoin : AUCUN par défaut. `--proof` sans `--doc` refuse en rc=2 ; sans `--doc`, seule
+  la preuve géométrie est jouée et le rapport écrit la LIMITE « aucune preuve sur un format
+  métier » — un board Altium de référence n'a pas sa place dans le code source.
+- Dépendances déclarées dans l'en-tête et vérifiées AVANT toute action par `need` : `git`, `cmake`,
+  `ninja`, `python3`, `stat`, `flock`, `timeout`, plus `xvfb-run` SEULEMENT si gui-smoke doit
+  tourner (`--verify` et `--no-smoke` n'en ont pas besoin). `flock`, `ninja` et `timeout`
+  n'étaient pas vérifiés avant : ils le sont.
+- `--lock-wait` validé numérique ; le verrou est déplaçable par `VIKICAD_MAJ_LOCK` (le banc s'en
+  sert pour ne jamais voler le verrou d'une vraie passe).
+- L'aide ne dépend plus de numéros de ligne (`sed -n '2,40p'` → extraction jusqu'au repère
+  `PIÈGES ENCODÉS`) : éditer l'en-tête ne casse plus `--help`.
+- Code de sortie `2` (usage / dépendance absente) ajouté aux verdicts nommés.
+
+**Banc de non-régression des décisions git, porté lui aussi** — `scripts/tests-vikicad-maj.sh`,
+`--maj PATH` (forme positionnelle conservée) : dépôts jetables dans `/tmp`, aucun réseau.
+`10 PASS, 0 FAIL` en 14,6 s. Les 9 vérifications de la carte parente (non poussé, arbre sale,
+amont réécrit avec et sans preuve par reflog, `--accept-rewrite`, non-suivis intacts, `--verify`
+en retard, verrou) plus une neuve : `--proof` sans `--doc` → rc=2 nommé. Les cas 3 et 5 finissent
+en rc=8 et c'est ATTENDU : ces dépôts n'ont pas de `build/debug`, la passe s'arrête à la
+compilation APRÈS la décision git que le cas vérifie (écrit dans l'en-tête du banc).
+
+**Mesures sur le vrai clone.**
+
+- `scripts/vikicad-maj.sh --verify` AVANT rebuild : rc=8, « 1 étape(s) en attente » (les 3 commits
+  tirés de BigB avaient ajouté `tests/test_pcb_cross.cpp`) — le refus fonctionne depuis le dépôt.
+- Build : rc=0, 0 erreur, 5 avertissements, 23 étapes ; binaires datés 13:20:33 / 13:20:35 /
+  13:20:46 pour `vikicad-cli` / `vikicad` / `vikicad-tests`.
+- Suite : 784 cas, 748 passés, 36 sautés, 0 échoué ; 13867 assertions, 13867 passées.
+- 36 cas sautés = kits Altium de référence absents sur cette machine (antérieur à ce chantier,
+  nommé par le rapport, pas une régression).
+
+**Fichiers.** `scripts/vikicad-maj.sh` (nouveau), `scripts/tests-vikicad-maj.sh` (nouveau),
+`docs/AGENT.md` §1d, cette entrée. Aucune ligne de `core/`, `cli/`, `gui/` touchée.
+
+---
+
 ## 2026-11-30 — PCB-RT1 : franchir un obstacle (le blocage « ACROSS » mesuré en main) ✅
 
 **Mandat.** La vérification praticien du 2026-11-30 (carte `t_7f02f5e3`, dessinateur sur Vivi) rend ce

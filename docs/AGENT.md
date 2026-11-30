@@ -154,6 +154,71 @@ $CLI connect --timeout 900000 open big.vkd     # same thing, flag first
   window keeps running in the GUI: re-poll with `connect ping` + `query
   entities` to see the document it finished loading.
 
+### 1d. A reproducible update pass: `scripts/vikicad-maj.sh`
+
+A "bring the checkout up to date, then prove it still works" round is ONE command, not a
+dozen. The script is versioned in the repo, defaults to the checkout that contains it (no
+home-directory path baked in), and writes a text + JSON report to `/tmp`:
+
+```sh
+scripts/vikicad-maj.sh                 # full pass: refusal checks, git, build, suite, gui-smoke,
+                                       #   binary freshness, business proof, final state
+scripts/vikicad-maj.sh --verify        # 3.4 s on this machine: checks everything, mutates nothing
+scripts/vikicad-maj.sh --verify --with-tests --with-smoke
+```
+
+It REFUSES rather than repairs: a branch other than `main`, unpushed commits, a dirty
+tracked tree, a failed `fetch`, an upstream rewritten with no reflog proof (a backup branch
+is created BEFORE any `reset --keep`), and a `--verify` pass on a checkout that is behind
+or not compiled. Untracked files are compared by name+size+mtime before and after any
+sync: they are never silently replaced.
+
+**Exit codes** — read the number before the log; every one of them was produced on purpose:
+
+| rc | verdict | meaning |
+|---|---|---|
+| 0 | OK | build, suite, gui-smoke, proofs green; the three binaries newer than the newest source |
+| 2 | USAGE | bad option, missing dependency (named by `need`), or `--proof` without `--doc` |
+| 3 | REFUSED | git state: unpushed commits, dirty tracked tree, failed fetch, behind in `--verify` |
+| 4 | BUILD RED | `cmake --build` failed (last 25 lines of the log are in the report) |
+| 5 | SUITE RED | the unit suite failed or reported a failing case |
+| 6 | GUI-SMOKE RED | the harness returned non-zero or printed a `FAIL` line |
+| 7 | PROOF SILENT | the binary ran but the expected measurement was missing or `ok:false` |
+| 8 | STALE BINARIES | a binary is older than the newest source, or the tree is not compiled |
+| 9 | LOCKED | another pass holds `/tmp/vikicad-maj.lock` (`--lock-wait SEC`, default 1800) |
+
+**The trap this section exists to kill**: `vikicad-cli --version` prints `0.1.0`,
+hard-coded — that is not the version of the checkout, and it is not evidence of anything.
+The proof that a build is current is the DATE of the three binaries
+(`build/debug/cli/vikicad-cli`, `build/debug/gui/vikicad`,
+`build/debug/tests/vikicad-tests`): each must be NEWER than the newest source file. The
+script prints all three mtimes, compares them to the newest `.cpp/.h/.ui/CMakeLists.txt`
+and refuses with rc=8 when one loses. Never quote `--version` as a build proof.
+
+Invocation for a test card — the report path is the deliverable to cite:
+
+```sh
+scripts/vikicad-maj.sh --report /tmp/maj-$(date +%Y%m%d-%H%M).txt
+# after it, or before driving anything else, the cheap re-check:
+scripts/vikicad-maj.sh --verify --report /tmp/verify-$(date +%Y%m%d-%H%M).txt
+```
+
+Limits are NAMED in the report (`LIMITE:` lines), never absorbed into a green verdict:
+
+- no `--doc` given: only the default geometry proof runs (`RECT 0,0 40,30` +
+  `EXTRUDE 10 1` -> `volume=12000.0 mm3`); nothing is proved about a business format
+  (`.PcbDoc`, `.SchDoc`, Gerber). `--proof` without `--doc` refuses with rc=2 — the repo
+  ships no sample board on purpose.
+- reference Altium kits absent (`~/computer/pcbdoc-ref`, `~/computer/sch-ref`): test cases
+  and gui-smoke phases SKIP; the counts are printed, a skip is not a pass.
+- `--no-smoke`, `--offline`, `--verify` without `--with-tests`: the skipped phase is named
+  with what it would have covered.
+
+Dependencies, all checked before any action (absent -> rc=2, named): `git`, `cmake`,
+`ninja`, `python3`, `stat`, `flock`, `timeout`; `xvfb-run` only when gui-smoke will
+actually run. The regression bench for the git decisions sits next door:
+`scripts/tests-vikicad-maj.sh [--maj PATH]` — 10 checks on throwaway repos, no network.
+
 ---
 
 ## 2. Command grammar
