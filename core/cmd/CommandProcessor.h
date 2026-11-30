@@ -138,6 +138,9 @@ void registerPcbRulesCommands(CommandProcessor& processor);
 // PCB-A3 — PCBDRAG: the mouse gestures (component / segment / track end) with
 // no mouse, so a drag is replayable and provable (pcb/Drag.h).
 void registerPcbDragCommands(CommandProcessor& processor);
+// PCB-A4 — PCBPOLY: copper zones (create / edit the contour / rebuild the fill
+// against the effective clearances) — pcb/Polygon.h.
+void registerPcbPolyCommands(CommandProcessor& processor);
 // E6 — the declarative keymap (cmd/Keymap.h) and its read-out command, KEYS.
 void registerKeymapCommands(CommandProcessor& processor);
 // M3 — cross-select between the schematic and the board (SELECTPCB, SELECTSCH)

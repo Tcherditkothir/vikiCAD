@@ -4,6 +4,85 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-A4 : zones de cuivre — créer, éditer le contour, reconstruire avec les clearances ✅
+
+**Périmètre.** Carte `t_fea013ec`. `grep -i 'polygon|zone'` dans `core/cmd/CommandsPcb.cpp` ne rendait
+rien pour le PCB : aucune commande n'éditait une zone de cuivre. Or `S5M0PCBA1` porte des plans GND
+(14 régions `GND`, mesuré ici par `PCBINSPECT NET GND`), on savait les lire et les peindre, pas en
+créer, ni déplacer un sommet, ni régénérer le remplissage après un routage.
+
+**Livré.** `core/pcb/Polygon.{h,cpp}` — le modèle ET le moteur. Une zone est **ce que l'importeur écrit
+déjà** : `PolylineEntity` fermée de largeur 0, `pcb.role=region` (+ `region_hole` par découpe), donc
+cliquable de l'intérieur (`HitTest`), comptée comme cuivre (`PCBINSPECT NET`, `NETLIST`), vue par le
+ratsnest et la connectivité, peinte comme les pours importés — rien de neuf à apprendre aux
+consommateurs. Ce que l'entité ne portait pas, c'est le **contour** : il voyage dans le sac de tags de
+l'entité (`pcb.zone.contour`, tableau de `[x,y]`) — journalisé avec elle (un UNDO rend contour ET
+remplissage), persisté dans le `.vkd`, et invisible à l'exporteur Gerber (un contour n'est pas du
+cuivre). `core/cmd/CommandsPcbPoly.cpp` — `PCBPOLY <net> <couche> <pt>…` (créer), `MOVE|INSERT|REMOVE
+<zone> <i> [<pt>]` (éditer ; sans point = **geste** : la commande s'arme, demande le point et peint le
+contour édité en `0x00E5FF` via `previewAt`), `REBUILD [<net>]`, `LIST`, `SHOW <zone>`.
+`pcb/Drc.h requiredClearance()` expose la chaîne que `PCBDRC` résout (règle Clearance → priorité de set
+→ matrice) au lieu de la réécrire.
+
+**Le remplissage, et pourquoi il est calculé ainsi.** `fill = contour − cuivre de chaque autre net,
+gonflé par la clearance que la chaîne du board énonce pour la paire`. Le gonflement n'utilise AUCUN
+algorithme d'offset de polygone (qui se replie sur un pour concave) : un disque devient un disque plus
+grand, une piste une capsule plus grasse, un anneau plein lui-même **plus** une capsule de la clearance
+le long de chaque arête — c'est exactement la somme de Minkowski avec un disque, donc « tout ce qui est
+à moins de la clearance ». La soustraction est OCCT (`BRepAlgoAPI_Cut` sur des faces planaires, déjà
+lié à `vikicore`). Chaque sommet de sortie est quantifié au nanomètre et chaque anneau tourné pour
+commencer à son plus petit sommet : la même question posée deux fois répond les mêmes chiffres, ce qui
+est la condition de l'idempotence. Les arcs des capsules/disques sont des polygones **circonscrits**
+(48 côtés pour un disque) : l'obstacle n'est jamais sous-couvert, donc la clearance n'est jamais
+rognée sous la valeur exigée.
+
+**Preuves.** `tests/test_pcb_polygon.cpp`, 10 cas / 198 assertions : création (100 mm² de contour,
+100 mm² de remplissage, `PCBINSPECT NET` → `r1`, un UNDO/ REDO propre) ; morsure de clearance mesurée
+au micromètre (pastille VCC de rayon 0,5 à 0,05 mm au-delà de l'arête, règle 0,2 mm → le remplissage
+s'arrête à **9,8545** au lieu de 10, et perd la surface du segment circulaire : **99,9099 mm²**) ;
+`REBUILD` idempotent (deux appels, `changed:false`, digest du document et du net inchangés) ; sommet
+déplacé → digest GND bougé, digest VCC identique, un UNDO ramène le digest du document ; contour qui
+couvre une pastille d'un autre net → **refus nommé** (`the contour covers pad R1.1 of net VCC`), rien
+d'écrit ; refus nommés couche 41 / net inconnu / contour auto-sécant / sans aire ; **îlot orphelin
+nommé** (contour en deux lobes, barre coupée par une pastille VCC restée DEHORS du contour, 2 îlots,
+1 orphelin, conservé) ; `PCBPOLY` (créer / LIST / SHOW / MOVE / REBUILD) et le geste (aperçu = 4
+sommets, fermé, couleur 0x00E5FF, sommet au curseur) ; et le **round trip `.vkd`** — le contour
+revient avec l'entité, digest du net identique après rechargement. Suite complète : **708 cas · 699
+verts · 9 sautés · 14 452 assertions · 0 échec** (avant : 698/689/9/14 254), en debug **et** en release
+(`build/release` reconstruit). `gerber-ref-diff` : **32/32 vertes** (pire dhash 161, `S5M0PCBB1.TXT`,
+disques de perçage ; seuil 170).
+
+**Sur la vraie carte** (`S5M0PCBA1`, hors dépôt). `PCBPOLY LIST` → `0 zone(s) this editor owns, 293
+imported pour(s)` ; `PCBPOLY REBUILD` → `293 imported pour(s) kept` et **les 32 digests de net
+inchangés** (GND : `6feed2222386c532 → 6feed2222386c532`) ; `PCBINSPECT NET GND` y voit toujours
+`r14`. Création réelle : `PCBPOLY GND 1 170,55 172,55 172,57 170,57` → zone `Z1`, 4,0000 mm², digest
+GND `6feed222… → a888fa0e…`, une transaction. Refus réel : `PCBPOLY GND 1 165,44 168,44 168,47 165,47`
+→ `the contour covers pad C118.1 of net +5V_reg — refused`, digest inchangé, rien d'écrit.
+
+**Décisions nommées.**
+- **Un pour importé n'est PAS reconstruit, et c'est dit.** Son contour vit dans l'enregistrement
+  `Polygons6` du fichier, que ce document ne porte pas : rejouer un remplissage depuis un contour
+  qu'on n'a pas serait une devinette, et déplacerait un board que la référence CAM valide déjà.
+  `REBUILD` les compte (`293`) et l'écrit en clair.
+- **Un contour qui COUVRE du cuivre d'un autre net est refusé en le nommant** (règle de la carte :
+  « refusée en la nommant, pas corrigée en douce »). **Limite nommée** : un plan au-dessus d'une zone
+  routée n'est donc pas possible aujourd'hui — l'utilisateur doit tracer son contour autour du cuivre,
+  ou attendre un modifier `CLIP` qui découperait *et* nommerait ce qu'il a découpé. C'est un trou
+  assumé, pas un silence.
+- **Un îlot orphelin est conservé et nommé**, jamais supprimé en silence.
+
+**Pièges vécus.** (1) `zoneProp()` lisait les tags en `QString` : `pcb.layer` (un entier) revenait vide,
+`layer=0`, tous les objets filtrés — et l'îlot du net était déclaré orphelin à chaque `REBUILD`.
+Corrigé par des lecteurs typés (`zoneLayer`). Un tag typé lu en chaîne ne lève rien : il rend `0`.
+(2) `BRepExtrema_DistShapeShape` mesure des distances entre formes, pas l'appartenance : une pastille
+strictement à l'intérieur d'un îlot est « à 0,5 mm » — pour la connexité il faut `BRepAlgoAPI_Common`
+(aire commune > 0) **ou** un contact. (3) Le polygone circonscrit d'un disque de clearance fait mordre
+4,5 µm moins loin que le cercle exact : sous le quantum du fichier (25,4 µm), mais il faut l'écrire
+dans le test plutôt que d'élargir l'assertion en silence. (4) En test, `CommandProcessor` ne connaît
+aucune commande tant que `registerBuiltinCommands(proc)` n'est pas appelé. (5) Une commande qui demande
+`InputKind::Text` reçoit **la ligne entière** : c'est pourquoi `PCBPOLY GND 1 0,0 10,0 …` arrive d'un
+bloc, et pourquoi `MOVE … ` sans point doit rester non-strict pour s'armer.
+
 ## 2026-11-30 — PCB-A3 : glisser à la souris — composant, segment de piste, extrémité ✅
 
 **Périmètre.** Carte `t_879e64d5`. Le seul drag du canevas était le pan de vue (Espace) et le
