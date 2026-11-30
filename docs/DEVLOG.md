@@ -4,6 +4,69 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-A2b : le `.PcbDoc` gagne les records qu'on lui ajoute et qu'on lui retire ✅
+
+**Périmètre.** Carte `t_4d31b0e8`, suite de PCB-A2. L'écrivain de A2 appariait les records et les entités
+**par l'ordre du fichier** : un record par objet, dans l'ordre d'import. Dès que les comptes divergeaient, il
+**refusait** au lieu d'écrire un board amputé — honnête, mais cela fermait les gestes les plus courants :
+`PCBROUTE` (records ajoutés), `PCBTRACKDEL` (records retirés), `PCBGLOSS` (les deux). Il refusait aussi de
+réécrire l'origine `Components6` d'une part déplacée, qu'il nommait comme écart.
+
+**Livré.** `core/io/PcbDocWriter.{h,cpp}` — appariement record↔objet **par ce que l'objet décrit** (couche,
+extrémités, largeur, diamètre, couches de via : une clé d'entiers d'unités Altium comparée telle quelle),
+création d'un record neuf **cloné** d'un record du même stream et patché sur les seuls champs documentés par
+`PcbDocIo.h`, suppression d'un record dont l'objet a disparu, `Header` de storage réécrit avec le compte,
+origine/rotation `Components6` écrites, et **renommage de net** déduit des objets déjà appariés ·
+`queryjson::contentDigest()` + `vikicad-cli query FILE --content-digest` — le contenu trié, sans les `id`
+d'entités (un record ajouté décale légitimement l'`id` de tout ce qui suit au réimport) ·
+`Document::setPcbComponents` **journalisé** (`Change::Kind::Design`, slot `pcb_components`) et
+`placeAll()` qui décale l'origine avec les pastilles : un seul undo remet la géométrie *et* l'origine ·
+`tests/test_pcbdoc_write.cpp` (14 cas, 1 163 assertions sur ce fichier) · `scripts/pcbdoc-write-proof.sh`
+(trois étages de plus) · `docs/AGENT.md` §7g.
+
+**Comment un record et un objet se retrouvent.** Le même emplacement d'abord (un board non touché reste
+octet pour octet), puis la même signification ailleurs dans le fichier, puis, pour les types dont les champs
+sont inversibles (piste, via), les restes appariés **dans l'ordre** — c'est ce qui fait qu'un déplacement
+reste une réécriture et pas un delete+create, et donc que le digest d'entités du board édité survit. Ce qui
+reste : records supprimés, objets créés. Un record que le **lecteur** n'a jamais dessiné (sous-record trop
+court, arc de rayon nul — `addArc` sort avant de créer une entité) n'a pas de clé : il est **porté**, jamais
+supprimé, parce que « pas d'objet » n'est pas une preuve de suppression. Un arc n'est jamais patché (un arc
+édité est refusé) mais un arc supprimé suit son net ; un fill se crée par clonage, un fill **édité** est
+refusé (le lecteur n'a que le rectangle, la rotation ne vit que dans le record). Une pastille ou un texte
+ajouté/supprimé reste un refus nommé : une empreinte n'est pas une route.
+
+**Preuve 1 — les boards non touchés n'ont pas bougé.** 107/107 streams identiques à l'extraction 7-Zip sur
+`S5M0PCBA1`, 109/109 sur `S5M0PCBB1`, digests de document `6d3805503dca1e58…` et `6f0512e4…` inchangés,
+gerbers identiques (8 et 11 couches), `gerber-ref-diff.sh` **32 couches PASS, 0 FAIL**.
+
+**Preuve 2 — créer.** `PCBROUTE NET +5V_reg LAYER 1` (3 segments, 30 mil dans un couloir libre choisi par le
+harnais en mesurant l'air autour des autres nets) : l'export annonce `created 3 record(s) · deleted 0`,
+`PCBDRC` reste à **0 violation** (largeur et clearance), le board réimporté tient **1 522 entités** — les
+mêmes, à la résolution du fichier — et `7z` relit le conteneur avec `Tracks6 793 record(s), Header says 793`
+(`Vias6 113/113`, `Arcs6 23/23`).
+
+**Preuve 3 — supprimer.** `PCBTRACKDEL NET NetD10_1` : 2 records retirés, le réimport a le **même content
+digest** (`2dc3930886764469…`), et le net revient dans `PCBRATSNEST` avec **la même arête** des deux côtés
+(`objects=2 islands=2 edges=1`).
+
+**Preuve 4 — l'origine suit.** `REPOSITION` de `R104` d'un mil : dans le **fichier**, le `X` de `Components6`
+passe de `5173.2284mil` à `5174.2284mil` (exactement 1,0000 mil), `Y` ne bouge pas (`1519.6852mil`), et le
+board réimporté tient ses **1 519 entités** (pastilles et textes) à la grille du format. Côté document, la
+table suit dans la même transaction : `UNDO` la remet exactement (`test_pcbdoc_write.cpp`).
+
+**Compteurs.** Suite complète **689 cas · 680 verts · 9 sautés · 14 144 assertions · 0 échec** (debug et
+release ; avant : 682/673/9/13 120). `scripts/pcbdoc-write-proof.sh` : **32 PASS, ALL GREEN** (+ 32 couches
+refdiff). `build/release` reconstruit. Fusion sur `main` sans conflit.
+
+**Piège.** Un objet **créé** doit être posé sur la grille du format pour qu'un digest soit comparable : le
+`0,3 mm` d'un test n'est pas un entier de 1/10 000 mil, et le réimport rend `0,2999994`. Un `PCBROUTE` prend
+sa largeur dans la règle (0,2 mm) : le board est identique cuivre pour cuivre, mais pas à l'octet près dans
+les doubles. D'où deux instruments : `--digest` (état, place par place) pour un round trip fidèle,
+`--content-digest` pour un ajout/suppression, et, quand le geste n'est pas sur la grille, une comparaison
+d'entités **snappées à l'unité** — c'est ce que fait le harnais, et il le dit.
+
+---
+
 ## 2026-11-30 — PCB-A2 : écrire un `.PcbDoc`, ou le board qui ressort de l'éditeur ✅
 
 **Périmètre.** Carte `t_2d0bb60f`. `core/io/PcbDocIo.h` n'exposait que `looksLikePcbDoc()` et
