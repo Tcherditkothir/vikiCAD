@@ -78,6 +78,8 @@ add_library(vikicore STATIC
     pcb/Constraints.cpp
     pcb/CrossSelect.cpp
     pcb/Drc.cpp
+    pcb/LayerTable.cpp
+    pcb/Route.cpp
     pcb/Gloss.cpp
     query/Query.cpp
     query/Mask.cpp
