@@ -253,5 +253,37 @@ QString documentDigest(const Document& doc)
     return QString::fromLatin1(hash.result().toHex());
 }
 
+QString contentDigest(const Document& doc)
+{
+    QStringList parts;
+    parts.reserve(int(doc.drawOrder().size()));
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        QJsonObject obj = e->toJson();
+        // The LAYER travels as its NAME, not as the document's internal id: two
+        // documents read from the same board must compare equal even if their
+        // layer tables were built in another order. An id no layer answers for
+        // stays the raw number (and then differs, which is the honest answer).
+        const QJsonValue lid = obj.value(QStringLiteral("layer"));
+        if (const Layer* l = doc.layer(LayerId(lid.toInteger())))
+            obj[QStringLiteral("layer")] = l->name;
+        parts.append(QString::fromLatin1(e->typeName()) + QLatin1Char(':')
+                     + QString::fromLatin1(
+                         QJsonDocument(obj).toJson(QJsonDocument::Compact)));
+    }
+    // Sorted, so the order the objects were created in does not enter the hash —
+    // and so two documents that were built from the same records in another
+    // stream position still compare equal. Duplicates stay: the count matters.
+    parts.sort();
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    for (const QString& p : parts) {
+        hash.addData(p.toUtf8());
+        hash.addData("\n");
+    }
+    return QString::fromLatin1(hash.result().toHex());
+}
+
 } // namespace queryjson
 } // namespace viki

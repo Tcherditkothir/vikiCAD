@@ -93,6 +93,11 @@ public:
                      .arg(r.streamsIdentical));
         ctx.info(QStringLiteral("  records       %1 rewritten from the document")
                      .arg(r.recordsUpdated));
+        if (r.recordsCreated > 0 || r.recordsDeleted > 0)
+            ctx.info(QStringLiteral("  created       %1 record(s) · deleted %2 record(s) "
+                                    "(the storage Header follows)")
+                         .arg(r.recordsCreated)
+                         .arg(r.recordsDeleted));
         ctx.info(QStringLiteral("  bytes         %1 · sha256 %2").arg(r.bytes).arg(r.outDigest));
         if (!r.carried.isEmpty()) {
             ctx.info(QStringLiteral("  carried:"));

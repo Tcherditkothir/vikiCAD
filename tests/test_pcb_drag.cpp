@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonObject>
 
 #include <algorithm>
@@ -262,6 +263,54 @@ TEST_CASE("PCBDRAG: dragging an END follows PCBTRACKMOVE's propagation, and says
     CHECK(p2->vertices()[0].pos.x == Approx(12.0));
     // The other net's track, which merely TOUCHED the node, did not move.
     CHECK(p3->vertices()[0].pos.x == Approx(10.0));
+}
+
+TEST_CASE("PCBDRAG: a part carries its Components6 origin, and one undo restores it",
+          "[pcb][drag]")
+{
+    // The .PcbDoc WRITER reads the component table for the part ORIGIN (a sibling
+    // card made it journaled precisely so a moved part keeps its origin). A drag
+    // that shifted the pads and left the origin behind would hand the writer a
+    // board that contradicts its own copper, so the table moves in the SAME
+    // transaction and the same undo puts it back.
+    Board b;
+    b.doc.setPcbComponents(QJsonObject{
+        {QStringLiteral("version"), 1},
+        {QStringLiteral("components"),
+         QJsonArray{
+             QJsonObject{{QStringLiteral("designator"), QStringLiteral("U1")},
+                         {QStringLiteral("x"), 0.0},
+                         {QStringLiteral("y"), 0.0},
+                         {QStringLiteral("rotation"), 0.0}},
+             QJsonObject{{QStringLiteral("designator"), QStringLiteral("U2")},
+                         {QStringLiteral("x"), 20.0},
+                         {QStringLiteral("y"), 0.0},
+                         {QStringLiteral("rotation"), 0.0}},
+         }},
+    });
+    const QString before = queryjson::documentDigest(b.doc);
+    REQUIRE(b.doc.hasPcbComponents());
+
+    const pcb::DragPlan plan =
+        pcb::planComponentDrag(b.doc, QStringLiteral("U1"), {0.0, 0.0}, {10.0, 3.0});
+    REQUIRE(plan.ok);
+    REQUIRE(pcb::performDrag(b.doc, plan, false).plan.ok);
+
+    auto row = [&](const QString& ref) {
+        for (const QJsonValue& v : b.doc.pcbComponents().value(QStringLiteral("components")).toArray())
+            if (v.toObject().value(QStringLiteral("designator")).toString() == ref)
+                return v.toObject();
+        return QJsonObject{};
+    };
+    CHECK(row(QStringLiteral("U1")).value(QStringLiteral("x")).toDouble() == Approx(10.0));
+    CHECK(row(QStringLiteral("U1")).value(QStringLiteral("y")).toDouble() == Approx(3.0));
+    // A part that did not move keeps its origin exactly.
+    CHECK(row(QStringLiteral("U2")).value(QStringLiteral("x")).toDouble() == Approx(20.0));
+
+    b.doc.undo();
+    CHECK(queryjson::documentDigest(b.doc) == before);
+    CHECK(row(QStringLiteral("U1")).value(QStringLiteral("x")).toDouble() == Approx(0.0));
+    CHECK(row(QStringLiteral("U1")).value(QStringLiteral("y")).toDouble() == Approx(0.0));
 }
 
 TEST_CASE("PCBDRAG: what a press would grab is the rule the gesture uses", "[pcb][drag]")

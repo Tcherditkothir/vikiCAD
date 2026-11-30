@@ -3,6 +3,9 @@
 #include <algorithm>
 #include <cmath>
 
+#include <QJsonArray>
+#include <QJsonObject>
+
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "geom/GeomUtil.h"
@@ -113,6 +116,33 @@ QString objectLabel(const QString& net, int layer)
     return QStringLiteral("%1 on layer %2")
         .arg(net.isEmpty() ? QStringLiteral("(no net)") : net)
         .arg(layer);
+}
+
+// The component TABLE's origin follows the part. `pcb_components` rows carry the
+// Components6 X/Y the .PcbDoc names — the part's origin, not the pad-bbox centre
+// the drag computes — and the .PcbDoc WRITER reads that table. A drag that moved
+// the pads and left the origin behind would leave the board self-contradictory,
+// and the next EXPORTPCBDOC would say so. `Document::setPcbComponents` is
+// journaled, so this runs inside the caller's transaction: one undo puts the
+// geometry AND the origin back (CommandsCrossSelect::placeAll does the same for
+// REPOSITION).
+void shiftComponentOrigin(Document& doc, const QString& ref, const Vec2d& delta)
+{
+    if (ref.isEmpty() || !doc.hasPcbComponents())
+        return;
+    QJsonObject table = doc.pcbComponents();
+    QJsonArray rows = table.value(QStringLiteral("components")).toArray();
+    for (int r = 0; r < rows.size(); ++r) {
+        QJsonObject row = rows.at(r).toObject();
+        if (row.value(QStringLiteral("designator")).toString() != ref)
+            continue;
+        row[QStringLiteral("x")] = row.value(QStringLiteral("x")).toDouble() + delta.x;
+        row[QStringLiteral("y")] = row.value(QStringLiteral("y")).toDouble() + delta.y;
+        rows.replace(r, row);
+        table[QStringLiteral("components")] = rows;
+        doc.setPcbComponents(table);
+        return;
+    }
 }
 
 Vec2d nearestEnd(const PolylineEntity& p, const Vec2d& from, bool& atStart, double& distance)
@@ -534,6 +564,11 @@ bool applyDrag(Document& doc, const DragPlan& plan, DragPlan* written)
     out.entities = changed;
     if (!out.ok)
         out.error = QStringLiteral("nothing was moved");
+    // A part carries its table ORIGIN: the .PcbDoc writer reads `pcb_components`,
+    // so leaving it behind would make the board contradict its own pads. Written
+    // inside the same transaction (journaled), so one undo still restores all.
+    if (out.ok && plan.kind == DragKind::Component)
+        shiftComponentOrigin(doc, plan.ref, plan.delta);
     if (written)
         *written = out;
     return out.ok;

@@ -13,12 +13,15 @@
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "cmd/CommandProcessor.h"
 #include "io/PcbDocIo.h"
 #include "io/PcbDocWriter.h"
 #include "io/QueryJson.h"
 #include "io/altium/Cfb.h"
 #include "io/altium/CfbWriter.h"
 #include "pcb/ClearanceMatrix.h"
+#include "pcb/CrossSelect.h"
+#include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
 // A2 — the .PcbDoc WRITER, judged by the reader that already exists.
@@ -48,6 +51,57 @@ QString pcbRef(const char* board)
 }
 
 qint32 units(double mm) { return qint32(std::llround(mm / (0.0254 * 1e-4))); }
+
+// A coordinate the file can hold EXACTLY: `n` Altium units, as the reader
+// multiplies them. Anything else comes back from the file rounded to the nearest
+// unit, which is the format's resolution and not a writer error — so a test that
+// demands identical documents must speak in units, not in round millimetres.
+double grid(qint32 n) { return double(n) * (0.0254 * 1e-4); }
+
+// Snap every number of a document's entity JSON onto that grid, then digest.
+// WHY. The file stores integers of 1/10 000 mil, so a coordinate comes back
+// within HALF a unit of where it was put (2.54e-6 mm / 2). A gesture that moves a
+// part by a delta computed from a pad-bbox centre lands between two units, and no
+// writer can do better than the format allows: the honest question is then "is it
+// the same board at the board's own resolution", which is this digest.
+QJsonValue snapToGrid(const QJsonValue& v)
+{
+    if (v.isDouble())
+        return grid(qint32(std::llround(v.toDouble() / (0.0254 * 1e-4))));
+    if (v.isObject()) {
+        QJsonObject o;
+        const QJsonObject in = v.toObject();
+        for (auto it = in.begin(); it != in.end(); ++it)
+            o[it.key()] = snapToGrid(it.value());
+        return o;
+    }
+    if (v.isArray()) {
+        QJsonArray a;
+        for (const QJsonValue& x : v.toArray())
+            a.append(snapToGrid(x));
+        return a;
+    }
+    return v;
+}
+
+QString gridDigest(const Document& doc)
+{
+    QStringList parts;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        QJsonObject o = snapToGrid(e->toJson()).toObject();
+        const QJsonValue lid = o.value(QStringLiteral("layer"));
+        if (const Layer* l = doc.layer(LayerId(lid.toInteger())))
+            o[QStringLiteral("layer")] = l->name;
+        parts << QString::fromLatin1(e->typeName())
+                     + QString::fromLatin1(QJsonDocument(o).toJson(QJsonDocument::Compact));
+    }
+    parts.sort();
+    return QString::fromLatin1(
+        QCryptographicHash::hash(parts.join(QLatin1Char('\n')).toUtf8(),
+                                 QCryptographicHash::Sha256)
+            .toHex());
+}
 
 void put32(QByteArray& d, int v)
 {
@@ -119,6 +173,88 @@ QByteArray syntheticBoard(const QByteArray& header = "PCB 6.0 Binary File")
     return out;
 }
 
+// One fill record: type byte 6, then the 37-byte sub-record PcbDocIo.cpp reads
+// (layer, net, two corners, rotation). The reader draws it as the rectangle
+// between the corners, which is what a new fill has to come back as.
+QByteArray fillRecord(int layer, int net, Vec2d a, Vec2d b)
+{
+    QByteArray sub(37, '\0');
+    sub[0] = char(layer);
+    const auto w16 = [&sub](int at, int v) {
+        sub[at] = char(v & 0xFF);
+        sub[at + 1] = char((v >> 8) & 0xFF);
+    };
+    const auto w32 = [&sub](int at, int v) {
+        for (int i = 0; i < 4; ++i)
+            sub[at + i] = char((v >> (8 * i)) & 0xFF);
+    };
+    w16(3, net);
+    w16(5, 0xFFFF);
+    w16(7, 0xFFFF);
+    w32(9, -1);
+    w32(13, units(a.x));
+    w32(17, units(a.y));
+    w32(21, units(b.x));
+    w32(25, units(b.y));
+    QByteArray out;
+    out.append(char(6));
+    put32(out, sub.size());
+    out += sub;
+    return out;
+}
+
+// The same board plus ONE fill, so the fill cases have a record to clone (a
+// stream with no record at all cannot be built from, and says so).
+QByteArray syntheticBoardWithFill()
+{
+    std::vector<altium::CfbStreamBytes> streams;
+    QByteArray header(4, '\0');
+    header[0] = 1;
+    streams.push_back({QStringLiteral("FileHeaderSix"), QByteArray("PCB 6.0 Binary File")});
+    streams.push_back({QStringLiteral("Nets6/Header"), header});
+    streams.push_back({QStringLiteral("Nets6/Data"), asciiRecord("|NAME=GND")});
+    streams.push_back({QStringLiteral("Fills6/Header"), header});
+    streams.push_back({QStringLiteral("Fills6/Data"),
+                       fillRecord(1, 0, Vec2d{0.0, 20.0}, Vec2d{2.0, 22.0})});
+    QByteArray out;
+    QString error;
+    REQUIRE(altium::writeCfb(streams, out, error));
+    return out;
+}
+
+// A polyline track the way the editor's own route makes one.
+EntityId addTrack(Document& doc, const QString& net, int layer, LayerId layerId, Vec2d a,
+                  Vec2d b, double width)
+{
+    TransactionScope tx(doc, QStringLiteral("add track"));
+    auto pl = std::make_unique<PolylineEntity>(
+        std::vector<PolyVertex>{PolyVertex{a, 0.0}, PolyVertex{b, 0.0}}, false);
+    pl->setWidth(width);
+    pl->setLayerId(layerId);
+    pl->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("track"));
+    pl->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    pl->setExtraValue(QStringLiteral("pcb.net"), net);
+    const EntityId id = doc.addEntity(std::move(pl));
+    tx.commit();
+    return id;
+}
+
+quint32 headerCount(const QString& path, const QString& storage)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return 0;
+    altium::Cfb cfb;
+    QString err;
+    if (!cfb.open(f.readAll(), err))
+        return 0;
+    const QByteArray head = cfb.stream(storage + QStringLiteral("/Header"));
+    if (head.size() < 4)
+        return 0;
+    return quint32(quint8(head.at(0))) | (quint32(quint8(head.at(1))) << 8)
+           | (quint32(quint8(head.at(2))) << 16) | (quint32(quint8(head.at(3))) << 24);
+}
+
 void writeBytes(const QString& path, const QByteArray& bytes)
 {
     QFile f(path);
@@ -169,6 +305,7 @@ StreamDiff compareStreams(const QString& a, const QString& b)
             diff.missing.append(QStringLiteral("+") + path);
     return diff;
 }
+
 
 const Entity* firstWithRole(const Document& doc, const char* role)
 {
@@ -326,7 +463,8 @@ TEST_CASE("pcbdoc write: a moved track comes back from the file where it was put
     CHECK(queryjson::documentDigest(back) != before);
 }
 
-TEST_CASE("pcbdoc write: an added object is refused by name, not silently dropped", "[pcb][a2]")
+TEST_CASE("pcbdoc write: a track the editor ADDS becomes a record, and its Header says so",
+          "[pcb][a2]")
 {
     QTemporaryDir dir;
     REQUIRE(dir.isValid());
@@ -337,21 +475,220 @@ TEST_CASE("pcbdoc write: an added object is refused by name, not silently droppe
     PcbDocImportResult first = importPcbDoc(src);
     REQUIRE(first.ok);
     Document& doc = *first.document;
+    CHECK(headerCount(src, QStringLiteral("Tracks6")) == 2);
+    // Every number below sits on the format's own grid (1 unit = 1/10 000 mil):
+    // 7.62 mm = 300 mil, 0.254 mm = 10 mil. A value off that grid comes back
+    // rounded, which is the format's resolution, not this writer's error — the
+    // equality of a content digest has to be asked of numbers the board can hold.
+    // The layer id, the way the editor's route sets it (pcb/Route.cpp placeSegment):
+    // an entity whose layer is only a TAG is not the same document as the one the
+    // file reads back.
+    LayerId top = -1;
+    for (const EntityId id : doc.drawOrder())
+        if (doc.entity(id)->extra().value(QStringLiteral("pcb.layer")).toInt() == 1) {
+            top = doc.entity(id)->layerId();
+            break;
+        }
+    REQUIRE(top != LayerId(-1));
+    addTrack(doc, QStringLiteral("SIG"), 1, top, Vec2d{0.0, grid(3000000)},
+             Vec2d{grid(5000000), grid(3000000)}, grid(100000));
+    const QString afterEdit = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsUpdated == 0);   // nothing was edited in place
+    CHECK(w.recordsCreated == 1);   // one record was built
+    CHECK(w.recordsDeleted == 0);
+    // The storage's Header follows the record count: 7z l and the reader must agree.
+    CHECK(headerCount(out, QStringLiteral("Tracks6")) == 3);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    CHECK(second.stats.tracks == 3);
+    CHECK(second.document->entityCount() == doc.entityCount());
+    // SAME CONTENT: the created record reads back as the object that asked for it.
+    // (Not the id-and-order digest: a record the file did not have pushes every
+    // later entity to another id on the way back — that is `contentDigest`'s job.)
+    CHECK(queryjson::contentDigest(*second.document) == afterEdit);
+
+    bool found = false;
+    for (const EntityId id : second.document->drawOrder()) {
+        const Entity* e = second.document->entity(id);
+        const auto* pl = dynamic_cast<const PolylineEntity*>(e);
+        if (!pl || pl->vertices().size() != 2)
+            continue;
+        if (pl->vertices()[0].pos.y != grid(3000000))
+            continue;
+        found = true;
+        CHECK(e->extra().value(QStringLiteral("pcb.net")).toString() == QLatin1String("SIG"));
+        CHECK(e->extra().value(QStringLiteral("pcb.layer")).toInt() == 1);
+        CHECK(pl->vertices()[0].pos.x == 0.0);
+        CHECK(pl->vertices()[1].pos.x == grid(5000000));
+        CHECK(pl->width() == grid(100000));
+    }
+    CHECK(found);
+    // And the creation is SAID, not silent: the result names it.
+    CHECK_FALSE(w.named.isEmpty());
+    CHECK(w.carried.join(QLatin1Char('\n')).contains(QLatin1String("created")));
+}
+
+TEST_CASE("pcbdoc write: a track the editor DELETES takes its record and the count with it",
+          "[pcb][a2]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString src = dir.filePath(QStringLiteral("board.PcbDoc"));
+    const QString out = dir.filePath(QStringLiteral("board-deleted.PcbDoc"));
+    writeBytes(src, syntheticBoard());
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    EntityId victim = kInvalidEntityId;
+    for (const EntityId id : doc.drawOrder()) {
+        if (first.document->entity(id)->extra().value(QStringLiteral("pcb.role")).toString()
+            == QLatin1String("track")) {
+            victim = id;
+            break;
+        }
+    }
+    REQUIRE(victim != kInvalidEntityId);
     {
-        TransactionScope tx(doc, QStringLiteral("add"));
+        TransactionScope tx(doc, QStringLiteral("delete"));
+        REQUIRE(doc.removeEntity(victim));
+        tx.commit();
+    }
+    const QString afterEdit = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsDeleted == 1);
+    CHECK(w.recordsCreated == 0);
+    CHECK(headerCount(out, QStringLiteral("Tracks6")) == 1);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    REQUIRE(second.ok);
+    CHECK(second.stats.tracks == 1);
+    CHECK(queryjson::contentDigest(*second.document) == afterEdit);
+    // The copper that SURVIVED is untouched: same net, same ends, same width.
+    for (const EntityId id : second.document->drawOrder()) {
+        const auto* pl = dynamic_cast<const PolylineEntity*>(second.document->entity(id));
+        if (!pl)
+            continue;
+        CHECK(pl->vertices()[0].pos.y == Catch::Approx(5.0).margin(1e-6));
+        CHECK(pl->width() == Catch::Approx(0.2).margin(1e-6));
+    }
+}
+
+TEST_CASE("pcbdoc write: a fill the editor ADDS is cloned from a record of the stream",
+          "[pcb][a2]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString src = dir.filePath(QStringLiteral("fills.PcbDoc"));
+    const QString out = dir.filePath(QStringLiteral("fills-out.PcbDoc"));
+    writeBytes(src, syntheticBoardWithFill());
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    REQUIRE(first.stats.fills == 1);
+    Document& doc = *first.document;
+    {
+        TransactionScope tx(doc, QStringLiteral("add fill"));
+        auto pl = std::make_unique<PolylineEntity>(
+            std::vector<PolyVertex>{PolyVertex{Vec2d{grid(1600000), grid(8000000)}, 0.0},
+                                    PolyVertex{Vec2d{grid(3200000), grid(8000000)}, 0.0},
+                                    PolyVertex{Vec2d{grid(3200000), grid(9600000)}, 0.0},
+                                    PolyVertex{Vec2d{grid(1600000), grid(9600000)}, 0.0}},
+            true);
+        pl->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("fill"));
+        pl->setExtraValue(QStringLiteral("pcb.layer"), 1);
+        pl->setExtraValue(QStringLiteral("pcb.net"), QStringLiteral("GND"));
+        doc.addEntity(std::move(pl));
+        tx.commit();
+    }
+    const QString afterEdit = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsCreated == 1);
+    CHECK(headerCount(out, QStringLiteral("Fills6")) == 2);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    REQUIRE(second.ok);
+    CHECK(second.stats.fills == 2);
+    CHECK(queryjson::contentDigest(*second.document) == afterEdit);
+}
+
+TEST_CASE("pcbdoc write: an object the writer cannot turn into a record is refused, never "
+          "dropped",
+          "[pcb][a2]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString src = dir.filePath(QStringLiteral("board.PcbDoc"));
+    const QString out = dir.filePath(QStringLiteral("board-refused.PcbDoc"));
+    writeBytes(src, syntheticBoard());
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    {
+        // A LINE tagged as a track: it has no width, so no record can be written
+        // for it. Silence would be a board that lost the object.
+        TransactionScope tx(doc, QStringLiteral("add line"));
         auto line = std::make_unique<LineEntity>(Vec2d{1.0, 1.0}, Vec2d{2.0, 2.0});
         line->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("track"));
+        line->setExtraValue(QStringLiteral("pcb.layer"), 1);
+        line->setExtraValue(QStringLiteral("pcb.net"), QStringLiteral("GND"));
         doc.addEntity(std::move(line));
         tx.commit();
     }
 
     const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
     CHECK_FALSE(w.ok);
-    CHECK(w.error.contains(QLatin1String("REFUSES")));
-    CHECK(w.error.contains(QLatin1String("Tracks6/Data")));
-    CHECK(w.error.contains(QLatin1String("2")));
-    CHECK(w.error.contains(QLatin1String("3")));
+    CHECK(w.error.contains(QLatin1String("not a 2-point track")));
     CHECK_FALSE(QFileInfo::exists(out)); // a refused export writes nothing
+}
+
+TEST_CASE("pcbdoc write: an ARC the editor touches is still refused by name", "[pcb][a2]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString src = dir.filePath(QStringLiteral("board.PcbDoc"));
+    const QString out = dir.filePath(QStringLiteral("board-arc.PcbDoc"));
+    writeBytes(src, syntheticBoard());
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    {
+        // An arc is an outline in the document, not the record's centre/radius, so
+        // it can neither be created nor patched: named and refused.
+        TransactionScope tx(doc, QStringLiteral("add arc"));
+        std::vector<PolyVertex> verts;
+        for (int i = 0; i <= 16; ++i)
+            verts.push_back(PolyVertex{Vec2d{5.0 + 2.0 * std::cos(i * M_PI / 8.0),
+                                             5.0 + 2.0 * std::sin(i * M_PI / 8.0)},
+                                       0.0});
+        auto pl = std::make_unique<PolylineEntity>(std::move(verts), false);
+        pl->setWidth(0.2);
+        pl->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("arc"));
+        pl->setExtraValue(QStringLiteral("pcb.layer"), 1);
+        pl->setExtraValue(QStringLiteral("pcb.net"), QStringLiteral("GND"));
+        doc.addEntity(std::move(pl));
+        tx.commit();
+    }
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    CHECK_FALSE(w.ok);
+    CHECK(w.error.contains(QLatin1String("REFUSED")));
+    CHECK(w.error.contains(QLatin1String("arc")));
+    CHECK_FALSE(QFileInfo::exists(out));
 }
 
 TEST_CASE("pcbdoc write: another board version is refused by name", "[pcb][a2]")
@@ -385,6 +722,243 @@ TEST_CASE("pcbdoc write: the source file is never written over", "[pcb][a2]")
     CHECK_FALSE(w.ok);
     CHECK(w.error.contains(QLatin1String("never writes over")));
     CHECK(sha256OfFile(src) == srcSha);
+}
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: a ROUTE comes back from the file, entity for entity",
+          "[pcb][a2][board]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("routed.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary lib;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // The gesture: three segments from one end of an existing track, on its own
+    // net and layer — the shape PCBROUTE writes (force, because this case is about
+    // the FILE carrying them, not about the clearance engine).
+    Vec2d from;
+    QString net;
+    bool haveStart = false;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        const auto* pl = dynamic_cast<const PolylineEntity*>(e);
+        if (!pl || pl->vertices().size() != 2)
+            continue;
+        const QString n = e->extra().value(QStringLiteral("pcb.net")).toString();
+        if (n.isEmpty() || e->extra().value(QStringLiteral("pcb.layer")).toInt() != 1)
+            continue;
+        from = pl->vertices()[1].pos;
+        net = n;
+        haveStart = true;
+        break;
+    }
+    REQUIRE(haveStart);
+    const int before = first.stats.tracks;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        Vec2d p{grid(units(from.x)), grid(units(from.y))};
+        for (int i = 1; i <= 3; ++i) {
+            // 10 000 units = 1 mil, built as a PRODUCT so it is exactly on the
+            // format's grid (an addition of 0.0254 mm is not, in binary).
+            const Vec2d to{grid(units(p.x) + 10000), grid(units(p.y))};
+            const pcb::SegmentPlacement seg =
+                pcb::placeSegment(doc, p, to, 0.254, net, 1, true, classes, lib, matrix);
+            REQUIRE(seg.accepted);
+            p = to;
+        }
+        tx.commit();
+    }
+    const QString edited = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsCreated == 3);
+    CHECK(w.recordsDeleted == 0);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    CHECK(second.stats.tracks == before + 3);
+    CHECK(second.document->entityCount() == doc.entityCount()); // none lost, none doubled
+    CHECK(queryjson::contentDigest(*second.document) == edited);
+    // And the count the file states agrees with the records it holds.
+    CHECK(headerCount(out, QStringLiteral("Tracks6")) == quint32(second.stats.tracks));
+}
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: deleting a net's copper deletes its records", "[pcb][a2][board]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("stripped.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+
+    // The net PCBTRACKDEL NET takes away: the one with the most tracks, so the
+    // case is not a one-record accident.
+    QHash<QString, int> perNet;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("track"))
+            continue;
+        const QString n = e->extra().value(QStringLiteral("pcb.net")).toString();
+        if (!n.isEmpty())
+            perNet[n] += 1;
+    }
+    REQUIRE_FALSE(perNet.isEmpty());
+    QString victim;
+    int worst = 0;
+    for (auto it = perNet.constBegin(); it != perNet.constEnd(); ++it)
+        if (it.value() > worst) {
+            worst = it.value();
+            victim = it.key();
+        }
+    REQUIRE(worst > 1);
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBTRACKDEL"));
+        std::vector<EntityId> doomed;
+        for (const EntityId id : doc.drawOrder()) {
+            const Entity* e = doc.entity(id);
+            const QString role = e->extra().value(QStringLiteral("pcb.role")).toString();
+            if ((role == QLatin1String("track") || role == QLatin1String("via")
+                 || role == QLatin1String("arc"))
+                && e->extra().value(QStringLiteral("pcb.net")).toString() == victim)
+                doomed.push_back(id);
+        }
+        for (const EntityId id : doomed)
+            REQUIRE(doc.removeEntity(id));
+        tx.commit();
+    }
+    const QString edited = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsDeleted >= worst);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    REQUIRE(second.ok);
+    CHECK(queryjson::contentDigest(*second.document) == edited);
+    CHECK(headerCount(out, QStringLiteral("Tracks6")) == quint32(second.stats.tracks));
+    // The net is gone from the copper, and NOTHING ELSE moved.
+    for (const EntityId id : second.document->drawOrder()) {
+        const Entity* e = second.document->entity(id);
+        const QString role = e->extra().value(QStringLiteral("pcb.role")).toString();
+        if (role != QLatin1String("track") && role != QLatin1String("via")
+            && role != QLatin1String("arc"))
+            continue;
+        CHECK(e->extra().value(QStringLiteral("pcb.net")).toString() != victim);
+    }
+}
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: a REPOSITION carries the part's ORIGIN with its pads",
+          "[pcb][a2][board]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("moved-part.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+
+    // One part, moved by exactly 1 mil on x — one unit of the format's own grid.
+    const QString ref = QStringLiteral("R104");
+    const std::vector<pcb::BoardComponent> comps = pcb::boardComponents(doc);
+    const pcb::BoardComponent* c = pcb::findComponent(comps, ref);
+    REQUIRE(c != nullptr);
+    const Vec2d target{c->anchor.x + 0.0254, c->anchor.y};
+
+    // The origin the FILE carries, before the gesture: the record's X/Y text is
+    // the part's origin, and that is what has to move with the copper.
+    QJsonObject rowPre;
+    for (const QJsonValue& v : doc.pcbComponents().value(QStringLiteral("components")).toArray())
+        if (v.toObject().value(QStringLiteral("designator")).toString() == ref)
+            rowPre = v.toObject();
+    REQUIRE_FALSE(rowPre.isEmpty());
+
+    SelectionSet sel;
+    CommandContext ctx(doc, sel);
+    CommandProcessor processor{ctx};
+    registerBuiltinCommands(processor);
+    ctx.crossSelection().set(QStringList{ref});
+    REQUIRE(processor.submit(QStringLiteral("REPOSITION %1,%2")
+                                 .arg(target.x, 0, 'f', 9)
+                                 .arg(target.y, 0, 'f', 9),
+                             true)
+                .ok);
+
+    // The document's own table followed the part (that is the editor's job; the
+    // writer's job is to write it).
+    QJsonObject rowBefore;
+    for (const QJsonValue& v : doc.pcbComponents().value(QStringLiteral("components")).toArray())
+        if (v.toObject().value(QStringLiteral("designator")).toString() == ref)
+            rowBefore = v.toObject();
+    REQUIRE_FALSE(rowBefore.isEmpty());
+    const QString edited = queryjson::contentDigest(doc);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsUpdated >= 1);
+    CHECK(w.carried.join(QLatin1Char('\n')).contains(QLatin1String("component origin")));
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    REQUIRE(second.ok);
+    // The origin came back where the part was put, and the pads and texts with it.
+    QJsonObject rowAfter;
+    for (const QJsonValue& v : second.document->pcbComponents()
+                                    .value(QStringLiteral("components"))
+                                    .toArray())
+        if (v.toObject().value(QStringLiteral("designator")).toString() == ref)
+            rowAfter = v.toObject();
+    REQUIRE_FALSE(rowAfter.isEmpty());
+    // `rowBefore` is the document's table AFTER the gesture; `rowPre` is what the
+    // file carried before it. The re-imported origin must equal the document's,
+    // and both must be one format grid step (1 mil = 0.0254 mm) from the old one.
+    const double xPre = rowPre.value(QStringLiteral("x")).toDouble();
+    const double yPre = rowPre.value(QStringLiteral("y")).toDouble();
+    const double x0 = rowBefore.value(QStringLiteral("x")).toDouble();
+    const double x1 = rowAfter.value(QStringLiteral("x")).toDouble();
+    const double y1 = rowAfter.value(QStringLiteral("y")).toDouble();
+    INFO("origin file-before " << xPre << "," << yPre << " doc-after " << x0 << " back "
+                               << x1 << "," << y1);
+    CHECK(std::abs(x0 - (xPre + 0.0254)) < 1e-6); // the editor moved the origin
+    CHECK(std::abs(x1 - x0) < 1e-6);              // the file carried it back exactly
+    CHECK(std::abs(y1 - yPre) < 1e-6);
+    // The pads and the texts came back where the document has them, at the
+    // resolution the board can hold (a REPOSITION delta is a pad-bbox subtraction,
+    // so it does not land on the integer grid; nothing can).
+    CHECK(gridDigest(*second.document) == gridDigest(doc));
+    (void) edited;
+
+    // And ONE UNDO puts the origin back with the copper: the component table is
+    // journaled (Document::setPcbComponents), so an undo cannot leave a board whose
+    // pads are back and whose part record still says it moved.
+    REQUIRE(processor.submit(QStringLiteral("UNDO"), true).ok);
+    double xUndo = 0.0;
+    for (const QJsonValue& v : doc.pcbComponents().value(QStringLiteral("components")).toArray())
+        if (v.toObject().value(QStringLiteral("designator")).toString() == ref)
+            xUndo = v.toObject().value(QStringLiteral("x")).toDouble();
+    CHECK(std::abs(xUndo - xPre) < 1e-9);
 }
 
 // ---------------------------------------------------------------------------

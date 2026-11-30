@@ -2209,7 +2209,7 @@ EXPORTPCBDOC <out.PcbDoc> [FROM <board.PcbDoc>]
 
 La source est celle que l'importateur a notée sur le document (méta `pcb_source`, persistée dans le `.vkd`,
 jamais la cible d'un `--save`) ; `FROM` en nomme une autre — le cas d'un board rechargé depuis un `.vkd`.
-Le contrat a deux étages :
+Le contrat a trois étages :
 
 1. **Round trip à l'identique.** Le conteneur est décomposé en streams ; tout stream dont aucun record n'a
    changé est réémis **à l'octet près** dans un conteneur neuf (MS-CFB v3 : FAT, arbre d'annuaire, mini
@@ -2217,15 +2217,28 @@ Le contrat a deux étages :
    nets, règles, classes, table des composants) et les **mêmes gerbers**.
 2. **Les modifications sortent.** Sont réécrits dans leur record : une piste (couche/net/extrémités/
    largeur), un via (net/position/diamètre/couches), une **pastille** (position — c'est ce que déplace un
-   `REPOSITION`), un texte (position/hauteur/rotation/chaîne) et une **règle** (champs + paramètres).
-   L'écriture est chirurgicale : le record garde son ordre de clés et tout ce que le modèle ne nomme pas
-   (`UNIQUEID`, table de largeurs par couche, …) survit tel quel.
+   `REPOSITION`), un texte (position/hauteur/rotation/chaîne), une **règle** (champs + paramètres) et
+   l'**origine `Components6`** d'une part déplacée (`X`/`Y` en mil, `ROTATION`). L'écriture est
+   chirurgicale : le record garde son ordre de clés et tout ce que le modèle ne nomme pas (`UNIQUEID`,
+   table de largeurs par couche, …) survit tel quel. `REPOSITION` déplace l'origine **dans le document**
+   (`Document::setPcbComponents` est journalisé : un seul undo remet la géométrie *et* l'origine).
+3. **Les records sont créés et supprimés.** Un record et un objet sont appariés **par ce qu'ils
+   décrivent**, plus par leur rang dans le fichier : `PCBROUTE` (records ajoutés), `PCBTRACKDEL`
+   (records retirés) et `PCBGLOSS` (les deux) passent. Le `Header` du storage suit le compte de records.
+   Un record neuf est **cloné** d'un record du même stream (de la même couche quand il en existe un) et
+   seuls les champs documentés par `PcbDocIo.h` sont réécrits : les octets que cet écrivain ne sait pas
+   interpréter restent ceux du board, pas des zéros inventés — conséquence dite à voix haute, un objet
+   créé n'est possible que dans un stream qui a déjà un record à cloner. Un **renommage de net** se lit
+   sur les objets déjà appariés (si tout ce qui était sur le net 7 s'appelle désormais `VCC_3V3`, le
+   record `Nets6` 7 prend ce nom et l'index garde son sens) ; deux noms pour un index sont un refus.
 
-**Ce qui n'est pas porté est nommé à chaque export** : l'origine `Components6` d'une part déplacée,
-l'appartenance `Classes6`, les tables `Nets6`/`Polygons6`, et `Arcs6`/`Fills6`/`Regions6` (un arc n'est pas
-reconstruit depuis la polyligne du lecteur). Et ce qui ne *peut pas* être porté est un **refus nommé**, pas
-une perte : un objet ajouté ou supprimé depuis l'import (les comptes de records et d'entités divergent), un
-redimensionnement de pastille, une chaîne hors Latin-1, un paramètre de règle absent du record, et un
+**Ce qui n'est pas porté est nommé à chaque export** : l'appartenance `Classes6` et les définitions de
+pour `Polygons6` (portées à l'octet près), et un arc qui n'est jamais *patché* — un arc édité est refusé
+(le lecteur n'a qu'une polyligne à 16 segments) mais un arc supprimé suit son net. Et ce qui ne *peut pas*
+être porté est un **refus nommé**, pas une perte : une pastille ou un texte ajouté/supprimé (une empreinte
+n'est pas une route : seuls les records de cuivre — piste/via/arc/fill — sont créés et supprimés), un
+redimensionnement de pastille, une chaîne hors Latin-1, un paramètre de règle absent du record, un objet
+auquel aucun record ne peut être bâti (une `LineEntity` taguée « track » n'a pas de largeur), et un
 `FileHeaderSix` qui n'est pas la trame mesurée « PCB 6.0 Binary File » (une autre version n'est pas
 devinée). Un export refusé **n'écrit aucun fichier**. La source est ouverte en lecture seule : un export sur
 sa propre source est refusé, aucun `.bak`.
@@ -2242,16 +2255,34 @@ $CLI open ~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc --exec "EXPORTPCBDOC /tmp/A1.Pc
 #   records       0 rewritten from the document
 #   bytes         2634240 · sha256 27f47192…
 #   named gaps (carried unchanged, not written back):
-#     Components6/Data: 49 record(s) carried unchanged — the ORIGIN/rotation of a moved part …
+#     Classes6/Data: 15 record(s) carried unchanged — a net-class membership edit …
 $CLI open /tmp/A1.PcbDoc --save-as /tmp/A1.vkd && $CLI query /tmp/A1.vkd --digest
 # le digest du board d'origine : 6d3805503dca1e58a47c96d52379e01e0fad7065a5d3529e8d37ca52e640b8c3
+
+# un vrai geste : trois segments routés deviennent trois records
+$CLI open ~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc \
+     --exec "PCBROUTE NET +5V_reg LAYER 1 <p1> <p2> <p3> <p4>" \
+     --exec "EXPORTPCBDOC /tmp/A1-routed.PcbDoc"
+#   created       3 record(s) · deleted 0 record(s) (the storage Header follows)
 ```
+
+**Deux digests, deux questions.** `query FILE --digest` répond « est-ce le même état, place par place » :
+c'est ce qu'un undo et un round trip fidèle doivent prouver, et il porte les `id` d'entités. `query FILE
+--content-digest` hache le **contenu** des entités, trié et **sans les `id`** : c'est le bon instrument dès
+qu'un objet est ajouté ou supprimé, parce qu'un record neuf décale légitimement l'`id` de toutes les
+entités suivantes au réimport — comparer les `id` là ferait échouer un board identique cuivre pour cuivre
+(`io/QueryJson.h`).
 
 **Preuve rejouable : `scripts/pcbdoc-write-proof.sh`.** Sur les deux boards : 7-Zip (juge tiers) extrait les
 deux conteneurs et les streams sont comparés un à un (107/107 sur PCBA1, 109/109 sur PCBB1), les gerbers du
 fichier réécrit sont comparés fichier par fichier à ceux du board d'origine, un `PCBTRACKMOVE` aligné sur
-la grille revient avec le **même digest** que le document édité, et les refus (autre version, écriture sur
-la source) sont exercés. `gerber-ref-diff.sh` est rejoué dans la même passe.
+la grille revient avec le **même digest** que le document édité. Puis, sur PCBA1 : un `PCBROUTE` de trois
+segments crée trois records (`PCBDRC` 0 violation), le board réimporté tient les mêmes entités **sur la
+grille du fichier** et chaque `Header` dit le compte de ses records ; `PCBTRACKDEL NET NetD10_1` retire
+deux records, le réimport a le **même content digest** et le net revient dans `PCBRATSNEST` avec la même
+arête ; `REPOSITION` de R104 d'un mil déplace le `X` de `Components6` **dans le fichier** de exactement
+1,0000 mil. Les refus (autre version, écriture sur la source) sont exercés. `gerber-ref-diff.sh` est rejoué
+dans la même passe.
 
 ### 7b. Measuring on gerbers (G2): MINDIST + DIM, CAM semantics
 

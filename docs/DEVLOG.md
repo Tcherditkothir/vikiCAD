@@ -58,10 +58,18 @@ AVEC décors pendant le glissement (`a3-02-pendant.png`, 205 103 octets) et la m
 (seuil exigé 500) — le composant peint là où il allait atterrir, à caméra et réticule identiques. Un dhash 8×8 valait 0 pour ces deux images : trop grossier pour un fantôme de composant,
 d'où le comptage de pixels au seuil de 12 niveaux.
 
-**Compteurs.** Suite **689 cas · 680 verts · 9 sautés · 13 210 assertions · 0 échec**, mesurée à
-l'identique en debug et en release sur l'arbre fusionné (avant : 682 / 673 / 9 / 13 120 ; +7 cas,
-+86 assertions dans `tests/test_pcb_drag.cpp`, et +4 assertions de la table d'alias qui parcourt le
-registre des commandes — `PCBDRAG` et `GRIDSNAP` y ajoutent deux entrées).
+**Compteurs.** Sur l'arbre fusionné (cette carte + la carte sœur PCB-A2b, `origin/main` `baa910d`) :
+**697 cas · 688 verts · 9 sautés · 14 243 assertions · 0 échec**, à l'identique en debug et en
+release. Ce que cette carte y ajoute : **8 cas / 95 assertions** (`tests/test_pcb_drag.cpp`) et
+4 assertions de la table d'alias qui parcourt le registre (`PCBDRAG`, `GRIDSNAP`) ; le reste vient de
+PCB-A2b. Avant les deux : 682 / 673 / 9 / 13 120.
+
+**L'origine `Components6` suit la pièce.** La carte sœur a rendu `Document::setPcbComponents`
+journalisée pour que « déplacer une pièce déplace son origine ». Un glissement qui aurait bougé les
+pastilles en laissant l'origine derrière lui aurait donné à l'écrivain `.PcbDoc` un board en
+contradiction avec son propre cuivre : `applyDrag` décale donc la ligne `designator` de `plan.delta`
+dans la MÊME transaction (donc le même undo), et `tests/test_pcb_drag.cpp` le vérifie — U1 passe à
+(10, 3), U2 reste à (20, 0), un undo remet U1 à (0, 0) **et** le digest d'origine.
 `build/release` reconstruit (la carte exige que le lanceur du bureau, qui exécute release, porte le
 geste). Harnais `pcb-drag-proof.sh` : **50/50 vertes en debug ET en release** (mêmes chiffres, mêmes
 captures).
@@ -72,6 +80,70 @@ les vias et arcs ne suivent pas un glissement de segment, ils le font refuser ; 
 pas de glissement de plusieurs objets sélectionnés à la fois.
 
 ---
+
+## 2026-11-30 — PCB-A2b : le `.PcbDoc` gagne les records qu'on lui ajoute et qu'on lui retire ✅
+
+**Périmètre.** Carte `t_4d31b0e8`, suite de PCB-A2. L'écrivain de A2 appariait les records et les entités
+**par l'ordre du fichier** : un record par objet, dans l'ordre d'import. Dès que les comptes divergeaient, il
+**refusait** au lieu d'écrire un board amputé — honnête, mais cela fermait les gestes les plus courants :
+`PCBROUTE` (records ajoutés), `PCBTRACKDEL` (records retirés), `PCBGLOSS` (les deux). Il refusait aussi de
+réécrire l'origine `Components6` d'une part déplacée, qu'il nommait comme écart.
+
+**Livré.** `core/io/PcbDocWriter.{h,cpp}` — appariement record↔objet **par ce que l'objet décrit** (couche,
+extrémités, largeur, diamètre, couches de via : une clé d'entiers d'unités Altium comparée telle quelle),
+création d'un record neuf **cloné** d'un record du même stream et patché sur les seuls champs documentés par
+`PcbDocIo.h`, suppression d'un record dont l'objet a disparu, `Header` de storage réécrit avec le compte,
+origine/rotation `Components6` écrites, et **renommage de net** déduit des objets déjà appariés ·
+`queryjson::contentDigest()` + `vikicad-cli query FILE --content-digest` — le contenu trié, sans les `id`
+d'entités (un record ajouté décale légitimement l'`id` de tout ce qui suit au réimport) ·
+`Document::setPcbComponents` **journalisé** (`Change::Kind::Design`, slot `pcb_components`) et
+`placeAll()` qui décale l'origine avec les pastilles : un seul undo remet la géométrie *et* l'origine ·
+`tests/test_pcbdoc_write.cpp` (14 cas, 1 163 assertions sur ce fichier) · `scripts/pcbdoc-write-proof.sh`
+(trois étages de plus) · `docs/AGENT.md` §7g.
+
+**Comment un record et un objet se retrouvent.** Le même emplacement d'abord (un board non touché reste
+octet pour octet), puis la même signification ailleurs dans le fichier, puis, pour les types dont les champs
+sont inversibles (piste, via), les restes appariés **dans l'ordre** — c'est ce qui fait qu'un déplacement
+reste une réécriture et pas un delete+create, et donc que le digest d'entités du board édité survit. Ce qui
+reste : records supprimés, objets créés. Un record que le **lecteur** n'a jamais dessiné (sous-record trop
+court, arc de rayon nul — `addArc` sort avant de créer une entité) n'a pas de clé : il est **porté**, jamais
+supprimé, parce que « pas d'objet » n'est pas une preuve de suppression. Un arc n'est jamais patché (un arc
+édité est refusé) mais un arc supprimé suit son net ; un fill se crée par clonage, un fill **édité** est
+refusé (le lecteur n'a que le rectangle, la rotation ne vit que dans le record). Une pastille ou un texte
+ajouté/supprimé reste un refus nommé : une empreinte n'est pas une route.
+
+**Preuve 1 — les boards non touchés n'ont pas bougé.** 107/107 streams identiques à l'extraction 7-Zip sur
+`S5M0PCBA1`, 109/109 sur `S5M0PCBB1`, digests de document `6d3805503dca1e58…` et `6f0512e4…` inchangés,
+gerbers identiques (8 et 11 couches), `gerber-ref-diff.sh` **32 couches PASS, 0 FAIL**.
+
+**Preuve 2 — créer.** `PCBROUTE NET +5V_reg LAYER 1` (3 segments, 30 mil dans un couloir libre choisi par le
+harnais en mesurant l'air autour des autres nets) : l'export annonce `created 3 record(s) · deleted 0`,
+`PCBDRC` reste à **0 violation** (largeur et clearance), le board réimporté tient **1 522 entités** — les
+mêmes, à la résolution du fichier — et `7z` relit le conteneur avec `Tracks6 793 record(s), Header says 793`
+(`Vias6 113/113`, `Arcs6 23/23`).
+
+**Preuve 3 — supprimer.** `PCBTRACKDEL NET NetD10_1` : 2 records retirés, le réimport a le **même content
+digest** (`2dc3930886764469…`), et le net revient dans `PCBRATSNEST` avec **la même arête** des deux côtés
+(`objects=2 islands=2 edges=1`).
+
+**Preuve 4 — l'origine suit.** `REPOSITION` de `R104` d'un mil : dans le **fichier**, le `X` de `Components6`
+passe de `5173.2284mil` à `5174.2284mil` (exactement 1,0000 mil), `Y` ne bouge pas (`1519.6852mil`), et le
+board réimporté tient ses **1 519 entités** (pastilles et textes) à la grille du format. Côté document, la
+table suit dans la même transaction : `UNDO` la remet exactement (`test_pcbdoc_write.cpp`).
+
+**Compteurs.** Suite complète **689 cas · 680 verts · 9 sautés · 14 144 assertions · 0 échec** (debug et
+release ; avant : 682/673/9/13 120). `scripts/pcbdoc-write-proof.sh` : **32 PASS, ALL GREEN** (+ 32 couches
+refdiff). `build/release` reconstruit. Fusion sur `main` sans conflit.
+
+**Piège.** Un objet **créé** doit être posé sur la grille du format pour qu'un digest soit comparable : le
+`0,3 mm` d'un test n'est pas un entier de 1/10 000 mil, et le réimport rend `0,2999994`. Un `PCBROUTE` prend
+sa largeur dans la règle (0,2 mm) : le board est identique cuivre pour cuivre, mais pas à l'octet près dans
+les doubles. D'où deux instruments : `--digest` (état, place par place) pour un round trip fidèle,
+`--content-digest` pour un ajout/suppression, et, quand le geste n'est pas sur la grille, une comparaison
+d'entités **snappées à l'unité** — c'est ce que fait le harnais, et il le dit.
+
+---
+
 ## 2026-11-30 — PCB-A2 : écrire un `.PcbDoc`, ou le board qui ressort de l'éditeur ✅
 
 **Périmètre.** Carte `t_2d0bb60f`. `core/io/PcbDocIo.h` n'exposait que `looksLikePcbDoc()` et
@@ -1125,136 +1197,3 @@ liste à part sous M6 et qui est livrée par M5b.
 | **M5b** | `t_6495b723` | matrice de clearance par **paire** d'objets et par couche, dernier maillon du DRC | 7 paires éprouvées une à une (0,12 mm contre 0,20 mm détectée, 0,26 mm épargnée) ; non-régression PCBA1 + PCBB1 : **0 violation**, 131 075 / 150 702 paires, **paire la plus proche 0,1016 mm inchangée** | `7dea55a` |
 | **M5c** | `t_2489ea4b` | contraintes posées depuis le schéma, transportées par le document, conflits **nommés** | directive = `TextEntity` ordinaire portant `sch.con…` ; conflit `0,0500` contre `0,1016` nommé, jamais moyenné | `d98df07` |
 | **M4** | `t_8f6fa9f2` | `core/query` : lexer + parseur + **25 prédicats**, masque réversible, `QUERY`/`FILTER` porte unique | 11 requêtes recoupées contre `NETLIST PCB` sur deux cartes réelles (202 pads, 47 GND…) ; masque 0 → 47 → 0 avec **digest de visibilité identique** `d59b13a7…` ; `InNet('VBAT' And` → `syntax error at 13`, jeton `And` | `fdc1d9a` |
-| **M3** | `t_5ddafaf5` | cross-select schéma↔PCB, placement dans l'**ordre de sélection**, `CLASSPCB` | **42 broches GND → 29 désignateurs**, 28 présents sur la carte, écart nommé (`VREG-5V` / `VREG_5V`) ; `C3 C1 C2` → (20,20) (40,20) (60,20) ; `REPOSITION`/`ARRANGE` en une transaction, **un seul undo** (digest avant/après identique) | `ddf43f5` |
-| **M7** | `t_b87d2f2e` | gloss/retracing gardé (`core/pcb/Gloss`), `PCBGLOSS [MERGE] [DEV <mm>] [WHERE]` | PCBA1 **400 → 274 segments**, **247 → 120 coins**, 1456,304 → **1439,227 mm (−17,076)**, DRC **0 → 0** (plus proche 0,1016 mm), **ancres 126 → 126**, undo → digest initial `78678575…` | `045286a` |
-
-**CHANGELOG.** Rien ajouté : les cinq livraisons y sont déjà avec leurs chiffres, et l'entrée M7 dit déjà
-« the last item of R1's top five ». Une seconde formulation du même fait serait une redondance à maintenir.
-
-**Ce que ce jalon ne dit pas.** Le reste de l'inventaire R1 (M2, M6, M8-M12) reste ouvert, aux priorités que
-R1 leur donne ; « supérieur à KiCad 9 » n'est acquis que sur ces cinq gestes, chacun avec sa mesure. La
-vérification porte sur l'état de `main` au `4e9aeb5` : toute carte ultérieure reprend la mesure, pas ce texte.
-
----
-
-## 2026-11-29 (nuit) — M7 : gloss / retracing d'une sélection de routes, sans violation DRC ✅
-
-**Périmètre.** Carte `t_b87d2f2e`, branche `bigb/pcb-gloss`. Troisième et dernière voie de l'ordre
-M4 → M3 → M7, item **M7** du top 5 de R1 (`docs/manques-altium-vs-kicad9-2026-11-29.md`) : le
-**gloss/retracing** qu'Altium fait avec Ctrl+Alt+G et que KiCad 9 n'a pas du tout (« Cleanup Tracks &
-Vias » est un traitement par lot grossier, la 9.0 n'ajoute que le drag multi-traces). La carte ferme le
-top 5. Aucun `.PcbDoc` écrit, rien de CAM, aucune zone retouchée.
-
-**Une seule opération, deux effets, et une longueur qui ne peut pas augmenter.** Un coude est un nœud où
-exactement deux segments du même net, de la même couche et de la même largeur se rencontrent. Le gloss
-remplace la paire par la **corde** entre leurs extrémités lointaines. Par l'inégalité triangulaire
-`|P1−P2| ≤ |P1−N| + |N−P2|`, la longueur **ne peut pas croître** — ce n'est donc pas une vérification,
-c'est une propriété — et un nœud colinéaire (angle à 180°) perd un **faux coin** et un segment sans
-déplacer un seul atome de cuivre. Les deux moitiés du gloss sortent de la même évaluation ;
-`GlossOptions::straightenCorners = false` ne fait que restreindre aux nœuds colinéaires (l'option `MERGE`
-de la commande).
-
-**Ce qu'il refuse, chaque refus compté et nommé** (`core/pcb/Gloss.{h,cpp}`) :
-1. **Nœuds ancrés.** Un nœud qui touche un pad, un via, un arc, un fill ou **une autre piste** est
-   intouchable : couper là détacherait la route (une piste qui finit au centre d'un pad et repart en
-   diagonale cesserait de toucher le pad). Ces nœuds **sont** la topologie : ils sont comptés avant et
-   après, et les deux ensembles doivent être égaux — c'est la preuve, pas une affirmation.
-2. **Contact intérieur.** Du cuivre *autre* que les deux segments qui les touche ailleurs qu'aux deux
-   bouts de la corde (un via du même net traversé par la piste, un pad du même net posé sur le chemin) :
-   refusé. Mesuré sur PCBA1 : 27 refus de ce type, dont le via `+3V3_reg` à 0,05 mm du rail qu'il alimente.
-3. **Pours.** Le DRC existant dessine les régions en **contours** et ne les mesure pas : « aucune nouvelle
-   violation DRC » est donc *aveugle* aux plans. Le gloss ajoute sa propre interdiction — une corde ne
-   traverse pas le contour d'une région d'un autre net sur la même couche — sinon un « gloss » couperait
-   le plan GND en silence. 98 refus sur PCBA1, 91 sur PCBB1.
-4. **Clearance.** Chaque corde candidate est mesurée par `pcb::probeSegment` (`core/pcb/Drc.{h,cpp}`), qui
-   emprunte **exactement** la même chaîne que `PCBDRC` (règle Clearance → priorité de jeu → matrice de
-   clearance) et la même distance. La sonde ne mute rien : une candidate refusée laisse le document
-   identique au bit près (prouvé par le digest). 168 refus sur PCBA1.
-5. **Corridor.** Une corde ne s'écarte pas de plus de **1 mm** du coin qu'elle remplace
-   (`DEV <mm>`, 0 = pas de plafond). Sans ce plafond, le plus court chemin entre les extrémités de deux
-   longs segments est une diagonale en travers de la carte : c'est un **re-routage**, pas un gloss.
-   137 refus sur PCBA1 — et c'est ce plafond qui fait que les 121 retouches acceptées sont des
-   découpes locales, pas des diagonales de 50 mm.
-6. **Paires différentielles.** Un net déclaré dans une paire (Classes6 KIND=6, S5/S6) est **laissé
-   intact** et nommé : retoucher un seul net d'une paire est précisément le « dépareillage
-   silencieux » que R1 reproche, et maintenir le couplage est un autre travail (M7b). Les deux cartes de
-   référence ne déclarent qu'une classe intégrée vide, donc aucun net n'est concerné — le cas est prouvé
-   par un banc synthétique.
-
-**Preuves, chiffres bruts** (CLI, `PCBGLOSS WHERE IsTrack`, 4 s) :
-
-| Carte | segments | coins (libres) | longueur | DRC | ancres |
-|---|---|---|---|---|---|
-| S5M0PCBA1 (400 pistes nettées) | 400 → **274** (−126) | 247 → **120** (libres 215 → 88) | 1456,304 → **1439,227 mm** (−17,076) | **0 → 0** (width 0/0, clearance 0/0, plus proche 0,1016 mm) | 126 → 126 ✅ |
-| S5M0PCBB1 (361 pistes nettées) | 361 → **299** (−62) | 210 → **148** (libres 189 → 126) | 1874,900 → **1863,352 mm** (−11,548) | **0 → 0** | 96 → 96 ✅ |
-
-PCBA1 : 5 fusions de colinéaires + 121 cordes en 5 passes ; refus 168 clearance · 98 pour · 27 contact
-intérieur · 137 hors corridor. PCBB1 : 1 fusion + 61 cordes ; 103 · 91 · 0 · 171.
-
-**Topologie — et une nuance qu'il faut dire.** `NETLIST PCB` avant/après : **32 nets, 202 pads (44 sans
-net), les mêmes `designator.pad` net par net** (le rapport est identique ligne à ligne sur les pads). Ce
-qui change est le **nombre d'objets de cuivre par net** (+3V3_reg : 79 → 59 objets) — c'est le but même du
-gloss, et le remplacer par une égalité serait mentir. La préservation de la connectivité est donc portée
-par deux mesures distinctes : les pads par net (identiques) et les **nœuds d'ancrage** (126 → 126,
-ensemble identique), c'est-à-dire les points où le cuivre de la sélection rencontre quelque chose qu'il
-ne possède pas.
-
-**Un seul undo ramène le document à son hash initial.** `78678575cce42a9d…` (import) →
-`837424dcda2f6492…` (après gloss) → **`78678575cce42a9d…`** (après `UNDO`), sha256 complet du document
-canonique. Ce n'était pas gratuit : le journal d'undo réinsérait une entité supprimée **à la fin** de
-l'ordre de dessin (`core/doc/Document.cpp`), donc le digest différait après undo de toute commande qui
-supprime (`ERASE` compris). `Change` porte maintenant l'index d'ordre de dessin et le journal le restaure
-des deux côtés (undo et redo) ; c'est ce qui rend la phrase « un seul undo » vraie au lieu de presque
-vraie.
-
-**Commande** (`core/cmd/CommandsPcb.cpp`, `CommandProcessor` unique, donc CLI + IPC + barre de commandes
-de la GUI) : `PCBGLOSS [MERGE] [DEV <mm>] [WHERE <requête>]` — sans argument, elle travaille sur la
-sélection courante ; `WHERE` utilise le langage de requête de M4 ; `DEV` règle le corridor ; `MERGE`
-restreint aux jonctions colinéaires. Les objets **masqués** (M4) sont non éditables et refusés par
-compte. Elle publie l'avant/après complet (segments, coins, longueur, refus nommés, ancres, paires) **et**
-le verdict DRC des deux côtés, puis les deux digests.
-
-**Piège vécu.** Le premier passage a « amélioré » 160 pistes de 615 mm en une seule commande : le scope
-`IsTrack And InNet('')` avait attrapé les **390 pistes d'artwork sans net** (sérigraphie mécanique), que
-le gloss traitait comme des routes. Deux corrections : une piste sans net n'est jamais glossable (elle
-reste un ancrage), et le contrôle d'ancrage/contact filtre désormais par **couche** (`74` = pad
-traversant) — sans ça, une ligne de sérigraphie croisant une piste en 2D comptait comme un contact et
-faisait refuser 481 candidats au lieu de 27.
-
-**Suite** : 617 cas · **608 verts** · 9 sautés · **11 622 assertions** · 0 échec (base 608/599/9/11501).
-Aucun test existant n'a été affaibli ; `Drc.cpp` a été refactoré (collecte des objets et résolution de la
-chaîne extraites en fonctions partagées) et la suite comme les deux cartes rendent exactement les mêmes
-chiffres qu'avant.
-
----
-
-## 2026-11-29 (nuit) — M3 : cross-select schéma↔PCB et placement piloté depuis le schéma ✅
-
-**Périmètre.** Carte `t_5ddafaf5`, branche `bigb/sch-pcb-crossselect`. Deuxième voie de l'ordre M4 → M3 → M7,
-item **M3** du top 5 de R1 (`docs/manques-altium-vs-kicad9-2026-11-29.md`) : le **cross-select continu** et le
-**placement conduit par le schéma**. Altium : Shift+Ctrl+X (sélection bidirectionnelle dynamique multi-objets),
-`Tools » Select PCB Components`, `Reposition Selected Components` qui place **dans l'ordre de sélection**,
-`Arrange Within Rectangle`, classe PCB créée depuis une sélection de schéma. KiCad 9 : cross-probing ponctuel,
-rien de tout cela. Aucun `.SchDoc` ni `.PcbDoc` écrit, rien de CAM.
-
-**Le problème réel, dit avant le code.** vikiCAD ouvre **un document par fenêtre** : il n'y a pas « deux
-documents ouverts » entre lesquels un mode GUI continu circulerait. L'état partagé est donc rendu **explicite**
-au lieu d'être implicite — une liste **ordonnée** de désignateurs, construite d'un côté (une requête sur la
-feuille), appliquée de l'autre (la carte ouverte), hachable et lisible en CLI/IPC. C'est la contrepartie
-headless d'un mode, et elle est plus vérifiable qu'un surlignage.
-
-**Un composant de carte n'est pas une entité, et son ancre est une définition.** S5 importe un `.PcbDoc` comme
-un dessin 2D plat : `pcb.comp` sur chaque pad et sur le texte de désignateur, aucune entité « footprint ».
-`core/pcb/CrossSelect.{h,cpp}` définit donc le composant comme l'**ensemble** des entités qui portent
-`pcb.comp`, et son **ancre** comme le centre de la bbox des **pads** (le texte ne déplace pas le centre, sinon
-la largeur du texte décalerait le composant). Toutes les sorties publient l'ancre : la définition est
-vérifiable sur le dessin, pas à croire.
-
-**L'ordre est l'état.** `CrossSelection` est une liste ordonnée, dédoublonnée, dont le digest est un sha256 sur
-`ref\n` **dans l'ordre**. Deux sélections des mêmes membres dans un ordre différent n'ont pas le même digest —
-et c'est correct, elles placent différemment. La liste triée est publiée à côté (`as a set (sorted)`) pour les
-comparaisons d'ensembles, sans jamais servir au placement.
-
-**Les ensembles se construisent avec M4, pas à la main.** `SELECTPCB <sch> WHERE <requête>` passe par
-`query::parse` + `query::run` sur la feuille chargée par le dispatch `openFileAny` (le même que le CLI et la
-GUI) : « sélectionner le bloc U3+C* » est une expression reproductible, et une faute de syntaxe est signalée
