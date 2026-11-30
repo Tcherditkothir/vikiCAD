@@ -5,6 +5,7 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 
 #include "doc/EntitiesEx.h"
 #include "doc/Entity.h"
@@ -1529,6 +1530,9 @@ public:
     Step start(CommandContext& ctx) override
     {
         m_haveModel = loadDesign(ctx, m_classes, m_lib, m_matrix);
+        // PCB-C2: the journal depth this gesture starts from — Escape after a gloss
+        // undoes exactly the steps this route pushed, and never one more.
+        m_undoDepthAtStart = ctx.doc().undoDepth();
         return Step::cont(
             InputKind::Text,
             QStringLiteral("PCBROUTE [NET <name>] [LAYER <n>] [ANGLE 45|90] [WIDTH <mm>] "
@@ -1538,8 +1542,19 @@ public:
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
     {
-        if (v.kind == InputValue::Kind::Cancel)
+        if (v.kind == InputValue::Kind::Cancel) {
+            abandonRoute(ctx);
             return Step::cancelled();
+        }
+
+        // PCB-C2 — anything that is NOT the gloss-scope key leaves the gloss state:
+        // Altium's Tab belongs to the gloss only while the gloss is what you just did.
+        // Typing anything else (a point, WIDTH, ANGLE, BACK…) puts Tab back on the
+        // properties prompt, exactly as before this card.
+        if (!(v.kind == InputValue::Kind::Keyword
+              && (v.text.compare(QLatin1String("PROPS"), Qt::CaseInsensitive) == 0
+                  || v.text.compare(QLatin1String("TAB"), Qt::CaseInsensitive) == 0)))
+            m_glossLive = false;
 
         if (!m_parsed) {
             const QString text = v.kind == InputValue::Kind::Text ? v.text.trimmed() : QString();
@@ -1600,18 +1615,39 @@ public:
                 return Step::cont(InputKind::Text, widthPrompt(ctx));
             }
             // E6 — Altium's Tab: the properties of the object being placed, changed
-            // on the fly, without leaving the gesture.
-            if (k == QLatin1String("PROPS") || k == QLatin1String("TAB"))
+            // on the fly, without leaving the gesture. PCB-C2 overloads it exactly where
+            // Altium does: while the gloss is the last thing this gesture did, Tab is the
+            // gloss-scope key (whole net, then its other layers). Type PROPERTIES to
+            // reach the panel at that moment — the route keeps running either way.
+            if (k == QLatin1String("PROPS") || k == QLatin1String("TAB")) {
+                if (m_glossLive)
+                    return widenGloss(ctx);
                 return props(ctx);
+            }
+            if (k == QLatin1String("PROPERTIES")) {
+                m_glossLive = false;
+                return props(ctx);
+            }
+            // PCB-C2 — Altium's Ctrl+Shift+G: retrace the copper this gesture has laid,
+            // IN PLACE, without leaving the route. "GLOSS" alone applies at the scope in
+            // force; "GLOSS ROUTE|NET|LAYERS" (or NEXT) names it.
+            if (k == QLatin1String("GLOSS") || k == QLatin1String("GLOSSING")) {
+                m_pendingGloss = true;
+                return Step::cont(InputKind::Text, glossPrompt());
+            }
             // E6 — Altium's Shift+F1: what MAY I press at this stage?
             if (k == QLatin1String("HOTKEYS") || k == QLatin1String("HELP"))
                 return hotkeys(ctx);
             if (k == QLatin1String("END") || k == QLatin1String("DONE"))
                 return finish(ctx);
             ctx.info(QStringLiteral("\"%1\" is not an option here — VIA <layer>, NEXTLAYER, "
-                                    "PREVLAYER, ANGLE, WIDTH, CONFLICT, PROPS, HOTKEYS, BACK, or "
-                                    "Enter to end").arg(v.text));
+                                    "PREVLAYER, ANGLE, WIDTH, CONFLICT, GLOSS, PROPS, HOTKEYS, "
+                                    "BACK, or Enter to end").arg(v.text));
             return Step::cont(InputKind::Point, prompt());
+        }
+        if (m_pendingGloss) {
+            m_pendingGloss = false;
+            return applyGlossOption(ctx, v);
         }
         if (m_pendingWidth) {
             m_pendingWidth = false;
@@ -1716,13 +1752,16 @@ private:
 
     QString prompt() const
     {
-        return QStringLiteral("Next point on %1/%2%3 or [VIA <layer>/BACK]:")
+        return QStringLiteral("Next point on %1/%2%3%4 or [VIA <layer>/BACK]:")
             .arg(m_req.net.isEmpty() ? QStringLiteral("(no net)") : m_req.net)
             .arg(pcb::pcbLayerField(m_req.layer))
             .arg(m_req.conflict == pcb::ConflictMode::Stop
                      ? QString()
                      : QStringLiteral(" · conflict %1")
-                           .arg(pcb::conflictModeName(m_req.conflict)));
+                           .arg(pcb::conflictModeName(m_req.conflict)))
+            .arg(m_glossLive ? QStringLiteral(" · gloss %1 (Tab widens)")
+                                   .arg(glossScopeName(m_glossScope))
+                             : QString());
     }
 
     QString interactiveHelp() const
@@ -1731,8 +1770,11 @@ private:
                               "or a double-click ends the route, Escape abandons it; VIA <layer> "
                               "changes layer (a via is put down), BACK takes back the last "
                               "segment, CONFLICT cycles how a conflict is resolved (Altium's "
-                              "Shift+R). The whole route is ONE transaction: one undo takes it "
-                              "all back.");
+                              "Shift+R), GLOSS retraces the copper laid so far without leaving "
+                              "the route (Altium's Ctrl+Shift+G; Tab then widens the scope to the "
+                              "whole net, then to its other layers). The route is ONE transaction "
+                              "— one undo takes it all back — until a gloss, which is a step of "
+                              "its own so that one undo brings back the copper as you drew it.");
     }
 
     int currentAngle(CommandContext& ctx)
@@ -1920,6 +1962,269 @@ private:
                               return QString();
                           }()));
         return Step::cont(InputKind::Point, prompt());
+    }
+
+    // ---- PCB-C2: the gloss, LIVE, inside the running route --------------------
+    //
+    // Altium's Ctrl+Shift+G retraces the copper just laid ("après le routage manuel
+    // d'un bus, un geste remet les traces au propre"). It runs HERE — in the open
+    // gesture, on the same CommandProcessor, through pcb/Gloss.h — so the guardrail
+    // is exactly the one M7 proved: every candidate chord is measured against the
+    // board's own rule chain, pads/vias/arcs are anchors, and the anchor set has to
+    // be the same before and after.
+    //
+    // THE ROUTE IS NOT INTERRUPTED. Net, layer, width, corner mode, conflict mode and
+    // the point the route has reached all stay exactly as they were: the next click
+    // lays the next hop of the SAME route.
+    //
+    // WHAT DOES CHANGE IS THE JOURNAL, deliberately: the copper laid so far is
+    // committed FIRST and the gloss then runs in a transaction of its own, so ONE
+    // UNDO brings back precisely the copper the hand had drawn (the card's digest
+    // criterion). The gesture therefore stops being "one undo" the moment a gloss
+    // happens — the report says so, and Escape still abandons the WHOLE route
+    // (abandonRoute) instead of leaving the pre-gloss copper behind.
+    //
+    // THE SCOPE, and Altium's Tab:
+    //   ROUTE   the copper THIS gesture has laid (the default: the gesture is about
+    //           what you just drew);
+    //   NET     every track, arc and via of the net on the route's layer;
+    //   LAYERS  the whole net on every layer.
+    // Ctrl+Shift+G applies at the scope in force; Tab — while the gloss is the last
+    // thing the gesture did — widens it and re-applies, in Altium's order and wrapping
+    // round. The interactive-routing page documents Tab as the gloss-scope key.
+    enum class GlossScope { Route, Net, Layers };
+
+    static QString glossScopeName(GlossScope s)
+    {
+        switch (s) {
+        case GlossScope::Route:
+            return QStringLiteral("ROUTE");
+        case GlossScope::Net:
+            return QStringLiteral("NET");
+        case GlossScope::Layers:
+            return QStringLiteral("LAYERS");
+        }
+        return QStringLiteral("ROUTE");
+    }
+
+    QString glossPrompt()
+    {
+        return QStringLiteral("Gloss scope [ROUTE/NET/LAYERS/NEXT] — now %1 (ROUTE = the copper "
+                              "this gesture has laid; NET = the whole net on this layer; "
+                              "LAYERS = the whole net on every layer):")
+            .arg(glossScopeName(m_glossScope));
+    }
+
+    Step applyGlossOption(CommandContext& ctx, const InputValue& v)
+    {
+        if (v.kind == InputValue::Kind::Cancel) {
+            abandonRoute(ctx);
+            return Step::cancelled();
+        }
+        const QString t = v.kind == InputValue::Kind::Text ? v.text.trimmed().toUpper() : QString();
+        if (t == QLatin1String("ROUTE") || t == QLatin1String("GESTURE"))
+            m_glossScope = GlossScope::Route;
+        else if (t == QLatin1String("NET"))
+            m_glossScope = GlossScope::Net;
+        else if (t == QLatin1String("LAYERS") || t == QLatin1String("ALL"))
+            m_glossScope = GlossScope::Layers;
+        else if (!(t.isEmpty() || t == QLatin1String("NEXT") || t == QLatin1String("CYCLE"))) {
+            ctx.info(QStringLiteral("PCBROUTE GLOSS: '%1' is not ROUTE, NET, LAYERS or NEXT — "
+                                    "nothing was glossed")
+                         .arg(t));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        return runGloss(ctx);
+    }
+
+    Step widenGloss(CommandContext& ctx)
+    {
+        m_glossScope = m_glossScope == GlossScope::Route
+                           ? GlossScope::Net
+                           : (m_glossScope == GlossScope::Net ? GlossScope::Layers
+                                                              : GlossScope::Route);
+        return runGloss(ctx);
+    }
+
+    // What the gloss of this gesture covers, read from the DOCUMENT (draw order) and
+    // never from a count the gesture keeps: a scope that names ids which no longer
+    // exist would gloss nothing and say nothing.
+    std::vector<EntityId> glossScopeIds(CommandContext& ctx)
+    {
+        std::vector<EntityId> ids;
+        if (m_glossScope == GlossScope::Route) {
+            for (const EntityId id : m_laid)
+                if (ctx.doc().entity(id))
+                    ids.push_back(id);
+            return ids;
+        }
+        for (const EntityId id : ctx.doc().drawOrder()) {
+            const Entity* e = ctx.doc().entity(id);
+            if (!e)
+                continue;
+            const QJsonObject& x = e->extra();
+            const QString role = x.value(QStringLiteral("pcb.role")).toString();
+            if (role != QLatin1String("track") && role != QLatin1String("arc")
+                && role != QLatin1String("via"))
+                continue;
+            if (x.value(QStringLiteral("pcb.net")).toString() != m_req.net)
+                continue;
+            // A via is an ANCHOR under either wide scope — the gloss never moves one —
+            // so it is in scope on purpose and the report counts it as such. The layer
+            // test is what tells NET (this layer) from LAYERS (every layer), and it is
+            // about the copper the gloss could actually retrace.
+            if (m_glossScope == GlossScope::Net && role != QLatin1String("via")
+                && x.value(QStringLiteral("pcb.layer")).toInt(0) != m_req.layer)
+                continue;
+            ids.push_back(id);
+        }
+        return ids;
+    }
+
+    Step runGloss(CommandContext& ctx)
+    {
+        if (m_laid.empty()) {
+            ctx.info(QStringLiteral("PCBROUTE GLOSS: nothing has been laid yet — the gloss "
+                                    "retraces copper, so lay a segment first (the route is still "
+                                    "running)"));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        if (m_req.net.isEmpty()) {
+            ctx.info(QStringLiteral("PCBROUTE GLOSS: this route carries no net, and only a net "
+                                    "is a route — nothing to gloss (the route is still running)"));
+            return Step::cont(InputKind::Point, prompt());
+        }
+        const std::vector<EntityId> ids = glossScopeIds(ctx);
+        if (ids.empty()) {
+            ctx.info(QStringLiteral("PCBROUTE GLOSS: the %1 scope holds nothing on net %2 — "
+                                    "nothing to gloss (the route is still running)")
+                         .arg(glossScopeName(m_glossScope), m_req.net));
+            return Step::cont(InputKind::Point, prompt());
+        }
+
+        // What THIS gesture laid, captured before the gloss: after it, a deleted id is
+        // gone from the document and its role cannot be read any more.
+        QHash<EntityId, bool> viaByLaid;
+        for (const EntityId id : m_laid) {
+            const Entity* e = ctx.doc().entity(id);
+            viaByLaid.insert(id, e && e->extra().value(QStringLiteral("pcb.role")).toString()
+                                      == QLatin1String("via"));
+        }
+
+        // THE JOURNAL: the copper laid so far becomes its own step, then the gloss gets
+        // one. One UNDO therefore brings back the route as it was drawn.
+        if (ctx.doc().inTransaction())
+            ctx.doc().commitTransaction();
+
+        const pcb::DrcReport drcBefore = pcb::runDrc(ctx.doc(), m_classes, m_lib, m_matrix);
+        pcb::GlossOptions options; // straighten corners, 1 mm corridor, 8 passes
+        pcb::GlossReport rep;
+        {
+            TransactionScope tx(ctx.doc(), QStringLiteral("PCBGLOSS"));
+            rep = pcb::glossBoard(ctx.doc(), ids, m_classes, m_lib, m_matrix, options);
+            if (rep.merges + rep.straightenings > 0)
+                tx.commit();
+            else
+                tx.rollback(); // nothing changed: no empty step in the journal
+        }
+
+        // A segment the gloss fused away is no longer the gesture's: dropping it from
+        // m_laid is what keeps BACK from naming a ghost.
+        for (const EntityId gone : rep.deleted) {
+            const auto it = std::find(m_laid.begin(), m_laid.end(), gone);
+            if (it == m_laid.end())
+                continue;
+            if (viaByLaid.value(gone, false))
+                m_vias = std::max(0, m_vias - 1);
+            else
+                m_segments = std::max(0, m_segments - 1);
+            m_laid.erase(it);
+        }
+
+        const pcb::DrcReport drcAfter = pcb::runDrc(ctx.doc(), m_classes, m_lib, m_matrix);
+        QString source;
+        switch (m_glossScope) {
+        case GlossScope::Route:
+            source = QStringLiteral("the copper this route has laid on net %1 (%2 object(s))")
+                         .arg(m_req.net)
+                         .arg(ids.size());
+            break;
+        case GlossScope::Net:
+            source = QStringLiteral("the whole net %1 on layer %2 (%3 object(s))")
+                         .arg(m_req.net)
+                         .arg(m_req.layer)
+                         .arg(ids.size());
+            break;
+        case GlossScope::Layers:
+            source = QStringLiteral("the whole net %1 on every layer (%2 object(s))")
+                         .arg(m_req.net)
+                         .arg(ids.size());
+            break;
+        }
+        for (const QString& line : pcb::glossToText(rep, source).split(QLatin1Char('\n')))
+            ctx.info(line);
+        ctx.info(QStringLiteral("  DRC         %1 violation(s) before → %2 after")
+                     .arg(drcBefore.totalViolations())
+                     .arg(drcAfter.totalViolations()));
+        if (drcBefore.totalViolations() == 0 && drcAfter.totalViolations() == 0)
+            ctx.info(QStringLiteral("  the gloss introduced no DRC violation (0 before, 0 after)"));
+        else if (drcAfter.totalViolations() > drcBefore.totalViolations())
+            ctx.info(QStringLiteral("  WARNING: the gloss ADDED %1 violation(s) — this is a bug, "
+                                    "run PCBDRC to name them")
+                         .arg(drcAfter.totalViolations() - drcBefore.totalViolations()));
+
+        const bool changed = rep.merges + rep.straightenings > 0;
+        m_glossLive = true;
+        m_glossApplied = true;
+        ctx.info(QStringLiteral("PCBROUTE: %1 on the %2 scope — the route is STILL RUNNING at "
+                                "(%3, %4), its net, layer and width unchanged")
+                     .arg(changed ? QStringLiteral("gloss done")
+                                  : QStringLiteral("the gloss changed nothing (see above)"),
+                          glossScopeName(m_glossScope))
+                     .arg(m_prev.x, 0, 'f', 3)
+                     .arg(m_prev.y, 0, 'f', 3));
+        ctx.info(QStringLiteral("  %1")
+                     .arg(m_glossScope == GlossScope::Route
+                              ? QStringLiteral("Tab widens the gloss to the whole net, then to "
+                                               "its other layers; PROPERTIES opens the panel")
+                              : (m_glossScope == GlossScope::Net
+                                     ? QStringLiteral("Tab widens the gloss to the net's other "
+                                                      "layers; PROPERTIES opens the panel")
+                                     : QStringLiteral("Tab comes back to the copper of this "
+                                                      "gesture; PROPERTIES opens the panel"))));
+        return Step::cont(InputKind::Point, prompt());
+    }
+
+    void onCancel(CommandContext& ctx) override { abandonRoute(ctx); }
+
+    // PCB-C2 — Escape after a gloss. The gloss commits the route's copper as a step of
+    // its own, so rolling back the open transaction no longer drops the route. Every
+    // step THIS gesture pushed is undone, and the report counts them, so "Escape
+    // abandons the route" stays true whether a gloss happened or not. Idempotent: a
+    // cancel can arrive twice (an InputValue::Cancel and then the processor's own).
+    void abandonRoute(CommandContext& ctx)
+    {
+        if (ctx.doc().inTransaction())
+            ctx.doc().rollbackTransaction();
+        if (!m_glossApplied)
+            return;
+        int undone = 0;
+        while (ctx.doc().undoDepth() > m_undoDepthAtStart && undone < 64) {
+            if (ctx.doc().undo().isEmpty())
+                break;
+            ++undone;
+        }
+        // Nothing of this gesture is left to unwind, whatever channel asks again.
+        m_glossApplied = false;
+        m_glossLive = false;
+        m_laid.clear();
+        m_segments = 0;
+        m_vias = 0;
+        if (undone > 0)
+            ctx.info(QStringLiteral("PCBROUTE: the route was abandoned — %1 journal step(s) "
+                                    "undone (the gloss had split it), so the board is back as it "
+                                    "was before the first segment")
+                         .arg(undone));
     }
 
     QString widthPrompt(CommandContext& ctx)
@@ -2385,6 +2690,15 @@ private:
     bool m_pendingAngle = false;
     bool m_pendingProps = false;
     bool m_pendingConflict = false;
+    // PCB-C2 — the live gloss: the pending "GLOSS" prompt, whether Altium's Tab is the
+    // gloss-scope key right now (the gloss is the last thing the gesture did), whether
+    // this route has a gloss in its journal at all (what Escape has to unwind), and the
+    // scope in force.
+    bool m_pendingGloss = false;
+    bool m_glossLive = false;
+    bool m_glossApplied = false;
+    GlossScope m_glossScope = GlossScope::Route;
+    int m_undoDepthAtStart = 0;
     WidthMode m_widthMode = WidthMode::Preferred;
     int m_pendingViaLayer = 0;
     Vec2d m_prev;

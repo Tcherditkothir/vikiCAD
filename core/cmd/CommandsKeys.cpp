@@ -72,6 +72,13 @@ public:
         ctx.info(QStringLiteral("  scope     : %1")
                      .arg(b->scope == KeyScope::Route ? QStringLiteral("routing gesture only")
                                                       : QStringLiteral("whole window")));
+        // The card that turns a declared gap into a working action has to be readable
+        // here: a row that is still a gap says so, one that is implemented says so too,
+        // instead of leaving the reader to infer it from a note.
+        ctx.info(QStringLiteral("  status    : %1")
+                     .arg(b->status == KeyStatus::Gap
+                              ? QStringLiteral("gap — Altium has it, vikiCAD does not (see note)")
+                              : QStringLiteral("implemented")));
         ctx.info(QStringLiteral("  command   : %1")
                      .arg(b->command.isEmpty() ? QStringLiteral("(fed to the gesture)")
                                                : b->command));

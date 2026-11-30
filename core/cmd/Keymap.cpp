@@ -293,9 +293,20 @@ Keymap Keymap::builtin()
             "different colour; there is no second segment under the cursor to look at"));
     add(gap("pcb.route.loop", "Toggle automatic loop removal", "Shift+D", kUrlKeys,
             "no loop-removal pass exists"));
-    add(gap("pcb.route.gloss", "Cycle the glossing effort", "Ctrl+Shift+G", kUrlKeys,
-            "glossing exists as the PCBGLOSS command on committed copper, not as a "
-            "live router setting"));
+    // Altium's gloss. Until PCB-C2 this row was a declared GAP ("glossing exists as
+    // the PCBGLOSS command on committed copper, not as a live router setting"). It is
+    // now implemented: the canvas turns the key into the GLOSS keyword and the running
+    // route retraces the copper it has laid, WITHOUT leaving the gesture. The gloss
+    // starts on the copper of THIS gesture; Altium's gloss-scope Tab (documented on the
+    // interactive-routing page) then widens it to the whole net, then to its other
+    // layers. Outside a route the key is inert (a Route-scope row), and PCBGLOSS on the
+    // selection is unchanged.
+    add(row("pcb.route.gloss", "Gloss the route being drawn (Tab widens the scope)",
+            "Ctrl+Shift+G", "", KeyScope::Route, "Route", "Ctrl+Shift+G", kUrlKeys,
+            "Altium's Ctrl+Shift+G cycles the glossing EFFORT; vikiCAD's gloss has one "
+            "effort (it refuses any chord it has not probed), so the key APPLIES it. The "
+            "scope (Tab, per the interactive-routing page) starts at the copper this route "
+            "has laid and widens to the whole net, then to its other layers"));
     add(gap("pcb.view.config", "View Configuration (layers) panel", "L", kUrlKeys,
             "a bare letter is claimed by the command bar: 'L' is the LINE alias, so "
             "this one would silently steal 'L' from typing. The same panel is the "
