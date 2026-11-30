@@ -4,6 +4,89 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-29 (nuit, 2) — E1 : le PCB s'ouvre enfin comme un PCB ✅
+
+**Mandat.** Carte `t_4a7949f3` (socle du chantier « éditeur PCB »). Déclencheur, mot pour mot : « je ne vois pas
+comment je peux faire le lien entre le schéma et le PCB ? ni où vérifier/éditer mes règles DRC. » Les réponses
+sont E4/E5 ; cette carte rend d'abord la carte **visible et navigable** — sans inventer un second moteur de
+rendu : `.PcbDoc` s'ouvre dans le canevas 2D existant, qui consomme le modèle de S5 (`pcb.*`), pas le fichier.
+
+**Ce qui manquait, mesuré avant d'écrire.** Le canevas affichait déjà les objets, mais : `PCB_Overlay_Top` et
+`PCB_Overlay_Bottom` avaient la **même couleur** (`#c0c000`), les cinq couches `Mech*` un seul gris partagé, le
+rang de peinture ne formait pas une pile (drills sous le cuivre, rang 5), la couche vide « 0 » du constructeur
+restait **courante** (tout objet neuf atterrissait dessus), le panneau des couches triait par **nom**, était en
+sélection simple, n'avait aucun commutateur de type d'objet, la grille était figée à 10 mm, et rien ne mesurait
+le coût d'un rendu.
+
+**Livré (deux commits, `af63803` + `5fa8ca6`, fusionnés).**
+
+1. **La liste des couches EST la pile.** `layerInfo()` prend la palette CAM de `doc/GerberRole.h` : Cu_Top rouge
+   (rang 20), Cu_Bottom bleu (10), Overlay_Top jaune soie (40), Overlay_Bottom or sombre (11, teinte distincte),
+   masque vert, drills gris au-dessus (95/96), cuivre interne entre 14 et 19 avec huit teintes distinctes, faces
+   mécaniques huit gris-teintes. Toute la face inférieure peint **sous** toute la face supérieure. L'import
+   rend `PCB_Cu_Top` courante puis supprime la couche « 0 » (`dropEmptyLayerZero`, même règle qu'un kit de fab).
+2. **Panneau des couches** : lignes triées par **rang décroissant** (extérieur d'abord), sélection multiple
+   (Ctrl/Shift) où cocher « On »/« Lock » s'applique à toute la sélection, colonne Name lisible (dock élargi à
+   505 px), et cinq cases **Objects** (Tracks/Vias/Pads/Texts/Regions).
+3. **Filtre de types = commande** : `PCBVIS [type] [on|off]` (familles de `core/pcb/ObjectTypes.h` : `tracks`
+   = track+arc, `vias`, `pads`, `texts` = text/designator/comment, `regions` = fill/region/region_hole ; un rôle
+   inconnu n'appartient à aucune famille). C'est un filtre de **rendu** : aucun objet supprimé, aucune
+   transaction, **digest immobile** (vérifié), état non persisté, et un objet masqué n'est plus sélectionnable.
+4. **Navigation** : molette centrée sur le curseur, pan au bouton du milieu (déjà là), **Espace+glisser** ajouté
+   (un tap Espace répète toujours la dernière commande), `ZOOM E` ajuste, **`ZOOM O`** centre sur la sélection.
+5. **Grille réglable** : `GRID` lit, `GRID <mm>` règle (0,001–1000 mm).
+6. **Latence mesurée, pas ressentie** : `query ui` renvoie `canvas{renderMs, objects, scale, gridMm,
+   hiddenTypes, layerCount}` et `objectTypes`. `renderMs` est le temps de reconstruction de la couche des
+   entités à la caméra **courante** — le travail qu'un zoom ou une bascule de visibilité paie réellement — donc
+   le chiffre voyage avec la caméra où il a été pris.
+
+**Preuves.** Captures (dock Layers au premier plan, pile et cases visibles) :
+`/home/lex/computer/captures/e1-pcb-canvas/pcbb1-layers-panel.png`,
+`pcba1-layers-panel.png` ; canevas propres `pcbb1-all-layers.png`, `pcba1-all-layers.png` ; une couche seule
+(`PCB_Overlay_Top`, 105 objets sur 1657) `pcbb1-overlay-top-alone.png`.
+
+Latences sur `S5M0PCBB1` (1657 entités, 639 pistes, 223 pads, 36 composants), 5 échantillons par état :
+
+| état | médiane (min … max) |
+|---|---|
+| affichage initial, vue ajustée, 11 couches | **13,14 ms** (13,06 … 13,24) |
+| zoom sur un quart de la carte | **13,10 ms** (13,05 … 13,24) |
+| bascule de visibilité d'une couche (soie inf. off) | **12,18 ms** (12,11 … 12,51) |
+| famille d'objets masquée (pistes) | **9,30 ms** |
+| Top Overlay seule (105 objets) | **4,38 ms** |
+
+Fidélité, repère **nommé** et pixels : `scripts/pcb-canvas-fidelity.py` lit le coin d'encre du texte `BB1` dans le
+Gerber (via le calage de `pcb-silk-alignment.py`, résidu 0,0005 mm) puis le retrouve dans la capture du canevas
+par couleur et composantes connexes : Gerber **(168,000, 114,700)**, canevas **(168,192, 114,817)** →
+**dx 0,192 / dy 0,117 mm = 1,6 px** au zoom d'ajustement. L'alignement de B1 n'est donc pas aggravé, il est
+retrouvé à l'écran.
+
+`gui-smoke.sh` : bloc `pcb:` ajouté (25 vérifications) — 11 lignes de couche, pas de « 0 », Cu_Top courante,
+Cu_Bottom sous Cu_Top, soie au-dessus du cuivre, soies haut/bas de teintes différentes, 1657 objets peints,
+digest immobile sous `PCBVIS`, isolation de la soie à 105 objets, rendu restauré **bit-identique** (dhash 0),
+`GRID 0.5`, `ZOOM O`/`ZOOM E`. Résultat : **416 PASS / 1 FAIL sur 417**. Le FAIL est **préexistant et nommé** :
+`refdiff: layers vs gerbv`, 2 couches sur 32 (`S5M0PCBB1.GBL` dhash 205, `GTL` 223, seuil 170 ; encre 5 %/2 %).
+Reproduit sur un worktree **propre d'`origin/main` (039b297)**, build neuf : mêmes deux couches, mêmes ordres
+de grandeur — ce n'est pas cette carte. Suivi ouvert en carte.
+
+Suite complète : **621 cas · 617 verts · 4 sautés · 12 274 assertions · 0 échec** (avant : 618/614/4/12 218 ;
+les +2 commandes ajoutent 4 assertions au test de la table d'alias, les deux cas neufs 52). Aucune assertion
+affaiblie.
+
+**Pièges consignés.**
+- `gui-smoke.sh` et `gerber-ref-diff.sh` démarraient la GUI par `systemd-run --user` en ne passant que
+  `DISPLAY` : lancés sous `xvfb-run` (le cas normal depuis SSH), la GUI n'avait pas `XAUTHORITY` et mourait en
+  `could not connect to display :99` / core dump. Corrigé dans les deux scripts (`--setenv=XAUTHORITY`).
+- La largeur du dock change l'échelle d'ajustement du canevas et donc le dhash de `refdiff` (±20 bits) : le
+  verdict, lui, ne bouge pas (les deux mêmes couches échouaient déjà). Ne pas conclure d'un dhash qui bouge
+  sans avoir rejoué le témoin sur `origin/main`.
+- Pour prouver le panneau il faut la **fenêtre entière** : la capture IPC (`screenshot`) ne prend que le widget
+  canevas. `xwd -id <fenêtre>` sur le Xvfb privé + un décodeur XWD de 15 lignes (PIL ne lit pas XWD), et
+  `XAUTHORITY` du processus GUI.
+- Un repère de fidélité se cherche par **composante connexe** : prendre le minimum d'encre dans une fenêtre de
+  ±6 mm attrape l'étiquette voisine (0,8 mm de haut, la carte en est pleine) et fabrique un faux écart de 6 mm.
+
+
 ## 2026-11-29 (nuit) — PCB : le rendu du top silk était faux, le Gerber l'a dit et le lecteur est corrigé ✅
 
 **Mandat.** Carte `t_fe103943`. Observation de Lex sur `S5M0PCBA1.PcbDoc` : « certains éléments ont clairement

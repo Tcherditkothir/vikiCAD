@@ -149,6 +149,10 @@ MainWindow::MainWindow()
     // own. Properties in front by default.
     tabifyDockWidget(layerDock, propsDock);
     tabifyDockWidget(propsDock, asmDock);
+    // The layer rows are the board's stack: names must be readable without
+    // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
+    // the tabification, or the first dock's width is all the area gets.
+    resizeDocks({layerDock}, {505}, Qt::Horizontal);
     propsDock->raise();
 
     connect(m_assemblyPanel, &AssemblyPanel::selectionChanged, this, [this] {

@@ -41,7 +41,18 @@ LayerPanel::LayerPanel(QWidget* parent)
         {QStringLiteral(""), QStringLiteral("Name"), QStringLiteral("Color"),
          QStringLiteral("On"), QStringLiteral("Lock"), QStringLiteral("Alpha"),
          QStringLiteral("Rank"), QStringLiteral("Role")});
-    m_table->horizontalHeader()->setSectionResizeMode(ColName, QHeaderView::Stretch);
+    m_table->horizontalHeader()->setSectionResizeMode(ColName, QHeaderView::Interactive);
+    // The name is the only column that needs room; a board's rows are read as
+    // "which layer is this", and "PCB_Overlay_Bottom" elided to
+    // "PCB_Overlay_..." is the one thing that makes the panel useless. 150 px
+    // holds the longest reader name; the dock is widened to match
+    // (MainWindow::resizeDocks).
+    m_table->setColumnWidth(ColName, 145);
+    m_table->horizontalHeader()->setSectionResizeMode(ColColor, QHeaderView::Fixed);
+    m_table->setColumnWidth(ColColor, 54);
+    for (const int col : {ColCurrent, ColVisible, ColLocked, ColAlpha, ColRank, ColRole}) {
+        m_table->horizontalHeader()->setSectionResizeMode(col, QHeaderView::ResizeToContents);
+    }
     m_table->verticalHeader()->setVisible(false);
     // Multi-select: "On"/"Lock" then apply to the whole selected group (a
     // board has 10..32 layers, and "hide every bottom side layer" is one
