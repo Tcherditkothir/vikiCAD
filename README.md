@@ -80,7 +80,10 @@ dessiné en 2D s'exporte en `.GKO` propre). Détails : [docs/PCB_CAM.md](docs/PC
 **Export** — STL/OBJ, plots PDF, DXF, **DWG** (r2000, via `dxf2dwg` de GNU
 LibreDWG), STEP, kits Gerber/Excellon complets ou calque par calque. Le
 dialogue « Enregistrer sous » offre tous ces formats : un format non natif
-exporte sans changer le fichier de travail.
+exporte sans changer le fichier de travail. En headless, la même règle est
+tenue par le refus : `--save-as` et `connect save` n'acceptent que `.vkd` (ou
+un nom sans suffixe) et refusent tout autre nom **avant d'écrire**, en nommant
+le conteneur natif et l'export qui produit le format demandé (issue #14).
 
 ### Compilation
 
