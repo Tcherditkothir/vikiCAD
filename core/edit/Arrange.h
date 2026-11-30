@@ -32,12 +32,21 @@
 // net et le nouveau. Il n'y a donc pas de cas « je crois que ça casse » : il y a
 // égalité de signature (écrit) ou différence nommée (rien n'est écrit).
 //
-// Ce que la vérification NE couvre pas est écrit ici pour ne pas être découvert
-// plus tard : sur une CARTE, les nets sont des étiquettes (`pcb.net`) et non une
-// géométrie ; déplacer une pièce ne change aucun net mais détache le cuivre qui
-// la touche, et vikiCAD n'a pas encore de contrôle « net non routé ». ALIGN y est
-// donc REFUSÉ en le nommant (voir `boardRefusal`) plutôt que de forcer un
-// modèle qui ne sait pas encore répondre.
+// SUR UNE CARTE, la même idée prend la seule mesure que le modèle PCB sait
+// fournir : les nets y sont des étiquettes (`pcb.net`), donc déplacer une pièce
+// ne change aucun net — ce qui casse, c'est le CUIVRE qui touchait la pièce. Le
+// juge est alors `pcb/computeRatsnest` (PCB-A1) : sa TOPOLOGIE (par net, le
+// nombre d'objets, d'îlots déjà joints et d'arêtes manquantes) ne bouge pas quand
+// on replace une pièce non routée, et elle bouge exactement quand on détache du
+// cuivre. La signature comparée est donc cette topologie, jamais les
+// coordonnées : un ratsnest qui se contente de suivre la pièce n'est pas une
+// rupture. Le message nomme les nets dont les îlots augmentent.
+//
+// Ce que la vérification ne fait toujours pas, et qui est dit ici plutôt que
+// découvert plus tard : elle ne DÉPLACE pas le cuivre attaché (les pistes qui
+// aboutissent sur une pastille restent où elles sont). Sur une carte routée,
+// ALIGN refuse donc en nommant les nets qu'il défairait ; pour déplacer une
+// pièce avec son cuivre, c'est PCBDRAG (geste) et le re-routage.
 namespace viki {
 namespace arrange {
 
@@ -151,10 +160,12 @@ struct Outcome {
     int items = 0;
     int wires = 0;     // sommets de fil déplacés
     bool wiringChecked = false;
+    bool board = false;  // la vérification a porté sur la topologie du ratsnest
     int pinsBefore = 0, pinsAfter = 0;
     int netsBefore = 0, netsAfter = 0;
-    QStringList changed; // "R2/1 : 'NetR2_1' → 'GND'"
+    QStringList changed; // "R2/1 : 'NetR2_1' → 'GND'" / "net GND : 1 îlot → 2"
     QString signature;   // "nets 7 · broches 22 · identique"
+
     bool nothingToDo = false;
     QStringList report;
 };
@@ -163,11 +174,6 @@ struct Outcome {
 // l'en-tête). `checkWiring` = false seulement pour un document qui ne porte
 // aucune étiquette de schéma (rien à comparer).
 Outcome applyPlan(Document& doc, const Plan& plan, bool checkWiring = true);
-
-// Vrai quand le document est une CARTE (il porte des étiquettes `pcb.*`) : c'est
-// le garde-fou qui empêche d'appliquer ici un modèle qui ne sait pas encore
-// mesurer ce qu'il détacherait. Le message est prêt à être montré.
-bool boardRefusal(const Document& doc, QString* why);
 
 } // namespace arrange
 } // namespace viki

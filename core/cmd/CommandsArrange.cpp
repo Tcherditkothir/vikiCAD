@@ -16,9 +16,11 @@
 // explicit `REFS` tail names components directly, which is what a headless
 // caller (and the gesture harness) needs.
 //
-// WHAT THE COMMAND ADDS TO arrange/ IS THE NAMING: it refuses on a board (see
-// arrange::boardRefusal), it says which subject it used, and it prints the
-// plan's reference line and the measured outcome — never a claim.
+// WHAT THE COMMAND ADDS TO arrange/ IS THE NAMING: it says which subject it used
+// and it prints the plan's reference line and the measured outcome — never a
+// claim. On a board the same command runs and the proof is the ratsnest's
+// topology (see arrange/Arrange.h): the wiring is either identical or the
+// refusal names the nets.
 namespace viki {
 namespace {
 
@@ -137,12 +139,6 @@ public:
             return Step::cancelled();
         }
 
-        QString why;
-        if (arrange::boardRefusal(ctx.doc(), &why)) {
-            ctx.info(QStringLiteral("ALIGN: %1").arg(why));
-            return Step::cancelled();
-        }
-
         arrange::ItemSet set;
         if (!resolveItems(ctx, "ALIGN", refs, set))
             return Step::cancelled();
@@ -220,12 +216,6 @@ public:
                              .arg(w));
                 return Step::cancelled();
             }
-        }
-
-        QString why;
-        if (arrange::boardRefusal(ctx.doc(), &why)) {
-            ctx.info(QStringLiteral("DISTRIBUTE: %1").arg(why));
-            return Step::cancelled();
         }
 
         arrange::ItemSet set;

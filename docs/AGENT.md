@@ -682,6 +682,69 @@ et la taille du plus gros footprint — car le rectangle borne les centres, pas 
 `PCBDRC`. Depuis E4 ce modèle est **journalisé** quand une transaction est ouverte (voir la section
 « The rules are EDITABLE and INSPECTABLE from the screen ») : un geste, un undo.
 
+### M2 — aligner et distribuer la sélection SANS casser le câblage (PCB-B3)
+
+Verdict praticien du 2026-11-29 (classe n°2, 10-20×/semaine) : « 4 colonnes d'aplomb : 2 frappes vs
+~20 repositionnements », avec la nuance qui commande tout : **« l'alignement doit préserver les fils
+connectés, sinon contre-gain »**. KiCad 9 ne l'a pas (issue #6769 encore ouverte) : c'est un des rares
+points où être supérieur ne demande pas de rattraper un concurrent.
+
+```
+ALIGN LEFT|RIGHT|TOP|BOTTOM|CENTER-H|CENTER-V [REFS <ref> …]
+DISTRIBUTE H|V [CENTERS|EDGES] [GAP <mm>] [REFS <ref> …]
+```
+
+**Le sujet** est la sélection du document, résolue en **composants** (`sch.comp`, `pcb.comp`, ou
+l'attribut `DESIGNATOR` d'un INSERT pour un symbole posé avec `SYMBOL`) : cliquer une broche déplace la
+pièce entière. Sélection vide → la sélection croisée de M3 (`SELECTPCB …` puis `ALIGN LEFT`). Le
+`REFS` tail nomme les composants directement — c'est le chemin d'un appelant headless.
+
+**La référence** est l'**extrême** dans la direction demandée (le bord gauche le plus à gauche pour
+`LEFT`, le plus haut pour `TOP`) ; `CENTER-H`/`CENTER-V` prennent le centre de la boîte de la sélection,
+et le rapport dit lequel des deux. `DISTRIBUTE` laisse les deux extrêmes en place et espace les autres
+— `CENTERS` (défaut) égalise les écarts entre **centres**, `EDGES` les jeux entre **corps** (le mot
+d'Altium : « make the spacing equal »), `GAP <mm>` impose un jeu explicite et ancre le premier. Le
+mode employé est toujours imprimé : rien n'est implicite.
+
+**La préservation du câblage est une MESURE, pas une intention** (`core/edit/Arrange.cpp`) :
+
+1. les sommets de fil qui tombent **exactement** sur la pointe d'une broche déplacée **suivent**
+   (tolérance `sch::kCoincidentTol`, la même que le netlist) : le fil s'étire au lieu de se détacher ;
+2. la transaction est ouverte, le déplacement écrit, puis la **signature électrique** (`ref.broche →
+   net`, lue par `sch/buildNetlist`) est **recalculée** ;
+3. si elle a changé, **ROLLBACK** immédiat et refus qui **nomme** les broches et les nets :
+
+```
+ALIGN RIGHT REFS R1 R3   (R1 et R2 se touchent broche à broche, sans fil)
+  ALIGN RIGHT REFUSED — it would break the wiring. Nothing was written…
+  R1/2: 'NetC1' → '(no net)'
+  R2/1: 'NetC1' → '(no net)'
+```
+
+La netlist d'après est alors identique à celle d'avant : le refus n'écrit rien, il n'« annule » pas
+après coup.
+
+**Sur une carte**, les nets sont des **étiquettes** (`pcb.net`) : déplacer une pièce ne change aucun
+net, ce qui casse est le **cuivre** qui la touchait. Le juge y est donc la **topologie du ratsnest**
+(`pcb/computeRatsnest`, PCB-A1) — par net, le nombre d'objets, d'îlots déjà joints et de connexions
+manquantes — et **jamais les coordonnées** (un ratsnest qui suit la pièce n'est pas une rupture). Sur
+`S5M0PCBA1` (32 nets, 685 objets de cuivre, 0 net incomplet), aligner D9 et D10 est **refusé** en
+nommant les nets : `+5V_reg` et `NetD8_4` passeraient de 1 à 2 îlots. Le cuivre attaché ne suit pas
+(les pistes restent) : pour déplacer une pièce avec son cuivre c'est `PCBDRAG` et le re-routage.
+
+**Combinaisons** : les six d'Altium entrent dans `Keymap` avec la page d'où elles ont été **lues**
+(`shortcut-keys/schematic-editors` : `Shift+Ctrl+L/R/T/B` = aligner par ce bord, `Shift+Ctrl+H/V` =
+espacer). `CENTER-H`/`CENTER-V` n'ont **pas** de combinaison Altium : ce sont des commandes, pas des
+touches inventées. Elles apparaissent dans le menu construit depuis la table (groupe `Arrange`).
+
+**Mesuré** (`scripts/sch-align-gestures.sh`, règle §1 de `SPEC-ergonomie-schema.md`) : 4 pièces
+désalignées + 2 fils, **18 lignes / 151 caractères tapés** pour le faire à la main (4 `MOVE` + 3
+`STRETCH` d'extrémités de fil) contre **2 lignes / 24 caractères** (`SELECT …` + `ALIGN LEFT`), même
+état final, netlist identique ; le même chemin **sans** déplacer les fils **casse la netlist** — le
+contre-gain est mesuré, pas raconté. L'unité prouve le reste (`tests/test_sch_align.cpp`) : arêtes
+gauches à 1e-9, écarts de centres à 1e-6, `EDGES` sur deux largeurs différentes, un seul undo par
+commande, et un second `ALIGN` sans effet n'ouvre **aucune** étape de journal.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

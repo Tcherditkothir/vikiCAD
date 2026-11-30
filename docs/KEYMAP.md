@@ -91,6 +91,32 @@ Le clavier d'un portable n'a pas de pavé numérique : sans Verr. Num, X11 livre
 comme un `+` ordinaire. Pendant un geste, vikiCAD accepte donc `+`, `-`, `*` comme leurs
 jumeaux du pavé — la mémoire musculaire passe, et hors geste rien n'est volé.
 
+### Au schéma — aligner et espacer la sélection (M2 / PCB-B3)
+
+Le besoin mesuré par le praticien : « 4 colonnes d'aplomb : 2 frappes vs ~20 repositionnements ».
+Ces six combinaisons sont celles d'Altium pour l'**éditeur de schéma**, lues sur la page
+`documentation/altium-designer/shortcut-keys/schematic-editors` (2026-11-30) — une page
+**différente** de celle du PCB, et c'est pour ça que la table porte deux URLs.
+
+| Touche | Action | Effet mesuré | Altium | État |
+|---|---|---|---|---|
+| `Ctrl+Shift+L` | Aligner sur les bords gauches | les quatre arêtes gauches tombent sur la même X (1e-9), les Y ne bougent pas | `Shift+Ctrl+L` | implémenté (PCB-B3) |
+| `Ctrl+Shift+R` | Aligner sur les bords droits | même chose sur `max.x`, référence = le bord droit extrême | `Shift+Ctrl+R` | implémenté |
+| `Ctrl+Shift+T` | Aligner sur les bords hauts | `max.y` commun | `Shift+Ctrl+T` | implémenté |
+| `Ctrl+Shift+B` | Aligner sur les bords bas | `min.y` commun | `Shift+Ctrl+B` | implémenté |
+| `Ctrl+Shift+H` | Écarts horizontaux égaux | jeux égaux entre **corps** (le « spacing » d'Altium) ; deux extrêmes fixes | `Shift+Ctrl+H` | implémenté |
+| `Ctrl+Shift+V` | Écarts verticaux égaux | idem sur l'axe Y | `Shift+Ctrl+V` | implémenté |
+
+**Ce que les touches ne disent pas, et que la commande dit** : la touche lance
+`DISTRIBUTE H EDGES` (l'égalité des **jeux** — le mot exact de la page Altium) ; `CENTERS` et un
+`GAP <mm>` explicite s'obtiennent en tapant la commande. `ALIGN CENTER-H` / `ALIGN CENTER-V`
+existent aussi, **sans** combinaison : la page du schéma imprime six combinaisons d'alignement et
+aucune ne centre, en inventer une serait mentir dans la table.
+
+**Le câblage est préservé ou la commande refuse** — ce n'est pas une promesse, c'est la transaction
+qui est annulée quand la signature `broche → net` change (voir `AGENT.md`, M2). Les six lignes sont
+`Implemented` : plus aucun de ces gestes n'apparaît dans « Altium has them, vikiCAD does not ».
+
 ### `Shift+R` — les quatre modes de conflit (PCB-C1)
 
 `Shift+R` cycle le mode dans l'ordre d'Altium, et le mode courant est écrit dans le prompt
@@ -202,7 +228,12 @@ Les combinaisons ont été **lues** (2026-11-30), pas récitées :
    `8`, `Tab`, `Backspace`, `1`, `Shift+F1`, `Ctrl+M`, `F1`), *Placing* (`Shift+Spacebar`,
    corner modes), *General Editing* (`Ctrl+Z`, `Ctrl+Y`, `Delete`), *Miscellaneous*
    (`Tab`, `Esp`/clic droit, `Espace`).
-2. <https://www.altium.com/documentation/altium-designer/pcb/routing/interactive>
+2. <https://www.altium.com/documentation/altium-designer/shortcut-keys/schematic-editors>
+   — table de l'**éditeur de schéma**, lue pour M2 (2026-11-30) : § *Aligning* (`Shift+Ctrl+L`,
+   `Shift+Ctrl+R`, `Shift+Ctrl+H`, `Shift+Ctrl+T`, `Shift+Ctrl+B`, `Shift+Ctrl+V` — le libellé
+   exact d'`H`/`V` est « Make the horizontal/vertical spacing of selected objects equal »),
+   § *Moving/Editing* (`Ctrl+Shift+Arrows`, `Shift+Ctrl+D`) et § *Rotating* (`Spacebar`).
+3. <https://www.altium.com/documentation/altium-designer/pcb/routing/interactive>
    — *Interactive Routing* : § « Snapping to Objects » (`Shift+E` cycle les trois états du
    snap objet), § « Changing the Routing Layer » (le changement de couche **pose un via**),
    § « How the router forms the corners » (`Shift+Spacebar` cycle les cinq styles).
@@ -228,6 +259,19 @@ Les combinaisons ont été **lues** (2026-11-30), pas récitées :
   vérifiée sur l'**état du document** (`query entities` : largeur, couche, via, nombre de
   segments) et non sur une capture. Le harnais lit aussi `query ui` pour le prompt, la barre
   de commande, le journal et les **menus** tels que la fenêtre les a construits.
+- **Alignement (`Ctrl+Shift+L/R/T/B/H/V`)** : `tests/test_sch_align.cpp` — 12 cas. Quatre pièces
+  désalignées → `ALIGN LEFT` met les arêtes gauches sur une X à 1e-9 et laisse les Y intacts ;
+  `RIGHT`/`TOP`/`BOTTOM` prennent l'extrême mesuré sur le dessin, `CENTER-H` le centre de la boîte
+  de la sélection ; `DISTRIBUTE H CENTERS` égalise les écarts de centres à 1e-6, `EDGES` égalise les
+  jeux sur des corps de **deux largeurs différentes**, `GAP 5` ancre le premier ; la netlist est
+  comparée avant/après (`ref.pin → net`) et un alignement qui sépare deux broches liées est
+  **refusé en nommant** `R1/2`, `R2/1` et `NetC1`, sans rien écrire ; sur une carte synthétique,
+  le cuivre attaché fait refuser en nommant le net et le même déplacement passe quand rien n'est
+  routé (topologie du ratsnest identique) ; un seul `UNDO` par commande, et un `ALIGN` sans effet
+  n'ouvre aucune étape. Gestes : `scripts/sch-align-gestures.sh` — **18 lignes / 151 caractères**
+  à la main (4 `MOVE` + 3 `STRETCH` d'extrémités de fil) contre **2 lignes / 24 caractères**
+  (`SELECT` + `ALIGN LEFT`), même netlist ; sans les `STRETCH` la netlist **casse** (contre-gain
+  mesuré). Sur `S5M0PCBA1`, `ALIGN LEFT` sur D9+D10 est refusé en nommant `+5V_reg` et `NetD8_4`.
 - **Conflits (`Shift+R`)** : `tests/test_pcb_pushshove.cpp` — 8 cas : `STOP` refuse et le
   digest ne bouge pas, `PUSHSHOVE` décale la piste de la valeur mesurée (0,0501 mm) en gardant
   ses deux extrémités ancrées puis `PCBDRC` reste à 0 violation, un shove impossible est refusé

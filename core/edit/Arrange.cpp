@@ -5,9 +5,12 @@
 #include <map>
 
 #include <QHash>
+#include <QJsonArray>
+#include <QJsonObject>
 
 #include "doc/Block.h"
 #include "doc/EntitiesEx.h"
+#include "pcb/Ratsnest.h"
 #include "sch/Geometry.h"
 #include "sch/Netlist.h"
 
@@ -637,23 +640,104 @@ std::vector<PinNet> electricalSignature(const Document& doc)
     return out;
 }
 
-// ---------------------------------------------------------------- écriture
+// ------------------------------------------------------------- signatures
+//
+// Two states, one question: "did this arrangement change what is CONNECTED?"
+// A sheet answers it with pins and nets (sch/buildNetlist, the netlist's own
+// rules); a board answers it with the TOPOLOGY of its ratsnest (pcb/Ratsnest,
+// PCB-A1) — per net, how many copper objects, how many islands already joined,
+// how many connections still missing. Coordinates are deliberately NOT part of a
+// board signature: moving an unrouted part moves its ratsnest with it, and that
+// is not a rupture.
+namespace {
 
-bool boardRefusal(const Document& doc, QString* why)
+struct Signature {
+    QStringList lines; // sorted; the compared state
+    int pins = 0;
+    int nets = 0;
+    int incomplete = 0; // board: nets still missing a connection
+};
+
+Signature pinSignature(const Document& doc)
 {
-    if (!doc.hasPcbTags())
-        return false;
-    if (why)
-        *why = QStringLiteral(
-            "this document is a BOARD (it carries pcb.* tags) — refused ON PURPOSE. On a board a "
-            "net is a TAG (pcb.net), so moving a part changes no net but DETACHES the copper "
-            "that ends on it, and vikiCAD has no \"unrouted net\" check yet to measure what "
-            "would be detached — the proof this command is built on does not exist there. "
-            "Moving parts is REPOSITION / ARRANGE (which claim no wiring either), dragging is "
-            "PCBDRAG. ALIGN/DISTRIBUTE are delivered for the SCHEMATIC, where connectivity is "
-            "geometry and can be measured before and after");
-    return true;
+    Signature s;
+    const std::vector<PinNet> sig = electricalSignature(doc);
+    std::map<QString, int> nets;
+    for (const PinNet& p : sig) {
+        s.lines << QStringLiteral("%1|%2").arg(p.key, p.net);
+        if (!p.net.isEmpty())
+            nets[p.net];
+    }
+    s.pins = int(sig.size());
+    s.nets = int(nets.size());
+    s.lines.sort();
+    return s;
 }
+
+Signature boardSignature(const Document& doc)
+{
+    Signature s;
+    const pcb::RatsnestReport r = pcb::computeRatsnest(doc);
+    for (const pcb::RatsnestNet& n : r.netsDetail) {
+        s.lines << QStringLiteral("%1|%2|%3|%4")
+                       .arg(n.name)
+                       .arg(n.objects)
+                       .arg(n.groups)
+                       .arg(n.edges);
+        ++s.nets;
+    }
+    s.incomplete = r.incompleteNets;
+    s.lines.sort();
+    return s;
+}
+
+// The part's ORIGIN moves with its copper — the rule REPOSITION already follows:
+// Components6's X/Y is what the .PcbDoc writer writes back and what PCBINSPECT
+// reports, so an arrangement that moved the pads and left the origin would make
+// the exported board contradict its own drawing. Inside the transaction, so one
+// undo puts the origin back too.
+void shiftComponentOrigins(Document& doc, const std::vector<Move>& moves)
+{
+    if (!doc.hasPcbComponents())
+        return;
+    QJsonObject table = doc.pcbComponents();
+    QJsonArray rows = table.value(QStringLiteral("components")).toArray();
+    bool changed = false;
+    for (int r = 0; r < rows.size(); ++r) {
+        QJsonObject row = rows.at(r).toObject();
+        const QString ref = row.value(QStringLiteral("designator")).toString();
+        for (const Move& m : moves) {
+            if (m.name != ref || nullDelta(m.delta))
+                continue;
+            row[QStringLiteral("x")] = row.value(QStringLiteral("x")).toDouble() + m.delta.x;
+            row[QStringLiteral("y")] = row.value(QStringLiteral("y")).toDouble() + m.delta.y;
+            rows.replace(r, row);
+            changed = true;
+            break;
+        }
+    }
+    if (changed) {
+        table[QStringLiteral("components")] = rows;
+        doc.setPcbComponents(table);
+    }
+}
+
+// "GND|12|2|1" -> "net GND: 2 island(s) of 12 object(s), 1 connection(s) missing"
+QString boardLineText(const QString& line)
+{
+    const QStringList f = line.split(QLatin1Char('|'));
+    if (f.size() != 4)
+        return line;
+    return QStringLiteral("net %1: %2 island(s) of %3 object(s), %4 connection(s) missing")
+        .arg(f.at(0))
+        .arg(f.at(2))
+        .arg(f.at(1))
+        .arg(f.at(3));
+}
+
+} // namespace
+
+// ---------------------------------------------------------------- écriture
 
 Outcome applyPlan(Document& doc, const Plan& plan, bool checkWiring)
 {
@@ -673,16 +757,11 @@ Outcome applyPlan(Document& doc, const Plan& plan, bool checkWiring)
         return out;
     }
 
-    const std::vector<PinNet> before = checkWiring ? electricalSignature(doc) : std::vector<PinNet>{};
-    int pinCountBefore = int(before.size());
-    int netCountBefore = 0;
-    if (checkWiring) {
-        std::map<QString, int> nets;
-        for (const PinNet& p : before)
-            if (!p.net.isEmpty())
-                nets[p.net];
-        netCountBefore = int(nets.size());
-    }
+    const bool board = doc.hasPcbTags();
+    out.board = board;
+    Signature before;
+    if (checkWiring)
+        before = board ? boardSignature(doc) : pinSignature(doc);
 
     {
         TransactionScope tx(doc, plan.name.isEmpty() ? QStringLiteral("ARRANGE") : plan.name);
@@ -716,53 +795,91 @@ Outcome applyPlan(Document& doc, const Plan& plan, bool checkWiring)
                 doc.endModify(id);
             }
         }
+        if (board)
+            shiftComponentOrigins(doc, plan.moves);
 
         if (checkWiring) {
-            const std::vector<PinNet> after = electricalSignature(doc);
-            const std::map<QString, QString> a = signatureMap(before);
-            const std::map<QString, QString> b = signatureMap(after);
+            const Signature after = board ? boardSignature(doc) : pinSignature(doc);
             QStringList changed;
-            for (const auto& kv : a) {
-                const auto it = b.find(kv.first);
-                if (it == b.end()) {
-                    changed << QStringLiteral("%1: '%2' → the pin is gone")
-                                   .arg(kv.first,
-                                        kv.second.isEmpty() ? QStringLiteral("(no net)")
-                                                            : kv.second);
-                } else if (it->second != kv.second) {
-                    changed << QStringLiteral("%1: '%2' → '%3'")
-                                   .arg(kv.first,
-                                        kv.second.isEmpty() ? QStringLiteral("(no net)")
-                                                            : kv.second,
-                                        it->second.isEmpty() ? QStringLiteral("(no net)")
-                                                              : it->second);
+            std::map<QString, QString> a, b; // key -> rest of the line
+            auto split = [](const QStringList& lines, std::map<QString, QString>& into) {
+                for (const QString& l : lines) {
+                    const int bar = l.indexOf(QLatin1Char('|'));
+                    into[l.left(bar)] = bar < 0 ? QString() : l.mid(bar + 1);
                 }
+            };
+            if (board) {
+                split(before.lines, a);
+                split(after.lines, b);
+                for (const auto& kv : a) {
+                    const auto it = b.find(kv.first);
+                    if (it == b.end() || it->second != kv.second) {
+                        changed << boardLineText(kv.first + QLatin1Char('|') + kv.second)
+                                       + QStringLiteral(" → ")
+                                       + (it == b.end()
+                                              ? QStringLiteral("the net disappears")
+                                              : boardLineText(kv.first + QLatin1Char('|')
+                                                              + it->second));
+                    }
+                }
+            } else {
+                std::map<QString, QString> pa, pb;
+                for (const PinNet& p : electricalSignature(doc)) // after
+                    pb[p.key] = p.net;
+                for (const QString& l : before.lines) {
+                    const int bar = l.indexOf(QLatin1Char('|'));
+                    pa[l.left(bar)] = l.mid(bar + 1);
+                }
+                for (const auto& kv : pa) {
+                    const auto it = pb.find(kv.first);
+                    const QString was = kv.second.isEmpty() ? QStringLiteral("(no net)")
+                                                            : kv.second;
+                    if (it == pb.end()) {
+                        changed << QStringLiteral("%1: '%2' → the pin is gone").arg(kv.first, was);
+                    } else if (it->second != kv.second) {
+                        changed << QStringLiteral("%1: '%2' → '%3'")
+                                       .arg(kv.first, was,
+                                            it->second.isEmpty() ? QStringLiteral("(no net)")
+                                                                 : it->second);
+                    }
+                }
+                for (const auto& kv : pb)
+                    if (pa.find(kv.first) == pa.end())
+                        changed << QStringLiteral("%1: a new pin appears on '%2'")
+                                       .arg(kv.first,
+                                            kv.second.isEmpty() ? QStringLiteral("(no net)")
+                                                                : kv.second);
             }
-            for (const auto& kv : b)
-                if (a.find(kv.first) == a.end())
-                    changed << QStringLiteral("%1: a new pin appears on '%2'")
-                                   .arg(kv.first,
-                                        kv.second.isEmpty() ? QStringLiteral("(no net)")
-                                                            : kv.second);
-            if (!changed.isEmpty()) {
+
+            if (before.lines != after.lines) {
                 tx.rollback();
-                out.refusal =
-                    QStringLiteral("%1 REFUSED — it would break the wiring. Nothing was written: "
-                                   "the move was applied, the netlist re-read, and the signature "
-                                   "differed.")
-                        .arg(plan.name);
+                out.refusal = QStringLiteral(
+                                  "%1 REFUSED — it would break the wiring. Nothing was written: "
+                                  "the move was applied, %2 re-read, and the signature differed.")
+                                  .arg(plan.name,
+                                       board ? QStringLiteral("the ratsnest")
+                                             : QStringLiteral("the netlist"));
                 out.changed = changed;
-                out.refusal += QStringLiteral(" %1 pin(s) would change net (named below).")
-                                   .arg(changed.size());
+                out.refusal +=
+                    board ? QStringLiteral(" %1 net(s) would change (named below).").arg(changed.size())
+                          : QStringLiteral(" %1 pin(s) would change net (named below).")
+                                .arg(changed.size());
                 return out;
             }
             out.wiringChecked = true;
-            out.pinsBefore = out.pinsAfter = pinCountBefore;
-            out.netsBefore = out.netsAfter = netCountBefore;
-            out.signature =
-                QStringLiteral("%1 net(s) · %2 pin(s) · identical before and after")
-                    .arg(netCountBefore)
-                    .arg(pinCountBefore);
+            out.pinsBefore = out.pinsAfter = before.pins;
+            out.netsBefore = out.netsAfter = before.nets;
+            if (board)
+                out.signature =
+                    QStringLiteral("%1 net(s) with copper · %2 still missing a connection · "
+                                   "topology identical before and after")
+                        .arg(before.nets)
+                        .arg(before.incomplete);
+            else
+                out.signature =
+                    QStringLiteral("%1 net(s) · %2 pin(s) · identical before and after")
+                        .arg(before.nets)
+                        .arg(before.pins);
         }
         tx.commit();
     }
@@ -781,6 +898,11 @@ Outcome applyPlan(Document& doc, const Plan& plan, bool checkWiring)
         out.report << QStringLiteral("  wire %1 follows: %2 vertex(es)").arg(f.id).arg(f.moved);
     for (const QString& n : plan.notes)
         out.report << QStringLiteral("  note: %1").arg(n);
+    if (board)
+        out.report << QStringLiteral(
+            "  note: the copper that ends on a moved part does NOT follow it (a board's nets "
+            "are tags; dragging copper is PCBDRAG) — this command only writes when the "
+            "ratsnest topology proves nothing was detached");
     if (checkWiring)
         out.report << QStringLiteral("  wiring: %1").arg(out.signature);
     out.report << QStringLiteral("  one undo takes the whole arrangement back");

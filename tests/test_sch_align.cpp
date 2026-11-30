@@ -12,6 +12,7 @@
 #include "cmd/Keymap.h"
 #include "doc/Block.h"
 #include "doc/Document.h"
+#include "doc/EntitiesEx.h"
 #include "doc/SelectionSet.h"
 #include "edit/Arrange.h"
 #include "sch/Geometry.h"
@@ -84,6 +85,17 @@ BBox2d boundsOf(const Document& doc, const QString& ref)
     return e ? doc.entityBounds(*e) : BBox2d{};
 }
 
+// The single pad of a board component (the synthetic fixture has one each).
+Vec2d padCentre(const Document& doc, const QString& comp)
+{
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (e && e->extra().value(QStringLiteral("pcb.comp")).toString() == comp)
+            return doc.entityBounds(*e).center();
+    }
+    return Vec2d{0.0, 0.0};
+}
+
 // `ref.pin → net`, sorted: the electrical truth a move must not change.
 QString signature(const Document& doc)
 {
@@ -91,6 +103,35 @@ QString signature(const Document& doc)
     for (const arrange::PinNet& p : arrange::electricalSignature(doc))
         lines << QStringLiteral("%1=%2").arg(p.key, p.net);
     return lines.join(QLatin1Char(' '));
+}
+
+EntityId addRectPad(Document& doc, const Vec2d& c, double size, int layer, const QString& net,
+                    const QString& comp, const QString& pad)
+{
+    const double h = size / 2.0;
+    std::vector<PolyVertex> verts{PolyVertex{Vec2d{c.x - h, c.y - h}, 0.0},
+                                  PolyVertex{Vec2d{c.x + h, c.y - h}, 0.0},
+                                  PolyVertex{Vec2d{c.x + h, c.y + h}, 0.0},
+                                  PolyVertex{Vec2d{c.x - h, c.y + h}, 0.0}};
+    auto p = std::make_unique<PolylineEntity>(std::move(verts), true);
+    p->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("pad"));
+    p->setExtraValue(QStringLiteral("pcb.net"), net);
+    p->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    p->setExtraValue(QStringLiteral("pcb.comp"), comp);
+    p->setExtraValue(QStringLiteral("pcb.pad"), pad);
+    return doc.addEntity(std::move(p));
+}
+
+EntityId addTrack(Document& doc, const Vec2d& a, const Vec2d& b, double width, int layer,
+                  const QString& net)
+{
+    std::vector<PolyVertex> verts{PolyVertex{a, 0.0}, PolyVertex{b, 0.0}};
+    auto p = std::make_unique<PolylineEntity>(std::move(verts), false);
+    p->setWidth(width);
+    p->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("track"));
+    p->setExtraValue(QStringLiteral("pcb.net"), net);
+    p->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    return doc.addEntity(std::move(p));
 }
 
 } // namespace
@@ -354,7 +395,49 @@ TEST_CASE("align: the selection is a subject, not only REFS")
           == Approx(boundsOf(rig.doc, QStringLiteral("R1")).min.x).margin(1e-9));
 }
 
-TEST_CASE("align: a board is refused by name, and a wrong edge or a short selection too")
+TEST_CASE("align: on a board the ratsnest TOPOLOGY is the judge")
+{
+    // A board names its nets in tags, so "the net did not change" is free; what a
+    // move can ruin is the copper. The signature is therefore the ratsnest's
+    // topology (per net: objects / islands / missing connections) and NEVER the
+    // coordinates — moving an unrouted part moves its ratsnest with it.
+    Rig rig;
+    rig.doc.beginTransaction(QStringLiteral("board"));
+    addRectPad(rig.doc, Vec2d{0.0, 0.0}, 2.0, 1, QStringLiteral("N1"), QStringLiteral("A"),
+               QStringLiteral("1"));
+    addRectPad(rig.doc, Vec2d{20.0, 10.0}, 2.0, 1, QStringLiteral("N1"), QStringLiteral("B"),
+               QStringLiteral("1"));
+    const EntityId track = addTrack(rig.doc, Vec2d{0.0, 0.0}, Vec2d{20.0, 10.0}, 0.25, 1,
+                                    QStringLiteral("N1"));
+    rig.doc.commitTransaction();
+    REQUIRE(rig.doc.hasPcbTags());
+
+    SECTION("copper is attached → REFUSED, and the net is named")
+    {
+        rig.clear();
+        rig.run(QStringLiteral("ALIGN BOTTOM REFS A B"));
+        INFO(rig.joined().toStdString());
+        REQUIRE(rig.joined().contains(QStringLiteral("REFUSED")));
+        CHECK(rig.joined().contains(QStringLiteral("N1"))); // the net, by name
+        CHECK(rig.joined().contains(QStringLiteral("ratsnest")));
+        // Nothing was written: the pad of B is still where it was.
+        CHECK(padCentre(rig.doc, QStringLiteral("B")).y == Approx(10.0));
+    }
+    SECTION("no copper at all → written, and the topology is identical")
+    {
+        rig.doc.beginTransaction(QStringLiteral("remove the track"));
+        rig.doc.removeEntity(track);
+        rig.doc.commitTransaction();
+        rig.clear();
+        rig.run(QStringLiteral("ALIGN BOTTOM REFS A B"));
+        INFO(rig.joined().toStdString());
+        REQUIRE(rig.joined().contains(QStringLiteral("item(s) arranged")));
+        CHECK(padCentre(rig.doc, QStringLiteral("B")).y == Approx(0.0));
+        CHECK(rig.joined().contains(QStringLiteral("topology identical")));
+    }
+}
+
+TEST_CASE("align: a wrong edge or a short selection is named, and nothing moves")
 {
     Rig rig;
     rig.run(QStringLiteral("SYMBOL R 0,0 0 NONE R1"));
