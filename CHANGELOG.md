@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- **Schematic↔PCB link, visible (E5).** The engine of M3 (`core/pcb/CrossSelect`)
+  reported the link to a terminal; it is now a thing you SEE. The central area
+  is a splitter: the edited document on the left, the other side beside it in a
+  second, READ-ONLY canvas on a second `Document` (no second processor, no
+  second window, nothing persisted). One funnel mirrors an ordered designator
+  selection into both selections — fed by a click in either canvas and by the
+  commands. New commands: `XLINK [<file>]` (the diagnostic in words: matched /
+  sheet-only / board-only designators, the same-part-two-spellings pairs, shared
+  net names), `XSELECT REFS …|WHERE …`, `XNET <name>` (one net lit on both sides,
+  counted by the same builder `NETLIST PCB` prints), `XGOTO <ref>` (centre both
+  views). The gesture rule lives in core (`pcb::linkPick`): a pin/designator/
+  caption means its COMPONENT, every other conductor (pad, track, via, fill,
+  region, wire, net label, port) means its NET — and a pad carries both, so the
+  net wins, because "click a pad to light the net" is the everyday gesture.
+  Each view paints its own caption (side, file, selection, highlighted net, and
+  the gap in orange, with the other side's spelling), so a screenshot carries
+  the evidence. IPC: `companion FILE` / `companion -`, `pick2d X Y [companion]
+  [shift] [double]` (the real gesture, not a hand-built selection), `query pick
+  X Y`, `screenshot … window` (whole window), and `query ui` → `link{…}` with
+  the digest EACH view computes over its own entities. Measured on the real
+  S5M0PCBA1 pair: three symbols clicked in the sheet → three footprints lit,
+  identical digests `2c9ffc22…`; GND lights 110 objects on the board (47 pads +
+  63 copper, exactly the NETLIST PCB line) and 52 on the sheet; VREG-5V (sheet)
+  vs VREG_5V (board) is badged in both views. Root-cause fix found on the way:
+  `hittest::pick` only measured the distance to an OUTLINE, so clicking the
+  middle of a 1.5 mm pad selected nothing and a net-less track under the pad won
+  the tie — the interior of a closed copper shape now counts as a hit and a pad
+  wins every tie. `gui-smoke.sh` / `gerber-ref-diff.sh` now use a per-run systemd
+  unit (`vikicad-gui-$$`): a shared unit name made two harness runs on one
+  machine kill each other's GUI.
 - **PCB routing (E3): lay and edit copper, with the board's own rules as the only
   source of numbers.** `core/pcb/Route.{h,cpp}` + `PCBROUTE [NET <net>] [LAYER <n>]
   [ANGLE 45|90] [WIDTH <mm>] [FORCE] [VIA <layer>] <x,y>…`: with points on the line

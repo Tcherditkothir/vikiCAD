@@ -19,7 +19,41 @@ PrimitiveList flatten(const Document& doc, const Entity& e, double chordTol)
     return list;
 }
 
-double distanceToPrimitives(const PrimitiveList& list, const Vec2d& p)
+// Even-odd containment for a closed, FILLED stroke (a pad, a solid hatch, an
+// arrowhead, a text's pick box).
+bool insideClosedPolygon(const std::vector<Vec2d>& pts, const Vec2d& p)
+{
+    bool in = false;
+    const size_t n = pts.size();
+    for (size_t i = 0, j = n - 1; i < n; j = i++) {
+        const Vec2d& a = pts[i];
+        const Vec2d& b = pts[j];
+        if (((a.y > p.y) != (b.y > p.y)) &&
+            (p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x))
+            in = !in;
+    }
+    return in;
+}
+
+// A copper flash is picked from its INTERIOR, not only from its rim: a round pad
+// is a disc and the distance to its outline is not zero at its centre. Measured
+// on S5M0PCBA1 at the fitted zoom (8.7 px/mm, 6 px tolerance = 0.69 mm): clicking
+// the middle of a C1 pad selected nothing, while "click a pad to light its net"
+// is E5's everyday gesture. Only BOARD copper gets this rule — a CAD circle or
+// rectangle is still picked by its outline, which is what a draughtsman expects.
+bool solidCopper(const Entity& e)
+{
+    const QString role = e.extra().value(QStringLiteral("pcb.role")).toString();
+    return role == QLatin1String("pad") || role == QLatin1String("fill")
+           || role == QLatin1String("region");
+}
+
+bool isPad(const Entity& e)
+{
+    return e.extra().value(QStringLiteral("pcb.role")).toString() == QLatin1String("pad");
+}
+
+double distanceToPrimitives(const PrimitiveList& list, const Vec2d& p, bool solidInterior)
 {
     double best = std::numeric_limits<double>::max();
     for (const StrokePrimitive& s : list.strokes) {
@@ -28,6 +62,19 @@ double distanceToPrimitives(const PrimitiveList& list, const Vec2d& p)
             best = std::min(best, distanceToSegment(p, s.points[i], s.points[i + 1]));
         if (s.closed && n > 1)
             best = std::min(best, distanceToSegment(p, s.points[n - 1], s.points[0]));
+        // A FILLED closed shape is picked from its INTERIOR too: a pad is a
+        // disc, and the distance to its rim is not zero at its centre. Measured
+        // on S5M0PCBA1 at the fitted zoom: clicking the middle of a C1 pad
+        // selected nothing, while E5's everyday gesture is "click a pad to light
+        // its net" — the rim-only rule made the gesture impossible on any pad
+        // wider than the tolerance.
+        // Closed is either the flag (a circle) or an explicitly closed vertex
+        // ring: PolylineEntity emits `closed = false` and APPENDS the closing
+        // segment, so a rectangular/oval pad's ring ends where it started.
+        const Vec2d d0 = s.points.front() - s.points.back();
+        const bool ring = s.closed || (n >= 3 && d0.lengthSq() <= 1e-18);
+        if ((s.filled || solidInterior) && ring && n >= 3 && insideClosedPolygon(s.points, p))
+            best = 0.0;
     }
     return best;
 }
@@ -72,15 +119,26 @@ EntityId pick(const Document& doc, const Vec2d& point, double tolerance)
 {
     EntityId best = kInvalidEntityId;
     double bestDist = tolerance;
-    // Later in draw order wins ties (matches what the user sees on top).
+    bool bestIsPad = false;
+    // Later in draw order wins ties (matches what the user sees on top) — EXCEPT
+    // that a PAD beats anything it ties with: a pad is the terminal a draughtsman
+    // clicks, and on a real board a net-less track or a pour ring crosses the pad
+    // centre (measured on S5M0PCBA1: the centre of C1's V_batt pad picked a
+    // net-less track, so "click the pad, light the net" lit nothing).
     for (const EntityId id : doc.drawOrder()) {
         const Entity* e = doc.entity(id);
         if (!e || !doc.entityBounds(*e).inflated(tolerance).contains(point))
             continue;
-        const double d = distanceToPrimitives(flatten(doc, *e, tolerance * 0.1), point);
-        if (d <= bestDist) {
-            bestDist = d;
+        const double d = distanceToPrimitives(flatten(doc, *e, tolerance * 0.1), point,
+                                              solidCopper(*e));
+        if (d > bestDist + 1e-9)
+            continue;
+        const bool pad = isPad(*e);
+        const bool closer = best == kInvalidEntityId || d < bestDist - 1e-9;
+        if (closer || pad || !bestIsPad) {
             best = id;
+            bestDist = std::min(d, bestDist);
+            bestIsPad = pad;
         }
     }
     return best;

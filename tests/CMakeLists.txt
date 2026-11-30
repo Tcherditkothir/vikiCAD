@@ -24,6 +24,7 @@ add_executable(vikicad-tests
     test_setcolor.cpp
     test_rect_profile.cpp
     test_snap.cpp
+    test_hittest.cpp
     test_editops.cpp
     test_annotations.cpp
     test_m5.cpp
