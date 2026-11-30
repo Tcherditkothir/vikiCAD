@@ -106,6 +106,26 @@ struct ScopeMatch {
 
 ScopeMatch evaluateScope(const QString& expression, const ScopeSubject& subject);
 
+// WHY one rule of a kind did or did not take part, for one subject — the list
+// the rules inspector shows. A verdict is one of the five below and nothing
+// else: no rule is invented, no expression is guessed. `Match` rows are exactly
+// the ones DesignRuleSet::resolve calls its candidates (a test pins that).
+enum class RuleVerdict {
+    Match = 0,     // kind matches, enabled, both scopes matched
+    NoMatch = 1,   // kind matches and enabled, but a scope did not match
+    Unsupported = 2, // a scope expression is outside the evaluated subset
+    Disabled = 3,  // the rule is switched off
+    OtherKind = 4, // this rule is not of the kind asked about
+};
+
+QString ruleVerdictName(RuleVerdict v); // "match" | "no-match" | "unsupported" | ...
+
+struct RuleVerdictRow {
+    const DesignRule* rule = nullptr;
+    RuleVerdict verdict = RuleVerdict::OtherKind;
+    QString unsupported; // the scope expression outside the subset (Unsupported)
+};
+
 struct RuleResolution {
     bool found = false;
     bool conflict = false;
@@ -133,6 +153,14 @@ struct DesignRuleSet {
     int countOf(const QString& kind) const;
     QStringList kinds() const; // first-seen order
     const DesignRule* byName(const QString& name) const;
+    // Non-const twin, for pcb/RuleEdit.h (in-place edit of a value / a flag).
+    DesignRule* byName(const QString& name);
+
+    // One row per rule of the set, in FILE ORDER, with the verdict resolve()
+    // would reach for that rule (see RuleVerdict). The caller that wants only
+    // the candidates filters on Match.
+    std::vector<RuleVerdictRow> verdicts(const QString& kind, const ScopeSubject& a,
+                                         const ScopeSubject& b = ScopeSubject()) const;
 
     RuleResolution resolve(const QString& kind, const ScopeSubject& a,
                            const ScopeSubject& b = ScopeSubject()) const;

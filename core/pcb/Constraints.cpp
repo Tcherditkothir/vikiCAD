@@ -18,10 +18,14 @@ namespace {
 
 constexpr double kEps = 1e-9;
 
+} // namespace
+
 // Altium's rule scope language, reduced to the one question the ladder needs:
 // HOW WIDE is this rule's claim? 3 = one net, 2 = a net class, 1 = a component,
 // 0 = the whole board (SCOPE = All). Anything the model cannot read counts as
 // board-wide, which is the conservative side: it never outranks a directive.
+// Public since E4: the rules inspector (pcb/EffectiveRules.h) shows the same
+// rank, and a second copy of this ladder would be a second opinion.
 int scopeRank(const QString& a, const QString& b)
 {
     const auto rank = [](const QString& e) {
@@ -36,6 +40,8 @@ int scopeRank(const QString& a, const QString& b)
     };
     return std::max(rank(a), rank(b));
 }
+
+namespace {
 
 const DesignRule* findRule(const RuleLibrary& lib, const QString& setName, const QString& ruleName)
 {

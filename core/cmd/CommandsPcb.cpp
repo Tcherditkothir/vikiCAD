@@ -745,7 +745,13 @@ private:
             incoming.applied = wasApplied;
             incoming.priority = priority;
             *existing = incoming;
-            storeDesign(ctx, classes, lib);
+            {
+                // An import is an EDIT of the model, so it is undoable as one step
+                // (E4): one UNDO takes the set back to what the document had.
+                TransactionScope tx(ctx.doc(), QStringLiteral("RULESET IMPORT"));
+                storeDesign(ctx, classes, lib);
+                tx.commit();
+            }
             ctx.info(QStringLiteral("RULESET IMPORT: %1 replaced set '%2' in place — %3 rule(s) "
                                     "(was %4), priority %5, %6")
                          .arg(path, incoming.name)
@@ -760,7 +766,11 @@ private:
                 ctx.info(QStringLiteral("RULESET IMPORT: %1").arg(addError));
                 return Step::cancelled();
             }
-            storeDesign(ctx, classes, lib);
+            {
+                TransactionScope tx(ctx.doc(), QStringLiteral("RULESET IMPORT"));
+                storeDesign(ctx, classes, lib);
+                tx.commit();
+            }
             ctx.info(QStringLiteral("RULESET IMPORT: %1 → set '%2', %3 rule(s), priority %4, STAGED")
                          .arg(path, incoming.name)
                          .arg(incoming.rules.size())
@@ -811,10 +821,15 @@ private:
         const bool wasApplied = s->applied;
         const QString setSource = s->source;
         const int setRules = s->rules.size();
-        s->applied = true;
-        if (newPriority > 0)
-            s->priority = newPriority;
-        storeDesign(ctx, classes, lib);
+        {
+            // A priority change is an edit of the model: one transaction, one undo.
+            TransactionScope tx(ctx.doc(), QStringLiteral("RULESET APPLY"));
+            s->applied = true;
+            if (newPriority > 0)
+                s->priority = newPriority;
+            storeDesign(ctx, classes, lib);
+            tx.commit();
+        }
 
         ctx.info(QStringLiteral("RULESET APPLY: '%1' is in force — priority %2, %3 rule(s)%4")
                      .arg(s->name)
@@ -890,8 +905,12 @@ public:
                 ctx.info(QStringLiteral("PCBCLEARANCE SET: the distance must be > 0 mm"));
                 return Step::cancelled();
             }
-            matrix.set(e.a, e.b, e.mm, e.layer, e.layerKind);
-            storeDesign(ctx, classes, lib, matrix);
+            {
+                TransactionScope tx(ctx.doc(), QStringLiteral("PCBCLEARANCE SET"));
+                matrix.set(e.a, e.b, e.mm, e.layer, e.layerKind);
+                storeDesign(ctx, classes, lib, matrix);
+                tx.commit();
+            }
             ctx.info(QStringLiteral("PCBCLEARANCE SET: %1  %2 mm  on %3")
                          .arg(e.pair())
                          .arg(e.mm, 0, 'f', 4)
@@ -914,9 +933,13 @@ public:
                              .arg(args.first()));
                 return Step::cancelled();
             }
-            matrix.hasDefault = true;
-            matrix.defaultMm = mm;
-            storeDesign(ctx, classes, lib, matrix);
+            {
+                TransactionScope tx(ctx.doc(), QStringLiteral("PCBCLEARANCE DEFAULT"));
+                matrix.hasDefault = true;
+                matrix.defaultMm = mm;
+                storeDesign(ctx, classes, lib, matrix);
+                tx.commit();
+            }
             ctx.info(QStringLiteral("PCBCLEARANCE DEFAULT: %1 mm for every pair the matrix does "
                                     "not name").arg(mm, 0, 'f', 4));
             return Step::done();
@@ -931,8 +954,12 @@ public:
             if (args.first().compare(QLatin1String("ALL"), Qt::CaseInsensitive) == 0) {
                 const int was = matrix.size();
                 const bool hadDefault = matrix.hasDefault;
-                matrix.clear();
-                storeDesign(ctx, classes, lib, matrix);
+                {
+                    TransactionScope tx(ctx.doc(), QStringLiteral("PCBCLEARANCE CLEAR ALL"));
+                    matrix.clear();
+                    storeDesign(ctx, classes, lib, matrix);
+                    tx.commit();
+                }
                 ctx.info(QStringLiteral("PCBCLEARANCE CLEAR ALL: %1 entr(ies)%2 removed")
                              .arg(was)
                              .arg(hadDefault ? QStringLiteral(" and the default") : QString()));
@@ -947,7 +974,11 @@ public:
                              .arg(e.pair(), where(e.layer, e.layerKind)));
                 return Step::cancelled();
             }
-            storeDesign(ctx, classes, lib, matrix);
+            {
+                TransactionScope tx(ctx.doc(), QStringLiteral("PCBCLEARANCE CLEAR"));
+                storeDesign(ctx, classes, lib, matrix);
+                tx.commit();
+            }
             ctx.info(QStringLiteral("PCBCLEARANCE CLEAR: %1 entr(ies) of %2 on %3 removed")
                          .arg(gone)
                          .arg(e.pair(), where(e.layer, e.layerKind)));
@@ -1461,6 +1492,7 @@ void registerPcbCommands(CommandProcessor& p)
     p.registerCommand(&makeRuleset);
     p.registerCommand(&makePcbclearance);
     p.registerCommand(&makePcbvis);
+    registerPcbRulesCommands(p);
 }
 
 } // namespace viki
