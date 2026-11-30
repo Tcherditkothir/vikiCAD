@@ -40,10 +40,11 @@ le coût d'un rendu.
    entités à la caméra **courante** — le travail qu'un zoom ou une bascule de visibilité paie réellement — donc
    le chiffre voyage avec la caméra où il a été pris.
 
-**Preuves.** Captures (dock Layers au premier plan, pile et cases visibles) :
-`/home/lex/computer/captures/e1-pcb-canvas/pcbb1-layers-panel.png`,
-`pcba1-layers-panel.png` ; canevas propres `pcbb1-all-layers.png`, `pcba1-all-layers.png` ; une couche seule
-(`PCB_Overlay_Top`, 105 objets sur 1657) `pcbb1-overlay-top-alone.png`.
+**Preuves.** Captures prises sur le binaire **release** (celui du lanceur), dans
+`/home/lex/computer/captures/e1-pcb-canvas/` : `pcbb1-layers-panel.png` et `pcba1-layers-panel.png` (fenêtre
+entière, dock Layers au premier plan : pile triée, noms complets, cases Objects) ; canevas seuls
+`pcbb1-all-layers.png` (11 couches) et `pcba1-all-layers.png` (8 couches) ; une couche seule,
+`pcbb1-overlay-top-alone.png` (`PCB_Overlay_Top`, 105 objets sur 1657).
 
 Latences sur `S5M0PCBB1` (1657 entités, 639 pistes, 223 pads, 36 composants), 5 échantillons par état :
 
@@ -54,6 +55,10 @@ Latences sur `S5M0PCBB1` (1657 entités, 639 pistes, 223 pads, 36 composants), 5
 | bascule de visibilité d'une couche (soie inf. off) | **12,18 ms** (12,11 … 12,51) |
 | famille d'objets masquée (pistes) | **9,30 ms** |
 | Top Overlay seule (105 objets) | **4,38 ms** |
+
+Dans le binaire **release** que lance le lanceur du bureau (mêmes 5 échantillons, même carte) : **8,27 ms** pour
+le rendu complet au zoom d'ajustement, **8,20 ms** après un zoom, **7,40 ms** après bascule d'une couche,
+**4,64 ms** pistes masquées. C'est ce que Lex voit ; le debug non optimisé coûte 13,1 ms.
 
 Fidélité, repère **nommé** et pixels : `scripts/pcb-canvas-fidelity.py` lit le coin d'encre du texte `BB1` dans le
 Gerber (via le calage de `pcb-silk-alignment.py`, résidu 0,0005 mm) puis le retrouve dans la capture du canevas
