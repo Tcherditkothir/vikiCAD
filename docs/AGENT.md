@@ -2110,10 +2110,22 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 13
 #   net NetD10_1 · layer 1 (TOP) · width 0.2000 mm from PREFEREDWIDTH · rule 'Width' [altium-import]
 #   angle 45° (rule 'RoutingCorners' CORNERSTYLE = 45-Degree) · 3 segment(s), 1 corner(s), 4.255 mm
 #   ends start pad D10.1 · end pad R114.1     (both on the net: the copper lands ON the pads)
-#   closest 0.5184 mm to net NetD10_2
+#   closest 0.1016 mm to net GND — 0.1016 mm required by the rules   (a DISTANCE, not a margin)
+#   carved 0.7951 mm² of pour fill removed under 2 hop(s) of this route
+#   · segment (137.795, 56.200) → (137.795, 54.000) carved: carved 0.6939 mm² out of pour Z1
+#     (GND, TOP) by the 0.1016 mm the Clearance rule asks for: 3 island(s), 171 hole(s) …
+#     (the pour is copper that STOPS where the new track starts — see below)
 $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET +5V_reg LAYER 1 155.5,20 158.5,20"
-#   carved    0.6239 mm² out of pour Z1 (GND, TOP) by the 0.1016 mm the Clearance rule asks for
-#             (the pour is copper that STOPS where the new track starts — see below)
+#   written 1 segment(s) · closest 0.1016 mm to net GND — 0.1016 mm required by the rules
+#   carved 0.6239 mm² of pour fill removed under 1 hop(s) of this route
+#   · segment (155.500, 20.000) → (158.500, 20.000) carved: carved 0.6239 mm² out of pour Z1
+#     (GND, TOP) by the 0.1016 mm the Clearance rule asks for: 2 orphan(s) kept and named, not deleted
+$CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT CROSS NET NetPIC24F_4 LAYER 1 WIDTH 0.2 ANGLE 90 170.05,43.3 162.375,45.15"
+#   conflict CROSS · written 4 segment(s), 1 corner(s), 2 via(s); 9.525 mm of copper
+#   crossed 1 hop(s) went THROUGH by a layer change, 2 via(s): 1→32 by 2 vias
+#   carved 2.5197 mm² of pour fill removed under 1 hop(s) of this route
+#   · segment (170.050, 43.300) → (162.375, 43.300) crossed: via pair 1-32 at
+#     (165.902, 43.300) and (164.498, 43.300), the run laid on layer 32
 $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.3,52.15 VIA 32 137.3,53.0"
 #   4 segments, 1 via: "via 0.7000 mm (drill 0.3000 mm) joining layers 1-32"
 $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2 137.9,50"
@@ -2145,6 +2157,24 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   it is one undo with the track, and `scripts/pcb-pours-carve-proof.sh` measures with
   gerbv that the exported board differs from the untouched one inside a 3.37 x 0.51 mm
   window around the segment (203 px, 0.24 % of the layer's ink).
+
+  **A POUR IS NOT A WALL FOR THE NEGOTIATION EITHER (PCB-RT1b).** The conflict modes
+  above `placeSegment` (`WALKAROUND`, `PUSHSHOVE`, `CROSS`) negotiate with the board
+  the write will leave: a blocker that is a carveable pour is dropped from the blocking
+  set **before** any envelope, offset or layer change is computed, because the copper
+  that gets written carves it. Measured on `S5M0PCBA1` (card `t_7dc7febb`): with the
+  GND fill left in the set, `CROSS` reported a `15.9038 mm` lateral envelope on a hop
+  whose real obstruction is one `0.2 mm` track and « the two barrels would not fit
+  inside a `7.6750 mm` hop » — the very hop the pour-free fixture crosses with two
+  barrels `1.404 mm` apart. The negotiation now answers exactly what the write asks
+  (`NegotiationProbe`: capsule for a track, disk for a barrel), so the barrels land in
+  the same two millimetres with or without the fill, and the only difference is the
+  carve. Two report lines came out of the same measurement: `carved <mm²> …` (the
+  carve is named per hop, with the pour and the orphans — `PCBPOLY SHOW` reads the
+  same before and after it) and `closest <distance> mm to net <net> — <required> mm
+  required by the rules`, which publishes the **distance** `PCBDRC` publishes instead
+  of a bare margin (`-0.1016` and `0.1016` had measured the same pair from two
+  instruments with two signs).
 
   With no points on the line the same command IS the interactive gesture — a start
   point, a point per click, `Enter` (or a double-click) to end, `Escape` to abandon,

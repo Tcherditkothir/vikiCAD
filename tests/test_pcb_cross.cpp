@@ -499,7 +499,11 @@ struct BoardSite {
     pcb::RuleLibrary lib;
     pcb::ClearanceMatrix matrix;
 
-    bool open(const char* board)
+    // `keepPours` = route the board the FILE actually holds. The pour cases of
+    // this file remove the fill (PcbPourFixture.h) because they prove the CROSS
+    // mechanism, not the pour mechanism; the CLI never removes it, so a case that
+    // claims to reproduce the CLI has to keep it (PCB-RT1b).
+    bool open(const char* board, bool keepPours = false)
     {
         if (!QFileInfo::exists(pcbRef(board)))
             return false;
@@ -510,7 +514,8 @@ struct BoardSite {
         // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now
         // (PcbPourFixture.h): this case proves the CROSS mechanism, so the pours
         // leave the fixture first.
-        removePours(*doc);
+        if (!keepPours)
+            removePours(*doc);
         classes = imported.classSet;
         lib = imported.ruleLibrary;
         pcb::pcbDesignFromJson(doc->pcbDesign(), classes, lib, matrix);
@@ -691,6 +696,94 @@ TEST_CASE("CROSS on S5M0PCBA1: a real ACROSS hop is crossed by a via pair, DRC 0
             ++viasLeft;
     }
     CHECK(viasLeft == viasBefore); // the two barrels are gone, the board's own stay
+}
+
+// PCB-RT1b — THE SAME HOP, ON THE BOARD THE FILE ACTUALLY HOLDS.
+//
+// The case above removes the pours before it routes (PcbPourFixture.h), so what
+// it proves is CROSS on a board vikiCAD never has in hand: S5M0PCBA1 ships a GND
+// fill on layers 1 and 32, and the CLI routes the document as imported. Measured
+// 2026-12-01 (card t_7dc7febb): the documented
+//
+//   PCBROUTE CONFLICT CROSS NET NetPIC24F_4 LAYER 1 WIDTH 0.2 ANGLE 90 \
+//            170.05,43.3 162.375,45.15
+//
+// refused this very hop with « the two barrels would not fit inside a 7.6750 mm
+// hop », while this case — CROSS FIRST on a fresh import, nothing before it —
+// showed the fill itself was the difference and not any leftover state.
+//
+// A pour is not a wall (PCB-POURS-D): the copper a route writes CARVES it, and
+// placeSegment/placeVia already do that. So the fill must not enter the crossing
+// GEOMETRY either — the barrels land where they land on the pour-free board, and
+// the price of it is the carve this case makes visible.
+TEST_CASE("CROSS on S5M0PCBA1 with the file's own pours: the first probe of a fresh "
+          "import crosses and carves the fill",
+          "[pcb][rt1][board][pours]")
+{
+    BoardSite site;
+    if (!site.open("S5M0PCBA1", /*keepPours=*/true))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    Document& doc = *site.doc;
+
+    int pours = 0;
+    for (EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QString role = e->extra().value(QStringLiteral("pcb.role")).toString();
+        if (role == QLatin1String("region") || role == QLatin1String("region_hole"))
+            ++pours;
+    }
+    REQUIRE(pours > 0); // the fixture is the point: the fill IS in the document
+
+    Vec2d a, b;
+    const bool haveSite = site.padCentre(QStringLiteral("PicKit"), QStringLiteral("4"), a)
+                          && site.padCentre(QStringLiteral("PIC24F"), QStringLiteral("4"), b);
+    REQUIRE(haveSite);
+
+    const pcb::DrcReport drcBefore = pcb::runDrc(doc, site.classes, site.lib, site.matrix);
+    CHECK(drcBefore.totalViolations() == 0);
+    const QString digestBefore = queryjson::documentDigest(doc);
+    CHECK(netEdgesOf(site, QStringLiteral("NetPIC24F_4")) == 0);
+
+    pcb::RouteRequest req;
+    req.net = QStringLiteral("NetPIC24F_4");
+    req.layer = 1;
+    req.width = 0.2;
+    req.angle = 90;
+    req.points = {{a, 0}, {b, 0}};
+    req.conflict = pcb::ConflictMode::Cross;
+
+    // CROSS FIRST: no STOP, no WALKAROUND, no PUSHSHOVE ran before it in this
+    // process. Whatever the three refusals of the case above leave behind is not
+    // available here, so a green result cannot come from it.
+    const pcb::RouteReport cross = routeOn(site, req);
+    INFO(cross.messages.join(QStringLiteral(" | ")).toStdString());
+    REQUIRE(cross.ok);
+    CHECK(cross.crossings == 1);
+    CHECK(cross.crossedVias == 2);
+    CHECK(cross.segments >= 3);
+
+    // THE FILL DID NOT MOVE THE CROSSING: the same two barrels as on the
+    // pour-free board, to the micron the report prints.
+    const QString log = cross.messages.join(QStringLiteral(" | "));
+    CHECK(log.contains(QStringLiteral("(165.902, 43.300)")));
+    CHECK(log.contains(QStringLiteral("(164.498, 43.300)")));
+
+    // The price is not silent: the copper crossed the fill and the fill was carved.
+    CHECK(cross.carvedHops > 0);
+    CHECK(cross.carvedArea > 0.0);
+
+    // Nothing broken: the DRC measures the pours as copper and still finds nothing,
+    // and the net did not gain a gap.
+    const pcb::DrcReport drcAfter = pcb::runDrc(doc, site.classes, site.lib, site.matrix);
+    INFO(pcb::drcToText(drcAfter, QStringLiteral("after")).toStdString());
+    CHECK(drcAfter.totalViolations() == 0);
+    CHECK(netEdgesOf(site, QStringLiteral("NetPIC24F_4")) == 0);
+
+    // ONE undo takes the crossing AND the carve back.
+    doc.undo();
+    CHECK(queryjson::documentDigest(doc) == digestBefore);
 }
 
 TEST_CASE("CROSS on S5M0PCBA1: a hop with no room anywhere is refused by name", "[pcb][rt1][board]")

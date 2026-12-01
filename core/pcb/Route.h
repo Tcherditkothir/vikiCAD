@@ -453,6 +453,17 @@ struct RouteReport {
     double length = 0.0;  // mm of copper actually written
     double worstMargin = 0.0; // mm, the smallest margin among the segments written
     QString worstMarginNet;
+    // The clearance that margin was measured against. A MARGIN says nothing on its
+    // own — "closest -0.1016 mm" and PCBDRC's "closest 0.1016 mm" measured the same
+    // pair and printed two signs — so the report publishes the DISTANCE the rule
+    // asks for next to it, and `worstMargin` stops being read as one (PCB-RT1b).
+    double worstMarginRequired = 0.0;
+    // PCB-POURS-D — the copper this route wrote crossed pour fill, and that fill was
+    // CARVED to the clearance the rules ask for. Counted here so the gesture can say
+    // what it cost the board instead of leaving the carve invisible from the CLI
+    // (PCB-RT1b: `PCBPOLY SHOW` was identical before and after, so nothing showed it).
+    int carvedHops = 0;      // hops of this route whose copper paid a carve
+    double carvedArea = 0.0; // mm² of fill removed, summed
 
     bool startsOnPad = false;
     bool endsOnPad = false;

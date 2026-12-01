@@ -761,6 +761,11 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
                 out.carved = true;
                 out.carvedArea = carved.removed;
                 out.detail = carved.messages.join(QStringLiteral(" · "));
+                // The candidate AS ASKED was blocked by the fill; what the board now
+                // holds is the copper the carve left, measured again. Reporting the
+                // as-asked margin is what printed « closest -0.1016 mm » for copper
+                // that sits exactly at the clearance the rules ask (PCB-RT1b).
+                out.probe = after;
                 return out;
             }
             why = QStringLiteral("%1 mm to net %2 (%3) after the carve, %4 mm required by the "
@@ -864,11 +869,85 @@ std::vector<PolyVertex> polylineOf(const std::vector<Vec2d>& pts)
     return out;
 }
 
+// PCB-RT1b — A POUR IS NOT A WALL FOR THE NEGOTIATION EITHER. `placeSegment` and
+// `placeVia` already carve a carveable pour and then RE-MEASURE the copper on the
+// board the carve leaves (PCB-POURS-C/-D). The negotiation above them must ask the
+// same question the write will ask: the fill is not an object to go around, to push
+// or to change layer for, and only what would still be violated AFTER the carve can
+// refuse a candidate or bend its geometry.
+//
+// Measured 2026-12-01 on S5M0PCBA1 (card t_7dc7febb): with the GND fill in the
+// blocking set, CROSS reported a 15.9037 mm lateral envelope on a hop whose real
+// obstruction is one 0.2 mm track, and « the two barrels would not fit inside a
+// 7.6750 mm hop » on a hop the pour-free board crosses with two barrels 1.404 mm
+// apart. The same document, same points, same request: the fill was the whole
+// difference.
+bool isCarveablePour(const Document& doc, const BlockingCopper& bc)
+{
+    if (bc.role != QLatin1String("region") && bc.role != QLatin1String("region_hole"))
+        return false;
+    QString why;
+    return pcb::pourCanBeCarved(doc, bc.id, &why);
+}
+
+// A candidate measured for a NEGOTIATION: the probe as asked, plus the first
+// blocker that would SURVIVE the carve — the one object the negotiation has to deal
+// with. `blocked` is false when nothing but carveable fill is in the way, and then
+// the write path (placeSegment/placeVia) carves and re-measures. Keeping the blocker
+// itself lets each call site keep the words it already printed.
+struct NegotiationProbe {
+    ClearanceProbe probe;
+    bool blocked = false;
+    BlockingCopper blocker;
+};
+
+NegotiationProbe measureForNegotiation(const Document& doc, const ClearanceProbe& probe,
+                                       std::vector<BlockingCopper>&& blockers)
+{
+    NegotiationProbe np;
+    np.probe = probe;
+    if (!(probe.measured && probe.margin < -kDrcEps))
+        return np;
+    for (const BlockingCopper& bc : blockers) {
+        if (bc.margin >= -kDrcEps)
+            break; // sorted by margin: past the first one that fits, nothing blocks
+        if (isCarveablePour(doc, bc))
+            continue;
+        np.blocked = true;
+        np.blocker = bc;
+        break;
+    }
+    return np;
+}
+
+// A tracked candidate: measured as the capsule it is.
+NegotiationProbe segmentForNegotiation(const Document& doc, const Vec2d& a, const Vec2d& b,
+                                       double width, const QString& net, int layer,
+                                       const NetClassSet& classes, const RuleLibrary& rules,
+                                       const ClearanceMatrix& matrix)
+{
+    return measureForNegotiation(
+        doc, probeSegment(doc, a, b, width, net, layer, classes, rules, matrix),
+        blockingCopper(doc, a, b, width, net, layer, classes, rules, matrix));
+}
+
+// A BARREL: measured as the DISK it is (pcb/Drc.h `probeDisk`), the same question
+// `placeVia` asks — a capsule approximation would refuse a via placed exactly at
+// the clearance the rules ask, which is where a crossing puts it.
+NegotiationProbe diskForNegotiation(const Document& doc, const Vec2d& p, double diameter,
+                                    const QString& net, int layer, const NetClassSet& classes,
+                                    const RuleLibrary& rules, const ClearanceMatrix& matrix)
+{
+    return measureForNegotiation(
+        doc, probeDisk(doc, p, diameter, net, layer, classes, rules, matrix),
+        blockingDisk(doc, p, diameter, net, layer, classes, rules, matrix));
+}
+
 // Measures a PLANNED geometry (a future obstacle position, or a detour) against
 // the board as it stands, with the same probe the written copper will face.
 // Same-net copper is skipped by the probe, so an obstacle cannot make its own
-// future position fail. `why` carries the numbers of the first piece that does
-// not clear.
+// future position fail. A carveable pour does not make it fail either: the write
+// carves it. `why` carries the numbers of the first piece that does not clear.
 bool plannedGeometryClears(const Document& doc, const std::vector<Vec2d>& pts, double width,
                            const QString& net, int layer, const NetClassSet& classes,
                            const RuleLibrary& rules, const ClearanceMatrix& matrix, QString& why)
@@ -876,14 +955,15 @@ bool plannedGeometryClears(const Document& doc, const std::vector<Vec2d>& pts, d
     for (size_t i = 0; i + 1 < pts.size(); ++i) {
         if ((pts[i + 1] - pts[i]).lengthSq() <= kTol * kTol)
             continue;
-        const ClearanceProbe p =
-            probeSegment(doc, pts[i], pts[i + 1], width, net, layer, classes, rules, matrix);
-        if (p.measured && p.margin < -kDrcEps) {
+        const NegotiationProbe np =
+            segmentForNegotiation(doc, pts[i], pts[i + 1], width, net, layer, classes, rules,
+                                  matrix);
+        if (np.blocked) {
             why = QStringLiteral("leave %1 mm to net %2 (%3) where %4 mm are required")
-                      .arg(p.distance, 0, 'f', 4)
-                      .arg(p.netB)
-                      .arg(p.pair)
-                      .arg(p.required, 0, 'f', 4);
+                      .arg(np.blocker.distance, 0, 'f', 4)
+                      .arg(np.blocker.net)
+                      .arg(np.blocker.pair)
+                      .arg(np.blocker.required, 0, 'f', 4);
             return false;
         }
     }
@@ -918,6 +998,12 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
             // can say what it took out of the board instead of only that it passed.
             out.carved = sp.carved;
             out.carvedArea = sp.carvedArea;
+            if (sp.carved && sp.probe.measured) {
+                // The margin a report publishes is the one the WRITTEN copper has,
+                // not the one the fill gave the candidate before the carve (PCB-RT1b).
+                out.marginMeasured = true;
+                out.margin = sp.probe.margin;
+            }
         }
         return out;
     };
@@ -968,6 +1054,19 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
         }
     }
     if (poursOnly)
+        return writePlain(false);
+
+    // PCB-RT1b — AND A MIXED SET IS NOT A WALL EITHER. `poursOnly` above keeps the
+    // pour-only hop on the carve path; a hop that meets the fill AND a track still
+    // had the fill in its geometry, which is what made CROSS report a 15.9 mm
+    // envelope and no barrel room on S5M0PCBA1. The negotiation below therefore sees
+    // only the blockers that SURVIVE the carve — the ones placeSegment/placeVia would
+    // still refuse after carving. A pour that cannot be carved stays in the set and
+    // is refused by name below, as before.
+    inTheWay.erase(std::remove_if(inTheWay.begin(), inTheWay.end(),
+                                  [&](const BlockingCopper& bk) { return isCarveablePour(doc, bk); }),
+                   inTheWay.end());
+    if (inTheWay.empty())
         return writePlain(false);
 
     if (mode == ConflictMode::Walkaround) {
@@ -1108,6 +1207,8 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
         const auto writePath = [&](const std::vector<Vec2d>& path) {
             std::vector<EntityId> written;
             double length = 0.0;
+            int carvedPieces = 0;
+            double carvedArea = 0.0;
             for (size_t i = 0; i + 1 < path.size(); ++i) {
                 if ((path[i + 1] - path[i]).lengthSq() <= kTol * kTol)
                     continue;
@@ -1120,9 +1221,15 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                 }
                 written.push_back(sp.id);
                 length += (path[i + 1] - path[i]).length();
+                if (sp.carved) {
+                    ++carvedPieces;
+                    carvedArea += sp.carvedArea;
+                }
             }
             out.ids = written;
             out.length = length;
+            out.carved = carvedPieces > 0;
+            out.carvedArea = carvedArea;
             return std::pair<bool, QString>{!written.empty(), QString()};
         };
 
@@ -1236,56 +1343,56 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                 }
                 const Vec2d v1 = a + u * s0;
                 const Vec2d v2 = a + u * s1;
-                // Every piece is measured before the first is written.
-                const ClearanceProbe run =
-                    probeSegment(doc, v1, v2, width, net, alt, classes, rules, matrix);
-                if (run.measured && run.margin < -kDrcEps) {
+                // Every piece is measured before the first is written — on the board
+                // the CARVE will leave (PCB-RT1b): the fill this run crosses is
+                // carved by placeSegment, so only a surviving blocker refuses it.
+                const NegotiationProbe run =
+                    segmentForNegotiation(doc, v1, v2, width, net, alt, classes, rules, matrix);
+                if (run.blocked) {
                     why = QStringLiteral("the run on layer %1 would leave %2 mm to net %3 (%4), "
                                          "%5 mm required")
                               .arg(alt)
-                              .arg(run.distance, 0, 'f', 4)
-                              .arg(run.netB)
-                              .arg(run.pair)
-                              .arg(run.required, 0, 'f', 4);
+                              .arg(run.blocker.distance, 0, 'f', 4)
+                              .arg(run.blocker.net)
+                              .arg(run.blocker.pair)
+                              .arg(run.blocker.required, 0, 'f', 4);
                     continue;
                 }
-                const ClearanceProbe q1 =
-                    probeSegment(doc, a, v1, width, net, layer, classes, rules, matrix);
-                if (q1.measured && q1.margin < -kDrcEps) {
+                const NegotiationProbe q1 =
+                    segmentForNegotiation(doc, a, v1, width, net, layer, classes, rules, matrix);
+                if (q1.blocked) {
                     why = QStringLiteral("the run up to the first via would leave %1 mm to net %2 "
                                          "(%3), %4 mm required")
-                              .arg(q1.distance, 0, 'f', 4)
-                              .arg(q1.netB)
-                              .arg(q1.pair)
-                              .arg(q1.required, 0, 'f', 4);
+                              .arg(q1.blocker.distance, 0, 'f', 4)
+                              .arg(q1.blocker.net)
+                              .arg(q1.blocker.pair)
+                              .arg(q1.blocker.required, 0, 'f', 4);
                     continue;
                 }
-                const ClearanceProbe q3 =
-                    probeSegment(doc, v2, b, width, net, layer, classes, rules, matrix);
-                if (q3.measured && q3.margin < -kDrcEps) {
+                const NegotiationProbe q3 =
+                    segmentForNegotiation(doc, v2, b, width, net, layer, classes, rules, matrix);
+                if (q3.blocked) {
                     why = QStringLiteral("the run down from the second via would leave %1 mm to net "
                                          "%2 (%3), %4 mm required")
-                              .arg(q3.distance, 0, 'f', 4)
-                              .arg(q3.netB)
-                              .arg(q3.pair)
-                              .arg(q3.required, 0, 'f', 4);
+                              .arg(q3.blocker.distance, 0, 'f', 4)
+                              .arg(q3.blocker.net)
+                              .arg(q3.blocker.pair)
+                              .arg(q3.blocker.required, 0, 'f', 4);
                     continue;
                 }
-                // The barrels, as the capsule they are to within a micron.
-                const double micro = 1e-3;
+                // The barrels, as the disk they are — the same question placeVia asks.
                 bool barrelFits = true;
                 for (const Vec2d& p : {v1, v2}) {
                     for (const int l : {layer, alt}) {
-                        const ClearanceProbe bq = probeSegment(
-                            doc, p - Vec2d{micro / 2.0, 0.0}, p + Vec2d{micro / 2.0, 0.0},
-                            style.via.diameter, net, l, classes, rules, matrix);
-                        if (bq.measured && bq.margin < -kDrcEps) {
+                        const NegotiationProbe bq = diskForNegotiation(
+                            doc, p, style.via.diameter, net, l, classes, rules, matrix);
+                        if (bq.blocked) {
                             why = QStringLiteral("a barrel would leave %1 mm to net %2 (%3), %4 mm "
                                                  "required on layer %5")
-                                      .arg(bq.distance, 0, 'f', 4)
-                                      .arg(bq.netB)
-                                      .arg(bq.pair)
-                                      .arg(bq.required, 0, 'f', 4)
+                                      .arg(bq.blocker.distance, 0, 'f', 4)
+                                      .arg(bq.blocker.net)
+                                      .arg(bq.blocker.pair)
+                                      .arg(bq.blocker.required, 0, 'f', 4)
                                       .arg(l);
                             barrelFits = false;
                             break;
@@ -1321,6 +1428,15 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                 std::vector<EntityId> pieces;
                 QString pieceWhy;
                 double total = 0.0;
+                // PCB-RT1b — what the crossing COST the fill. placeSegment/placeVia
+                // carve a pour and carry the mm² back; a crossing that is silent about
+                // them leaves the operator with no way to see the cut from the CLI.
+                int carvedPieces = 0;
+                double carvedArea = vp1.carvedArea + vp2.carvedArea;
+                if (vp1.carved)
+                    ++carvedPieces;
+                if (vp2.carved)
+                    ++carvedPieces;
                 const std::vector<Vec2d> pts = dedupe({a, v1, v2, b});
                 for (size_t i = 0; i + 1 < pts.size(); ++i) {
                     // 0: a→v1 on `layer`; 1: v1→v2 on `alt`; 2: v2→b on `layer`.
@@ -1334,6 +1450,10 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                     }
                     pieces.push_back(sp.id);
                     total += (pts[i + 1] - pts[i]).length();
+                    if (sp.carved) {
+                        ++carvedPieces;
+                        carvedArea += sp.carvedArea;
+                    }
                 }
                 if (!pieceWhy.isEmpty() || pieces.size() != pts.size() - 1) {
                     for (const EntityId id : pieces)
@@ -1352,6 +1472,8 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                 out.length = total;
                 out.marginMeasured = false;
                 out.margin = 0.0;
+                out.carved = carvedPieces > 0;
+                out.carvedArea = carvedArea;
                 out.detail = QStringLiteral("crossed: via pair %1-%2 at (%3, %4) and (%5, %6), "
                                             "the run laid on layer %7")
                                  .arg(layer)
@@ -1743,6 +1865,7 @@ RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet
                 if (rep.segments == int(sp.ids.size()) || sp.margin < rep.worstMargin) {
                     rep.worstMargin = sp.margin;
                     rep.worstMarginNet = sp.probe.netB;
+                    rep.worstMarginRequired = sp.probe.required;
                 }
                 if (sp.ignored) {
                     rep.forced += 1;
@@ -1757,6 +1880,23 @@ RouteReport traceRoute(Document& doc, const RouteRequest& req, const NetClassSet
                                         .arg(sp.probe.netB)
                                         .arg(sp.probe.required, 0, 'f', 4);
                 }
+            }
+            // PCB-RT1b — THE CARVE IS COUNTED AND NAMED. placeSegment/placeVia return
+            // the mm² of fill they removed; until now only `SegmentPlacement::detail`
+            // carried it, and the route report dropped that line for a hop that was
+            // simply laid. `PCBPOLY SHOW Z1` reads the same before and after a carve,
+            // so this message is the only place the CLI can show the cut.
+            if (sp.carved) {
+                rep.carvedHops += 1;
+                rep.carvedArea += sp.carvedArea;
+                const bool alreadySaid = sp.walkedAround || sp.crossDetour || sp.crossed;
+                if (!alreadySaid && !sp.detail.isEmpty())
+                    rep.messages << QStringLiteral("segment (%1, %2) → (%3, %4) carved: %5")
+                                        .arg(from.x, 0, 'f', 3)
+                                        .arg(from.y, 0, 'f', 3)
+                                        .arg(to.x, 0, 'f', 3)
+                                        .arg(to.y, 0, 'f', 3)
+                                        .arg(sp.detail);
             }
             from = to;
         }
@@ -1963,9 +2103,17 @@ QString routeToText(const RouteReport& r, const QString& source)
                .arg(r.startsOn.isEmpty() ? QStringLiteral("(nothing)") : r.startsOn,
                     r.endsOn.isEmpty() ? QStringLiteral("(nothing)") : r.endsOn);
     if (!r.worstMarginNet.isEmpty())
-        out << QStringLiteral("  closest    %1 mm to net %2")
-                   .arg(r.worstMargin, 0, 'f', 4)
-                   .arg(r.worstMarginNet);
+        out << QStringLiteral("  closest    %1 mm to net %2 — %3 mm required by the rules")
+                   .arg(r.worstMargin + r.worstMarginRequired, 0, 'f', 4)
+                   .arg(r.worstMarginNet)
+                   .arg(r.worstMarginRequired, 0, 'f', 4);
+    // PCB-RT1b — the carve, said out loud. `PCBPOLY SHOW` reads the same before and
+    // after it, so this line is what makes the cut visible from the CLI at all.
+    if (r.carvedHops > 0)
+        out << QStringLiteral("  carved     %1 mm² of pour fill removed under %2 hop(s) of this "
+                              "route — the clearance the Clearance rule asks for")
+                   .arg(r.carvedArea, 0, 'f', 4)
+                   .arg(r.carvedHops);
     for (const QString& m : r.messages)
         out << QStringLiteral("  · %1").arg(m);
     if (!r.error.isEmpty())
