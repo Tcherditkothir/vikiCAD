@@ -1228,17 +1228,31 @@ if [[ -d "$KIT_DIR" ]]; then
     assert_le "kit: render stable (K' == K)" \
         "$(img_hash_dist "$TMP/kit_a.png" "$TMP/kit_b.png")" "$SAME_HASH_MAX"
 
-    gexec "kit: UNDO whole kit" "UNDO"
-    assert_eq "kit: ONE undo empties the document" 0 "$(count)"
-    shot "kit: screenshot E (empty)" "$TMP/kit_empty.png"
-    assert_ge "kit: E differs from K (board gone)" \
-        "$(img_pixel_bp "$TMP/kit_a.png" "$TMP/kit_empty.png")" "$DIFF_PIXELS_MIN"
+    # OPENING IS NOT AN EDIT (Document::markLoaded, 6246b07): the first Ctrl+Z after
+    # File>Open must undo NOTHING — before that, it undid the import and blanked the
+    # board the practitioner had just opened. The kit is one adoption like any other,
+    # so this phase pins the same rule: the no-op UNDO leaves the drawing alone, and
+    # then a REAL edit is one step, undone by one Ctrl+Z.
+    kit_digest="$(jget "$(rpc query digest)" "d['result']['digest']")"
+    out="$(rpc exec "UNDO")"
+    case "$(jget "$out" "' | '.join(d['result'].get('messages',[]))")" in
+        *"nothing to undo"*) record PASS "kit: UNDO after open says nothing to undo" "no-op" ;;
+        *) record FAIL "kit: UNDO after open says nothing to undo" "$out" ;;
+    esac
+    assert_eq "kit: the opened board is untouched by that UNDO" "$kit_count" "$(count)"
+    assert_eq "kit: the loaded digest is untouched by that UNDO" "$kit_digest" \
+        "$(jget "$(rpc query digest)" "d['result']['digest']")"
+    shot "kit: screenshot E (after the no-op undo)" "$TMP/kit_empty.png"
+    assert_le "kit: E == K (opening is not an edit)" \
+        "$(img_hash_dist "$TMP/kit_a.png" "$TMP/kit_empty.png")" "$SAME_HASH_MAX"
 
-    gexec "kit: REDO whole kit" "REDO"
-    assert_eq "kit: REDO restores every entity" "$kit_count" "$(count)"
-    shot "kit: screenshot K'' (redo)" "$TMP/kit_c.png"
-    assert_le "kit: K'' == K (render restored)" \
-        "$(img_hash_dist "$TMP/kit_a.png" "$TMP/kit_c.png")" "$SAME_HASH_MAX"
+    gexec "kit: one real edit on the opened kit" "RECT 0,0 5,5"
+    assert_ne "kit: the edit moved the digest" \
+        "$(jget "$(rpc query digest)" "d['result']['digest']")" "$kit_digest"
+    gexec "kit: ONE undo drops that edit" "UNDO"
+    assert_eq "kit: the drawing is back to the opened one" "$kit_count" "$(count)"
+    assert_eq "kit: the digest is the loaded one again" "$kit_digest" \
+        "$(jget "$(rpc query digest)" "d['result']['digest']")"
 
     # --- G2 layer stack: BOARDVIEW presets + LAYER alpha ---------------------
     # All comparisons on CLEAN captures (geometry only). TOP dims the
@@ -1317,6 +1331,12 @@ print(a['id'], b['id'], round(math.hypot(bx - ax, by - ay) - ar - br, 6),
         "$(img_px_changed "$TMP/mind_pre.png" "$TMP/mind_post.png")" 10
 
     kit_n="$(count)"
+    # The dimension ids BEFORE the gesture, so "the new entity IS a dimension" is
+    # asserted on the new id rather than on a predicted one: ids are never reused,
+    # and the kit phase creates-then-undoes an edit (opening is not an edit), which
+    # leaves a gap between the COUNT and the next id.
+    dims_before="$(jget "$(rpc query entities)" \
+        "' '.join(str(e['id']) for e in d['result']['entities'] if e['type']=='dimension')")"
     gexec "measure: DIMALIGNED pad -> pad" "DIMALIGNED $P0 $P1 $PMID"
     assert_eq "measure: dimension entity added" "$((kit_n + 1))" "$(count)"
     rpc screenshot "$TMP/dim_a.png" clean >/dev/null
@@ -1337,7 +1357,12 @@ bx, by = g['b']
 print(int(e['id']), int(g['kind']), round(math.hypot(bx - ax, by - ay), 6))
 ")"
     read -r DID_DIM DIM_KIND DIM_LEN <<<"$dim_checks"
-    assert_eq "measure: the new entity is a dimension" "$((kit_n + 1))" "$DID_DIM"
+    case " $dims_before " in
+        *" $DID_DIM "*) record FAIL "measure: the new entity is a dimension" \
+            "id $DID_DIM was already a dimension before the gesture ($dims_before)" ;;
+        *) record PASS "measure: the new entity is a dimension" \
+            "id $DID_DIM is new; dimensions before: ${dims_before:-none}" ;;
+    esac
     assert_eq "measure: dimension is Aligned (kind 1)" 1 "$DIM_KIND"
     assert_eq "measure: dimension value == pad-to-pad distance" "$PAD_DIST" "$DIM_LEN"
     # ...and it is actually PAINTED: any non-zero ink, no ratio, no floor.
@@ -1516,13 +1541,22 @@ assert_eq "gerber-multi: one layer per file, in paint order" \
     "Bottom-Copper,Top-Copper" \
     "$(jget "$(rpc query layers)" "','.join(l['name'] for l in d['result']['layers'])")"
 assert_eq "gerber-multi: both files drew into ONE drawing" 4 "$(count)"
-gexec "gerber-multi: UNDO drops the whole selection" "UNDO"
-assert_eq "gerber-multi: one undo = empty drawing" 0 "$(count)"
+# Opening is not an edit (6246b07) — a multi-file kit is ONE adoption too, so the
+# first Ctrl+Z after it must undo nothing and leave both layers in place.
+multi_digest="$(jget "$(rpc query digest)" "d['result']['digest']")"
+out="$(rpc exec "UNDO")"
+case "$(jget "$out" "' | '.join(d['result'].get('messages',[]))")" in
+    *"nothing to undo"*) record PASS "gerber-multi: UNDO after open says nothing to undo" "no-op" ;;
+    *) record FAIL "gerber-multi: UNDO after open says nothing to undo" "$out" ;;
+esac
+assert_eq "gerber-multi: both layers are still there after that UNDO" 4 "$(count)"
+assert_eq "gerber-multi: the loaded digest is untouched" "$multi_digest" \
+    "$(jget "$(rpc query digest)" "d['result']['digest']")"
 out="$(rpc open "$TMP/multisel/board.GTL" "$ROOT/README.md")"
 assert_eq "gerber-multi: mixed selection refused" False "$(jget "$out" "d['ok']")"
 assert_eq "gerber-multi: refusal names the non-fab file" True \
     "$(jget "$out" "'README.md' in d['error']['message']")"
-assert_eq "gerber-multi: refused selection leaves the drawing alone" 0 "$(count)"
+assert_eq "gerber-multi: refused selection leaves the drawing alone" 4 "$(count)"
 
 # --- Gerber LPC paint-order phase (synthetic golden, self-contained) ----------
 # lpc_redraw.gbr alternates polarity 4 times: LPD plane region -> LPC corridor
