@@ -19,6 +19,8 @@
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // PCB-RT1 — CROSS: the hop that has to go THROUGH an obstruction.
 //
 // The practitioner's verdict on the router (card t_7f02f5e3, 2026-11-30) names
@@ -505,6 +507,10 @@ struct BoardSite {
         if (!imported.ok)
             return false;
         doc = imported.document.get();
+        // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now
+        // (PcbPourFixture.h): this case proves the CROSS mechanism, so the pours
+        // leave the fixture first.
+        removePours(*doc);
         classes = imported.classSet;
         lib = imported.ruleLibrary;
         pcb::pcbDesignFromJson(doc->pcbDesign(), classes, lib, matrix);

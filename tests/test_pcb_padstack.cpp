@@ -682,8 +682,13 @@ TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[pads
     // accordingly (131 075 → 159 904, +28 829). The violations stay at ZERO: the
     // board was clean before, and it is clean with the bottom-layer copper of the
     // barrels finally measured.
-    CHECK(rep.clearanceObjects == 822);
-    CHECK(rep.clearancePairs == 159904);
+    // PCB-POURS-B — AND THE 288 POURS ARE COPPER NOW: 822 + 288 = 1110 objects,
+    // 159 904 → 259 066 pairs (+99 162, every pour/foreign-copper pair on TOP and
+    // BOTTOM), still ZERO violation and still 0.1016 mm at the closest pair: the
+    // board sits exactly on its 4 mil rule and the pours do not move it.
+    CHECK(rep.clearanceObjects == 1110);
+    CHECK(rep.clearancePairs == 259066);
+    CHECK(rep.poursMeasured == 288);
     CHECK(rep.clearanceViolations == 0);
     CHECK(rep.viaLayers == 113);
     CHECK(rep.minClearance == Catch::Approx(0.1016).margin(1e-5));
