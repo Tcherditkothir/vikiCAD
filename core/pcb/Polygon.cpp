@@ -313,44 +313,139 @@ bool boxesOverlap(const ShapeBox& a, const ShapeBox& b)
     return a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
 }
 
+// ---------------------------------------------------------------- the cut engine
+
+// The phase timer helpers live with the measurement hook further down; the lot
+// instrumentation below needs them here.
+bool fillTimings();
+long long msSince(std::chrono::steady_clock::time_point t0);
+
+// How the tools are packed into `BRepAlgoAPI_Cut` calls. The subtraction is the
+// same every time — the packing is the only thing that moves — so a proof can
+// weigh two engines in ONE binary and ONE run (PCB-FILL-CUT):
+//   `multi`      one `Cut` whose TOOL LIST holds every tool — the SAME answer as
+//                the lots (OCCT unions a tool list), measured 3× slower;
+//   `lots`       the PCB-FILL-SPEED partition: tools whose boxes are disjoint go
+//                in one lot, one `Cut` per lot (11 on Z1) — each against a base
+//                that has GROWN, the incremental regime this card measured;
+//   `sequential` one `Cut` per tool face (PCB-POURS-B).
+// The PRODUCT runs the lots, in parallel. The others are harness engines: the
+// proof compares digests against them, and none of them is a mode of operation.
+// Read at each call, never cached in a `static`: a proof toggles this BETWEEN two
+// calls in the same process, and a cached value would compare an engine with
+// itself (the exact measurement bug PCB-FILL-ORPHAN paid for).
+enum class CutEngine { LotsParallel, Lots, Multi, Sequential };
+
+CutEngine cutEngine()
+{
+    // The PCB-POURS-B hook wins over everything: it is what the proof sets to build
+    // its reference, and an ambient `VIKICAD_FILL_CUT` must not silently make the
+    // "sequential" run the new engine (measured: 8 ops on both sides, and the
+    // "strictly fewer booleans" assertion failed for the right reason).
+    if (qEnvironmentVariableIsSet("VIKICAD_FILL_SEQUENTIAL"))
+        return CutEngine::Sequential;
+    const QByteArray v = qgetenv("VIKICAD_FILL_CUT");
+    if (v == "lots")
+        return CutEngine::Lots;
+    if (v == "multi")
+        return CutEngine::Multi;
+    if (v == "sequential")
+        return CutEngine::Sequential;
+    return CutEngine::LotsParallel;
+}
+
+// 12 cores on BigB. `BOPAlgo` runs the pave filler of ONE boolean in parallel;
+// the lots stay sequential with respect to each other (each feeds the next).
+bool cutParallel(CutEngine engine)
+{
+    return engine == CutEngine::LotsParallel;
+}
+
+// The one place a `Cut` is issued: the engines above differ only in how they pack
+// the tools, never in the arithmetic. `false` includes an OCCT refusal; the caller
+// decides whether that is fatal or a reason to fall back.
+bool cutOnce(const TopoDS_Shape& base, const TopTools_ListOfShape& tools,
+             TopoDS_Shape& result, int* ops, bool parallel)
+{
+    if (ops)
+        ++*ops;
+    try {
+        TopTools_ListOfShape args;
+        args.Append(base);
+        BRepAlgoAPI_Cut op;
+        op.SetArguments(args);
+        op.SetTools(tools);
+        if (parallel)
+            op.SetRunParallel(Standard_True);
+        op.Build();
+        if (!op.IsDone() || op.Shape().IsNull())
+            return false;
+        result = op.Shape();
+        return !result.IsNull();
+    } catch (const Standard_Failure&) {
+        return false;
+    }
+}
+
 TopoDS_Shape cut(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& tools, int* ops = nullptr)
 {
     if (base.IsNull() || tools.empty())
         return base;
-    // LOTS OF DISJOINT TOOLS (PCB-FILL-SPEED). Subtracting ONE tool at a time is
-    // what made the fill free of residue (PCB-POURS-B, and the reason is named
-    // below), but the tools are OVERLAPPING faces by construction — an obstacle's
-    // own face plus one capsule per edge, all grown by the clearance — and a real
-    // board has thousands of them: Z1's contour on S5M0PCBA1 is 1 775 tool faces,
-    // i.e. 1 775 booleans and 4 m 50 s in release.
-    //
-    // The residue came from tools that OVERLAP each other. Two tools whose boxes
-    // do not overlap cannot interact in the boolean, so they may be subtracted
-    // together in ONE `Cut` against a compound: same arithmetic (base minus the
-    // union of the lot), one operation instead of dozens. The partition is greedy
-    // and its order does not matter — each tool joins the first lot that holds
-    // nothing it overlaps, otherwise it opens a new lot — so the lots are
-    // independent sets of the overlap graph, and subtracting them one after the
-    // other is exactly the union of all tools.
+    // THE PACKING IS THE COST (PCB-FILL-CUT). The tools are OVERLAPPING faces by
+    // construction — an obstacle's own face plus one capsule per edge, all grown by
+    // the clearance — and Z1's contour on S5M0PCBA1 carries 1 775 of them. Two
+    // one-shot packings were measured, in the same binary and the same run, on that
+    // contour, and both are dead:
+    //   ONE `Cut` against a COMPOUND of every tool answers in 9 517 ms — and is
+    //     WRONG: 832 islands, 3 727.8476 mm² instead of 6 and 3 328.6890, because a
+    //     compound of overlapping faces is not their union. That residue is the
+    //     PCB-POURS-B story, and it is why the lots exist;
+    //   ONE `Cut` whose TOOL LIST holds every tool is RIGHT (digest identical) and
+    //     costs 103 533 ms, 3× the lots: a tool list is a union, so OCCT pays the
+    //     1 775² tool-tool pairs.
+    // The lots keep the tools of a lot pairwise disjoint by BOX, so the boolean has
+    // no tool-tool work at all; what is left is the base, which grows (4 770 edges
+    // after the first lot). That growth is why the lots run one after the other and
+    // why the only lever measured is the parallel pave filler inside each of them.
     std::vector<TopoDS_Shape> kept;
-    std::vector<ShapeBox> boxes;
     kept.reserve(tools.size());
-    boxes.reserve(tools.size());
     for (const TopoDS_Shape& t : tools) {
         if (t.IsNull())
             continue;
         kept.push_back(t);
-        boxes.push_back(boxOf(t));
     }
     if (kept.empty())
         return base;
 
+    const CutEngine engine = cutEngine();
+    if (fillTimings())
+        std::fprintf(stdout, "fill-cut engine=%d tools=%zu\n", int(engine), kept.size());
+    if (engine == CutEngine::Multi) {
+        TopTools_ListOfShape list;
+        for (const TopoDS_Shape& t : kept)
+            list.Append(t);
+        TopoDS_Shape one;
+        if (cutOnce(base, list, one, ops, cutParallel(engine)) && !one.IsNull())
+            return one;
+        // A one-shot packing OCCT refuses falls back to the sequence PCB-POURS-B
+        // measured: a faster engine may never turn a computable fill into a
+        // refusal. The op counter keeps the failed attempt visible.
+    }
+
+    // LOTS OF DISJOINT TOOLS (PCB-FILL-SPEED). Two tools whose boxes do not overlap
+    // cannot interact in the boolean, so they may be subtracted together in ONE
+    // `Cut` against a compound — same arithmetic (base minus the union of the lot),
+    // one operation instead of dozens. The partition is greedy and its order does
+    // not matter (each tool joins the first lot that holds nothing it overlaps,
+    // otherwise it opens a new lot), so a lot is an independent set of the
+    // overlap graph and subtracting the lots one after the other is the union of
+    // all tools. `sequential` puts every tool in its own lot.
+    std::vector<ShapeBox> boxes;
+    boxes.reserve(kept.size());
+    for (const TopoDS_Shape& t : kept)
+        boxes.push_back(boxOf(t));
     std::vector<std::vector<size_t>> lots;
-    // The PCB-POURS-B path stays reachable so a proof can compare the two engines
-    // INSIDE one binary: `VIKICAD_FILL_SEQUENTIAL=1` puts every tool in its own lot,
-    // i.e. one `Cut` per tool face, which is what the lots have to reproduce. It is
-    // a harness hook, not a mode of operation: no caller sets it in the product.
-    const bool sequential = qEnvironmentVariableIsSet("VIKICAD_FILL_SEQUENTIAL");
+    const bool sequential = engine == CutEngine::Sequential;
     for (size_t i = 0; i < kept.size(); ++i) {
         if (sequential) {
             lots.push_back({i});
@@ -375,48 +470,52 @@ TopoDS_Shape cut(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& tool
             lots.push_back({i});
     }
 
+    // The lots are subtracted one after the other, each against what the previous
+    // one left: that ORDER is the cost (the base grows, see the card), and a
+    // biggest-lot-first reorder was measured at 24,4 s against 22,7 s — no.
     TopoDS_Shape result = base;
+    const bool parallel = cutParallel(engine);
+    size_t lotIndex = 0;
     for (const std::vector<size_t>& lot : lots) {
-        TopoDS_Shape tool;
+        const auto tLot = std::chrono::steady_clock::now();
+        TopTools_ListOfShape tool;
         if (lot.size() == 1) {
-            tool = kept[lot.front()];
+            tool.Append(kept[lot.front()]);
         } else {
             BRep_Builder builder;
             TopoDS_Compound compound;
             builder.MakeCompound(compound);
             for (const size_t i : lot)
                 builder.Add(compound, kept[i]);
-            tool = compound;
+            tool.Append(compound);
         }
-        if (ops)
-            ++*ops;
-        bool done = false;
-        try {
-            BRepAlgoAPI_Cut op(result, tool);
-            done = op.IsDone() && !op.Shape().IsNull();
-            if (done)
-                result = op.Shape();
-        } catch (const Standard_Failure&) {
-            done = false;
-        }
-        if (done && !result.IsNull())
+        TopoDS_Shape next;
+        const bool done = cutOnce(result, tool, next, ops, parallel) && !next.IsNull();
+        if (done) {
+            result = next;
+            if (fillTimings()) {
+                int edges = 0, faces = 0;
+                for (TopExp_Explorer e(result, TopAbs_EDGE); e.More(); e.Next())
+                    ++edges;
+                for (TopExp_Explorer f(result, TopAbs_FACE); f.More(); f.Next())
+                    ++faces;
+                std::fprintf(stdout, "fill-cut lot %zu/%zu tools=%zu faces=%d edges=%d ms=%lld\n",
+                             lotIndex, lots.size(), lot.size(), faces, edges,
+                             msSince(tLot));
+                std::fflush(stdout);
+            }
+            ++lotIndex;
             continue;
+        }
         // A lot OCCT refuses falls back to the path PCB-POURS-B measured, one tool
         // at a time: a faster engine may never turn a computable fill into a
         // refusal, and a failure is reported by the caller, never a silent empty.
         for (const size_t i : lot) {
-            if (ops)
-                ++*ops;
-            try {
-                BRepAlgoAPI_Cut one(result, kept[i]);
-                if (!one.IsDone() || one.Shape().IsNull())
-                    return TopoDS_Shape();
-                result = one.Shape();
-                if (result.IsNull())
-                    return TopoDS_Shape();
-            } catch (const Standard_Failure&) {
+            TopTools_ListOfShape oneTool;
+            oneTool.Append(kept[i]);
+            if (!cutOnce(result, oneTool, next, ops, parallel) || next.IsNull())
                 return TopoDS_Shape();
-            }
+            result = next;
         }
     }
     return result;
