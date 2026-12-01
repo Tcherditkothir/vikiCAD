@@ -4,6 +4,71 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-EXPORT-PAD : une pastille et un via sortent en CUIVRE, sur chaque couche où ils sont du cuivre ✅
+
+**Mandat.** Carte `t_3800f2bb`, issue de PCB-EXPORT-POUR (`t_b67c106d`, `777967d`) et de l'issue
+[Tcherditkothir/vikiCAD#19](https://github.com/Tcherditkothir/vikiCAD/issues/19). Le pour était livré ;
+la mesure disait ce qui manquait encore : **6,58 pt** d'encre en top et **6,43 pt** en bottom, attribués
+aux **115 `polyline` `role=pad`** et **113 `circle` `role=via`** que le writer traçait en largeur/rayon
+nul (`zero-width stroke(s) exported with a zero-size aperture`).
+
+**Ce qui est livré.** Une pastille fermée et un via sont des **surfaces** : `writeFilledArea()` les écrit
+en `G36/G37` (le polygone du lecteur *est* la pastille — 4 sommets pour un rect, 8 pour un octogone,
+34 pour un stadium — donc `padGeometry` rend les mêmes points), et `writeCircle()` écrit un **disque
+plein** pour une pastille ronde ou un via, comme il le faisait déjà pour un trou d'Excellon (`plated`).
+Le rôle `fill` (un rectangle plein d'Altium, même bug, même chemin) est couvert par la même fonction.
+
+**Ce que la carte ne nommait pas et qui décidait du résultat : la projection de couche.** Le writer ne
+retenait que les entités dont la couche **document** était celle qu'on exporte :
+
+| famille | entités | couche document | conséquence avant |
+|---|---|---|---|
+| pads ronds traversants (`pcb.layer=74`) | 63 | `PCB_Multi` | dans **aucune** des deux couches cuivre |
+| vias (`pcb.via_layers=1-32`) | 113 | `PCB_Cu_Top` seulement | absents du `.GBL` |
+| pads rect/octogone/stadium | 115 (top) + 18 (bottom) | leur couche | tracés en contour |
+
+Soit **4 pt d'encre** hors d'atteinte par construction : le critère de la carte (`|Δencre| ≤ 1 pt` sur
+la couche **entière**) était impossible sans elle. `producesOnThisLayer()` applique donc au CAM la règle
+que le DRC porte depuis M8v (`Drc.cpp` : `layerSetFor` + `pcb.via_layers`) : une pastille sur 74 est du
+cuivre sur **toutes** les couches cuivre du board, un via sur **toutes** celles que son span joint. Le
+document reste une entité par objet physique — la projection est une affaire d'export, pas de modèle.
+
+**Une erreur mesurée, et c'est elle qui a coûté la première itération.** `G03` était émis une fois puis
+laissé au mode modal : **sur 176 disques pleins, 6 seulement ont été dessinés** par gerbv, les 170
+autres tombaient en segment de longueur nulle (la couche n'avait gagné que 2,5 pt au lieu de 6,6).
+**gerbv ne transporte pas le mode d'interpolation DANS un bloc `G36`.** Chaque contour de région énonce
+donc son propre mode (`forceInterp` : `G01` pour un polygone, `G03` pour un disque), et un test unitaire
+l'épingle — sans quoi la régression serait silencieuse et invisible à l'œil.
+
+**Preuves (sorties brutes).** `scripts/pcb-export-pad-proof.sh` (gerbv seul juge, 400 dpi), sur
+`S5M0PCBA1` importée de son `.PcbDoc` :
+
+- **couche entière contre le `.GTL`/`.GBL` du kit** — le critère de la carte, resserré :
+  top **dhash 22/1024**, encre **80,78 %** contre 80,70 % (**0,08 pt**) ; bottom **dhash 18/1024**,
+  **80,33 %** contre 80,29 % (**0,04 pt**). Avant : 74,11 % (6,58 pt) et 73,86 % (6,43 pt).
+- **structure, objet pour objet** : notre couche porte **un contour plein par pastille et par via** —
+  **471 = 174 zones de pour + 297 flashes** de référence en top, **314 = 114 + 200** en bottom.
+- **plus rien en largeur nulle** : 0 entité sautée, 0 avertissement `zero-width` sur les deux couches.
+- **`PCBDRC` 0 violation** sur le document importé (width + clearance, 1110 objets, 259 066 paires) ;
+- **le pour n'a pas bougé** : `scripts/pcb-export-pour-proof.sh` rend ses chiffres d'origine —
+  3 + 171 blocs en top, 11 + 103 en bottom, pour seul dhash **6** et **7**/1024, |Δencre| **0,38** et
+  **0,16** pt. Son filtre de région ne garde que le **préfixe** de blocs `G36` (le pour est écrit le
+  premier) : les 297 contours de pads/vias ne sont plus comptés comme du pour.
+- suite complète : **812 cas · 803 verts · 9 sautés · 21 426 assertions · 0 échec** (avant :
+  810/801/9/21 398 ; les 2 cas neufs sont les tests du writer — pad/via pleins, et projection de couche).
+
+**Ce qui n'est PAS livré, et qui est mesuré.** `PCB_Paste_Top` de la même carte importée porte **4**
+entités `region` là où le `.GTS` de référence porte **184** flashes : les pastilles de pâte ne sont pas
+synthétisées depuis `Pads6` — c'est le **lecteur**, pas le writer, et c'est une carte à part (voir
+l'issue #19).
+
+**Décision nommée.** La projection de couche vit dans le **writer**, pas dans le document : matérialiser
+une pastille traversante sur chaque couche doublerait les objets mesurés par le DRC et le ratsnest, qui
+savent déjà placer un pad de couche 74 et le span d'un via. Le CAM est une projection du modèle, il en
+applique les règles au lieu de les recopier dans les données.
+
+---
+
 ## 2026-11-30 — PCB-EXPORT-POUR : un pour importé sort en cuivre REMPLI, pas en trait ✅
 
 **Mandat.** Carte `t_b67c106d`, issue de PCB-POURS-C (`t_608b1b55`, `9d05239`) et de l'issue

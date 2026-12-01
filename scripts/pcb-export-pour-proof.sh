@@ -12,18 +12,21 @@
 #
 # WHAT THIS SCRIPT MEASURES, with gerbv as the only judge (VikiCAD's renderer is
 # out of the loop):
-#   1. STRUCTURE, object for object: our .GTL/.GBL must carry the same number of
-#      dark and clear G36 blocks as the reference kit layer — 3 + 171 on the top
-#      copper, 11 + 103 on the bottom. A pour that falls back to a stroke, or a
-#      cut-out filed under the wrong island, moves those counts.
-#   2. THE POUR ALONE, gerbv vs gerbv: both files are cut down to their region
-#      blocks (every stroke and flash dropped) and the two renders must agree —
-#      dhash < 30/1024 and |ink delta| <= 1 point. This is the card's subject, so
-#      the threshold is the tight one `scripts/gerber-export-diff.sh` uses.
-#      Whole-layer numbers are PRINTED but not asserted: what is still missing
-#      from those layers is the pads and vias of the `.PcbDoc` path, which leave
-#      as hairlines too (measured; carded separately, not this one).
+#   1. STRUCTURE, object for object: the POUR's own .GTL/.GBL blocks must carry the
+#      same number of dark and clear G36 contours as the reference kit layer —
+#      3 + 171 on the top copper, 11 + 103 on the bottom. A pour that falls back to
+#      a stroke, or a cut-out filed under the wrong island, moves those counts.
+#      Since PCB-EXPORT-PAD (issue #19) the layer also carries one filled contour
+#      per pad and per via, so only the pour's prefix is counted here (the pour is
+#      written first) — the pad/via contours are `pcb-export-pad-proof.sh`'s.
+#   2. THE POUR ALONE, gerbv vs gerbv: both files are cut down to their pour blocks
+#      (every stroke, flash and pad contour dropped) and the two renders must
+#      agree — dhash < 30/1024 and |ink delta| <= 1 point.
 #   3. PCBDRC stays 0 violation on the imported board after the round trip.
+# The whole layer is PRINTED (share of the reference's ink, floor 85 %): the strict
+# whole-layer comparison — dhash < 30/1024 and |ink delta| <= 1 point against the
+# kit's own .GTL/.GBL — is `pcb-export-pad-proof.sh`'s, which needs the pads and
+# the vias in the file to be reachable at all.
 #
 # Exit 0 with "SKIP" when gerbv or the reference board is absent.
 # Pure CLI + gerbv: no GUI, no systemd unit.
@@ -102,12 +105,18 @@ else
 fi
 
 # ---- 3. structure: one G36 per island and per cut-out, same counts as the kit
+# PCB-EXPORT-PAD (issue #19) put one filled contour per pad and per via in the
+# same layer, so an unqualified G36 count is no longer the pour's. The pour is
+# written FIRST (writePourRegions, before the rest of the layer — that ordering is
+# the pour's own contract), so the pour's blocks are the first N, where N is the
+# number of contours in the reference layer.
 counts="$(python3 - "$TMP/export.GTL" "$KIT/S5M0PCBA1.GTL" \
                       "$TMP/export.GBL" "$KIT/S5M0PCBA1.GBL" <<'PY'
 import re, sys
 
-def counts(path):
-    pol, dark, clear = 'D', 0, 0
+def contours(path):
+    """(dark, clear, total) over the file's G36 blocks, in paint order."""
+    pol, dark, clear, total = 'D', 0, 0, 0
     for line in open(path, errors='ignore'):
         s = line.strip()
         if s.startswith('%LPC'):
@@ -115,16 +124,39 @@ def counts(path):
         elif s.startswith('%LPD'):
             pol = 'D'
         elif s.startswith('G36'):
+            total += 1
             if pol == 'D':
                 dark += 1
             else:
                 clear += 1
-    return dark, clear
+    return dark, clear, total
 
 bad = []
 for ours, ref in ((sys.argv[1], sys.argv[2]), (sys.argv[3], sys.argv[4])):
-    a, b = counts(ours), counts(ref)
-    if a != b:
+    a_all, b = contours(ours), contours(ref)
+    # Keep the pour's own prefix: the reference layer is nothing but pour.
+    n = b[2]
+    if a_all[2] < n:
+        bad.append(f"{ours.split('/')[-1]}: only {a_all[2]} contours, the pour alone "
+                   f"has {n}")
+        continue
+    pol, dark, clear, seen = 'D', 0, 0, 0
+    for line in open(ours, errors='ignore'):
+        s = line.strip()
+        if s.startswith('%LPC'):
+            pol = 'C'
+        elif s.startswith('%LPD'):
+            pol = 'D'
+        elif s.startswith('G36'):
+            if seen >= n:
+                break
+            seen += 1
+            if pol == 'D':
+                dark += 1
+            else:
+                clear += 1
+    a = (dark, clear)
+    if a != b[:2]:
         bad.append(f"{ours.split('/')[-1]}: {a[0]} dark + {a[1]} clear, "
                    f"reference {b[0]} + {b[1]}")
 print("|".join(bad) if bad else "same")
@@ -139,21 +171,27 @@ fi
 # ---- 4. the pour ALONE, gerbv vs gerbv --------------------------------------
 # A file cut down to its region blocks: the header/modals stay, every stroke and
 # flash goes. Same filter on both sides, so the comparison is the pour only.
-regions_only() { # in out
-    python3 - "$1" "$2" <<'PY'
+# Since PCB-EXPORT-PAD (issue #19) the layer also carries one filled contour per
+# pad and per via — also G36 blocks — so the filter keeps only the FIRST N blocks
+# of a file, N being the number of contours the reference layer has: the pour is
+# written first (writePourRegions), so its blocks are that prefix.
+regions_only() { # in out maxblocks
+    python3 - "$1" "$2" "$3" <<'PY'
 import re, sys
-out, inr = [], False
+out, inr, blocks, keep = [], False, 0, int(sys.argv[3])
 for line in open(sys.argv[1], errors='ignore'):
     s = line.strip()
-    if s.startswith('%') or s.startswith('G04') or s.startswith('M02') or not s:
-        out.append(s)
-    elif s.startswith('G36'):
-        inr = True
+    if s.startswith('G36'):
+        inr = blocks < keep
+        blocks += 1
         out.append(s)
     elif s.startswith('G37'):
+        if inr:
+            out.append(s)
         inr = False
-        out.append(s)
     elif inr:
+        out.append(s)
+    elif s.startswith('%') or s.startswith('G04') or s.startswith('M02') or not s:
         out.append(s)
     elif re.match(r'^G0[123]\*$', s) or re.match(r'^D\d+\*$', s) \
             or s in ('G75*', 'G70*', 'G71*', 'G90*'):
@@ -168,8 +206,9 @@ render() { # gerber out.png
 }
 
 for ext in GTL GBL; do
-    regions_only "$TMP/export.$ext" "$TMP/pour_ours.$ext"
-    regions_only "$KIT/S5M0PCBA1.$ext" "$TMP/pour_ref.$ext"
+    nblocks="$(grep -c '^G36' "$KIT/S5M0PCBA1.$ext")"
+    regions_only "$TMP/export.$ext" "$TMP/pour_ours.$ext" "$nblocks"
+    regions_only "$KIT/S5M0PCBA1.$ext" "$TMP/pour_ref.$ext" "$nblocks"
     for side in ours ref; do
         render "$TMP/pour_$side.$ext" "$TMP/pour_$side.$ext.png" \
             || { echo "FAIL: gerbv on the $side $ext"; exit 1; }
@@ -230,8 +269,8 @@ for ext in ("GTL", "GBL"):
     if not ok:
         fails += 1
     # The whole layer, MEASURED: how much of the reference's copper the layer
-    # carries once the pour is in. Not the reference's own image — what is still
-    # missing is the pads and vias, which leave as hairlines too.
+    # carries once pads and vias are in it too (PCB-EXPORT-PAD, issue #19 — the
+    # strict whole-layer comparison lives in scripts/pcb-export-pad-proof.sh).
     fa = norm(load(f"{tmp}/full_ref.{ext}.png"))
     fb = norm(load(f"{tmp}/full_ours.{ext}.png"))
     if fa is None or fb is None:
@@ -246,8 +285,6 @@ for ext in ("GTL", "GBL"):
           f"(min {plane_min} %: the plane is in the file)")
     if not ok:
         fails += 1
-    print(f"      INFO the remaining {fa_i - fb_i:.2f} pt are the pads and vias of the "
-          f".PcbDoc path, exported as hairlines — carded, not this one")
 
 print()
 if fails:
