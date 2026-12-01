@@ -376,6 +376,17 @@ bool validateFootprint(const PcbLibFootprint& fp, QString& error)
                                "frame's separator").arg(where);
         return false;
     }
+    if (fp.anchor.x != 0.0 || fp.anchor.y != 0.0) {
+        // The format has no anchor field: a library's origin IS the frame every
+        // primitive is stated in. A footprint whose anchor is elsewhere would
+        // move when written, so it is refused instead of silently re-based.
+        error = QStringLiteral("%1: the anchor is (%2,%3) and a library states no anchor — the "
+                               "origin is the frame, so this footprint would move")
+                    .arg(where)
+                    .arg(fp.anchor.x, 0, 'f', 4)
+                    .arg(fp.anchor.y, 0, 'f', 4);
+        return false;
+    }
     if (!std::isfinite(fp.heightMm) || fp.heightMm < 0.0) {
         error = QStringLiteral("%1: the height (%2) is not a length").arg(where).arg(fp.heightMm);
         return false;

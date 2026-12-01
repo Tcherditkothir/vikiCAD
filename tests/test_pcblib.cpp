@@ -988,6 +988,15 @@ TEST_CASE("PcbLib writer: what cannot be written faithfully is refused by name",
         CHECK(error.contains(QStringLiteral("Latin-1")));
     }
 
+    // A footprint whose anchor is not the origin would MOVE: a library states no
+    // anchor, the origin is the frame.
+    {
+        PcbLibFootprint fp = richFootprint();
+        fp.anchor = Vec2d{1.0, 0.0};
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("anchor")));
+    }
+
     // A REFUSAL LEAVES NO FILE BEHIND.
     QTemporaryDir dir;
     REQUIRE(dir.isValid());
