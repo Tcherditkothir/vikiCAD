@@ -1,0 +1,585 @@
+#include "pcb/FootprintLib.h"
+
+#include <algorithm>
+#include <cmath>
+#include <map>
+
+#include <QCoreApplication>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QStandardPaths>
+
+#include "doc/Annotations.h"
+#include "doc/Block.h"
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
+#include "io/NativeStore.h"
+#include "pcb/LayerTable.h"
+
+namespace viki {
+namespace pcb {
+
+const char* const kBlockMetaKey = "footprint";
+
+namespace {
+
+QString coord(const Vec2d& p)
+{
+    return QStringLiteral("(%1,%2)").arg(p.x, 0, 'f', 3).arg(p.y, 0, 'f', 3);
+}
+
+QString upper(const QString& s)
+{
+    return s.trimmed().toUpper();
+}
+
+QString extraString(const Entity& e, const char* key)
+{
+    return e.extra().value(QLatin1String(key)).toString();
+}
+
+// The mirror vocabulary of SYMBOL (sch/SymbolLib.cpp), kept in step with it:
+// `Y` must state its Y scale explicitly, because a zero would read as "same as
+// X", i.e. a 180 degree turn instead of a flip.
+struct MirrorScale {
+    double sx = 1.0;
+    double sy = 0.0;
+};
+
+MirrorScale mirrorScale(const QString& mirror)
+{
+    const QString m = upper(mirror);
+    if (m.isEmpty() || m == QLatin1String("NONE"))
+        return {1.0, 0.0};
+    if (m == QLatin1String("X"))
+        return {1.0, -1.0};
+    if (m == QLatin1String("Y"))
+        return {-1.0, 1.0};
+    if (m == QLatin1String("BOTH") || m == QLatin1String("XY"))
+        return {-1.0, -1.0};
+    return {1.0, 0.0};
+}
+
+QString courtyardText(const FootprintEntry& e)
+{
+    if (e.courtyardW <= 0.0 || e.courtyardH <= 0.0)
+        return QStringLiteral("none");
+    return QStringLiteral("%1x%2").arg(e.courtyardW, 0, 'f', 3).arg(e.courtyardH, 0, 'f', 3);
+}
+
+} // namespace
+
+// ------------------------------------------------------------------- roots
+
+QStringList footprintRoots()
+{
+    QStringList roots;
+    const auto add = [&roots](const QString& dir) {
+        if (dir.isEmpty())
+            return;
+        const QString clean = QDir(dir).absolutePath();
+        if (!roots.contains(clean))
+            roots.push_back(clean);
+    };
+
+    const QByteArray env = qgetenv("VIKICAD_FOOTPRINTS");
+    if (!env.isEmpty())
+        for (const QString& part : QString::fromLocal8Bit(env).split(QLatin1Char(':'),
+                                                                     Qt::SkipEmptyParts))
+            add(part);
+
+    if (QCoreApplication::instance()) {
+        const QString appDir = QCoreApplication::applicationDirPath();
+        // Install layout: <prefix>/bin/../share/vikicad/footprints.
+        add(appDir + QStringLiteral("/../share/vikicad/footprints"));
+        // Build layout: build/debug/cli → repository root/share/footprints.
+        add(appDir + QStringLiteral("/../../../share/footprints"));
+    }
+#ifdef VIKICAD_FOOTPRINT_DIR
+    add(QString::fromUtf8(VIKICAD_FOOTPRINT_DIR));
+#endif
+    add(QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+        + QStringLiteral("/vikicad/footprints"));
+    return roots;
+}
+
+// -------------------------------------------------------------- the metadata
+
+bool footprintMeta(const QJsonObject& blockMeta, FootprintEntry& out, QString* error)
+{
+    const QJsonValue v = blockMeta.value(QLatin1String(kBlockMetaKey));
+    if (!v.isObject()) {
+        if (error)
+            *error = QStringLiteral("the block carries no '%1' object in its metadata")
+                         .arg(QLatin1String(kBlockMetaKey));
+        return false;
+    }
+    const QJsonObject o = v.toObject();
+    out.name = o.value(QStringLiteral("name")).toString();
+    if (out.name.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("the '%1' metadata names no 'name'")
+                         .arg(QLatin1String(kBlockMetaKey));
+        return false;
+    }
+    if (!o.value(QStringLiteral("height_mm")).isDouble()) {
+        if (error)
+            *error = QStringLiteral("footprint '%1' states no 'height_mm' (millimetres)")
+                         .arg(out.name);
+        return false;
+    }
+    out.heightMm = o.value(QStringLiteral("height_mm")).toDouble();
+    out.description = o.value(QStringLiteral("description")).toString();
+    out.prefix = o.value(QStringLiteral("prefix")).toString();
+    out.symbol = o.value(QStringLiteral("symbol")).toString();
+    out.model3d = o.value(QStringLiteral("model3d")).toString();
+    out.referenceLayer = o.value(QStringLiteral("reference_layer")).toInt(0);
+    if (const QJsonValue c = o.value(QStringLiteral("courtyard")); c.isObject()) {
+        out.courtyardW = c.toObject().value(QStringLiteral("w")).toDouble();
+        out.courtyardH = c.toObject().value(QStringLiteral("h")).toDouble();
+    }
+    for (const QJsonValue& t : o.value(QStringLiteral("tags")).toArray())
+        out.tags << t.toString();
+    return true;
+}
+
+// ----------------------------------------------------------------- the pads
+
+std::vector<FootprintPad> readBlockPads(const BlockDef& def)
+{
+    std::vector<FootprintPad> pads;
+    for (const auto& e : def.entities) {
+        if (extraString(*e, "pcb.role") != QLatin1String("pad"))
+            continue;
+        PadFrame frame;
+        if (!padFrame(*e, frame)) {
+            // A pad whose drawn outline is not one the reader draws (a hand-made
+            // block) is named, never guessed: the caller reports the count.
+            continue;
+        }
+        FootprintPad pad;
+        pad.designator = extraString(*e, "pcb.pad");
+        pad.centre = frame.centre;
+        pad.rotationDeg = frame.rotation * 180.0 / M_PI;
+        pad.shape = frame.shape;
+        pad.size = frame.size;
+        pad.layer = frame.altiumLayer;
+        pads.push_back(std::move(pad));
+    }
+    std::stable_sort(pads.begin(), pads.end(), [](const FootprintPad& a, const FootprintPad& b) {
+        bool oka = false, okb = false;
+        const int na = a.designator.toInt(&oka);
+        const int nb = b.designator.toInt(&okb);
+        if (oka && okb)
+            return na < nb;
+        if (oka != okb)
+            return oka;
+        return a.designator < b.designator;
+    });
+    return pads;
+}
+
+// -------------------------------------------------------------- the library
+
+FootprintLibrary scanFootprintLibrary(const QStringList& roots)
+{
+    FootprintLibrary lib;
+    lib.roots = roots.isEmpty() ? footprintRoots() : roots;
+
+    std::map<QString, QString> seen; // name -> file that provided it
+    for (const QString& root : lib.roots) {
+        const QDir dir(root);
+        if (!dir.exists())
+            continue;
+
+        std::vector<FootprintEntry> fromRoot;
+        QFile indexFile(dir.filePath(QStringLiteral("index.json")));
+        if (indexFile.open(QIODevice::ReadOnly)) {
+            QJsonParseError err{};
+            const QJsonDocument jd = QJsonDocument::fromJson(indexFile.readAll(), &err);
+            indexFile.close();
+            if (err.error != QJsonParseError::NoError) {
+                lib.warnings.append(
+                    QStringLiteral("%1/index.json: %2").arg(root, err.errorString()));
+            } else {
+                const QJsonArray arr =
+                    jd.object().value(QStringLiteral("footprints")).toArray();
+                for (const QJsonValue& v : arr) {
+                    const QJsonObject o = v.toObject();
+                    FootprintEntry e;
+                    e.name = o.value(QStringLiteral("name")).toString();
+                    if (e.name.isEmpty())
+                        continue;
+                    e.file = o.value(QStringLiteral("file")).toString();
+                    e.description = o.value(QStringLiteral("description")).toString();
+                    e.prefix = o.value(QStringLiteral("prefix")).toString();
+                    e.heightMm = o.value(QStringLiteral("height_mm")).toDouble();
+                    e.referenceLayer = o.value(QStringLiteral("reference_layer")).toInt(0);
+                    e.symbol = o.value(QStringLiteral("symbol")).toString();
+                    e.model3d = o.value(QStringLiteral("model3d")).toString();
+                    if (const QJsonValue c = o.value(QStringLiteral("courtyard")); c.isObject()) {
+                        e.courtyardW = c.toObject().value(QStringLiteral("w")).toDouble();
+                        e.courtyardH = c.toObject().value(QStringLiteral("h")).toDouble();
+                    }
+                    for (const QJsonValue& t : o.value(QStringLiteral("tags")).toArray())
+                        e.tags << t.toString();
+                    if (!e.file.isEmpty() && !QFileInfo(e.file).isAbsolute())
+                        e.file = dir.filePath(e.file);
+                    if (e.file.isEmpty() || !QFileInfo::exists(e.file)) {
+                        lib.warnings.append(
+                            QStringLiteral("footprint '%1': file '%2' is missing in %3")
+                                .arg(e.name, e.file, root));
+                        continue;
+                    }
+                    fromRoot.push_back(std::move(e));
+                }
+            }
+        }
+
+        // Every *.vkd of the folder, for whatever the index does not name — a
+        // footprint dropped in by hand is usable through its own block metadata,
+        // the index is not a lock.
+        const QStringList vkds = dir.entryList({QStringLiteral("*.vkd")}, QDir::Files, QDir::Name);
+        for (const QString& name : vkds) {
+            const QString file = dir.filePath(name);
+            QString error;
+            std::unique_ptr<Document> doc = NativeStore::load(file, error);
+            if (!doc) {
+                lib.warnings.append(QStringLiteral("%1: %2").arg(file, error));
+                continue;
+            }
+            for (const auto& def : doc->blocks()) {
+                if (std::any_of(fromRoot.begin(), fromRoot.end(),
+                                [&def, &file](const FootprintEntry& e) {
+                                    return e.name == def->name && e.file == file;
+                                }))
+                    continue;
+                FootprintEntry e;
+                QString metaError;
+                if (!footprintMeta(def->meta, e, &metaError)) {
+                    lib.warnings.append(QStringLiteral("%1: block '%2': %3")
+                                            .arg(file, def->name, metaError));
+                    continue;
+                }
+                e.name = def->name;
+                e.file = file;
+                fromRoot.push_back(std::move(e));
+            }
+        }
+
+        for (FootprintEntry& e : fromRoot) {
+            const auto it = seen.find(e.name);
+            if (it != seen.end()) {
+                lib.warnings.append(QStringLiteral("footprint '%1' shadowed: %2 wins over %3")
+                                        .arg(e.name, it->second, e.file));
+                continue;
+            }
+            seen.emplace(e.name, e.file);
+            if (e.description.isEmpty())
+                e.description = QFileInfo(e.file).fileName();
+            lib.entries.push_back(std::move(e));
+        }
+    }
+
+    std::sort(lib.entries.begin(), lib.entries.end(),
+              [](const FootprintEntry& a, const FootprintEntry& b) { return a.name < b.name; });
+    return lib;
+}
+
+const FootprintEntry* findFootprint(const FootprintLibrary& lib, const QString& name)
+{
+    for (const FootprintEntry& e : lib.entries)
+        if (e.name.compare(name, Qt::CaseInsensitive) == 0)
+            return &e;
+    return nullptr;
+}
+
+FootprintDefinition loadFootprint(const FootprintEntry& entry)
+{
+    FootprintDefinition def;
+    def.entry = entry;
+    QString error;
+    def.document = NativeStore::load(entry.file, error);
+    if (!def.document) {
+        def.error = QStringLiteral("cannot read %1: %2").arg(entry.file, error);
+        return def;
+    }
+    const BlockDef* block = def.document->blockByName(entry.name);
+    if (!block) {
+        def.error = QStringLiteral("%1 holds no block named '%2'").arg(entry.file, entry.name);
+        return def;
+    }
+    def.basePoint = block->basePoint;
+    def.entities = int(block->entities.size());
+    def.pads = readBlockPads(*block);
+    // The block's own metadata wins over the index when the index is silent
+    // (an entry could come from index.json with only a name), and it is the
+    // place a caller can check the two against each other.
+    FootprintEntry fromBlock;
+    QString metaError;
+    if (footprintMeta(block->meta, fromBlock, &metaError)) {
+        if (def.entry.heightMm <= 0.0)
+            def.entry.heightMm = fromBlock.heightMm;
+        if (def.entry.courtyardW <= 0.0) {
+            def.entry.courtyardW = fromBlock.courtyardW;
+            def.entry.courtyardH = fromBlock.courtyardH;
+        }
+        if (def.entry.prefix.isEmpty())
+            def.entry.prefix = fromBlock.prefix;
+        if (def.entry.symbol.isEmpty())
+            def.entry.symbol = fromBlock.symbol;
+        if (def.entry.model3d.isEmpty())
+            def.entry.model3d = fromBlock.model3d;
+        if (def.entry.referenceLayer == 0)
+            def.entry.referenceLayer = fromBlock.referenceLayer;
+        if (def.entry.tags.isEmpty())
+            def.entry.tags = fromBlock.tags;
+    }
+    def.ok = true;
+    return def;
+}
+
+// ---------------------------------------------------------------- insertion
+
+Xform2d footprintPlacementXform(const FootprintPlacement& pl, const Vec2d& base)
+{
+    const MirrorScale s = mirrorScale(pl.mirror);
+    Xform2d scale;
+    scale.a = s.sx;
+    scale.d = s.sy == 0.0 ? s.sx : s.sy;
+    return Xform2d::translation(pl.position)
+        .compose(Xform2d::rotation(pl.rotationDeg * M_PI / 180.0))
+        .compose(scale)
+        .compose(Xform2d::translation(base * -1.0));
+}
+
+namespace {
+
+// The next free designator for `prefix`, read from the tags the board already
+// carries (and from the Components6 table when the document has one — a part
+// can be named there and carry no entity yet).
+QString nextDesignator(const Document& doc, const QString& prefix)
+{
+    const QString p = prefix.isEmpty() ? QStringLiteral("U") : prefix;
+    QRegularExpression re(QStringLiteral("^%1(\\d+)$").arg(QRegularExpression::escape(p)),
+                          QRegularExpression::CaseInsensitiveOption);
+    int maxN = 0;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const auto m = re.match(extraString(*e, "pcb.comp").trimmed());
+        if (m.hasMatch())
+            maxN = std::max(maxN, m.captured(1).toInt());
+    }
+    if (doc.hasPcbComponents()) {
+        for (const QJsonValue& v :
+             doc.pcbComponents().value(QStringLiteral("components")).toArray()) {
+            const auto m = re.match(v.toObject().value(QStringLiteral("designator")).toString());
+            if (m.hasMatch())
+                maxN = std::max(maxN, m.captured(1).toInt());
+        }
+    }
+    return p + QString::number(maxN + 1);
+}
+
+} // namespace
+
+FootprintInsertResult insertFootprint(Document& doc, const FootprintPlacement& pl)
+{
+    FootprintInsertResult res;
+    const FootprintLibrary lib = scanFootprintLibrary();
+    const FootprintEntry* entry = findFootprint(lib, pl.name);
+    if (!entry) {
+        QStringList names;
+        for (const FootprintEntry& e : lib.entries)
+            names << e.name;
+        res.error = QStringLiteral("no footprint '%1' in the library (%2) — %3")
+                        .arg(pl.name,
+                             names.isEmpty() ? QStringLiteral("empty")
+                                             : names.join(QLatin1Char(' ')),
+                             lib.roots.isEmpty()
+                                 ? QStringLiteral("no library folder is configured")
+                                 : lib.roots.join(QLatin1Char(':')));
+        return res;
+    }
+    const FootprintDefinition def = loadFootprint(*entry);
+    if (!def.ok) {
+        res.error = def.error;
+        return res;
+    }
+    const BlockDef* block = def.document->blockByName(entry->name);
+    if (!block || block->entities.empty()) {
+        res.error = QStringLiteral("footprint '%1' holds no entity to pour").arg(entry->name);
+        return res;
+    }
+
+    const QString ref = pl.designator.isEmpty() ? nextDesignator(doc, entry->prefix)
+                                                : upper(pl.designator);
+    if (ref.isEmpty()) {
+        res.error = QStringLiteral("footprint '%1' states no 'prefix' — name a designator "
+                                   "explicitly").arg(entry->name);
+        return res;
+    }
+
+    const Xform2d xf = footprintPlacementXform(pl, def.basePoint);
+    const bool ownedTx = !doc.inTransaction();
+    if (ownedTx)
+        doc.beginTransaction(QStringLiteral("FOOTPRINT"));
+
+    for (const auto& src : block->entities) {
+        std::unique_ptr<Entity> e = src->clone();
+        const QString role = extraString(*e, "pcb.role");
+        const int altiumLayer = e->extra().value(QStringLiteral("pcb.layer")).toInt(0);
+        const QString padName = extraString(*e, "pcb.pad");
+        e->transform(xf);
+        if (altiumLayer > 0)
+            e->setLayerId(ensureBoardLayer(doc, altiumLayer));
+        e->setExtraValue(QStringLiteral("pcb.comp"), ref);
+        e->setExtraValue(QStringLiteral("pcb.net"), QString());
+        if (role == QLatin1String("pad")) {
+            PadFrame frame;
+            if (padFrame(*e, frame)) {
+                FootprintPad pad;
+                pad.designator = padName;
+                pad.centre = frame.centre;
+                pad.rotationDeg = frame.rotation * 180.0 / M_PI;
+                pad.shape = frame.shape;
+                pad.size = frame.size;
+                pad.layer = altiumLayer;
+                res.pads.push_back(std::move(pad));
+            }
+            ++res.entities;
+        } else {
+            ++res.tracks;
+            ++res.entities;
+        }
+        doc.addEntity(std::move(e));
+    }
+
+    // The designator text: a board part is visible by its refdes, and the
+    // .PcbDoc model states it as a `pcb.role="designator"` text with `pcb.comp`
+    // (io/PcbDocIo.h). Placed above the pads, on the top overlay.
+    if (!res.pads.empty()) {
+        double maxY = res.pads.front().centre.y;
+        double minX = res.pads.front().centre.x;
+        for (const FootprintPad& p : res.pads) {
+            maxY = std::max(maxY, p.centre.y);
+            minX = std::min(minX, p.centre.x);
+        }
+        auto text = std::make_unique<TextEntity>(Vec2d{minX, maxY + 1.2}, 1.0, 0.0, ref);
+        text->hAlign = TextHAlign::Center;
+        text->setLayerId(ensureBoardLayer(doc, 33));
+        text->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("designator"));
+        text->setExtraValue(QStringLiteral("pcb.text"), ref);
+        text->setExtraValue(QStringLiteral("pcb.comp"), ref);
+        text->setExtraValue(QStringLiteral("pcb.net"), QString());
+        text->setExtraValue(QStringLiteral("pcb.layer"), 33);
+        doc.addEntity(std::move(text));
+        ++res.entities;
+    }
+
+    // The Components6 table names the part's origin and its PATTERN. A board
+    // that carries one gets its row (the export reads it); a document that
+    // carries none is left alone and the fact is stated.
+    if (doc.hasPcbComponents()) {
+        QJsonObject table = doc.pcbComponents();
+        QJsonArray rows = table.value(QStringLiteral("components")).toArray();
+        QJsonObject row{
+            {QStringLiteral("designator"), ref},
+            {QStringLiteral("pattern"), entry->name},
+            {QStringLiteral("altiumLayer"),
+             entry->referenceLayer > 0 ? entry->referenceLayer : 1},
+            {QStringLiteral("x"), pl.position.x},
+            {QStringLiteral("y"), pl.position.y},
+            {QStringLiteral("rotation"), pl.rotationDeg},
+        };
+        if (const Layer* l = doc.layer(ensureBoardLayer(
+                doc, entry->referenceLayer > 0 ? entry->referenceLayer : 1)))
+            row[QStringLiteral("layer")] = l->name;
+        rows.append(row);
+        table[QStringLiteral("components")] = rows;
+        doc.setPcbComponents(table);
+    } else {
+        res.notes << QStringLiteral("the document carries no pcb_components table: the part is "
+                                    "placed, no Components6 row was written");
+    }
+
+    if (ownedTx)
+        doc.commitTransaction();
+
+    res.ok = true;
+    res.blockName = entry->name;
+    res.designator = ref;
+    return res;
+}
+
+// -------------------------------------------------------------- text views
+
+QString footprintTrioText(const FootprintEntry& e)
+{
+    const QString sym = e.symbol.isEmpty() ? QStringLiteral("(unstated)") : e.symbol;
+    const QString model = e.model3d.isEmpty() ? QStringLiteral("(unstated)") : e.model3d;
+    return QStringLiteral("trio %1: symbol=%2 footprint=%3 model3d=%4")
+        .arg(e.name, sym, e.name, model);
+}
+
+QString footprintListText(const FootprintLibrary& lib)
+{
+    QStringList out;
+    out << QStringLiteral("footprint library: roots=%1 footprints=%2")
+               .arg(lib.roots.size())
+               .arg(lib.entries.size());
+    for (const QString& r : lib.roots)
+        out << QStringLiteral("root %1").arg(r);
+    for (const FootprintEntry& e : lib.entries) {
+        const int pads = [&e] {
+            const FootprintDefinition d = loadFootprint(e);
+            return d.ok ? int(d.pads.size()) : -1;
+        }();
+        out << QStringLiteral("footprint %1 prefix=%2 height=%3 courtyard=%4 pads=%5: %6 (%7)")
+                   .arg(e.name.leftJustified(14), e.prefix.isEmpty() ? QStringLiteral("-") : e.prefix,
+                        QStringLiteral("%1").arg(e.heightMm, 0, 'f', 3), courtyardText(e))
+                   .arg(pads)
+                   .arg(e.description, QFileInfo(e.file).fileName());
+        out << QStringLiteral("  %1").arg(footprintTrioText(e));
+    }
+    for (const QString& w : lib.warnings)
+        out << QStringLiteral("warning: %1").arg(w);
+    return out.join(QLatin1Char('\n'));
+}
+
+QString footprintInfoText(const FootprintDefinition& def)
+{
+    if (!def.ok)
+        return QStringLiteral("footprint: %1").arg(def.error);
+    const FootprintEntry& e = def.entry;
+    QStringList out;
+    out << QStringLiteral("footprint %1 — %2").arg(e.name, e.description);
+    out << QStringLiteral("file: %1 base=%2 height=%3 courtyard=%4 refLayer=%5 prefix=%6")
+               .arg(e.file, coord(def.basePoint))
+               .arg(QStringLiteral("%1").arg(e.heightMm, 0, 'f', 3), courtyardText(e))
+               .arg(e.referenceLayer > 0 ? pcbLayerField(e.referenceLayer)
+                                         : QStringLiteral("?"),
+                    e.prefix.isEmpty() ? QStringLiteral("-") : e.prefix);
+    out << footprintTrioText(e);
+    out << QStringLiteral("entities=%1 pads=%2").arg(def.entities).arg(def.pads.size());
+    for (const FootprintPad& p : def.pads)
+        out << QStringLiteral("  pad %1 at %2 size=%3x%4 shape=%5 layer=%6 rot=%7")
+                   .arg(p.designator, coord(p.centre))
+                   .arg(p.size.w, 0, 'f', 3)
+                   .arg(p.size.h, 0, 'f', 3)
+                   .arg(padShapeToken(p.shape), pcbLayerField(p.layer))
+                   .arg(p.rotationDeg, 0, 'f', 1);
+    if (def.pads.empty())
+        out << QStringLiteral("  (no pad — this block carries no pcb.role=\"pad\" entity)");
+    return out.join(QLatin1Char('\n'));
+}
+
+} // namespace pcb
+} // namespace viki

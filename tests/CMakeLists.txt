@@ -39,6 +39,7 @@ add_executable(vikicad-tests
     test_sweep_loft.cpp
     test_silent_cancel.cpp
     test_symbols.cpp
+    test_footprint.cpp
     test_wiring.cpp
     test_sch_align.cpp
     test_sch_props.cpp

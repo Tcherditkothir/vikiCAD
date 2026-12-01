@@ -72,6 +72,7 @@ add_library(vikicore STATIC
     cmd/CommandsPcbRules.cpp
     cmd/CommandsPcbEco.cpp
     cmd/CommandsPcbPadStack.cpp
+    cmd/CommandsFootprint.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
@@ -106,6 +107,7 @@ add_library(vikicore STATIC
     pcb/Drag.cpp
     pcb/Polygon.cpp
     pcb/Gloss.cpp
+    pcb/FootprintLib.cpp
     query/Query.cpp
     query/Mask.cpp
     cmd/CommandsQuery.cpp
@@ -169,6 +171,10 @@ target_include_directories(vikicore PUBLIC ${CMAKE_BINARY_DIR}/generated/vikicad
 # step; $VIKICAD_SYMBOLS overrides the search list at run time.
 target_compile_definitions(vikicore PRIVATE
     VIKICAD_SYMBOL_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../share/symbols")
+# The FOOTPRINT library (share/footprints, LIB-1), on exactly the same rule:
+# compiled in for a build-tree run, $VIKICAD_FOOTPRINTS overrides at run time.
+target_compile_definitions(vikicore PRIVATE
+    VIKICAD_FOOTPRINT_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../share/footprints")
 
 # Qt6::Gui is for font metrics / QPainterPath only — QtWidgets is forbidden here.
 target_link_libraries(vikicore

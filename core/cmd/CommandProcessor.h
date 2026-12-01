@@ -165,6 +165,9 @@ void registerConstraintCommands(CommandProcessor& processor);
 void registerPcbEcoCommands(CommandProcessor& processor);
 // M9 — PCBPADSTACK: the per-layer copper of one pad (pcb/PadStack.h).
 void registerPcbPadStackCommands(CommandProcessor& processor);
+// LIB-1 — FOOTPRINT (pour a library footprint onto a board) and FOOTLIB (list /
+// inspect the footprint library, trio links included) — pcb/FootprintLib.h.
+void registerFootprintCommands(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
 

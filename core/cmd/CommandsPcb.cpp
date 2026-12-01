@@ -2942,6 +2942,8 @@ void registerPcbCommands(CommandProcessor& p)
     registerPcbPolyCommands(p);
     registerPcbEcoCommands(p);
     registerPcbPadStackCommands(p);
+    // LIB-1 — FOOTPRINT / FOOTLIB: the board library's insertion and read-out.
+    registerFootprintCommands(p);
 }
 
 } // namespace viki

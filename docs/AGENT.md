@@ -1045,6 +1045,55 @@ grossissant le cuivre TOP d'un seul pad traversant (`VREG_5V.02`) à 3,0 mm, **6
 apparaissent**, toutes sur ce pad et cette couche, avec `(the pad's per-layer copper is what was
 measured)` dans le détail ; `RESET` ramène la carte au digest près.
 
+### LIB-1 — la bibliothèque d'empreintes native : `FOOTPRINT` et `FOOTLIB`
+
+Le pendant « carte » de `SYMBOL`/`SYMBLIB` (§2d), et la décision de Lex du 2026-12-01
+(« les deux en échange, natif à nous ») : le modèle d'empreinte est le NÔTRE, Altium et KiCad
+sont des passerelles qu'on lit et qu'on écrit plus tard.
+
+Une empreinte est **un bloc**, pas un second modèle : un `BlockDef` d'un `.vkd` de
+`share/footprints`, dont les pastilles sont exactement les entités que le lecteur `.PcbDoc`
+écrit déjà (`pcb.role="pad"`, `pcb.pad`, `pcb.layer`) — construites par `pcb::padGeometry`,
+le même constructeur que le DRC et l'importeur, donc une pastille de bibliothèque et une
+pastille de carte ne peuvent pas être deux formes différentes. Son contour sérigraphié est
+une `PolylineEntity` ordinaire (`pcb.role="track"`, couche 33).
+
+```sh
+FOOTPRINT R_0603 100,50              # nom, point d'insertion (rotation 0, pas de miroir)
+FOOTPRINT R_0603 100,50 90 X R7      # + rotation (deg), miroir (X|Y|BOTH|NONE), refdes
+FOOTLIB                              # racines, empreintes, hauteur, courtyard, lien du trio
+FOOTLIB R_0603                       # une empreinte : ses pastilles dans SON repère
+FOOTLIB JSON [R_0603]                # jumeau machine (footprints[], trio[])
+```
+
+```
+$ vikicad-cli new --exec "FOOTPRINT R_0603 100,50" --save-as /tmp/board.vkd
+FOOTPRINT R_0603 at (100.000,50.000) rot=0.0 mirror=none designator=R1 pads=2 entities=8
+  pad 1 at (99.175,50.000) size=0.800x0.950 shape=rect layer=TOP
+  pad 2 at (100.825,50.000) size=0.800x0.950 shape=rect layer=TOP
+$ vikicad-cli open /tmp/board.vkd --exec "DESCRIBE"
+layer 'PCB_Cu_Top': 2d=5 polyline=5 · layer 'PCB_Overlay_Top': 2d=12 polyline=10 text=2
+```
+
+- L'ordre des étages est fixe : **nom, point, rotation, miroir, refdes** ; tout ce qui suit le
+  point est optionnel, et le refdes prend le préfixe de la bibliothèque (`R1`, puis `R2`…).
+- Une pièce posée est un **ensemble d'entités plates** taguées `pcb.comp` (la définition de M3,
+  `pcb/CrossSelect.h`) : `PCBRATSNEST`, `PCBDRC`, `REPOSITION` et l'export la voient comme une
+  pièce importée. C'est aussi pourquoi une seule transaction couvre tout le versement — un seul
+  `UNDO` reprend les pastilles, la sérigraphie et le texte de refdes.
+- **Les métadonnées vivent dans le bloc** (`BlockDef::meta`, objet `footprint`) : nom, hauteur
+  (mm), courtyard, couche de référence, préfixe, tags, et les deux noms du **trio**. Le `.vkd`
+  est donc la source de vérité ; `share/footprints/index.json` en est DÉRIVÉ et porte le lien
+  qui n'existait nulle part : `symbol ↔ footprint ↔ model3d`, par nom canonique.
+- La bibliothèque est **générée**, pas écrite à la main :
+  `cmake --build build/debug --target footprintc && ./build/debug/tools/footprintc share/footprints`.
+  L'outil relit chaque `.vkd` qu'il vient d'écrire pour bâtir l'index — un index qui
+  contredirait les documents est impossible à produire.
+- Limites nommées, pas devinées : le miroir est **géométrique** (le vocabulaire de `SYMBOL`) et
+  ne bascule pas la pièce côté bas (`pcb.layer` reste celle du bloc) ; un `.PcbDoc` peut
+  nommer un motif que la bibliothèque ne porte pas encore ; l'insertion ne crée pas de table
+  `Components6` sur un document qui n'en a pas, et le dit.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

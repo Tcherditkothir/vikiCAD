@@ -65,7 +65,8 @@ CREATE TABLE IF NOT EXISTS blocks (
     id     INTEGER PRIMARY KEY,
     name   TEXT UNIQUE NOT NULL,
     base_x REAL NOT NULL DEFAULT 0,
-    base_y REAL NOT NULL DEFAULT 0
+    base_y REAL NOT NULL DEFAULT 0,
+    meta   TEXT NOT NULL DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS dim_styles (
     name TEXT PRIMARY KEY,
@@ -209,6 +210,10 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
              ignored);
         exec(db.get(),
              "ALTER TABLE layers ADD COLUMN cam_meta TEXT NOT NULL DEFAULT '';",
+             ignored);
+        // The block tag bag (LIB-1): a footprint states its metadata there.
+        exec(db.get(),
+             "ALTER TABLE blocks ADD COLUMN meta TEXT NOT NULL DEFAULT '';",
              ignored);
     }
     if (!exec(db.get(), "BEGIN;", error))
@@ -375,7 +380,7 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
     sqlite3_finalize(stmt);
 
     sqlite3_prepare_v2(db.get(),
-                       "INSERT INTO blocks(id,name,base_x,base_y) VALUES(?,?,?,?);", -1,
+                       "INSERT INTO blocks(id,name,base_x,base_y,meta) VALUES(?,?,?,?,?);", -1,
                        &stmt, nullptr);
     for (const auto& blk : doc.blocks()) {
         sqlite3_reset(stmt);
@@ -383,6 +388,12 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
         sqlite3_bind_text(stmt, 2, blk->name.toUtf8().constData(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_double(stmt, 3, blk->basePoint.x);
         sqlite3_bind_double(stmt, 4, blk->basePoint.y);
+        // The tag bag: written compact, and an empty bag stays an empty string
+        // (a block without metadata saves byte-identically to what it was).
+        const QByteArray meta = blk->meta.isEmpty()
+            ? QByteArray()
+            : QJsonDocument(blk->meta).toJson(QJsonDocument::Compact);
+        sqlite3_bind_text(stmt, 5, meta.constData(), meta.size(), SQLITE_TRANSIENT);
         sqlite3_step(stmt);
     }
     sqlite3_finalize(stmt);
@@ -667,9 +678,15 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
         sqlite3_finalize(stmt);
     }
 
-    if (sqlite3_prepare_v2(db.get(),
-                           "SELECT id,name,base_x,base_y FROM blocks ORDER BY id;", -1,
-                           &stmt, nullptr) == SQLITE_OK) {
+    // The blocks table gained a `meta` column (LIB-1, the block tag bag). Try the
+    // newest shape first and degrade to the legacy one, the same way the layers
+    // read does: a `.vkd` written before that column existed must still open.
+    for (int tier = 1; tier >= 0; --tier) {
+        const char* sql = tier == 1
+            ? "SELECT id,name,base_x,base_y,meta FROM blocks ORDER BY id;"
+            : "SELECT id,name,base_x,base_y FROM blocks ORDER BY id;";
+        if (sqlite3_prepare_v2(db.get(), sql, -1, &stmt, nullptr) != SQLITE_OK)
+            continue;
         while (sqlite3_step(stmt) == SQLITE_ROW) {
             const int64_t bid = sqlite3_column_int64(stmt, 0);
             const QString name = QString::fromUtf8(
@@ -677,8 +694,16 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
             BlockDef* def = doc->createBlock(
                 name, {sqlite3_column_double(stmt, 2), sqlite3_column_double(stmt, 3)});
             def->id = bid;
+            if (tier == 1 && sqlite3_column_text(stmt, 4)) {
+                const QByteArray meta(
+                    reinterpret_cast<const char*>(sqlite3_column_text(stmt, 4)),
+                    sqlite3_column_bytes(stmt, 4));
+                if (!meta.isEmpty())
+                    def->meta = QJsonDocument::fromJson(meta).object();
+            }
         }
         sqlite3_finalize(stmt);
+        break;
     }
 
     if (sqlite3_prepare_v2(db.get(),
