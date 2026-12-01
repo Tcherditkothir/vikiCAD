@@ -60,7 +60,10 @@ void fillKitResult(OpenFileResult& r, const GerberKitResult& k, const QString& l
 
 } // namespace
 
-OpenFileResult openFileAny(const QString& path)
+// The dispatch itself. Both overloads below finish through adoptOpened().
+namespace {
+
+OpenFileResult openFileAnyRaw(const QString& path)
 {
     OpenFileResult r;
     const QFileInfo info(path);
@@ -381,7 +384,7 @@ OpenFileResult openFileAny(const QString& path)
     return r;
 }
 
-OpenFileResult openFileAny(const QStringList& paths)
+OpenFileResult openFileAnyRaw(const QStringList& paths)
 {
     OpenFileResult r;
     if (paths.isEmpty()) {
@@ -411,6 +414,37 @@ OpenFileResult openFileAny(const QStringList& paths)
     fillKitResult(r, k, QStringLiteral("%1 selected file(s)").arg(paths.size()));
     r.ok = true;
     return r;
+}
+
+// ADOPTION — the one rule this file adds to the readers.
+//
+// An importer that builds its document inside a transaction (`.PcbDoc`,
+// `.SchDoc`, a Gerber kit) leaves that transaction in the journal. Handing that
+// journal to a session means the practitioner's first Ctrl+Z after File>Open
+// undoes the IMPORT instead of their own last edit — measured on S5M0PCBA1
+// (card t_f8ea33cf): `open board.PcbDoc --exec UNDO` answered "undid Import
+// PcbDoc" and the board was blank. Every channel that OPENS a file (CLI `open`,
+// the GUI companion pane, a child sheet, the cross-check readers) goes through
+// here, so the rule lives once: a document returned by openFileAny() has
+// nothing to undo and is "as loaded" (stateId 0). File>Import is a different
+// verb and keeps its single undoable step.
+OpenFileResult adoptOpened(OpenFileResult r)
+{
+    if (r.ok && r.document)
+        r.document->markLoaded();
+    return r;
+}
+
+} // namespace
+
+OpenFileResult openFileAny(const QString& path)
+{
+    return adoptOpened(openFileAnyRaw(path));
+}
+
+OpenFileResult openFileAny(const QStringList& paths)
+{
+    return adoptOpened(openFileAnyRaw(paths));
 }
 
 } // namespace viki

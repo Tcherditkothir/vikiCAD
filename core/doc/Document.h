@@ -128,6 +128,29 @@ public:
     int undoDepth() const { return int(m_undoStack.size()); }
     int redoDepth() const { return int(m_redoStack.size()); }
 
+    // READING A FILE IS NOT AN EDIT — the ONE call that says so.
+    //
+    // A loader that builds a document inside a transaction (`.PcbDoc`,
+    // `.SchDoc`, a Gerber kit) leaves that transaction in the journal, so the
+    // practitioner's first Ctrl+Z after File>Open would undo the IMPORT and
+    // blank the drawing — measured on `S5M0PCBA1` (card t_f8ea33cf): `open
+    // board.PcbDoc --exec UNDO` printed "undid Import PcbDoc" and the board was
+    // gone. The unsaved flag and the journal are two different things, and a
+    // document that has just been read from disk is neither dirty nor undoable.
+    //
+    // markLoaded() is therefore called at ADOPTION — the moment a freshly read
+    // document becomes the session document (openFileAny(), the GUI's
+    // adoptDocument()) — and NEVER by an importer: importing INTO an existing
+    // document stays one undoable step (tests/test_gerberkit.cpp and
+    // tests/test_excellon.cpp pin that, and it is the right contract for
+    // File>Import).
+    //
+    // What it does NOT touch: the entities, the state counter (state ids are
+    // never reused, see stateId()) and the change journal behind
+    // entityChangesSince() — only the undo/redo history is dropped, and the
+    // document becomes "as loaded" (stateId 0).
+    void markLoaded();
+
     bool canUndo() const { return !m_undoStack.empty() && !inGesture(); }
     bool canRedo() const { return !m_redoStack.empty() && !inGesture(); }
     // Return the name of the undone/redone transaction, empty if none.

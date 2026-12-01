@@ -2769,6 +2769,14 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
 {
     m_selection.clear();
     m_doc = std::move(doc);
+    // READING IS NOT AN EDIT (card t_f8ea33cf). An importer builds its document
+    // inside a transaction ("Import PcbDoc"), so a board opened here used to
+    // arrive with one journal step — and the practitioner's first Ctrl+Z after
+    // File>Open blanked the board instead of undoing their own gesture. Adoption
+    // is the moment the read document becomes the session document, so this is
+    // where the load's journal is dropped (the same rule openFileAny() applies to
+    // every other channel). File>Import keeps its single undoable step.
+    m_doc->markLoaded();
     m_ctx = std::make_unique<CommandContext>(*m_doc, m_selection, m_canvas);
     m_ctx->setClipboard(&systemClipboardHook());
     // E5: the commands express the link, the window shows it (see LinkBridge).

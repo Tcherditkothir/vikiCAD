@@ -4,6 +4,81 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — Ouvrir un fichier n'est pas une édition : le `Ctrl+Z` qui suit ne doit rien effacer (carte `t_f8ea33cf`) ✅
+
+**Mandat.** Défaut trouvé en mesurant l'`UNDO` pour PCB-UX3 (`t_87f15fd5`) : le contrat « un geste =
+un `Ctrl+Z` » tenait pour les commandes, mais l'**ouverture** d'un fichier entrait dans le journal, donc
+le premier `Ctrl+Z` du praticien **effaçait la carte** au lieu de défaire son propre geste.
+
+**Recensement, avant correction — la seule preuve qui vaille est la sortie brute.** Sept formats
+ouverts par le CLI (`open FILE --exec UNDO`, binaire d'`origin/main` d'avant ce chantier) :
+
+| format | `entityCount` après `UNDO` | ligne du journal |
+|---|---|---|
+| `.vkd` (natif) | 1 (intact) | `nothing to undo` |
+| `.dxf` | 2 (intact) | `nothing to undo` |
+| `.step` | 1 (intact) | `nothing to undo` |
+| `.stl` | 1 (intact) | `nothing to undo` |
+| `.PcbDoc` | **0 (carte effacée)** | **`undid Import PcbDoc`** |
+| `.SchDoc` | **0 (feuille effacée)** | **`undid Import SchDoc`** |
+| kit Gerber (répertoire) | **0 (kit effacé)** | **`undid GERBERKIT`** |
+
+Trois chargeurs sur sept bâtissent leur document **dans une transaction** (`PcbDocIo.cpp:1272`,
+`SchDocIo.cpp:989`, `GerberKit.cpp:612`) ; les quatre autres (natif, DXF/DWG, STEP/IGES, STL) écrivent
+directement et étaient déjà justes. Le défaut n'est donc pas « un `commit` de trop » dans un fichier,
+c'est **une propriété manquante du chemin d'ouverture**.
+
+Mesure d'origine, rejouée avant/après sur le vrai board :
+
+```
+$ vikicad-cli open S5M0PCBA1.PcbDoc --exec "UNDO" --exec "PCBRATSNEST"
+AVANT : entityCount 0     messages: "undid Import PcbDoc"
+                          "PCBRATSNEST: the open document is not a board (no entity carries a pcb.* role)"
+APRÈS : entityCount 1519  messages: "nothing to undo"
+                          "PCBRATSNEST: … the board is fully routed on this model: every net is one island"
+```
+
+**Décision : le remède vit à l'ADOPTION, pas dans les chargeurs.** `Document::markLoaded()` (nouveau)
+vide les piles d'undo/redo et ramène `stateId()` à 0 — « tel que chargé » — sans toucher aux entités, au
+compteur d'états (les ids ne se réutilisent jamais) ni au journal de révision d'`entityChangesSince`.
+Il est appelé à **deux** endroits, qui sont les deux entrées par lesquelles un document lu devient le
+document de la session :
+
+- `openFileAny()` (`core/io/FileOpen.cpp`) — le dispatch partagé par le CLI `open`, le volet compagnon,
+  les feuilles filles et les lecteurs de recoupement. Un seul point : les deux surcharges passent par
+  `adoptOpened()` ;
+- `MainWindow::adoptDocument()` (`gui/MainWindow.cpp`) — la fenêtre garde son propre dispatch
+  File>Open (messages interactifs, `markNeverSaved()`), il fallait donc le même appel là, **avant**
+  `m_savedStateId = m_doc->stateId()`, sinon la carte importée s'ouvrait « enregistrée » avec un pas de
+  journal dans le dos.
+
+Pourquoi pas `clearHistory()` dans chaque chargeur : il aurait été écrit trois fois sur sept, oublié
+dans les quatre autres et dans tout chargeur futur — et il aurait cassé le contrat de **File>Import**,
+où importer dans un document déjà ouvert doit rester **une** étape annulable (`tests/test_gerberkit.cpp`
+`doc.undo() == "GERBERKIT"`, `tests/test_excellon.cpp` idem : ces assertions sont intactes).
+
+**Preuve en fenêtre (IPC, même carte).** Avant : `connect open board` puis `connect exec "UNDO"` →
+`entityCount 0`, `undid Import PcbDoc`, puis `PCBRATSNEST` → « not a board ». Après : `nothing to undo`,
+`entityCount 1519`, et `PCBRATSNEST` énumère les nets (`edges=0 (complete)`).
+
+**Tests dans la suite** (`tests/test_open_not_undoable.cpp`, 4 cas / 79 assertions, aucun `[.proof]`) :
+après ouverture d'un `.vkd`, d'un `.PcbDoc`, d'un `.SchDoc` et d'un kit Gerber — `undoDepth() == 0`,
+`redoDepth() == 0`, `stateId() == 0`, un `UNDO` immédiat laisse le digest **identique**, puis une vraie
+édition (un `LINE`, ou `PCBTRACKDEL NET NetD10_1` sur la carte — 2 objets de cuivre) coûte **un** pas et
+le premier `Ctrl+Z` ramène exactement le digest d'ouverture. Les trois références absentes SKIPent.
+
+**Fichiers.** `core/doc/Document.{h,cpp}` (`markLoaded`), `core/io/FileOpen.cpp` (adoption unique),
+`gui/MainWindow.cpp` (adoption en fenêtre), `tests/test_open_not_undoable.cpp` + `tests/CMakeLists.txt`.
+
+**Compteurs.** Suite : **824 cas · 815 verts · 9 sautés · 24 925 assertions · 0 échec** (base
+`origin/main` 820 / 811 / 9 / 24 846 ; +4 cas, +79 assertions, aucun cas vert devenu rouge). Build
+debug rc=0. Rien d'affaibli : `tests/test_undo_count.cpp:704` (`undoDepth() == 1 // the board itself`)
+reste vrai — ce rig importe par `importPcbDoc()` directement, c'est un **import**, pas une ouverture.
+
+Branche `bigb/open-not-undoable`, fusionnée dans `main`.
+
+---
+
 ## 2026-12-01 — PCB-UX3 : un geste = un Ctrl+Z, compté par le journal sur la carte (carte `t_87f15fd5`) ✅
 
 **Mandat.** Écart mesuré en main : la carte V2 (`t_7f02f5e3`, essai praticien sur Vivi) rapporte

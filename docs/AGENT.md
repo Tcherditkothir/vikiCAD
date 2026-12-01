@@ -1064,6 +1064,18 @@ Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/d
   enregistré » ne doit pas mentir. Un geste qui n'a rien écrit n'est **pas** une étape ; l'imbrication
   est permise et le niveau interne remet ses changements au niveau externe.
 
+**Ouvrir un fichier n'est pas une édition** (carte `t_f8ea33cf`, mesuré). Un document rendu par
+`openFileAny()` — le dispatch partagé par le CLI `open`, File>Open, le volet compagnon, une feuille
+fille — a un journal **vide** et `stateId() == 0` : `Document::markLoaded()` est appelé à l'adoption
+(`openFileAny()`, `MainWindow::adoptDocument()`), jamais par un chargeur. Le `Ctrl+Z` qui suit une
+ouverture ne fait donc rien du tout (`nothing to undo`) au lieu de défaire l'import : avant ce
+correctif, sur `S5M0PCBA1`, `open board.PcbDoc --exec UNDO` répondait `undid Import PcbDoc` et la carte
+était **vide** (`entityCount 0`, puis `PCBRATSNEST: … not a board`). Corollaire : `File>Import` reste
+**une** étape annulable (`GERBERKIT`, `EXCELLONIMPORT`), parce que c'est une édition d'un document
+déjà ouvert, pas une ouverture. Épinglé par `tests/test_open_not_undoable.cpp` (`.vkd`, `.PcbDoc`,
+`.SchDoc`, kit Gerber : `undoDepth() == 0`, `UNDO` immédiat → digest identique, puis une vraie édition
+= un pas).
+
 Une commande n'a donc jamais à connaître le groupement : elle ouvre une transaction, comme toujours.
 Qui veut une action composite d'un seul `Ctrl+Z` l'annonce au document, pas aux commandes.
 
