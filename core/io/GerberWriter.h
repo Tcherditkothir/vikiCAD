@@ -27,6 +27,10 @@ namespace viki {
 //    rect) or a block without camMeta falls back to an outline macro
 //    (primitive 4) built from the block's geometry, with a warning;
 //  - region (solid HatchEntity): G36/G37, one contour per ring;
+//  - pour (a `region`/`region_hole` closed polyline — what the .PcbDoc reader
+//    writes for Regions6, issue #18): G36/G37 areas, written BEFORE the rest of
+//    the layer — islands that carry cut-outs dark, those cut-outs in %LPC, then
+//    islands without cut-outs dark again;
 //  - definitions are deduplicated on (shape, params rounded to 1e-6 mm,
 //    hole) and numbered from D10 in first-use order.
 // Entities that have no Gerber image (text, dimensions, non-solid hatches,

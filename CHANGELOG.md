@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **A pour read from a `.PcbDoc` leaves the Gerber as FILLED copper (PCB-EXPORT-POUR).** The reader
+  writes each island of a pour's fill as a closed polyline of width 0 tagged `pcb.role=region`, and
+  each cut-out as another one tagged `region_hole` — and the writer only filled `HatchEntity`. Those
+  polylines went out as **strokes with a zero-size aperture**, so the ground plane was simply absent
+  from the export: measured on `S5M0PCBA1`, **5.99 % ink against the reference layer's 80.70 %**.
+  They are now `G36/G37` areas, in the order the Altium Gerber of that board uses: the pours that
+  carry cut-outs (dark), **all** their cut-outs (`%LPC`), then the pours that carry none (dark
+  again). Two measurements chose that order over the two obvious ones: nesting the holes as inner
+  contours of a single region — which RS-274X allows — makes gerbv fill the block **solid** (171
+  holes drawn over, the layer came out 100 % ink), and drawing every island before every hole loses
+  **22 512 px of copper fingers** on the bottom layer, because a clear region erases everything
+  drawn before it. A cut-out is filed under the island that **contains** it (never the one before it
+  in file order, the regions come first); one that lies inside no island of its layer is **named and
+  skipped**, not filled. Proof, with gerbv as the only judge: the export carries the same **3 dark +
+  171 clear** `G36` blocks as the reference `.GTL` (**11 + 103** on `.GBL`), the pour alone measures
+  **dhash 6/1024** and **7/1024** with **|Δink| 0.38 and 0.16 point**, the layer now carries
+  **91.8 % / 92.0 %** of the reference's copper, and `PCBDRC` stays **0 violation** after the round
+  trip. `scripts/pcb-export-pour-proof.sh` reproduces all of it. What is still missing from those
+  layers is the **pads and vias** of the `.PcbDoc` path — they leave as hairlines too (the writer's
+  own `zero-width stroke(s)` warning, 6.58 pt of the layer) — measured, carded separately. Suite:
+  810 cases · 801 passed · 9 skipped · 21 398 assertions · 0 failure (was 808 / 799 / 9 / 21 380).
+
 - **A route may cross a pour: the fill is CARVED, never re-derived (PCB-POURS-C).** Since pours
   became copper for the DRC, a new track inside an imported pour's fill was refused by name, which
   made the router unusable on the project's only real board outside the holes the file already left.

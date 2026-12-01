@@ -18,10 +18,11 @@
 #      of the layer's ink. A wider change would mean the carve moved copper away
 #      from the track, which is exactly what must never happen.
 #   2. the untouched board against the REFERENCE kit .GTL. This one is measured and
-#      PRINTED, not asserted: it exposes a gap of its own (see the INFO line) that is
-#      not this card's subject — the .PcbDoc -> gerber path writes a pour as a
-#      closed polyline, i.e. a zero-width stroke, so the ground plane is missing
-#      from the export (7.8 % ink against the reference's 78.2 %). Carded separately.
+#      PRINTED, not asserted: the layers no longer match the reference exactly
+#      because the pads and vias of the .PcbDoc path leave as hairlines (measured
+#      2026-11-30, after the pour started leaving as G36/G37 copper: 55.55 % ink
+#      against 56.23 % on the top layer). The pour itself — this card's neighbour —
+#      is proved separately by scripts/pcb-export-pour-proof.sh (dhash 6/1024 there).
 #
 # Input: two .vkd documents written by the hidden test
 #   VIKICAD_PROOF_DIR=<dir> build/debug/tests/vikicad-tests "[.proof]"
@@ -141,10 +142,12 @@ else:
     verdict = "" if (dh < 30 and abs(ia - ib) <= 1.0) else "  <- NOT the reference's copper"
     print(f"INFO  control vs reference: dhash {dh}/1024, ink {ib:.2f} % against {ia:.2f} %{verdict}")
     if verdict:
-        print("      the .PcbDoc -> gerber path writes a pour's closed polyline as a zero-width")
-        print("      stroke instead of G36/G37 filled copper: the ground plane is missing from")
-        print("      the export. Pre-existing, not this card (the difference below is measured")
-        print("      between two documents that go through the SAME writer).")
+        print("      the .PcbDoc -> gerber path still leaves the pads and vias of the board")
+        print("      as zero-width strokes, so the layer carries less copper than the")
+        print("      reference. The POUR is no longer the cause: it leaves as G36/G37")
+        print("      (scripts/pcb-export-pour-proof.sh). Pre-existing, carded separately;")
+        print("      the difference below is measured between two documents that go")
+        print("      through the SAME writer.")
 
 print()
 if fails:
