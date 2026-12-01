@@ -21,8 +21,9 @@
 #        Properties rectangle Length/Height rows via query ui; profile +
 #        EXTRUDE 10 -> exact volume; full UNDO.
 #   Gerber kit (real S5M0PCBA, SKIPs when absent): IPC open of the fab
-#        directory -> layer list, stable non-empty render, one UNDO
-#        empties the document, REDO restores it (screenshot diffs);
+#        directory -> layer list, stable non-empty render, and opening is
+#        NOT an edit: UNDO and REDO after the open leave the drawing intact
+#        (screenshot diffs; card t_f8ea33cf);
 #        G2 layer stack: BOARDVIEW TOP (bottom side dimmed) / BOTTOM
 #        (top side dimmed + X-mirrored view) / ALL (identical to the
 #        initial clean render), LAYER <name> ALPHA over IPC;
@@ -1228,16 +1229,23 @@ if [[ -d "$KIT_DIR" ]]; then
     assert_le "kit: render stable (K' == K)" \
         "$(img_hash_dist "$TMP/kit_a.png" "$TMP/kit_b.png")" "$SAME_HASH_MAX"
 
-    gexec "kit: UNDO whole kit" "UNDO"
-    assert_eq "kit: ONE undo empties the document" 0 "$(count)"
-    shot "kit: screenshot E (empty)" "$TMP/kit_empty.png"
-    assert_ge "kit: E differs from K (board gone)" \
-        "$(img_pixel_bp "$TMP/kit_a.png" "$TMP/kit_empty.png")" "$DIFF_PIXELS_MIN"
+    # Opening a file is not an edit (card t_f8ea33cf, `Document::markLoaded`):
+    # the journal is empty at adoption, so a practitioner's first Ctrl+Z after
+    # File>Open does NOTHING — the drawing stays whole. That is what Altium
+    # does, and the opposite of what this harness used to assert (it undid the
+    # IMPORT and blanked the board).
+    gexec "kit: UNDO after the open" "UNDO"
+    assert_eq "kit: one UNDO after the open leaves the drawing intact" \
+        "$kit_count" "$(count)"
+    shot "kit: screenshot E (intact after UNDO)" "$TMP/kit_empty.png"
+    assert_le "kit: E == K (opening is not an edit)" \
+        "$(img_hash_dist "$TMP/kit_a.png" "$TMP/kit_empty.png")" "$SAME_HASH_MAX"
 
-    gexec "kit: REDO whole kit" "REDO"
-    assert_eq "kit: REDO restores every entity" "$kit_count" "$(count)"
+    gexec "kit: REDO after the open" "REDO"
+    assert_eq "kit: REDO after the open leaves the drawing intact" \
+        "$kit_count" "$(count)"
     shot "kit: screenshot K'' (redo)" "$TMP/kit_c.png"
-    assert_le "kit: K'' == K (render restored)" \
+    assert_le "kit: K'' == K (render untouched)" \
         "$(img_hash_dist "$TMP/kit_a.png" "$TMP/kit_c.png")" "$SAME_HASH_MAX"
 
     # --- G2 layer stack: BOARDVIEW presets + LAYER alpha ---------------------
@@ -1504,7 +1512,8 @@ fi
 # --- Gerber multi-file selection (synthetic golden, self-contained) ---------
 # File>Open with several files picked = ONE kit, one layer per file: the IPC
 # face is `open` with a "paths" array (`connect open A.GTL B.GBL` on the CLI).
-# One drawing, one undo — and a selection mixing fab data with anything else
+# One drawing — and NO undo step: opening is not an edit (card t_f8ea33cf), so
+# the drawing survives a Ctrl+Z. A selection mixing fab data with anything else
 # is refused BY NAME before the current document is touched.
 mkdir -p "$TMP/multisel"
 cp "$ROOT/tests/golden/gerber/draw_round.gbr" "$TMP/multisel/board.GTL"
@@ -1516,13 +1525,14 @@ assert_eq "gerber-multi: one layer per file, in paint order" \
     "Bottom-Copper,Top-Copper" \
     "$(jget "$(rpc query layers)" "','.join(l['name'] for l in d['result']['layers'])")"
 assert_eq "gerber-multi: both files drew into ONE drawing" 4 "$(count)"
-gexec "gerber-multi: UNDO drops the whole selection" "UNDO"
-assert_eq "gerber-multi: one undo = empty drawing" 0 "$(count)"
+gexec "gerber-multi: UNDO after the open" "UNDO"
+assert_eq "gerber-multi: opening a selection is not an edit — UNDO leaves it intact" \
+    4 "$(count)"
 out="$(rpc open "$TMP/multisel/board.GTL" "$ROOT/README.md")"
 assert_eq "gerber-multi: mixed selection refused" False "$(jget "$out" "d['ok']")"
 assert_eq "gerber-multi: refusal names the non-fab file" True \
     "$(jget "$out" "'README.md' in d['error']['message']")"
-assert_eq "gerber-multi: refused selection leaves the drawing alone" 0 "$(count)"
+assert_eq "gerber-multi: refused selection leaves the drawing alone" 4 "$(count)"
 
 # --- Gerber LPC paint-order phase (synthetic golden, self-contained) ----------
 # lpc_redraw.gbr alternates polarity 4 times: LPD plane region -> LPC corridor
