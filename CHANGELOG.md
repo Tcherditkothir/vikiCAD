@@ -22,7 +22,8 @@
   `SOT230P700X180-4N` read from `LDL1117S50R_.IntLib` (sha256 `7299eeea…c55`), written to a new
   `.PcbLib`, read again → **same digest** (`a8929543…bf57b`), 4 pads at 1 nm, same height and
   courtyard, body byte-identical; `R_0603` and `SOT23` exported from `share/footprints` and verified
-  (7-Zip reads the produced container: 10 streams). Suite 860/856/4/26 175 in Debug; `PCBDRC` on
+  (7-Zip reads the produced container: 10 streams). Suite 860/856/4/26 177 in Debug and
+  `ctest` Release 860/860; `PCBDRC` on
   `S5M0PCBA1` unchanged (width 400 objects / 0 violation, clearance 1110 objects / 259 066 pairs /
   0 violation).
 

@@ -4,6 +4,96 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-3 : écrire un `.PcbLib` — l'écrivain, et le round-trip prouvé au digest (carte `t_fef5ce0b`) ✅
+
+**Mandat.** La décision du 2026-12-01 (« le modèle est natif, Altium et KiCad sont des passerelles
+qu'on lit ET qu'on écrit ») n'était tenue qu'à moitié : le lecteur `.PcbLib`/`.IntLib` livré par
+`t_b68ad103` → `t_184903a6` faisait ENTRER les empreintes, rien ne les faisait SORTIR. LIB-3 est le
+sens inverse : `EXPORTPCBLIB` produit une bibliothèque Altium depuis les blocs natifs, et l'écrivain
+est l'inverse **exact** du lecteur — pas un renderer « à peu près ».
+
+**Livré.**
+
+- `core/io/altium/PcbLibWriter.{h,cpp}` : l'encodeur du conteneur (un stockage racine par empreinte
+  avec `Data`/`Parameters`/`Header`, `Library/{Header,Data,EmbeddedFonts}`, et
+  `Library/Models/{Data,Header,<n>}` quand un corps 3D voyage), plus le pont INVERSE
+  `pcbLibFootprintFromBlock` (pastilles par `pcb::padFrame` — l'inverse de `padGeometry`, jamais une
+  copie privée des nombres ; pistes une par segment ; arcs **reconstruits** depuis leur polyligne 16
+  segments ; fills et régions depuis leurs anneaux ; textes depuis l'entité).
+- Chaque record a **exactement la longueur que le lecteur décode** : arc 45 octets, piste 33, texte
+  35, fill 37, pastille 110 — ou 120 quand elle énonce une rotation de trou et une plage de couches
+  (les deux champs du lecteur partagent les mêmes huit octets) —, région 22 + anneau, modèle 22 +
+  propriétés. Les octets que le lecteur ne décode pas sont **zéro** : rien n'est inventé.
+- **Refus NOMMÉS**, et aucun fichier écrit : région qui énonce des trous (le lecteur en compte le
+  nombre, pas les anneaux), corps 3D `EMBED` sans ses octets, pastille sans désignateur ou sans
+  taille, texte sans chaîne, nom non Latin-1 / en double / > 31 caractères / porteur de `|`, ancre
+  non nulle (le format n'a pas de champ d'ancre : l'origine **est** le repère), bulle sur une piste
+  (un segment d'arc ne peut pas être écrit droit), bibliothèque vide.
+- `EXPORTPCBLIB <out.PcbLib> [nom …]` — ou un dossier, une `<NOM>.PcbLib` par empreinte — dans la
+  famille `FOOTPRINT`/`FOOTLIB`, donc par le `CommandProcessor` unique (CLI, IPC, GUI).
+- `io/altium/PcbLibIo` : `PcbLibModel::body` porte les octets du corps 3D (un `.PcbLib` recopié ne
+  perd plus le STEP du constructeur), `pcbLibFootprintDigest` énonce l'identité d'une empreinte à la
+  résolution du format (1 nm, 1e-4°) et `pcbLibFootprintDigestLines` dit quel champ a bougé.
+- `altium::cfbNameCompare` exposé : la règle de recherche du répertoire MS-CFB a désormais **une**
+  définition, et l'écrivain trie les empreintes avec elle — c'est ce qui rend
+  `write(read(fichier)) == fichier` vrai quel que soit l'ordre demandé.
+
+**Preuve (BigB, 2026-12-01).**
+
+- **Round-trip du vrai fichier** : `SOT230P700X180-4N` lu depuis `LDL1117S50R_.IntLib` (sha256
+  `7299eeea…c55`), écrit dans un `.PcbLib` neuf, relu → **même digest**
+  `a8929543cdc873075ba4c997e869facbfb4f87f4f3b36892fe726c79ec5bf57b` ; 4 pastilles aux positions du
+  fichier à 1 nm (ordre 4,3,2,1), tailles 1,98 × 0,93 et 1,98 × 3,23, couche 1, `holeSize` 0,
+  hauteur 1,79999894 mm, courtyard ±4,255 / ±3,5, 14 pistes + 2 arcs plein cercle, et le corps 3D
+  **octet pour octet** (24 685 octets zlib, `streamBytes` et `streamCompressed` identiques). Le
+  `.PcbLib` produit ne déclenche **aucun** warning du lecteur (Header, PATTERN et framing
+  concordent) — c'est le « lisible sans tolérance spéciale » de la carte.
+- **Pont natif** : `R_0603` (2 pastilles, 5 traits) et `SOT23` (3 pastilles, 5 traits) exportés
+  depuis `share/footprints`, chacun `verified` (fixed point) ; un fichier de **deux** empreintes fait
+  5 632 octets, sha256 `20b82386…6e36`, 2 empreintes / 5 pastilles / 10 traits, et 7-Zip lit le
+  conteneur (10 flux).
+- **Le digest est un fixed point du pont** : lire → bloc → empreinte → digest identique
+  (`1a473ce1…41c9`) ; `RICH-1` — toutes les familles de records, pastille traversante, rect, ovale,
+  piste, arc plein, fill, région, texte — `08a8129e…347` inchangé.
+- Suite debug `860 cas · 856 verts · 4 sautés · 26 177 assertions · 0 échec` ; `ctest` release
+  `860/860` (0 échec). `PCBDRC` sur `S5M0PCBA1` (sha256 `54c49d8b…0e9`) inchangé : width 400 objets /
+  0 violation (plus fin 0,2000 mm), clearance 1 110 objets / 259 066 paires / 0 violation — et le
+  diff ne touche ni `core/pcb` ni `Drc.cpp`, donc aucun board existant n'est dans le chemin.
+
+**Pièges mesurés.**
+
+- **Les records du vrai fichier sont plus longs que ce que le lecteur lit** : sous-record 5 d'une
+  pastille = **180** octets (le lecteur s'arrête à la plage de couches), sous-record 6 = **651**
+  octets de table par couche, arc = **60**, piste = **49**. Recopier ces octets serait inventer :
+  l'écrivain écrit la longueur que le lecteur énonce et le dit.
+- **`toLayer`/`fromLayer` et la rotation de trou se recouvrent** (f64 à 110..117, octets à 114 et
+  117). L'écrivain écrit le double PUIS les deux octets : quand les valeurs viennent du fichier, les
+  huit octets sont reproduits exactement. Une pastille qui énonce une rotation sans plage est
+  refusée.
+- **L'ordre des empreintes est l'ordre du conteneur** (nom le plus court d'abord, puis majuscules).
+  Écrire dans l'ordre demandé faisait échouer le fixed point sur une bibliothèque de **deux**
+  empreintes — trouvé par le contrôle `verified`, pas par relecture.
+- **Un digest à 6 décimales doit arrondir AVANT de formater** : un pont qui moyenne des sommets rend
+  `-1e-17`, que `QString::number` imprime `-0.000000` — deux digestes différents pour le même point.
+  Corollaire côté test : une valeur non multiple de l'unité (1,0 mm) ne revient pas au même endroit,
+  donc les fixtures du test prennent des multiples entiers de 1/10 000 mil.
+- **Un corps 3D est adressé par index de flux** (`Library/Models/<index dans l'empreinte>`) : une
+  bibliothèque ne peut porter qu'UN corps embarqué ; deux sont refusés nommément plutôt que d'écrire
+  deux fois le même chemin.
+- **Le fichier est relu APRÈS écriture** : `writePcbLibFile` ne rend `ok` que si le fichier se relit
+  et se réécrit à l'identique ; un refus supprime le fichier (aucun export raté ne laisse de fichier).
+
+**Limites nommées et dites à chaque écriture** : `Library/Data` ne porte que KIND / VERSION /
+MASTERSTACK_NAME (un vrai fichier en porte 91 ko de `V9_MASTERSTACK_*`, que notre lecteur ignore) ;
+la table de cuivre par couche d'une pastille (sous-record 6) n'est pas écrite ; les champs d'en-tête
+non décodés sont zéro. Un fichier produit est lisible par **notre** lecteur sans tolérance spéciale
+(le contrat de la carte) et son conteneur est valide pour 7-Zip ; qu'Altium Designer l'ouvre n'est
+pas prouvé, et c'est écrit ici plutôt que supposé.
+
+Branche `bigb/pcblib-writer`, commit `ef8cbad` (+ cette entrée), fusion dans `main` dans la foulée.
+
+---
+
 ## 2026-12-01 — PCB-ECO3 clos / le lecteur d'empreinte `.PcbLib`/`.IntLib` branché dans l'ECO : `comp.add:VREG-5V` appliqué, DRC 0/0, UNDO propre (carte `t_184903a6`) ✅
 
 **Mandat, et la question qui l'a ouvert.** Carte `t_184903a6`, issue de PCB-ECO2 : `comp.add` était le
