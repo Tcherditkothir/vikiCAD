@@ -38,7 +38,7 @@ if ! command -v gerbv >/dev/null 2>&1; then
 fi
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-CLI="$ROOT/build/debug/cli/vikicad-cli"
+CLI=${CLI:-"$ROOT/build/debug/cli/vikicad-cli"}
 SRC=/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
 KIT=/home/lex/computer/pcb-ref/S5M0PCBA
 TMP="$(mktemp -d /tmp/vikicad-exportpour.XXXXXX)"
