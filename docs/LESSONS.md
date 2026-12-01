@@ -4,6 +4,49 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un .PcbDoc écrit ses îlots PUIS ses trous, un fil intérieur doit être inversé, et une aire se compte une fois
+
+Cinq leçons d'issue #17, toutes trouvées en cherchant à **mesurer** un re-fill de pour, aucune en relisant
+le diff. Trois dormaient depuis PCB-A4, dans du code que personne n'avait encore interrogé autrement.
+
+- **Un fichier ne range pas ses objets comme ton modèle les associe.** `collectCopper` rattachait chaque
+  `region_hole` au **premier** `region` du même net et de la même couche qui le précède. Vrai sur une
+  fixture écrite à la main, faux sur `S5M0PCBA1` : `Regions6` écrit les **trois** îlots de `Z1` (23, 47 et
+  577 sommets) **puis** ses **171** trous, donc les 171 étaient rangés sous un îlot de 1,6 × 2 mm qui n'en
+  contient aucun — et la matière du pour se lisait autrement que ce que le fichier dit. Un trou appartient
+  à l'îlot qui le **contient** : c'est une question de géométrie (lancer de rayon sur son premier sommet),
+  pas d'ordre d'écriture. Corollaire : quand un fichier réel est disponible, **le lire objet par objet**
+  (son ordre, ses comptes) avant de croire une règle d'association écrite pour une fixture.
+
+- **`BRepBuilderAPI_MakeFace::Add(wire)` ne corrige pas l'orientation.** Un fil intérieur ajouté tel qu'il
+  est écrit donne une face que les booléens lisent **pleine** là où le trou est : mesuré ici — une zone
+  dessinée à l'intérieur d'un trou de `Z1` était refusée « the contour covers region of net GND ». Le fil
+  se **inverse** avant `Add` (`Reverse()`), et c'est le cas « a cut-out is filed under the island that
+  contains it » de `test_pcb_pour_refill.cpp` qui le tient. La leçon générale : une face à trous n'est pas « l'anneau extérieur plus des anneaux », elle
+  a une orientation, et un booléen qui répond « couvert » là où tu vois du vide te dit qu'elle est fausse —
+  pas que la géométrie est fausse.
+
+- **`BRepGProp` compte la surface d'une face SANS ses fils intérieurs ; soustraire les trous à la main les
+  compte deux fois.** `computeFill` faisait `aire = shapeArea(face) − Σ|anneau de trou|`. Sur une face
+  produite par un booléen, `shapeArea` exclut déjà les trous : une zone de 100 mm² avec un canal de
+  6,96 mm² annonçait **86,08 mm² au lieu de 93,04**. Un fill sans trou était juste — c'est pour ça que le
+  défaut a survécu silencieusement depuis PCB-A4, et c'est le cas de test qui a *un* trou qui l'a dit.
+  L'aire d'un îlot se calcule maintenant sur **ses anneaux** (arithmétique de polygones), pas sur la masse
+  OCCT : même réponse pour tout le monde, et vérifiable sans OCCT.
+
+- **Un refus qui promet une action inexistante est un mensonge, et il se paie en confiance.** Le refus de
+  routage disait « re-pour the zone or route elsewhere » ; aucun re-pour n'existait pour un pour importé.
+  Le texte nomme désormais le pour **et** l'instrument qui mesure ce qu'un re-fill déplacerait. Une phrase
+  qui suggère un geste est une promesse : la vérifier en même temps que le code.
+
+- **Une mesure qui ne dit pas sa méthode n'est pas une mesure.** Le premier jet comparait les faces par des
+  booléens OCCT et annonçait « 3 024 mm² seulement dans le fichier » pour un pour qui en tient 2 487 : le
+  résultat d'une coupe porte ses propres trous et `shapeArea` les recompte. Remplacé par un balayage
+  pair-impair à 0,01 mm — indépendant de l'association îlot↔trou, du signe des anneaux et d'OCCT. Quand le
+  chiffre doit convaincre quelqu'un d'autre, **il doit pouvoir être recalculé par lui**.
+
+---
+
 ## 2026-11-30 — une garde plus stricte que la règle refuse tout, et un booléen qui reçoit des faces qui se recouvrent laisse des résidus
 
 Cinq leçons de PCB-POURS-B (`t_a1f0727d`), toutes trouvées **en mesurant**, pas en relisant le diff.

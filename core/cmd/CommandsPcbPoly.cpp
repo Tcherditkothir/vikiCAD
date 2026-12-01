@@ -14,6 +14,7 @@
 //   PCBPOLY <net> <layer> <x,y> <x,y> <x,y> …     create a zone from a closed contour
 //   PCBPOLY NEW <net> <layer> <x,y> …             the same, said out loud
 //   PCBPOLY SHOW <zone>
+//   PCBPOLY CHECK <zone>                          what a RE-FILL of it would move (writes nothing)
 //   PCBPOLY MOVE <zone> <i> <x,y>                 move vertex i
 //   PCBPOLY INSERT <zone> <i> <x,y>               insert a vertex after index i (-1 = at the end)
 //   PCBPOLY REMOVE <zone> <i>                     remove vertex i
@@ -103,8 +104,8 @@ public:
     {
         return Step::cont(InputKind::Text,
                           QStringLiteral("PCBPOLY <net> <layer> <x,y>… | LIST | SHOW <zone> | "
-                                         "MOVE|INSERT|REMOVE <zone> <i> [<x,y>] | REBUILD "
-                                         "[<net>]:"));
+                                         "CHECK <zone> | MOVE|INSERT|REMOVE <zone> <i> [<x,y>] | "
+                                         "REBUILD [<net>]:"));
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
@@ -150,6 +151,13 @@ public:
                              .arg(contour[i].y, 0, 'f', 4));
             return Step::done();
         }
+        if (verb == QLatin1String("CHECK")) {
+            if (words.size() != 2) {
+                ctx.info(QStringLiteral("PCBPOLY CHECK: one zone name (LIST shows them)"));
+                return Step::cancelled();
+            }
+            return check(ctx, words.at(1));
+        }
         if (verb == QLatin1String("MOVE") || verb == QLatin1String("INSERT")
             || verb == QLatin1String("REMOVE")) {
             return editVerb(ctx, verb, words);
@@ -185,6 +193,50 @@ public:
     }
 
 private:
+    // PCB — ISSUE #17: what would a RE-FILL of this zone move? Nothing is
+    // written. The answer is what decides whether a pour may be recomputed at
+    // all: on an imported pour the copper is the file's, and the CAM reference
+    // agrees with it, so a re-fill has to reproduce it — measured, not hoped.
+    Step check(CommandContext& ctx, const QString& zone)
+    {
+        if (pcb::zoneEntities(ctx.doc(), zone).empty()) {
+            ctx.info(QStringLiteral("PCBPOLY CHECK: no zone named '%1'").arg(zone));
+            return Step::cancelled();
+        }
+        bool hasModel = false;
+        const pcb::ZoneRules rules = pcb::zoneRulesFrom(ctx.doc(), &hasModel);
+        const pcb::FillAgreement ag = pcb::compareFillToFile(ctx.doc(), rules, zone);
+        ctx.info(zoneDescription(ctx.doc(), zone));
+        if (!ag.ok) {
+            ctx.info(QStringLiteral("PCBPOLY CHECK %1: %2 — nothing to compare").arg(zone, ag.error));
+            return Step::cancelled();
+        }
+        if (!hasModel)
+            ctx.info(QStringLiteral("  this document carries no design model: the fill applies 0 mm "
+                                    "of clearance (said, not assumed)"));
+        ctx.info(QStringLiteral("  the document holds %1 mm² in %2 island(s), %3 cut-out(s)%4")
+                     .arg(ag.fileArea, 0, 'f', 2)
+                     .arg(ag.fileIslands)
+                     .arg(ag.fileHoles)
+                     .arg(ag.fileThermalHoles > 0
+                              ? QStringLiteral(" (%1 around a pad of its own net)").arg(ag.fileThermalHoles)
+                              : QString()));
+        ctx.info(QStringLiteral("  a fill computed here: %1 mm² in %2 island(s), %3 cut-out(s)%4")
+                     .arg(ag.computedArea, 0, 'f', 2)
+                     .arg(ag.computedIslands)
+                     .arg(ag.computedHoles)
+                     .arg(ag.computedThermalHoles > 0
+                              ? QStringLiteral(" (%1 around a pad of its own net)").arg(ag.computedThermalHoles)
+                              : QString()));
+        ctx.info(QStringLiteral("  %1 mm² (%2 %) of the file's copper would move")
+                     .arg(ag.xorArea, 0, 'f', 2)
+                     .arg(100.0 * ag.xorFraction, 0, 'f', 1));
+        for (const QString& n : ag.notes)
+            ctx.info(QStringLiteral("  %1").arg(n));
+        ctx.info(QStringLiteral("  nothing was written: CHECK only measures"));
+        return Step::done();
+    }
+
     void listZones(CommandContext& ctx)
     {
         const QStringList zones = pcb::zoneNames(ctx.doc());

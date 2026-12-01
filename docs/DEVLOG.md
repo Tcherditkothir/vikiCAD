@@ -4,6 +4,105 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — Issue #17 : un sentier neuf dans un pour importé — **mesuré, pas tranché** ⏸
+
+**Mandat.** Issue GitHub #17 (rapportée par `t_a1f0727d`, binaire release `5613d725…`), reçue par le
+canal `vivi-agents`. Elle nomme trois sorties — **A** re-remplir le pour importé, **B** écrire le cuivre
+et marquer le pour `stale`, **C** garder le refus nommé comme limite — et fournit la preuve qu'A devrait
+donner : « `gerber-ref-diff` 32/32, `PCBDRC` 0, contour de référence inchangé ». Aucune n'est un bug :
+c'est un arbitrage, et l'issue dit que son auteur n'a pas voulu le rendre seul.
+
+**Le fait, reproduit avant de toucher au code** (binaire `build/debug`, copie de `S5M0PCBA1.PcbDoc`) :
+
+```
+PCBPOLY LIST  Z1 · net GND · TOP (layer 1) · 12 contour vertex/vertices · 3 filled object(s) + 171 hole(s)
+              Z2 · net GND · BOTTOM (layer 32) · 12 … · 11 filled object(s) + 103 hole(s)
+PCBDRC        clearance 1110 object(s), 259066 pair(s), 0 violation(s) · pours 288 measured, 99162 pairs
+PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.795,54.0
+              refused: 0.0000 mm to net GND (track/fill), 0.1016 mm required by the rules
+              written 0 segment(s) — nothing was written
+```
+
+**La mesure qui tranche — l'instrument manquait, il est maintenant dans le module.** `pcb::compareFillToFile`
+(`PCBPOLY CHECK <zone>`) répond à la seule question qui décide entre A et C : *un fill calculé ici
+reproduit-il le cuivre du fichier ?* Balayage horizontal tous les 0,01 mm, ensemble pair-impair (îlots et
+trous dans le même sac : le .PcbDoc écrit les trois îlots de Z1 **puis** ses 171 trous, donc aucune
+association îlot↔trou ne peut être supposée), rien n'est écrit.
+
+| Pour | le fichier tient | un fill calculé ici | écart |
+|---|---|---|---|
+| `Z1` TOP | 3 025,69 mm² · 3 îlot(s) · 171 trou(s) | 3 328,83 mm² · 6 îlot(s) · 37 trou(s) | **303,25 mm² = 10,0 %** |
+| `Z2` BOTTOM | 2 974,30 mm² · 11 îlot(s) · 103 trou(s) | 3 250,05 mm² · 1 îlot(s) · 37 trou(s) | **275,92 mm² = 9,3 %** |
+
+**Donc A est refusé par la mesure, pas par principe** : un re-remplissage déplacerait un dixième du cuivre
+que la référence CAM tient pour juste — le re-fill **garde plus de cuivre** que le fichier (3 328 contre
+3 026), c'est-à-dire qu'il s'approche plus près des cuivres étrangers que le fichier ne le fait. Cause
+nommée, pas devinée : la carte déclare `Clearance GAP=4mil` (0,1016 mm — ce que `requiredClearance`
+résout) **et** `PlaneClearance CLEARANCE=20mil` (0,508 mm) / `PolygonConnect CONNECTSTYLE=Direct`, que le
+moteur de remplissage ne consulte pas pour un pour. Les reliefs thermiques, eux, ne sont **pas** la cause :
+1 seul des 171 trous de Z1 entoure une pastille de son propre net (mesuré, pas supposé).
+
+**Coût mesuré, et il compte pour l'arbitrage** : `PCBPOLY CHECK Z1` prend **353 s** (393 soustractions
+OCCT une à une, la forme grossissant à chaque coupe) ; `Z2` 20 s. Un re-fill à chaque segment de routage
+n'est donc pas une option interactive à ce prix — et B, qui n'a aucun moyen de sortir de l'état `stale`
+(`Regions6` est porté **inchangé** par l'export, un fill re-rempli n'y serait pas exprimable), laisserait
+un document non exportable. **Rien n'est tranché ici : l'arbitrage est rendu à Lex avec ces chiffres.**
+
+**Livré.**
+
+1. **`pcb::compareFillToFile` + `FillAgreement`** (`core/pcb/Polygon.{h,cpp}`) : l'instrument ci-dessus.
+2. **`pcb::FillScope::Pour`** : le contour d'un pour **enclot** légitimement le cuivre des autres nets
+   (c'est le métier d'un pour) là où un contour tracé à la main est refusé par nom — sans ce mode, *aucun*
+   re-fill n'était même calculable : `computeFill` répondait « the contour covers pad … — refused ».
+   Le mode ne change que le refus : la soustraction est la même, et le nombre d'objets enclos est **dit**
+   dans les notes.
+3. **`PCBPOLY CHECK <zone>`** (`core/cmd/CommandsPcbPoly.cpp`) : les chiffres, en trois lignes, et
+   « nothing was written: CHECK only measures ».
+4. **Le refus de routage dit maintenant la vérité.** L'ancien texte promettait « re-pour the zone » — une
+   promesse que rien ne tenait et que la mesure contredit ; il nomme désormais le pour et renvoie à
+   `PCBPOLY CHECK Z1`. `BlockingCopper` porte la zone (`bc.zone`) au lieu de la laisser dans un libellé.
+5. **Trois défauts trouvés en chemin, chacun avec son cas qui échoue avant :**
+   - `collectCopper` (Polygon.cpp) rattachait **tous** les trous d'un pour au **premier** `region` de son
+     net : Z1 est écrit 3 îlots (23, 47, 577 sommets) puis 171 trous → les 171 étaient rangés sous un
+     îlot de 1,6 × 2 mm qui n'en contient aucun. Un trou va maintenant sous l'îlot qui le **contient**
+     (lancer de rayon), avec repli sur l'ancienne règle si aucun ne le contient (un trou n'est pas du
+     cuivre : il ne doit pas rester debout comme tel).
+   - `faceFromRingAndHoles` ajoutait le fil intérieur **sans l'inverser** : `MakeFace` ne corrige pas
+     l'orientation, et la face se lisait **pleine** là où le trou est — mesuré : une zone dessinée dans un
+     trou de Z1 était refusée « the contour covers region of net GND ». Le fil est inversé (`Reverse()`).
+   - `computeFill` **retranchait deux fois** les trous de l'aire d'un îlot (`shapeArea` d'une face produite
+     par un booléen exclut déjà ses fils intérieurs) : une zone de 100 mm² avec un canal de 6,96 mm²
+     annonçait 86,08 mm² au lieu de 93,04. L'aire est maintenant l'arithmétique des anneaux. Un fill sans
+     trou n'était pas touché — d'où le silence depuis PCB-A4.
+6. `tests/test_pcb_pour_refill.cpp` — 5 cas `[pcb][pour][issue17]` (voir « Preuve »).
+
+**Preuve brute.**
+
+```
+suites ciblées   [polygon] 10 cas / 210 assertions vertes · les 4 cas rapides de [pour][issue17] verts
+PCBPOLY CHECK Z2  the document holds 2974.30 mm² in 11 island(s), 103 cut-out(s) (1 around a pad of its own net)
+                  a fill computed here: 3250.05 mm² in 1 island(s), 37 cut-out(s)
+                  275.92 mm² (9.3 %) of the file's copper would move
+                  nothing was written: CHECK only measures            (20,2 s)
+PCBROUTE PUSHSHOVE  pour Z1 of net GND is a COPPER POUR, not a track to push: its copper is the fill the
+                  file states, so copper laid here would be copper inside copper (0.1016 mm required by
+                  track/fill) — route around the fill, or on another layer; `PCBPOLY CHECK Z1` measures
+                  what re-filling that pour would move
+```
+
+Suite complète et `gui-smoke.sh` : voir le rapport de livraison (les deux ont été passés après cette
+entrée ; chiffres au bas du rapport `livrables/20261130-2100-issue-17/rapport.md`).
+
+**Ce qui reste ouvert, nommé.** (1) L'arbitrage A / B / C — il appartient à Lex, avec les chiffres
+ci-dessus ; l'issue **reste ouverte** et son commentaire porte la mesure. (2) Si A est retenu, le
+préalable est un **fill qui rejoue la clearance du pour** (`PlaneClearance` / `PolygonConnect`) et un
+`Regions6` **écrivable** — aujourd'hui `PcbDocWriter` le porte inchangé, donc un fill re-rempli ne
+sortirait pas du document. (3) La performance : 353 s pour re-remplir Z1 (soustractions une à une) ;
+aucune interaction de re-pour n'est possible à ce prix. (4) La limite du DRC reste celle d'une distance
+de frontière (PCB-POURS-B, inchangée).
+
+---
+
 ## 2026-11-30 — PCB-POURS-B : un pour EST du cuivre, et le DRC le mesure — ce qui a corrigé le moteur de remplissage ✅
 
 **Mandat.** Carte `t_a1f0727d`, LOT B de PCB-POURS (`t_954b462f`), chaînée derrière `t_28e81001` (LOT A :

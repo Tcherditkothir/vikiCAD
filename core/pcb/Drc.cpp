@@ -63,6 +63,7 @@ struct Obj {
     int layer = 0;
     QString role;
     QString label;
+    QString zone; // a pour's zone name ("Z1"), empty for everything else
     bool circle = false;
     double radius = 0.0;
     std::vector<Vec2d> points; // circle: one point (the centre)
@@ -316,6 +317,7 @@ void collectObjects(const Document& doc, Collected& c)
                                          ? QStringLiteral("pour hole")
                                          : QStringLiteral("pour");
                 o.label = zone.isEmpty() ? what : QStringLiteral("%1 %2").arg(what, zone);
+                o.zone = zone; // so a refusal can NAME the pour it is about
             }
         } else {
             continue;
@@ -981,6 +983,7 @@ std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, 
         bc.net = o.net;
         bc.role = o.role;
         bc.label = o.label == QLatin1String("gloss candidate") ? o.role : o.label;
+        bc.zone = o.zone;
         bc.pair = g.pair.isEmpty() ? pairName(typeOfRole(candidate.role), typeOfRole(o.role))
                                    : g.pair;
         bc.distance = d;

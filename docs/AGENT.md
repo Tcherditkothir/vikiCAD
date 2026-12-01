@@ -2201,6 +2201,7 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   $CLI open board.PcbDoc --exec "PCBPOLY REMOVE Z1 1"
   $CLI open board.PcbDoc --exec "PCBPOLY REBUILD [<net>]"      # every zone, or one net
   $CLI open board.PcbDoc --exec "PCBPOLY LIST | SHOW <zone>"
+  $CLI open board.PcbDoc --exec "PCBPOLY CHECK Z1"            # what a RE-FILL would move (issue #17)
   ```
 
   `<layer>` is an Altium copper number (1…32) or `TOP` / `BOTTOM`. Without a point,
@@ -2239,6 +2240,34 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   le sommet bougerait et pas le fill, et un pourage dont le contour et le cuivre se
   contredisent est pire qu'un pourage qu'on ne peut pas étirer. Le contour sert à
   **lire, nommer et mesurer** (`PCBPOLY LIST` / `SHOW`), pas à régénérer.
+
+  **Ce qu'un re-fill déplacerait se MESURE (`PCBPOLY CHECK <zone>`, issue #17).** La carte #17 a posé la
+  question que le refus de routage laissait ouverte : « un fill calculé ici reproduit-il le cuivre du
+  fichier ? » — et c'est une mesure, pas un avis. `pcb::compareFillToFile` balaie le cuivre du document et
+  le fill que ce moteur calculerait aux **mêmes** hauteurs (0,01 mm, ensemble pair-impair : les îlots et
+  leurs trous dans un seul sac, donc aucune association îlot↔trou n'est supposée) et rend l'aire présente
+  d'un seul côté. `PCBPOLY CHECK` l'imprime et **n'écrit rien** :
+
+  ```sh
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBPOLY CHECK Z2"
+  # Z2 · net GND · BOTTOM (layer 32) · 12 contour vertex/vertices · 11 filled object(s) + 103 hole(s) …
+  #   the document holds 2974.30 mm² in 11 island(s), 103 cut-out(s) (1 around a pad of its own net)
+  #   a fill computed here: 3250.05 mm² in 1 island(s), 37 cut-out(s)
+  #   275.92 mm² (9.3 %) of the file's copper would move
+  #   nothing was written: CHECK only measures
+  ```
+
+  Mesuré le 2026-11-30 sur `S5M0PCBA1` : `Z1` (TOP) 3 025,69 mm² / 3 îlots / 171 trous contre
+  3 328,83 mm² / 6 îlots / 37 trous → **303,25 mm² (10,0 %)** ; `Z2` **275,92 mm² (9,3 %)**. Un re-fill
+  **garde plus de cuivre** que le fichier : la carte déclare `Clearance GAP=4mil` (ce que la chaîne de
+  clearance résout) **et** `PlaneClearance CLEARANCE=20mil` / `PolygonConnect`, que le remplissage d'un
+  pour ne consulte pas. Coût : `CHECK Z1` = **353 s**, `Z2` = 20 s (les outils sont soustraits un à un,
+  PCB-POURS-B). **Conséquence assumée et non tranchée** : un sentier neuf dans le fill d'un pour importé
+  reste refusé — le refus nomme le pour et renvoie à `PCBPOLY CHECK`, et l'arbitrage (re-remplir / marquer
+  le pour `stale` / limite documentée) appartient à Lex. Le mode `pcb::FillScope::Pour` existe pour la
+  mesure : il autorise un contour de pour à **enclore** le cuivre des autres nets (un contour tracé à la
+  main reste refusé par nom), rien de plus.
+
 
 - **Keyboard: one declarative keymap, aligned on Altium 18, and no combination in a
   widget (step E6).** `core/cmd/Keymap.{h,cpp}` is the ONLY place a chord is written.

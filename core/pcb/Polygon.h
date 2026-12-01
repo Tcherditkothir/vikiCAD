@@ -84,11 +84,59 @@ struct FillResult {
     QStringList notes;    // named limitations, one per line (never silent)
 };
 
+// WHAT A CONTOUR IS ALLOWED TO ENCLOSE — the one thing a pour and a hand-drawn
+// zone do not agree on, and the reason a re-fill was impossible before issue #17.
+//
+//   Zone  the contour is drawn by a person who is looking at the copper. A
+//         contour that COVERS another net's copper is refused BY NAME: the fix
+//         belongs to the person (move the outline, or pour the net that is
+//         there), and clipping it silently would hide a decision they did not
+//         make.
+//   Pour  the contour is an OUTLINE drawn over routed copper ON PURPOSE — every
+//         pour on every real board. It encloses pads and tracks of other nets by
+//         definition, and its fill is that outline minus every one of them, each
+//         grown by the clearance the board states. Nothing is hidden: the count
+//         of what was enclosed is reported in the fill's notes.
+//
+// Both modes subtract the same way. Only the refusal differs.
+enum class FillScope { Zone, Pour };
+
 // The pure geometry, exposed so a test can ask the fill without writing: the
 // contour minus every copper object of ANOTHER net on `layer`, each one grown by
 // the clearance the board's chain states for the pair.
 FillResult computeFill(const Document& doc, const ZoneRules& rules, const QString& net, int layer,
-                       const Ring& contour);
+                       const Ring& contour, FillScope scope = FillScope::Zone);
+
+// How far a fill COMPUTED HERE is from the fill a file states for the same zone
+// — the instrument issue #17 asks for before anything is rewritten.
+//
+// `computed` is the fill this module would write (a pour fill: the contour minus
+// every other net's copper); `file` is the copper the document currently holds
+// for that zone (Regions6 for an imported pour). The symmetric difference is the
+// copper that would MOVE if the fill were rewritten: `xorArea`, as an absolute
+// area and as a fraction of the file's. Nothing is written.
+struct FillAgreement {
+    bool ok = false;
+    QString error;      // why the comparison could not be made
+    double fileArea = 0.0;     // mm², the copper the document holds for the zone
+    double computedArea = 0.0; // mm², the fill computed here
+    double xorArea = 0.0;      // mm², copper present on exactly one side
+    double xorFraction = 0.0;  // xorArea / fileArea (1.0 = nothing in common)
+    int fileIslands = 0;
+    int computedIslands = 0;
+    int fileHoles = 0;
+    int computedHoles = 0;
+    // Cut-outs of the fill that lie AROUND a pad of the zone's OWN net — a plane
+    // connection (thermal relief / antipad) the file models and this engine does
+    // not: a same-net pad is not an obstacle here. This is the count that says WHY
+    // a re-fill is not the file's fill, when it is not.
+    int fileThermalHoles = 0;
+    int computedThermalHoles = 0;
+    QStringList notes;
+    FillResult fill; // the computed fill itself, islands and all
+};
+
+FillAgreement compareFillToFile(const Document& doc, const ZoneRules& rules, const QString& zone);
 
 // True when two non-adjacent edges of `ring` cross (the contour the user drew
 // crosses itself). `where` receives "vertex 3→4 crosses vertex 7→0".

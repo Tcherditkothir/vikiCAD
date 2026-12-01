@@ -94,6 +94,7 @@ add_executable(vikicad-tests
     test_pcb_activeroute.cpp
     test_pcb_drag.cpp
     test_pcb_polygon.cpp
+    test_pcb_pour_refill.cpp
     test_pcb_eco.cpp
     test_pcb_padstack.cpp
     test_undo_gesture.cpp

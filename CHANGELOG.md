@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **A re-fill of an imported pour is MEASURED, and measured it is not the file's (issue #17).**
+  `PCBDRC` made a pour's fill copper (PCB-POURS-B), so the routing probe refuses a new track inside it —
+  true, and it left the router unusable on the only real board of the project. The issue named three ways
+  out (re-fill / mark `stale` / assume the limit) and asked for a proof for the first. The answer is now a
+  measurement instead of an opinion: `pcb::compareFillToFile` (new) sweeps the file's copper and the fill
+  this engine would compute at the same 0,01 mm heights and reports the area present on one side only;
+  `PCBPOLY CHECK <zone>` prints it and **writes nothing**. On `S5M0PCBA1`: `Z1` (TOP) holds 3 025,69 mm² in
+  3 islands and 171 cut-outs, a fill computed here would hold 3 328,83 mm² in 6 islands and 37 cut-outs —
+  **303,25 mm² (10,0 %) would move**; `Z2` (BOTTOM) 2 974,30 → 3 250,05 mm², **275,92 mm² (9,3 %)**. The
+  re-fill keeps MORE copper than the file: the board states `Clearance GAP=4mil` (what the fill engine
+  resolves) *and* `PlaneClearance CLEARANCE=20mil` / `PolygonConnect`, which a pour's fill does not consult
+  (thermal reliefs are NOT the cause: 1 of Z1's 171 cut-outs encloses a pad of its own net). Cost measured:
+  `PCBPOLY CHECK Z1` takes 353 s, `Z2` 20 s. New `pcb::FillScope::Pour` lets a pour's outline enclose
+  another net's copper (a hand-drawn contour is still refused by name) — without it no re-fill was even
+  computable. The routing refusal no longer promises « re-pour the zone »: it names the pour and points at
+  `PCBPOLY CHECK`. Three defects found on the way are fixed: `collectCopper` filed **every** cut-out of a
+  pour under its **first** island (the `.PcbDoc` writes the islands, then the cut-outs; Z1's 171 were filed
+  under a 1,6 × 2 mm speck), `faceFromRingAndHoles` added an inner wire **without reversing it** so a face
+  read as solid where its cut-out is, and `computeFill` subtracted an island's cut-outs **twice** from its
+  area (100 mm² zone with a 6,96 mm² channel reported 86,08 instead of 93,04). Arbitration A / B / C left
+  to Lex: the issue stays OPEN, its comment carries the numbers.
+
 - **A poured zone IS copper for `PCBDRC` (PCB-POURS-B).** The DRC said
   `293 pour object(s) skipped: regions are read as outlines and cannot be measured`, so the fill a
   `.PcbDoc` states was invisible to the check that guards every routing card. A `region` /

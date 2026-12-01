@@ -235,6 +235,7 @@ struct BlockingCopper {
     QString net;
     QString role;   // pad | via | track | arc | fill | region | region_hole
     QString label;  // "pad D10.1" / "track" / "pour Z1" / "pour hole Z1"
+    QString zone;   // a pour's zone name ("Z1"), empty for everything else
     QString pair;   // "track/pad"
     double distance = 0.0; // mm, boundary to boundary
     double required = 0.0; // mm the rules ask for

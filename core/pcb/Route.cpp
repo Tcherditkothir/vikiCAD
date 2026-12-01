@@ -1110,18 +1110,30 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                                      "is refused rather than cascading a shove");
             break;
         }
-        // A POUR IS NOT A TRACK TO SHOVE (PCB-POURS-B). Its copper is the fill the
-        // file states; displacing it is not a shove an operator could accept, and
-        // the generic "not a straight two-vertex track" would blame the geometry
-        // instead of naming what is actually in the way.
+        // A POUR IS NOT A TRACK TO SHOVE (PCB-POURS-B, re-worded by issue #17).
+        // Its copper is the fill the file states; displacing it is not a shove an
+        // operator could accept, and the generic "not a straight two-vertex track"
+        // would blame the geometry instead of naming what is actually in the way.
+        //
+        // THE OLD WORDS SAID "re-pour the zone", WHICH WAS A PROMISE NOTHING KEPT,
+        // and #17 measured how far from kept it was: a fill computed here on
+        // S5M0PCBA1's TOP pour would move 303.25 mm² of its 3025.69 (10.0 %), so
+        // the re-pour it named is not the file's copper — see `PCBPOLY CHECK`. The
+        // refusal now says what is true and names the measurement instead.
         if (bk.role == QLatin1String("region") || bk.role == QLatin1String("region_hole")) {
-            refusal = QStringLiteral("%1 of net %2 is a COPPER POUR, not a track to push: its "
-                                     "copper is the file's fill, so the route is refused here "
-                                     "(%3 mm required by %4) — re-pour the zone or route "
-                                     "elsewhere")
+            const QString zone = bk.zone.isEmpty() ? QString() : bk.zone;
+            refusal = QStringLiteral("%1 of net %2 is a COPPER POUR, not a track to push: its copper "
+                                     "is the fill the file states, so copper laid here would be "
+                                     "copper inside copper (%3 mm required by %4) — route around the "
+                                     "fill, or on another layer%5")
                           .arg(bk.label, bk.net)
                           .arg(bk.required, 0, 'f', 4)
-                          .arg(bk.pair);
+                          .arg(bk.pair)
+                          .arg(zone.isEmpty()
+                                   ? QStringLiteral("; this pour carries no name, so no re-fill can "
+                                                    "even be measured for it")
+                                   : QStringLiteral("; `PCBPOLY CHECK %1` measures what re-filling "
+                                                    "that pour would move").arg(zone));
             break;
         }
         const TrackBox t = trackBox(doc, bk.id);

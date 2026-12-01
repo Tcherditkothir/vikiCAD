@@ -179,7 +179,14 @@ TopoDS_Face faceFromRingAndHoles(const Ring& outer, const std::vector<Ring>& hol
         for (const Ring& h : holes) {
             if (h.size() < 3)
                 continue;
-            mf.Add(wireFromRing(h));
+            // AN INNER WIRE HAS TO RUN THE OTHER WAY: MakeFace does not fix the
+            // orientation, and a cut-out added the way its own ring is written
+            // gives a face OCCT reads as SOLID where the hole is — measured here
+            // (issue #17): a zone inside an imported pour's cut-out was refused as
+            // "the contour covers region of net GND".
+            TopoDS_Wire hw = wireFromRing(h);
+            hw.Reverse();
+            mf.Add(hw);
         }
         if (!mf.IsDone())
             return TopoDS_Face();
@@ -467,19 +474,62 @@ std::vector<Item> collectCopper(const Document& doc)
     // each. They are not obstacles of their own — they are the ABSENCE of the
     // pour above them, so they belong to it as holes, or the fill would be cut
     // twice where the file says there is nothing.
+    //
+    // A CUT-OUT BELONGS TO THE ISLAND THAT CONTAINS IT, and that is not the same
+    // rule as "the first region of the same net before it" — which is what this
+    // loop did before issue #17 and what the .PcbDoc's own layout breaks: Z1 is
+    // written as its three islands (23, 47 and 577 vertices), THEN its 171
+    // cut-outs, so every one of them was filed under the FIRST island, a 1,6 × 2
+    // mm speck that contains none of them. `itemShapes` then built a face with
+    // 171 foreign inner wires — a pour read as a different shape than the file
+    // states, for any engine that reads a pour's MATERIAL through here (the fill
+    // engine only uses this for another net's pour, which is why nothing measured
+    // it before). The containment test below costs one ray cast per cut-out.
     for (size_t i = 0; i < out.size(); ++i) {
         if (out[i].role != QLatin1String("region_hole"))
             continue;
-        for (size_t j = i; j-- > 0;) {
-            if (out[j].role == QLatin1String("region") && out[j].net == out[i].net
-                && out[j].layer == out[i].layer && !out[j].pieces.empty()) {
-                for (const Item::Piece& pc : out[i].pieces)
-                    if (!pc.disc && pc.ring.size() >= 3)
-                        out[j].pieces.front().holes.push_back(pc.ring);
-                out[i].pieces.clear();
-                out[i].segments.clear();
-                break;
+        const auto encloses = [](const Ring& ring, const Vec2d& p) {
+            bool in = false;
+            for (size_t a = 0, b = ring.size() - 1; a < ring.size(); b = a++) {
+                if ((ring[a].y > p.y) != (ring[b].y > p.y)
+                    && p.x < (ring[b].x - ring[a].x) * (p.y - ring[a].y) / (ring[b].y - ring[a].y)
+                                 + ring[a].x)
+                    in = !in;
             }
+            return in;
+        };
+        bool filed = false;
+        for (size_t j = 0; j < out.size() && !filed; ++j) {
+            if (j == i || out[j].role != QLatin1String("region") || out[j].net != out[i].net
+                || out[j].layer != out[i].layer || out[j].pieces.empty()
+                || out[j].pieces.front().ring.size() < 3)
+                continue;
+            for (const Item::Piece& pc : out[i].pieces) {
+                if (pc.disc || pc.ring.size() < 3 || !encloses(out[j].pieces.front().ring, pc.ring.front()))
+                    continue;
+                out[j].pieces.front().holes.push_back(pc.ring);
+                filed = true;
+            }
+        }
+        // A cut-out that no island of its net and layer contains is not copper, so
+        // it may not be left standing as one: it is filed under the previous island
+        // of its net (what this loop always did) and the report's counts still show
+        // it. A pour whose cut-outs do not line up is a file defect, not a pour.
+        if (!filed) {
+            for (size_t j = i; j-- > 0;) {
+                if (out[j].role == QLatin1String("region") && out[j].net == out[i].net
+                    && out[j].layer == out[i].layer && !out[j].pieces.empty()) {
+                    for (const Item::Piece& pc : out[i].pieces)
+                        if (!pc.disc && pc.ring.size() >= 3)
+                            out[j].pieces.front().holes.push_back(pc.ring);
+                    filed = true;
+                    break;
+                }
+            }
+        }
+        if (filed) {
+            out[i].pieces.clear();
+            out[i].segments.clear();
         }
     }
     out.erase(std::remove_if(out.begin(), out.end(), [](const Item& it) { return it.empty(); }),
@@ -874,7 +924,7 @@ bool selfIntersects(const Ring& ring, QString* where)
 // --------------------------------------------------------------------- the fill
 
 FillResult computeFill(const Document& doc, const ZoneRules& rules, const QString& net, int layer,
-                       const Ring& contourRaw)
+                       const Ring& contourRaw, FillScope scope)
 {
     FillResult res;
     bool okRing = false;
@@ -903,6 +953,7 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
     std::vector<Item> own;
     QSet<QString> unanswered;
     int noNet = 0;
+    int enclosed = 0;
 
     for (const Item& it : items) {
         if (!(it.layer == layer || it.layer == 74))
@@ -936,17 +987,34 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
         }
 
         const std::vector<TopoDS_Shape> raw = itemShapes(it, 0.0);
-        for (const TopoDS_Shape& s : raw) {
-            if (commonArea(base, s) > kAreaEps) {
-                res.error = QStringLiteral("the contour covers %1 — refused (move the outline off "
-                                           "that copper, or pour a zone of its net)")
-                                .arg(it.label);
-                return res;
+        // A contour may not COVER another net's copper when a person drew it over
+        // an area they were looking at (FillScope::Zone): the fix is theirs, and a
+        // silent clip would decide for them. A POUR is the opposite — its outline
+        // is drawn over routed copper on purpose, and enclosing it is the job.
+        // Nothing is dropped in either mode: the object is subtracted below, grown
+        // by the clearance, and counted.
+        if (scope == FillScope::Zone) {
+            for (const TopoDS_Shape& s : raw) {
+                if (commonArea(base, s) > kAreaEps) {
+                    res.error = QStringLiteral("the contour covers %1 — refused (move the outline off "
+                                               "that copper, or pour a zone of its net)")
+                                    .arg(it.label);
+                    return res;
+                }
             }
+        } else if (!raw.empty()) {
+            ++enclosed;
         }
         for (const TopoDS_Shape& s : itemShapes(it, gap))
             tools.push_back(s);
     }
+
+    if (scope == FillScope::Pour && enclosed > 0)
+        res.notes << QStringLiteral("the outline encloses %1 copper object(s) of other nets: each is "
+                                    "subtracted, grown by the clearance the board states for its "
+                                    "pair — a pour's fill is the outline minus what was routed "
+                                    "under it")
+                         .arg(enclosed);
 
     if (noNet > 0)
         res.notes << QStringLiteral("%1 copper object(s) carry no net: not measured, as PCBDRC does")
@@ -977,8 +1045,8 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
     try {
         for (TopExp_Explorer ex(cut1, TopAbs_FACE); ex.More(); ex.Next()) {
             const TopoDS_Face face = TopoDS::Face(ex.Current());
-            const double outerArea = shapeArea(face);
-            if (outerArea <= kAreaEps)
+            const double surface = shapeArea(face);
+            if (surface <= kAreaEps)
                 continue;
             const TopoDS_Wire outerWire = BRepTools::OuterWire(face);
             ZoneIsland isl;
@@ -996,7 +1064,14 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
                 holesArea += std::fabs(signedArea(h));
                 isl.holes.push_back(std::move(h));
             }
-            isl.area = std::max(0.0, outerArea - holesArea);
+            // THE ISLAND'S AREA IS ITS RINGS' ARITHMETIC, not OCCT's surface mass
+            // minus the cut-outs: `shapeArea` on a face a boolean produced already
+            // excludes its inner wires, so subtracting them again counted every
+            // cut-out TWICE — measured here (issue #17): a 100 mm² zone with a
+            // 6,96 mm² channel reported 86,08 mm² instead of 93,04. A fill with no
+            // cut-out was never affected, which is why the card that introduced
+            // these reports did not see it.
+            isl.area = std::max(0.0, std::fabs(signedArea(isl.outer)) - holesArea);
             isl.connected = ownShapes.empty() ? false : touches(face, ownComp, 1e-6);
             res.area += isl.area;
             res.islands.push_back(std::move(isl));
@@ -1026,6 +1101,247 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
     }
     res.ok = true;
     return res;
+}
+
+// ------------------------------------------------------------------ the agreement
+
+namespace {
+
+// Ray casting, the same predicate Route.cpp and Ratsnest.cpp each carry: does
+// `ring` enclose `p`?
+bool ringEncloses(const Ring& ring, const Vec2d& p)
+{
+    bool in = false;
+    for (size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+        const Vec2d& a = ring[i];
+        const Vec2d& b = ring[j];
+        if ((a.y > p.y) != (b.y > p.y)
+            && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+            in = !in;
+    }
+    return in;
+}
+
+// A horizontal sweep of a set of rings, EVEN-ODD: islands and their cut-outs in
+// one bag, and the copper is what an odd number of rings enclose. That is what
+// makes this measure independent of which island a cut-out was filed under — the
+// .PcbDoc writes its three islands first and its 171 cut-outs after, so any
+// pairwise association would be an assumption, and here there is none.
+struct Sweep {
+    std::vector<Ring> rings;
+    double yLo = 0.0;
+    double yHi = 0.0;
+
+    void add(const Ring& r)
+    {
+        if (r.size() < 3)
+            return;
+        if (rings.empty()) {
+            yLo = yHi = r.front().y;
+        }
+        for (const Vec2d& p : r) {
+            yLo = std::min(yLo, p.y);
+            yHi = std::max(yHi, p.y);
+        }
+        rings.push_back(r);
+    }
+
+    // The copper at height `y`, as spans of x, sorted and disjoint.
+    std::vector<std::pair<double, double>> spansAt(double y) const
+    {
+        std::vector<double> xs;
+        for (const Ring& r : rings) {
+            for (size_t i = 0, j = r.size() - 1; i < r.size(); j = i++) {
+                const Vec2d& a = r[i];
+                const Vec2d& b = r[j];
+                if ((a.y > y) != (b.y > y))
+                    xs.push_back((b.x - a.x) * (y - a.y) / (b.y - a.y) + a.x);
+            }
+        }
+        std::sort(xs.begin(), xs.end());
+        std::vector<std::pair<double, double>> out;
+        for (size_t i = 0; i + 1 < xs.size(); i += 2)
+            if (xs[i + 1] > xs[i])
+                out.emplace_back(xs[i], xs[i + 1]);
+        return out;
+    }
+};
+
+double spanLength(const std::vector<std::pair<double, double>>& s)
+{
+    double a = 0.0;
+    for (const auto& p : s)
+        a += p.second - p.first;
+    return a;
+}
+
+// Length covered by exactly one of the two sets (the symmetric difference), the
+// two being sorted and disjoint.
+double xorLength(const std::vector<std::pair<double, double>>& a,
+                 const std::vector<std::pair<double, double>>& b)
+{
+    std::vector<std::pair<int, double>> events; // depth change at x
+    for (const auto& p : a) {
+        events.emplace_back(+1, p.first);
+        events.emplace_back(-1, p.second);
+    }
+    for (const auto& p : b) {
+        events.emplace_back(+2, p.first);
+        events.emplace_back(-2, p.second);
+    }
+    std::sort(events.begin(), events.end(),
+              [](const auto& l, const auto& r) { return l.second < r.second; });
+    double total = 0.0;
+    int inA = 0;
+    int inB = 0;
+    double last = 0.0;
+    bool first = true;
+    for (const auto& e : events) {
+        if (!first && (inA > 0) != (inB > 0))
+            total += e.second - last;
+        first = false;
+        last = e.second;
+        if (e.first == 1)
+            ++inA;
+        else if (e.first == -1)
+            --inA;
+        else if (e.first == 2)
+            ++inB;
+        else
+            --inB;
+    }
+    return total;
+}
+
+} // namespace
+
+// The instrument (issue #17): what a re-fill would MOVE, measured, before
+// anything is written. Both sides are the same kind of object — closed rings on
+// the same layer — swept at the same heights, so "the re-fill keeps the file's
+// copper" and "it moves 6 % of it" are numbers, not opinions.
+//
+// THE SWEEP IS 0,01 mm. Two areas of the same rings are then exact to the
+// perimeter times half a step (a 2 000 mm perimeter gives ±10 mm², 0,4 % of this
+// pour) — coarse enough to be honest about, fine enough to tell "the same fill"
+// from "another fill", which differ by hundreds of mm² here.
+FillAgreement compareFillToFile(const Document& doc, const ZoneRules& rules, const QString& zone)
+{
+    constexpr double kStep = 0.01;
+    FillAgreement out;
+    const Ring contour = zoneContour(doc, zone);
+    const QString net = zoneNet(doc, zone);
+    const int layer = zoneLayer(doc, zone);
+    if (contour.empty()) {
+        out.error = QStringLiteral("zone %1 carries no contour: there is nothing to recompute its "
+                                   "fill from")
+                        .arg(zone);
+        return out;
+    }
+    if (net.isEmpty()) {
+        out.error = QStringLiteral("zone %1 carries no net: a pour without a net is not copper this "
+                                   "engine can compute")
+                        .arg(zone);
+        return out;
+    }
+
+    // The copper the document holds for that zone, straight from the entities:
+    // every `region` is an island, every `region_hole` a cut-out of SOME island.
+    Sweep file;
+    std::vector<Ring> fileHoles;
+    std::vector<Vec2d> ownPads;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QString role = e->extra().value(QStringLiteral("pcb.role")).toString();
+        const QString eNet = e->extra().value(QStringLiteral("pcb.net")).toString();
+        const int eLayer = e->extra().value(QStringLiteral("pcb.layer")).toInt();
+        if (eNet == net && role == QLatin1String("pad") && (eLayer == layer || eLayer == 74)) {
+            const Ring r = entityRing(*e);
+            if (r.size() >= 3)
+                ownPads.push_back(Vec2d{(r.front().x + r.back().x) * 0.5,
+                                        (r.front().y + r.back().y) * 0.5});
+            else if (const auto* c = dynamic_cast<const CircleEntity*>(e))
+                ownPads.push_back(c->center());
+        }
+        if (e->extra().value(QStringLiteral("pcb.zone")).toString() != zone)
+            continue;
+        const Ring r = entityRing(*e);
+        if (r.size() < 3)
+            continue;
+        file.add(r);
+        if (role == QLatin1String("region_hole"))
+            fileHoles.push_back(r);
+        else if (role == QLatin1String("region"))
+            ++out.fileIslands;
+    }
+    if (file.rings.empty()) {
+        out.error = QStringLiteral("the document holds no copper for zone %1").arg(zone);
+        return out;
+    }
+    out.fileHoles = int(fileHoles.size());
+    for (const Ring& h : fileHoles) {
+        for (const Vec2d& p : ownPads) {
+            if (ringEncloses(h, p)) {
+                ++out.fileThermalHoles;
+                break;
+            }
+        }
+    }
+
+    out.fill = computeFill(doc, rules, net, layer, contour, FillScope::Pour);
+    out.notes = out.fill.notes;
+    if (!out.fill.ok) {
+        out.error = out.fill.error;
+        return out;
+    }
+    out.computedIslands = int(out.fill.islands.size());
+    Sweep computed;
+    for (const ZoneIsland& isl : out.fill.islands) {
+        computed.add(isl.outer);
+        out.computedHoles += int(isl.holes.size());
+        for (const Ring& h : isl.holes) {
+            computed.add(h);
+            for (const Vec2d& p : ownPads) {
+                if (ringEncloses(h, p)) {
+                    ++out.computedThermalHoles;
+                    break;
+                }
+            }
+        }
+    }
+
+    double fileArea = 0.0;
+    double computedArea = 0.0;
+    double xorLen = 0.0;
+    const double yLo = std::min(file.yLo, computed.yLo);
+    const double yHi = std::max(file.yHi, computed.yHi);
+    for (double y = yLo + kStep * 0.5; y < yHi; y += kStep) {
+        const auto fa = file.spansAt(y);
+        const auto ca = computed.spansAt(y);
+        fileArea += spanLength(fa) * kStep;
+        computedArea += spanLength(ca) * kStep;
+        xorLen += xorLength(fa, ca) * kStep;
+    }
+    out.fileArea = fileArea;
+    out.computedArea = computedArea;
+    out.xorArea = xorLen;
+    out.xorFraction = fileArea > 0.0 ? xorLen / fileArea : 0.0;
+    out.ok = true;
+    // The numbers ride in the FIELDS (xorArea, xorFraction, fileArea, …): a note
+    // that repeated them would be a second place to keep in step, and the command
+    // already prints them. What the notes carry is what a field cannot.
+    if (out.fileThermalHoles > 0) {
+        out.notes << QStringLiteral("%1 of the file's %2 cut-out(s) enclose a pad of net %3 on that "
+                                    "layer: they are plane connections (thermal relief / antipad) the "
+                                    "file models and this engine does not — a same-net pad is not an "
+                                    "obstacle here, so a fill computed here has %4 of them")
+                         .arg(out.fileThermalHoles)
+                         .arg(out.fileHoles)
+                         .arg(net)
+                         .arg(out.computedThermalHoles);
+    }
+    return out;
 }
 
 // --------------------------------------------------------------------- the verbs
