@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **The fill's clearance subtraction runs its pave filler in parallel (PCB-FILL-CUT).** `cut()` keeps
+  the PCB-FILL-SPEED packing — one `BRepAlgoAPI_Cut` per lot of box-disjoint tools, 11 on `Z1` — but
+  each of those booleans now runs on all cores (`SetRunParallel`). On `Z1` of `S5M0PCBA1`, release,
+  both packings in **one binary and one run**: `computeFill` **33 242 ms → 22 475 ms (1.48×)**, the cut
+  phase **31 496 ms → 20 974 ms (1.50×)**, with the **same digest `179442702f8c0d9f`, area 3 328.6890
+  mm², 6 islands, 37 holes, 11 booleans** and the same per-island orphan verdict; the four dense zones
+  keep the sequential engine's digests, 0 DRC violation, 1 island, `closest 0.1016`. The packings the
+  card proposed are measured and dead: one `Cut` against a **compound** of all 1 775 tools answers in
+  9 517 ms and is **wrong** (832 islands, 3 727.8476 mm² — a compound of overlapping faces is not their
+  union, the PCB-POURS-B residue); one `Cut` whose **tool list** holds all 1 775 is right and costs
+  103 533 ms (3× the lots); `SimplifyResult` and `SetFuzzyValue(1e-4)` move the digest, and `SetUseOBB`
+  / `SetToFillHistory(false)` / `SetNonDestructive(false)` change nothing. Engines stay reachable with
+  `VIKICAD_FILL_CUT=lots|multi|sequential`, and `VIKICAD_FILL_CUT_PROOF=1` compares the old packing
+  against the shipped one in the same run. Suite: 813 cases / 804 passed / 9 skipped / 21 469
+  assertions / 0 failure.
 - **The orphan test asks its question in three steps instead of one distance against the whole net
   (PCB-FILL-ORPHAN).** `islandsFromShape` asked, per island, for a `BRepExtrema_DistShapeShape`
   against a compound of **every** piece of the net's copper on the layer — tracks, pads and the

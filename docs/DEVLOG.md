@@ -4,6 +4,73 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-FILL-CUT : la découpe parallèle (33,2 s → 22,5 s) et les trois pistes mortes, mesurées ✅
+
+**Mandat.** Carte `t_03fcb10b`, issue de PCB-FILL-ORPHAN (`t_e7062f13`, `5da5630`) : le fill de `Z1` sur
+`S5M0PCBA1` était tombé de 155 s à 33 s, et **95 % de ce qui restait était `cut()`** — 11
+`BRepAlgoAPI_Cut` d'une base contre un compound d'~161 faces d'outils, ≈ 2,9 s par booléen. La carte
+demandait de **mesurer avant de choisir** trois pistes (un seul `Cut` contre les 1 775 outils ; moins
+d'étapes dans la base ; parallélisme), avec le **digest comme juge** : `179442702f8c0d9f`, aire
+3 328,6890 mm², 6 îlots, 37 trous, et le verdict d'orphelin îlot par îlot.
+
+**Ce qui est livré.** `cut()` garde le découpage en lots de PCB-FILL-SPEED (deux outils à boîtes
+disjointes ne peuvent pas interagir dans un booléen) mais **chaque `Cut` fait tourner le pave filler de
+BOPAlgo sur les 12 cœurs** (`SetRunParallel`), et c'est le défaut du produit. Les autres moteurs restent
+atteignables pour une preuve, tous dans le même binaire : `VIKICAD_FILL_CUT=lots` (le moteur
+PCB-FILL-SPEED, un seul thread, ce que la preuve compare), `=multi`, `=sequential`, plus
+`VIKICAD_FILL_SEQUENTIAL=1` (PCB-POURS-B) et `VIKICAD_FILL_CUT_PROOF=1` (les deux moteurs dans le même
+run). Les hooks se lisent **à chaque appel**, jamais dans un `static` — la leçon de PCB-FILL-ORPHAN.
+
+**Le chiffre (même binaire, même run, release, `Z1` + les 4 zones denses).** Sortie brute du cas
+`fill speed proof: grouping tools into lots leaves the fill unchanged` (`[.proof]`, 63 assertions,
+`All tests passed`) :
+
+```
+fill-speed Z1: ops=11 islands=6 holes=37 orphans=5 area=3328.6890 digest=179442702f8c0d9f ms=22475
+fill-speed Z1 lots-one-thread-at-a-time: ops=11 islands=6 holes=37 area=3328.6890 \
+  digest=179442702f8c0d9f verdict=3327.765661:1,0.320599:0,0.241192:0,0.216432:0,0.143916:0,0.001160:0 ms=33242
+  (phases du même run : cut 20 974 ms contre 31 496 ms)
+fill-speed power:  ops=8/47   islands=1 digest=e612bc8ff64ed500 = seq  violations=0 closest=0.1016
+fill-speed pic:    ops=6/43   islands=1 digest=b286aa7ddb54fbd9 = seq  violations=0 closest=0.1016
+fill-speed centre: ops=9/49   islands=1 digest=954c9823a252b51b = seq  violations=0 closest=0.1016
+fill-speed dense:  ops=11/142 islands=1 digest=e45dff56a2313b07 = seq  violations=0 closest=0.1016
+```
+
+`computeFill` : **33 242 ms → 22 475 ms (1,48×)**, la phase de découpe **31 496 ms → 20 974 ms
+(1,50×)**, avec le digest, l'aire, les 6 îlots, les 37 trous, le nombre de booléens (11) et le verdict
+d'orphelin **identiques**. Suite complète sur `main` fusionnée : **813 cas · 804 verts · 9 sautés ·
+21 469 assertions · 0 échec** (baseline de la carte, inchangée).
+
+**Les trois pistes de la carte, mesurées, et deux sont mortes.**
+
+| piste | mesure (même run, `Z1`) | verdict |
+|---|---|---|
+| 1a. un seul `Cut` contre un **compound** des 1 775 outils | **9 517 ms** mais **832 îlots**, aire 3 727,8476 mm², digest `08a475d0a8b9ee8b` | **morte** : un compound de faces qui se recouvrent n'est pas leur union — c'est le résidu PCB-POURS-B, au chiffre près |
+| 1b. un seul `Cut` dont la **liste d'outils** porte les 1 775 | digest **identique**, **103 533 ms** | morte : une liste est une union, OCCT paie les 1 775² paires d'outils (3× les lots) |
+| 2a. `SimplifyResult` après chaque découpe | aire/îlots/trous identiques, digest `046621aed3104e4e`, 22 111 ms | morte par la règle de la carte (le digest bouge) |
+| 2b. `SetFuzzyValue(1e-4)` (tolérance de clearance) | digest `e7a27ed2d5e197bd`, 20 904 ms | morte de même |
+| 2c. `SetUseOBB` / `SetToFillHistory(false)` / `SetNonDestructive(false)` | 32,5 s / 31,9 s / 32,3 s contre 32,4 s | rien |
+| 3. `SetRunParallel` sur chaque lot | **20 974 ms** (cut), digest identique | **retenue** |
+| bonus : lots triés du plus gros au plus petit | 24,4 s contre 22,7 s | non |
+| bonus : grille 6×6, une découpe par cellule puis collage | 16,8 s et **38 trous**, +1,2 mm² | **morte**, retirée de l'arbre |
+
+Le tri « gros lot d'abord » a été essayé parce que la base **grossit** (4 770 arêtes après le premier
+lot, ~10 000 après le second) ; il ne paie pas, et la grille a été écrite puis **jetée** : ses 28 pièces
+ne se recollent pas en une face (glue puis `SimplifyResult` donnent 6 faces, 38 trous et 1,2 mm² de
+cuivre en trop). Rien de tout cela n'est resté dans le code, seules les mesures sont ici.
+
+**Ce qui reste, et qui n'est plus de ce chantier.** Les 20,9 s de découpe sont le **grossissement de la
+base** : chaque lot ajoute ses arêtes au contour et aux 37 trous, et le booléen suivant ré-intersecte
+tout. Ce coût-là ne se règle pas avec des options d'OCCT mais avec un **noyau booléen 2D** (les outils
+sont des polygones, le fill est une opération de clips de polygones) — une décision de dépendance pour
+Lex, pas un réglage. Le fill à 3 s reste donc un but ouvert ; cette carte livre 1,48× avec la preuve
+que le reste est structurel.
+
+**Poussé en `7fb2d7a`, fusionné dans `main` (`95921c0`).** Fichiers : `core/pcb/Polygon.cpp`,
+`tests/test_pcb_design.cpp`.
+
+---
+
 ## 2026-11-30 — PCB-FILL-ORPHAN : 78 % du fill restant était une distance contre tout le net — 127 s → 39 ms ✅
 
 **Mandat.** Carte `t_e7062f13`, issue de PCB-FILL-SPEED (`t_6158cf3b`, `daf8ad3`) : là-bas, grouper les

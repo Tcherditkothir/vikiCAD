@@ -4,6 +4,40 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un compound de faces qui se recouvrent n'est pas leur union, et la liste d'outils qui l'est coûte 3× (PCB-FILL-CUT)
+
+Trois mesures de la même carte (`t_03fcb10b`), sur `Z1` de `S5M0PCBA1`, dans **un seul binaire et un
+seul run** (le hook `VIKICAD_FILL_CUT` se lit à chaque appel).
+
+1. **`BRepAlgoAPI_Cut(base, compound_de_tous_les_outils)` ne fait pas ce qu'on croit.** La carte le
+   proposait comme « le régime où OCCT est bon » : 9 517 ms, c'est-à-dire **3,3× plus rapide que les
+   lots** — et **faux** : 832 îlots au lieu de 6, 3 727,8476 mm² au lieu de 3 328,6890, digest
+   `08a475d0a8b9ee8b` au lieu de `179442702f8c0d9f`. Un compound de faces **qui se recouvrent** n'est pas
+   leur union : les morceaux que deux outils partagent ne sont pas soustraits. C'est exactement le
+   résidu de PCB-POURS-B, et il revient par la porte du compound au lieu de la porte du séquentiel. Une
+   découpe rapide et fausse coûte plus qu'une découpe lente : c'est le digest qui tranche, jamais la
+   durée seule.
+2. **La même chose en LISTE d'outils est juste, et coûte 3× les lots** (103 533 ms contre 31 496 ms).
+   Une liste d'arguments est bien une union pour BOPAlgo, donc le résultat est exact, mais OCCT paie
+   les 1 775² paires d'outils que la partition en lots disjoints évite par construction. Deux packings
+   qui « font la même chose » à l'écriture n'ont ni le même coût ni la même réponse.
+3. **Ce qui reste ne se règle pas par des options.** `SetUseOBB`, `SetToFillHistory(false)`,
+   `SetNonDestructive(false)` ne bougent rien (32,5 / 31,9 / 32,3 s contre 32,4 s), `SimplifyResult` et
+   `SetFuzzyValue(1e-4)` gagnent 0 à 7 % **en déplaçant le digest**. Le seul levier réel est
+   `SetRunParallel` sur chaque `Cut` : **1,48×** (33 242 → 22 475 ms), digest, aire, îlots, trous et
+   verdict d'orphelin identiques. Corollaire de méthode : le coût restant est le **grossissement de la
+   base** (4 770 arêtes après le premier lot, ~10 000 après le second), et une découpe par cellule de
+   grille + collage a été essayée puis **jetée** — 16,8 s mais 38 trous et +1,2 mm², parce que 28 pièces
+   découpées séparément ne se recollent pas en une face, ni par `BOPAlgo_GlueFull` ni par
+   `SimplifyResult`. Avant d'écrire une décomposition spatiale, mesurer le **recollage**, pas seulement
+   la découpe.
+4. **`BRepAlgoAPI_Fuse` veut des arguments ET des outils** : tout donner à `SetArguments` répond
+   `BOPAlgo_AlertTooFewArguments`, et un seul argument échoue aussi (même en glue). Piège de diagnostic
+   vécu : un helper à plusieurs `return` silencieux fait croire qu'il n'a jamais tourné — les 28 cellules
+   semblaient « pas exécutées » alors qu'elles l'étaient, et la seule façon de le savoir a été de poser
+   un `fprintf` **à l'entrée** et sur **chaque** sortie, sur `stderr`. Un compteur d'opérations
+   (`ops=39` pour 11 lots) était le seul indice que du travail avait eu lieu.
+
 ## 2026-11-30 — un préfiltre par boîte ne filtre rien quand la boîte EST la carte (PCB-FILL-ORPHAN)
 
 Trois leçons, trouvées en mesurant `touches()` sur `Z1` de `S5M0PCBA1` (`t_e7062f13`). La carte
