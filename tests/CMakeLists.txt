@@ -97,6 +97,7 @@ add_executable(vikicad-tests
     test_pcb_eco.cpp
     test_pcb_padstack.cpp
     test_undo_gesture.cpp
+    test_undo_count.cpp
     test_keymap.cpp
     test_iges_import.cpp
     test_anim_chain.cpp

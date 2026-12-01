@@ -1067,6 +1067,19 @@ Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/d
 Une commande n'a donc jamais à connaître le groupement : elle ouvre une transaction, comme toujours.
 Qui veut une action composite d'un seul `Ctrl+Z` l'annonce au document, pas aux commandes.
 
+**Le contrat mesuré sur la carte (PCB-UX3, `tests/test_undo_count.cpp`).** « Un geste utilisateur =
+un `UNDO` » se lit sur le journal, pas dans un commentaire. Sur `S5M0PCBA1`, avec le vrai
+`CommandProcessor` : un routage = **une** étape (une ligne ou clic par clic, peu importe le nombre
+de segments) ; poser un **via** pendant le routage n'ajoute **rien** ; le recalcul de connectivité
+n'écrit rien ; un paquet `ACTIVEROUTE` de trois nets = **une** étape ; quatre routages = **quatre**
+étapes et **quatre** `REDO` ramènent le digest d'après, net par net. Quatre nets **re-routés** (le
+cuivre de la carte existait déjà : `PCBTRACKDEL NET` puis `PCBROUTE`) coûtent **huit** étapes — le
+second pas est nommé par le journal, c'est `PCBTRACKDEL`. Les deux exceptions nommées, mesurées :
+(a) `PCBGLOSS` en cours de route coûte **deux** pas, volontairement (PCB-C2 : `Échap` doit pouvoir
+défaire le seul gloss) ; (b) une re-route non groupée coûte **deux** pas, parce qu'elle est **deux
+commandes** — groupée par `beginGesture`, elle en coûte **un** (mesuré : quatre re-routes groupées =
+quatre étapes).
+
 ### E5 — le lien schéma↔PCB, visible (vue compagne, sélection croisée, net, navigation)
 
 M3 savait dire le lien ; il ne le **montrait** pas. E5 ouvre l'autre côté **à côté** du document édité :

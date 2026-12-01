@@ -4,6 +4,81 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-UX3 : un geste = un Ctrl+Z, compté par le journal sur la carte (carte `t_87f15fd5`) ✅
+
+**Mandat.** Écart mesuré en main : la carte V2 (`t_7f02f5e3`, essai praticien sur Vivi) rapporte
+**8 `Ctrl+Z` pour défaire 4 nets routés** (`NetD10_1..4` sur `S5M0PCBA1`) alors que B1
+(`t_6ffe1189`) a livré « un geste = un `Ctrl+Z` ». Mesurer avant de corriger : soit chaque net coûte
+deux pas de journal, soit un pas parasite s'intercale.
+
+**La mesure.** Un cas `[.proof]` (`tests/test_undo_count.cpp`) ouvre la vraie carte, passe par le
+vrai `CommandProcessor`, et après chaque scénario **dépile le journal un pas à la fois** en
+enregistrant le **nom** de chaque entrée, le **digest** d'état (`entities ⊕ design ⊕
+Components6`) et la profondeur à chaque `UNDO` comme à chaque `REDO`. Rien n'est supposé.
+
+| scénario sur `S5M0PCBA1` | pas de journal | `UNDO` | `REDO` | digest restauré |
+|---|---|---|---|---|
+| 4 × `PCBROUTE` (une ligne par net) | **+3** (1 par net ; `NetD10_3` refusé par la clearance) | 3 | 3 | avant ✓ / après ✓ |
+| 4 × `PCBROUTE` interactif (clic/Entrée) | **+3** (idem) | 3 | 3 | ✓ |
+| 4 × [`PCBTRACKDEL NET` + `PCBROUTE`] | **+7** (4 unroutes + 3 routes) | 7 | 7 | ✓ |
+| 4 × [`PCBTRACKDEL NET` + `PCBROUTE`], `NetD10_3` re-routé par via (comme le fichier) | **+8** — 2 par net | **8** | **8** | ✓ |
+| 4 × geste[`PCBTRACKDEL NET` + `PCBROUTE`] (`Document::beginGesture`) | **+4** — 1 par net | 4 | 4 | ✓ |
+| 1 × `ACTIVEROUTE NET … NET … NET …` (paquet de 3 nets) | **+1** | 1 | 1 | ✓ |
+| 1 × `PCBROUTE` avec coins + `GLOSS` (exception C2) | **+2** (`PCBGLOSS` + `PCBROUTE`) | 2 | 2 | ✓ |
+| 1 × `PCBROUTE` avec **via** (changement de couche) | **+1** (vias 113 → 114) | 1 | 1 | ✓ |
+
+**Verdict, nommé.** Le routeur n'ajoute **aucun** pas caché : un routage est **une** étape, quel que
+soit le nombre de segments, de clics ou de vias ; le recalcul de connectivité n'écrit rien ; un
+paquet `ACTIVEROUTE` est une étape. Les trois candidats du mandat tombent donc par la mesure : la
+pose du via **non** (+0), le recalcul de connectivité **non** (+0), le gloss automatique **oui mais
+c'est l'exception C2 déjà documentée** (+1, volontaire : `Échap` doit pouvoir défaire le seul gloss).
+
+Les **8** du praticien sont **4 × 2 commandes** : sur cette carte les quatre nets étaient déjà
+routés, donc « re-router » c'est `PCBTRACKDEL NET` (**le second pas, nommé par le journal**) puis
+`PCBROUTE`. Colonne 4 : c'est exactement 8, et le journal les nomme
+`PCBROUTE > PCBTRACKDEL > PCBROUTE > PCBTRACKDEL > …`. Colonne 5 : **les quatre mêmes re-routes,
+groupées en gestes, coûtent quatre pas** — la mécanique de B1 fait ce qu'elle promet ; personne ne
+l'appelle dans la fenêtre aujourd'hui.
+
+**Le contrat, écrit noir sur blanc.** *Un geste utilisateur = un `UNDO`.* Un **geste** est : (i) une
+commande d'édition (une transaction), (ii) un geste de routage du premier clic à `Entrée` (une
+transaction, vias compris), (iii) un groupe de commandes explicitement encadré par
+`Document::beginGesture(nom)` / `endGesture()`, dont le nom est celui qu'`UNDO` imprime. Exceptions
+**nommées** : (a) `PCBGLOSS` **en cours de route** = 2 pas (PCB-C2, volontaire) ; (b) une **re-route
+non groupée** = 2 pas, parce qu'elle est deux commandes — elle en coûte **un** si l'appelant nomme le
+geste. Aucune autre exception : la mesure n'en a trouvé aucune sur huit scénarios.
+
+**Ce qui est livré.** `tests/test_undo_count.cpp` : la table `[.proof]` ci-dessus (rejouable par
+`vikicad-tests "PCB-UX3 measure*" -s`, ~15 s) et **deux cas dans la suite par défaut** sur une carte
+jouet à quatre nets — quatre routages = **quatre** étapes et chaque `Ctrl+Z` rend exactement le
+cuivre d'**un** net ; les mêmes quatre routages dans **un** geste = **une** étape, `UNDO` → digest
+d'avant, `REDO` → digest d'après. `docs/AGENT.md` porte le contrat dans la section du journal.
+
+**Décision ouverte (je ne tranche pas).** Faire tomber la re-route de 2 à 1 `Ctrl+Z` est un choix de
+conception ; trois options chiffrées, sur la même mesure :
+
+- **(A) Loop removal** (le comportement d'Altium) : quand une route rejoint deux nœuds que le cuivre
+  du net joint déjà, le cuivre supplanté part **dans la même transaction**. Effet : 4 re-routes = 4
+  `Ctrl+Z`. Coût : une politique de routeur (connectivité + « quel cuivre est supplanté »), avec le
+  garde-fou ratsnest d'UX2 pour ne jamais déchirer un net ; une carte, `core/pcb/Route.cpp`.
+- **(B) `PCBROUTE … REPLACE`** (explicite) : la commande efface le cuivre du net sur la couche visée
+  **dans sa propre transaction** avant de poser. Déterministe, pas de magie ; coût : une option de
+  grammaire et une règle de refus (net multi-îlots) ; une carte.
+- **(C) Statu quo + geste** : l'appelant encadre la paire par `beginGesture` — prouvé à 4 pas
+  (colonne 5) ; il reste à décider **qui**, du canevas ou du CLI, nomme ce geste ; une carte, aucun
+  changement de routeur.
+
+**Limites nommées.** (i) `NetD10_3` n'accepte pas une re-route en ligne droite sur la couche 1
+(clearance : 3 segments refusés, le fichier lui-même le traverse par un via) — la colonne 4 le
+re-route donc par via, comme Altium. (ii) Le `UNDO` juste après l'**ouverture** d'un `.PcbDoc` défait
+l'import (`undid Import PcbDoc` → « the open document is not a board ») : mesuré ici en passant,
+c'est un autre sujet, carte fille ouverte. (iii) Aucun code de production n'est touché par cette
+carte : la mesure a établi que le contrat tient, et l'écart de 8 vient de deux commandes.
+
+**Compteurs.** Suite complète, debug, arbre du worktree : **820 cas · 811 verts · 9 sautés ·
+24 846 assertions · 0 échec** (base `origin/main` : 818 · 809 · 9 · 24 814) ; le fichier ajoute
+2 cas / 32 assertions à la suite par défaut, et la table `[.proof]` 1 cas / 18 assertions hors suite.
+
 ## 2026-12-01 — PCB-UX2 : le glisser étire le cuivre attaché, et refuse par nom (carte `t_35c3d71f`) ✅
 
 **Mandat.** Friction mesurée en main par le praticien (carte V1 `t_7336b265`) : « **PCBDRAG sans
