@@ -4,6 +4,66 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-J2b / le jalon J2 était clos sans son entrée : la PR #21 est restée morte ouverte, l'entrée et un réglage d'instrument récupérés (carte `t_0648ef52`)
+
+**Mandat.** Carte `t_0648ef52`, ouverte sur une anomalie trouvée par la **veille**, pas par moi :
+`PCB-J2` (`t_ff124dc5`) était `done` alors que `origin/bigb/pcb-j2-milestone` portait encore `479205b`,
+un commit absent de `main` — l'entrée de jalon (+150 lignes de ce journal), un recalibrage de
+`gui-smoke.sh` et deux lignes dans `pcb-export-pour-proof.sh`. Un jalon clos dont la trace n'est pas
+dans l'histoire partagée.
+
+**Ce qui a été mesuré avant de fusionner quoi que ce soit.**
+
+| contrôle | sortie brute |
+|---|---|
+| `git branch -r --contains 479205b` | `origin/bigb/pcb-j2-milestone` **seule** |
+| `git rev-list --count main..origin/bigb/pcb-j2-milestone` | **1** (merge-base `d728657`) |
+| `grep -c PCB-J2 docs/DEVLOG.md` sur `main` | **0** — l'entrée manquait réellement |
+| `gh pr list --head bigb/pcb-j2-milestone` | **#21, state OPEN**, `mergedAt: null` |
+
+**Le commit relu, pas présumé bon — ses trois fichiers n'ont pas le même sort.**
+
+- `docs/DEVLOG.md` (+150) : **valable et toujours absent**. Réinséré tel quel, à sa place
+  antichronologique (09:06, entre l'entrée PCB-20 et l'entrée UX4).
+- `scripts/gui-smoke.sh` : **périmé, et plus faible que `main`**. Entre-temps `34dcdc2` a repinné le
+  même contrat **plus fort** — message `nothing to undo`, `digest` intact, puis une VRAIE édition d'un
+  pas défaite par un `Ctrl+Z`. La version d'`479205b` n'asservissait que le **compte** d'entités : la
+  fusionner aurait **affaibli** le harnais. **Version de `main` gardée**, conflit tranché dans ce sens.
+- `scripts/pcb-export-pour-proof.sh` : **valable, absent de `main`** — `main` portait encore
+  `CLI="$ROOT/build/debug/cli/vikicad-cli"`. Les deux lignes sont retenues.
+
+Preuve du réglage d'instrument, dans les deux sens : `CLI=/tmp/no-such-vikicad-cli
+scripts/pcb-export-pour-proof.sh` → `missing /tmp/no-such-vikicad-cli (build first)`, rc=1 (avant, la
+variable était ignorée et le binaire debug tournait) ; puis la même sonde sans variable → **ALL GREEN**
+(GTL 80,78 % d'encre contre 80,70 %, G36 3+171 îlots, PCBDRC 0 violation), rc=0.
+
+**La cause, pas seulement la réparation.** La carte J2 a fait ce que ses rails lui disaient : « fusion
+directe seulement si tout est vert » — or elle nommait elle-même **deux rouges**. Elle a donc ouvert la
+**PR #21** et s'est fermée `done` avec la PR ouverte. Les deux rouges ont ensuite été corrigés et
+fusionnés séparément (`PCB-POURS-D` `t_9cd05c8d`, `PCB-RT1b` `t_7dc7febb`), donc la condition « tout
+est vert » était devenue vraie — mais **plus aucune carte n'était ouverte pour rouvrir la PR**, et une
+PR ne se rattrape pas toute seule. La veille l'a trouvée sept heures plus tard. Le défaut n'est pas
+dans le travail : il est dans la **définition de `done`** d'une carte de clôture, qui doit nommer un
+état du **dépôt partagé**, pas un état de la carte.
+
+**Contrat de clôture qui en découle.** Une carte de clôture — jalon, vérif, publication — ne se ferme
+pas `done` avant que son commit de DEVLOG soit sur `origin/main` (`git log --oneline -1 origin/main`
+doit être ce commit, ou l'historique doit le contenir). Si la fusion est empêchée, la carte reste
+`blocked` en nommant la PR, son numéro et son état — elle ne se ferme pas sur une branche. « Travail
+fait sur une branche » n'est pas un livrable.
+
+**Vérification sur l'arbre fusionné** (branche `bigb/j2-milestone-merge`) : `cmake --build build/debug
+-j12` **rc=0** ; suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` → **833 cas · 829 verts ·
+4 sautés · 25 414 assertions · 25 414 passées · 0 échec**, rc=0 (les 824/820 de l'entrée J2, plus les
+cas ajoutés par les cartes depuis). Aucune assertion affaiblie : le seul fichier de code touché ici est
+un script d'instrument, et sa modification **retire** une valeur en dur au lieu d'en ajouter une.
+
+**Ménage.** `bigb/pcb-j2-milestone` supprimée, locale et distante, après `rev-list --count
+main..origin/<b>` = **0** ; **PR #21 fermée** en la renvoyant à cette fusion — elle n'a plus d'objet :
+son contenu utile est dans `main`, son contenu périmé est refusé nommément ci-dessus.
+
+---
+
 ## 2026-12-01 — PCB-POURS-EXPORT / une découpe de pour survit au `.PcbDoc`, et le GLOSS découpe à son tour (carte `t_2eb75b4c`) ✅
 
 **Mandat.** Carte `t_2eb75b4c`, fille de POURS-D. Le writer `.PcbDoc` portait `Regions6` **tel quel**
@@ -290,6 +350,163 @@ pastille) n'a PAS été changé : c'est un choix d'ergonomie, et il coûte 94 pa
 10 pièces. Le code est à une intention de distance de l'autre réponse : si Lex veut
 qu'Altium gagne (l'extrémité d'abord), c'est `DragIntent::StretchEnd` par défaut et une
 modification de `CanvasWidget::beginObjectDrag` — un fil, pas un chantier.
+
+---
+
+## 2026-12-01 — PCB-J2 / Jalon « pours, routage et export » : vérif fraîche, release prouvé par ses chiffres, et **deux rouges nommés** (carte `t_ff124dc5`) ⚠
+
+**Mandat.** Carte `t_ff124dc5`, clôture du jalon ouvert par `PCB-J1` (`t_74b93377`, fusion `4e56265`,
+2026-11-30 10:53). Aucune ligne de code de fonctionnalité : vérifier **ensemble et sur un arbre frais**
+ce que dix-neuf cartes ont livré séparément depuis J1, reconstruire le `build/release` que lance le
+bureau, le prouver par ses **chiffres métier** (pas par `--version`), faire le ménage, et rendre le
+jalon lisible. Ce qui suit est mesuré aujourd'hui sur `main`, pas repris des cartes.
+
+**Vérification fraîche.** `git fetch` + `git status -sb` : `main` = `origin/main` = **`d728657`**
+(« opening a file is not an edit »), arbre propre (seuls les deux scripts d'instrument de cette carte
+modifiés).
+
+| contrôle | sortie brute |
+|---|---|
+| `cmake --build build/debug -j12` | **rc=0** |
+| suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` | **824 cas · 820 verts · 4 sautés · 25 205 assertions · 25 205 passées · 0 échec**, rc=0, 2 m 43 |
+| `scripts/gui-smoke.sh` (socket `vikicad-smoke-$$`, unité `vikicad-gui-$$`, logs `/tmp/vikicad-smoke-logs-20261201-085415`) | **ALL GREEN, 549 vérifications sur 549**, rc=0, 0 sauté — refdiff 32/32, expdiff 31/31 compris |
+
+Les **4 sautés** sont nommés par la sortie et ne viennent d'aucune carte du jalon : kit P-CAD **Aki3**,
+**bibliothèque Eagle** du vault, **échantillons Eagle** du vault, **`.igs` réel** (chemins
+`/home/lex/LSB_LexSecondBrain/…` absents de BigB). Les **5 cas de `test_offscreen_render.cpp`**, eux,
+tournent sous Xvfb et sautent sans `$DISPLAY` : c'est tout l'écart avec un run sans affichage, et
+l'écart 811 verts / 9 sautés de la carte précédente (`t_87f15fd5`) vient de là, pas d'un test perdu.
+
+**Deux corrections d'instrument, faites ici et nommées.** (a) La fusion UX4 (`6246b07`, « ouvrir n'est
+pas une édition ») a changé le contrat sans mettre le harnais à jour : quatre assertions de
+`scripts/gui-smoke.sh` épinglaient encore l'ancien (« *one UNDO empties the document* »). Sur le
+produit sain elles rendaient **4 FAIL / 549** (`kit: ONE undo empties the document` attendu 0 obtenu
+2572 ; `gerber-multi: one undo = empty drawing` attendu 0 obtenu 4). Le produit est **juste** — un
+`Ctrl+Z` après `File>Open` ne fait rien, c'est la définition d'Altium et le contrat écrit d'UX4 —,
+c'est l'attendu qui ne l'était plus : les quatre lignes épinglent désormais le contrat **plus fort**
+qu'avant (UNDO **et** REDO après ouverture laissent le dessin intact, et la capture doit être **égale**
+à l'initiale au lieu d'en différer). (b) `scripts/pcb-export-pour-proof.sh` prend maintenant
+`CLI=${CLI:-…}`, comme `pcb-activeroute-proof.sh` le faisait déjà : sans cela la sonde du pour ne
+pouvait prouver que le binaire debug, jamais celui que le bureau exécute.
+
+**Le binaire que le lanceur exécute.** `build/release` **reconstruit de zéro**
+(`cmake --build build/release --clean-first -j12` : **313/313, rc=0**), sha256 des trois binaires, et
+sha du board de référence (jamais l'original du vault) :
+
+| binaire | sha256 |
+|---|---|
+| `build/release/cli/vikicad-cli` | `42433baf0eac097a9df7126f2552962dad866c7baf41565a7f52e4b94debdf62` |
+| `build/release/gui/vikicad` | `a2d0bc989a3865a471844425fe487bc8ece870aa7631d0c0f40e2d1a75f964a2` |
+| `build/release/tests/vikicad-tests` | `5e7a9f3199db0b195755bf5a46934ec1a61a16f28cb2348fc375014455ff2c08` |
+| `~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc` (référence) | `54c49d8b2ecf15e6e719001297f1b1cfbbda670528789e617dac0c38cbadd0e9` |
+
+Ce n'est pas `--version` qui le prouve : le **CLI release** répond chaque commande du jalon sur
+`S5M0PCBA1.PcbDoc`, un process par commande, sorties brutes :
+
+| commande | réponse du binaire release |
+|---|---|
+| `PCBRATSNEST` | 32 net(s) · 0 incomplete · 32 island(s) · **0 edge(s)** · 685 copper object(s) · 38 multi-layer pad(s) · digest `sha256:e3b0c442…b855` |
+| `PCBPOLY LIST` | **Z1** GND TOP · 12 sommets · **3 îlot(s) rempli(s) + 171 trou(s)** · contour lu dans `Polygons6` ; **Z2** GND BOTTOM · 12 sommets · 11 + 103 · **2 zone(s) portent un contour, 5 pours importés n'en portent pas** |
+| `PCBPOLY REBUILD` | **0 zone(s) réécrite(s), 0 déjà exacte(s), 0 refusée(s)**, 2 pours nommés gardés, 5 anonymes gardés, 0 îlot, 0 orphelin — le fill importé reste **celui du fichier**, dit à chaque ligne |
+| `PCBPOLY +5V_reg 1 155,20 159,20 159,23 155,23` | zone **Z3 créée**, contour 12,0000 mm², **fill 6,0637 mm²**, 1 îlot, **1 orphelin nommé**, et **« the outline covers 1 object(s) of another net : region of net GND — carved out, each grown by the clearance the board states »** ; 51 objets sans net comptés non mesurés, comme le DRC |
+| `PCBROUTE NET +5V_reg LAYER 1 155.5,20 158.5,20` | 1 segment, 3,000 mm ; le **DRC qui suit** mesure **0 violation** et **closest 0,1016 mm entre +5V_reg / GND (track/fill)** — la traverse découpe le fill, elle ne le recalcule pas (POURS-C) |
+| `KEYS` | **40 action(s) · 31 bound · 9 gap(s) · 0 issue(s)** |
+| `PCBDRC` | width **400 objets / 0 violation** (piste la plus fine 0,2000 mm) · clearance **1110 objets, 259 066 paires / 0 violation** · closest **0,1016 mm** (`+5V_reg`/`GND`) · **288 objets de pour mesurés comme du cuivre** (99 336 paires), 5 non mesurés (sans net) |
+| export Gerber d'un pour, `scripts/pcb-export-pour-proof.sh` **avec `CLI=build/release/…`** | **ALL GREEN** : G36 **3 + 171** en top et **11 + 103** en bottom (mêmes comptes que le kit), `.GTL` **80,78 % d'encre contre 80,70 %** à la référence (**100,1 %** du cuivre, plancher 85 %), `.GBL` **80,33 % contre 80,29 %** (100,1 %), pour seul **dhash 6 et 7 / 1024**, écarts d'encre 0,38 et 0,16 point, `PCBDRC` 0 violation — **le plan de masse est dans le fichier produit**, ce que le défaut corrigé (trait de largeur nulle, 5,99 % d'encre) rendait impossible |
+
+**Rouge nommé n° 1 — `ACTIVEROUTE` ne franchit plus un pour, et c'est le jalon qui le découvre.**
+`scripts/pcb-activeroute-proof.sh` (sonde du paquet de trois nets) rend **40 PASS / 40 FAIL, rc=40 avec
+les DEUX binaires** (release sha `42433baf…`, debug identique) : le produit, pas la machine. La cause
+est dans les lignes de la sonde, pas dans une hypothèse : sur `S5M0PCBA1`, **les hops 2 et 3 de chacune
+des trois voies sont à `0.0000 mm` du fill `GND` de `Z1` sur la couche 1, 0,1016 mm requis**, le plan
+refuse donc le paquet en `STOP` (« the corridor is not clean in STOP : 6 hop(s) of 9 »), et le mode qui
+négocie (`PUSHSHOVE`) refuse un fill **par contrat** depuis POURS-C (« *a pour is copper, not a track
+to push* »). La découpe, elle, n'existe que dans le chemin d'**un** routage (`pcb::placeSegment` →
+`carvePoursAround`) : le planificateur de voies d'`ACTIVEROUTE` mesure et refuse, il ne découpe pas.
+C'est la rencontre de deux cartes vertes séparément (M8 et POURS-B/C) et elle est **rouge en main**.
+Carte fille : **`t_9cd05c8d`** (ACTIVEROUTE × POURS).
+
+**Rouge nommé n° 2 — `CROSS` refuse par le CLI le hop que le test franchit.** Mêmes points
+(`PicKit.4` 170.05,43.30 → `PIC24F.4` 162.375,45.15), même largeur 0,2 mm, même angle 90°, même net
+`NetPIC24F_4` : `STOP` répond **exactement** comme le test (`0.0000 mm to net +3V3_reg (track/track),
+0.1016 mm required by the rules`), donc le document et la sonde sont les mêmes ; mais `CONFLICT CROSS`
+**refuse** (`no lateral offset clears the copper … 0.0000 mm to net NetPIC24F_5 (pad/track) … ; no
+layer change clears it either: the two barrels would not fit inside a 7.6750 mm hop`, rien d'écrit) là
+où `tests/test_pcb_cross.cpp` **franchit** (via pair 1-32 à 165.902 et 164.498, 3 segments, DRC 0,
+ratsnest 0). Les **deux binaires** rendent le même refus : ce n'est pas un écart debug/release. Deux
+lectures restent ouvertes et se tranchent par la mesure : soit le succès du test dépend de l'état
+laissé par les trois sondes qui le précèdent dans le même process, soit la requête du CLI porte un
+champ de plus (couche par point). Carte fille : **`t_7dc7febb`**. Du même endroit, deux affichages à
+réconcilier : le rapport de routage du CLI **ne porte pas** la ligne `carved …` alors que la découpe a
+bien lieu (`detail` du test : « *carved 0,6239 mm² out of pour Z1 (GND, TOP) by the 0,1016 mm the
+Clearance rule asks for* »), et il imprime `closest -0,1016 mm` — une **marge** — là où le DRC mesure
+`0,1016 mm` de **distance** sur la même paire.
+
+**Cartes livrées depuis J1** (19 fusions + 3 correctifs d'issue et 2 passes d'outillage ; la colonne
+« sha de merge » est le commit par lequel le travail est entré dans `main`).
+
+| carte | ce que ça rend possible | sha |
+|---|---|---|
+| `t_8cd310fa` PCB-WDOC2 | `Classes6` / `Nets6` réécrits : une classe et un net ne sont plus perdus à l'export `.PcbDoc` | `037c821` |
+| `t_7f02f5e3` PCB-RT1 | `CONFLICT CROSS` : franchir un obstacle par couple de vias ou détour élargi (507 refus ACROSS mesurés) | `2a13a10` |
+| `t_463b3213` PCB-M8c | `ACTIVEROUTE` route un net à plusieurs îlots (chaîne de connexions) | `aa5deb7` |
+| `t_463b3213` PCB-M8g | `ACTIVEROUTE` tracé **à la souris** : geste, keymap, aperçu, `Command::isRoutingGesture()` | `c9e4cd4` |
+| `t_fb746c52` PCB-M8v | une voie change de couche par une voie percée, mesurée sur ses deux couches | `f2106a5` |
+| `t_28e81001` PCB-POURS-A | le **contour** d'un pour importé est lu (`Polygons6`) et nommé, pas deviné | `933d9a3` |
+| `t_a1f0727d` PCB-POURS-B | un pour **est** du cuivre : le DRC le mesure (131 075 → 222 941 paires, 0 violation) | `c7788ac` |
+| `t_608b1b55` PCB-POURS-C | traverser un pour le **découpe** (`carvePoursAround`) au lieu de le refuser | `9d05239` |
+| `t_6158cf3b` PCB-FILL-SPEED | les outils disjoints partent en lots : 1 775 booléens → 11 | `daf8ad3` |
+| `t_e7062f13` PCB-FILL-ORPHAN | certificat de distance nulle : 127 s → 39 ms sur le même digest | `1cd3496` |
+| `t_b67c106d` PCB-EXPORT-POUR | un pour sort en cuivre **rempli** (`G36/G37`), plus en trait de largeur nulle | `777967d` |
+| `t_3800f2bb` PCB-EXPORT-PAD | une pastille et un via sortent en cuivre sur **chaque** couche qu'ils occupent | `97c6393` |
+| `t_20b36d33` PCB-IMPORT-PASTE | pâte et masque dérivés de la pastille arrivent au CAM (`.GTS` 184, `.GBS` 87) | `a26dcd0` |
+| `t_03fcb10b` PCB-FILL-CUT | la découpe tourne sur les 12 cœurs : **33,2 s → 22,5 s** | `95921c0` |
+| `t_15d4ce4f` PCB-ECO2 | l'empreinte d'une pièce se lit dans sa liste d'implémentation (`RECORD=44/45`) | `1f2dc5d` |
+| `t_1fb32c51` PCB-UX1 | le ratsnest **suit la main** : complet 36,0 ms → incrémental 5,9 ms (par net) | `ffd95e1` |
+| `t_35c3d71f` PCB-UX2 | le glisser d'une extrémité **étire** le cuivre attaché (`pcb::trackNodeAt`, 1580/1580) | `d46ecc5` |
+| `t_87f15fd5` PCB-UX3 | « un geste utilisateur = **un** `Ctrl+Z` », contrat écrit + table mesurée (8 `Ctrl+Z` pour 4 nets expliqués) | `41fd9d3` |
+| `t_f8ea33cf` PCB-UX4 | ouvrir un fichier **n'est pas une édition** : `Document::markLoaded()` vide le journal à l'adoption | `d728657` |
+| issue #14 · #15 · #16 | `save` refuse un nom qui annonce un autre format · `REPOSITION` prend une sélection PCB pure · la taille du via d'une voie est nommable et bornée | commits directs sur `main` (`ab39cb9` et suivants) |
+| outillage | la passe de mise à jour reproductible et son banc de décision git entrent dans `scripts/` | `410368e` |
+| produit | `--version` dérive du CMake et nomme le commit compilé | `b074564` |
+
+**Limites nommées, telles que les cartes les ont écrites — et qui restent vraies après vérif.**
+
+- **FILL-CUT : trois pistes mortes, mesurées** (un `Cut` contre un compound des 1 775 outils → 832
+  îlots ; une liste d'outils unique → 103,5 s ; `SimplifyResult` / `SetFuzzyValue` / `SetUseOBB`
+  changent le digest ou ne changent rien ; la grille 6×6 recollée donne 6 faces et 38 trous). Le reste
+  du coût est **structurel** : la base booléenne grossit à chaque lot, et un fill à 3 s demande un
+  **noyau booléen 2D** — décision de dépendance pour Lex, pas un réglage.
+- **POURS ne sait pas encore** : reproduire les **liaisons thermiques** du fichier (re-remplir `Z1`
+  donne 3 îlots + 171 trous au fichier contre 6 + 37 calculés — c'est pourquoi un pour importé n'est
+  **pas** re-rempli, seulement découpé) ; découper depuis `ACTIVEROUTE` (rouge n° 1) ; un pour **sans
+  contour** dans le document reste intouchable (refus nommé) ; et la mesure d'un pour est une distance
+  de **frontière** — un objet entièrement *dans* un pour d'un autre net n'est pas vu (dit par le DRC
+  lui-même : « that is a boundary distance's blind spot, not a pass »).
+- **`UNDO` : l'écart qui reste est une décision, pas un défaut.** UX3 a ramené « un geste = un
+  `Ctrl+Z` » à un contrat mesuré ; la **re-route** d'un net (`PCBTRACKDEL NET` + `PCBROUTE`) coûte
+  toujours **2** pas. Trois options chiffrées attendent Lex (loop removal façon Altium, `PCBROUTE …
+  REPLACE` explicite, ou statu quo + geste nommé) — rien n'est tranché ici.
+
+**Reste ouvert, à la date de cette entrée** : rouge n° 1 (`t_9cd05c8d`) · rouge n° 2 (`t_7dc7febb`) ·
+fill à 3 s (noyau booléen 2D) · re-route 2 → 1 `Ctrl+Z` (décision Lex) · `.GTS/.GBS` d'un pad 74
+projeté au CAM plutôt que matérialisé (choix documenté, à revoir si un fabricant le demande).
+
+**Ménage.** Aucun worktree résiduel (`git worktree list` = le checkout seul) ; **19 branches `bigb/*`
+supprimées, locales et distantes**, après `git rev-list --count main..origin/<b>` = **0** pour chacune
+(le travail est dans `main`, aucune n'est perdue) ; `vivi/issue17-pour-refill-measure` **intacte**.
+
+**Livraison.** Branche `bigb/pcb-j2-milestone` : cette entrée + les deux corrections d'instrument.
+La carte ne fusionne pas directement dans `main` : le mandat le réserve au cas « tout est vert », et
+les deux rouges ci-dessus ne le sont pas. PR ouverte pour que l'entrée et les deux corrections
+atterrissent ensemble avec la reprise d'`ACTIVEROUTE`.
+
+> **Suite (2026-12-01, carte `t_0648ef52`).** La PR #21 est restée ouverte et la carte a été fermée
+> `done` sans fusion : cette entrée n'est arrivée dans `main` que par la carte `t_0648ef52`. La
+> correction `gui-smoke.sh` annoncée ici a été **remplacée** par plus fort (`34dcdc2`) avant d'être
+> fusionnée ; seule la variable `CLI` de `pcb-export-pour-proof.sh` a été retenue. Le pourquoi et le
+> contrat de clôture qui en découle sont écrits dans l'entrée « PCB-J2b » du même jour, en tête de ce
+> journal.
 
 ---
 
