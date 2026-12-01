@@ -188,6 +188,14 @@ void CanvasWidget::simulateDoubleClick(const Vec2d& world)
 //
 // A press that never travels is a click: nothing is written, the object is
 // selected, and a 4 px threshold keeps a shaky hand from moving a part.
+//
+// PCB-20 — SHIFT, and only Shift, means "the track END under the pointer". On a
+// board a track ends inside a pad almost every time, so the plain press arms the
+// PART (the click's answer, which is what lights a pad's net) and the hand that
+// meant to stretch the copper has no way to say so. Shift says it. It costs the
+// plain press nothing — measured on S5M0PCBA1, 94 of 202 pads would have lost
+// their centre click to a blanket re-ranking — and Shift+click, which never
+// travels, keeps meaning "add to the selection" exactly as before.
 
 pcb::DragPlan CanvasWidget::dragPlanFor(const Vec2d& from, const Vec2d& to) const
 {
@@ -207,11 +215,13 @@ pcb::DragPlan CanvasWidget::dragPlanFor(const Vec2d& from, const Vec2d& to) cons
     return {};
 }
 
-bool CanvasWidget::beginObjectDrag(const Vec2d& world, const QPointF& px)
+bool CanvasWidget::beginObjectDrag(const Vec2d& world, const QPointF& px, bool stretch)
 {
     if (!m_doc || m_readOnly)
         return false;
-    const pcb::DragTarget t = pcb::dragTargetAt(*m_doc, world, pickTolerance());
+    const pcb::DragTarget t =
+        pcb::dragTargetAt(*m_doc, world, pickTolerance(),
+                          stretch ? pcb::DragIntent::StretchEnd : pcb::DragIntent::Select);
     if (t.kind == pcb::DragKind::None)
         return false; // nothing draggable here: the press is a selection click
     m_drag = ObjectDrag{};
@@ -428,6 +438,20 @@ QJsonObject CanvasWidget::dragJson() const
     o[QStringLiteral("deltaMm")] = QJsonArray{m_drag.delta.x, m_drag.delta.y};
     o[QStringLiteral("gridSnap")] = m_gridSnap;
     o[QStringLiteral("snapMm")] = m_gridSpacing;
+    // PCB-20 — the claim the armed gesture is NOT moving, when a press sits on two
+    // of them (a track end inside a pad). A proof reads it to show the arbitration
+    // was NAMED rather than silent; a hand reads the same sentence in the bar.
+    o[QStringLiteral("stretch")] = m_drag.target.stretch.valid()
+                                       ? QJsonObject{
+                                             {QStringLiteral("net"), m_drag.target.stretch.net},
+                                             {QStringLiteral("layer"), m_drag.target.stretch.layer},
+                                             {QStringLiteral("node"),
+                                              QJsonArray{m_drag.target.stretch.node.x,
+                                                         m_drag.target.stretch.node.y}},
+                                             {QStringLiteral("atStart"),
+                                              m_drag.target.stretch.atStart},
+                                         }
+                                       : QJsonObject{};
     // The preview: what the release WOULD write, and the rule's verdict on it.
     o[QStringLiteral("preview")] = QJsonObject{
         {QStringLiteral("ok"), m_drag.plan.ok},
@@ -1521,8 +1545,11 @@ void CanvasWidget::mousePressEvent(QMouseEvent* event)
             // PCB-A3 — the press ARMS the object drag (component / segment /
             // track end). It stays a selection click unless the pointer travels,
             // so nothing about clicking an object changed for a hand that clicks.
+            // PCB-20 — Shift asks for the track END under the pointer instead of
+            // what the click would have taken (see beginObjectDrag).
             if (beginObjectDrag(m_camera.screenToWorld(event->position()),
-                                event->position())) {
+                                event->position(),
+                                event->modifiers().testFlag(Qt::ShiftModifier))) {
                 setCursor(Qt::ClosedHandCursor);
                 return;
             }

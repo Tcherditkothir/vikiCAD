@@ -204,6 +204,22 @@ l'action qui les possède**, au lieu de produire un raccourci mort).
   reste « Entrée » (le geste AutoCAD que le schéma et le routage utilisent) : le menu
   contextuel est celui du clavier, pas celui de la souris.
 
+### Les gestes de la souris (PCB)
+
+Une presse n'est pas une combinaison : elle n'est pas dans `keymap.json`. Ces trois
+lignes sont donc écrites ici, et la commande qui les mesure est `PCBDRAG PICK`.
+
+| Geste | Ce que ça prend | Pourquoi |
+|---|---|---|
+| clic (presse + relâche sans déplacer) | ce que le **clic** sélectionne : la pastille, le net s'allume | c'est le geste de tous les jours ; le seuil de 4 px laisse la main trembler |
+| glisser | **la même chose** : une pièce se déplace, un segment se déplace, une extrémité s'étire | deux gestes sur le même objet ne peuvent pas se contredire |
+| **`Shift`+glisser** | l'**EXTRÉMITÉ de piste** sous le pointeur, même si une pastille la couvre | une piste se termine presque toujours DANS une pastille : sans ce modificateur, l'étirement est inatteignable là où il sert le plus (issue #20) |
+
+`Shift`+clic (sans déplacer) reste « ajouter à la sélection » : c'est le relâchement qui
+décide, et le modificateur ne change que la presse qui DÉPLACE. Quand les deux prétentions
+sont présentes, le rapport de la presse nomme celle qu'elle n'a pas prise — « net MCLR ends
+here at (164.925, 49.250): Shift+drag stretches it ».
+
 ## Écarts assumés
 
 Ces combinaisons existent dans Altium et **ne sont pas** reprises ici. Chacune est dans

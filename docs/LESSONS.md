@@ -4,6 +4,38 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-12-01 — deux tolérances qui ne mesurent pas la même chose, et un aimant qui avale le geste (PCB-20 / issue #20)
+
+Deux pièges payés en mesurant l'arbitrage pastille/extrémité sur `S5M0PCBA1`, tous deux visibles
+seulement parce que la mesure a été refaite en fenêtre après avoir été faite en CLI.
+
+1. **La tolérance de clic du CLI n'est pas celle du canevas.** Headless, `ctx.pickTolerance()`
+   retombe sur `1e-3 × la diagonale du document` (≈ **0,1 mm** ici) ; dans la fenêtre, c'est
+   `pixelsToWorld(6)` — **0,69 mm** au cadrage ajusté, et **0,17 mm** au cadrage serré. Les trois
+   lignes de l'issue (« component R116 », « component R101 », « component C118 ») se reproduisent
+   à 0,1 mm et **pas** à 0,69 mm, où la presse tombe sur un texte de sérigraphie d'une AUTRE pièce
+   (rang 40, peint au-dessus du cuivre) ou sur un segment qui traverse le point. Corollaire : `query
+   pick <x,y>` publie la pile avec `tolerance_mm`, et c'est ce champ qu'il faut lire avant de croire
+   un chiffre de priorité. Le même chiffre mesuré aux deux tolérances est épinglé dans
+   `tests/test_pcb_drag.cpp` (cas PCB20) pour que la prochaine lecture ne puisse pas se tromper.
+
+2. **L'accrochage d'objet avale un geste plus court que son rayon, et écrit une transaction vide.**
+   `snapQuery` colle le pointeur sur une pastille/un via à **10 px** : au cadrage serré (35,5 px/mm)
+   un glissement de 0,2 mm (7 px) est ramené SUR le nœud de départ, `delta` vaut **(-0,004, +0,011)**,
+   le plan s'écrit, `transactions:1`, et le **digest ne bouge pas** — un geste qui a l'air d'avoir eu
+   lieu. Le harnais coupe donc `SNAP OFF` (commande faite pour ça) avant de mesurer un déplacement, et
+   un test qui compare des digests doit toujours vérifier AVANT que `delta ≠ 0`, sinon il compare deux
+   fois le même document. À l'inverse, c'est ce même aimant qui rend la presse précise : ne pas le
+   désactiver « pour aller plus vite », le désactiver quand on MESURE un delta.
+
+3. **Un garde de connectivité peut refuser l'étirement qu'on vient d'armer — et c'est correct.**
+   Étirer une extrémité qui se termine dans une pastille ne s'écrit que si le cuivre reste joint :
+   pousser l'extrémité HORS de la pastille est refusé par son nom (`refused: … would tear net …`),
+   transactions 0, digest intact. Un test doit donc prévoir les deux issues et ne pas conclure
+   « ça ne marche pas » du refus — c'est la mesure qui décide, pas l'intention.
+
+---
+
 ## 2026-11-30 — un compound de faces qui se recouvrent n'est pas leur union, et la liste d'outils qui l'est coûte 3× (PCB-FILL-CUT)
 
 Trois mesures de la même carte (`t_03fcb10b`), sur `Z1` de `S5M0PCBA1`, dans **un seul binaire et un

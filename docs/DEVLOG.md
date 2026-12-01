@@ -4,6 +4,76 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-20 : l'extrémité sous la pastille, arbitrée par la mesure (issue #20) ✅
+
+**Mandat.** Issue #20, ouverte après PCB-UX2 : sur `S5M0PCBA1`, une presse sur une
+extrémité de piste posée dans une pastille saisit la PIÈCE, pas la piste — donc
+l'étirement du cuivre, livré et prouvé par UX2, est inatteignable là où il sert le
+plus. L'issue proposait trois options et refusait de trancher : « c'est un choix
+d'ergonomie qui engage le praticien ». Elle demandait une chose mesurable : le coût
+de l'option 1 *« à mesurer sur les 202 pastilles du board »*.
+
+**La mesure d'abord.** Deux chiffres manquaient, et ils décident :
+
+| question, sur `S5M0PCBA1` | chiffre |
+|---|---|
+| pastilles dont le centre est à moins de la tolérance de clic d'une extrémité de net | **94 / 202** (46 %) |
+| pièces qui perdraient TOUTE pastille saisissable si l'extrémité gagnait partout | **10 / 48** — R101-R104, R110, R112, R114-R116, U-A2-Accel |
+| extrémités de net distinctes | **434** |
+| … armables par une presse ordinaire | **71** (16 %) |
+| … armables par `Shift` | **434** (100 %), **0** perdue |
+| qui prend la presse à la place | une pastille ou la sérigraphie d'une pièce (259), un autre segment (41), rien (63) |
+
+Conséquence : l'option 1 telle quelle **retire un feature mesuré** (le glisser d'une
+pièce par sa pastille — et 10 pièces n'auraient plus AUCUNE pastille pour le faire),
+ce que la règle « jamais retirer un feature pour corriger un bug » interdit. L'option 3
+(priorité par distance) était déjà écartée par la mesure de l'issue (un texte de
+sérigraphie à 0,05 mm d'une piste gagnerait le clic). Reste **l'option 2** — et elle
+est la seule qui AJOUTE sans retirer.
+
+**Ce qui est livré.** Les deux prétentions sont légitimes et tombent sur les mêmes
+pixels : l'arbitrage est donc dit par le GESTE, pas par un rang caché.
+
+- `pcb::DragIntent::Select` (défaut) : la réponse du clic, **inchangée au bit près**
+  (mesuré : mêmes 71/434 qu'avant la modification) ;
+- `pcb::DragIntent::StretchEnd` — `Shift`+glisser : l'extrémité de la piste droite sous
+  le pointeur, quelle que soit la pastille ou le pour qui la couvre. Sans extrémité à
+  portée, la presse retombe sur la réponse du clic ;
+- l'autre prétention est **NOMMÉE** sur la cible (`DragTarget::stretch`), publiée dans
+  `query ui` sous `drag.stretch`, et dite en clair : « net MCLR ends here at
+  (164.925, 49.250): Shift+drag stretches it ». C'est le remède au vrai mal de
+  l'issue : la main n'apprend plus le geste en déchirant le cuivre ;
+- jumeaux headless : `PCBDRAG PICK <x,y> [STRETCH]`, et `PCBDRAG END`, qui demande
+  désormais la même intention (il répondait « a pad covers the copper there » là où il
+  fallait justement étirer).
+
+**Vérifié, pas raconté.** `scripts/pcb-ux3-endpoint-under-pad.sh`, **43/43 vertes** en
+vrais mouvements X11 : au cadrage ajusté la presse ordinaire arme ce que `PCBDRAG PICK`
+annonce (et l'extrémité est nommée) ; au cadrage serré (35,5 px/mm, tol. 0,169 mm) la
+même presse saisit `component R101`, la même avec `Shift` arme `endpoint MCLR`, écrit
+`entities=2, followed=1, transactions=1, join{1→1}`, `PCBRATSNEST NET MCLR` → `edges=0`,
+un `UNDO` ramène le digest `882dc44f…`. Suite : **822 cas · 813 verts · 9 sautés ·
+24 380 assertions** ; `gui-smoke` 513 vérifications.
+
+**Deux découvertes de côté, nommées et non corrigées (hors carte).**
+
+1. Les trois lignes citées par l'issue ont été mesurées à une tolérance PLUS SERRÉE
+   que celle du canevas : à 0,1 mm la pastille gagne, mais au cadrage ajusté
+   (0,69 mm) la presse tombe sur un TEXTE de sérigraphie d'une autre pièce (rang 40,
+   peint au-dessus du cuivre). C'est maintenant épinglé par un test, aux deux
+   tolérances, au lieu d'être supposé.
+2. L'accrochage d'objet (10 px) avale un geste plus court que 10 px : au cadrage serré
+   un glissement de 0,2 mm mesure ZÉRO et écrit une transaction vide. Le harnais coupe
+   `SNAP OFF` ; le comportement du canevas, lui, mérite sa propre carte.
+
+**Question laissée au praticien, avec ses chiffres.** Le défaut (presse ordinaire =
+pastille) n'a PAS été changé : c'est un choix d'ergonomie, et il coûte 94 pastilles et
+10 pièces. Le code est à une intention de distance de l'autre réponse : si Lex veut
+qu'Altium gagne (l'extrémité d'abord), c'est `DragIntent::StretchEnd` par défaut et une
+modification de `CanvasWidget::beginObjectDrag` — un fil, pas un chantier.
+
+---
+
 ## 2026-12-01 — Ouvrir un fichier n'est pas une édition : le `Ctrl+Z` qui suit ne doit rien effacer (carte `t_f8ea33cf`) ✅
 
 **Mandat.** Défaut trouvé en mesurant l'`UNDO` pour PCB-UX3 (`t_87f15fd5`) : le contrat « un geste =

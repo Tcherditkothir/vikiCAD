@@ -316,7 +316,9 @@ private:
     };
     ObjectDrag m_drag;
     QJsonObject m_lastDrag;        // the report of the last applied drag
-    bool beginObjectDrag(const Vec2d& world, const QPointF& px);
+    // `stretch` is Shift: arm the track END under the pointer rather than what the
+    // click would have grabbed (PCB-20, pcb::DragIntent).
+    bool beginObjectDrag(const Vec2d& world, const QPointF& px, bool stretch = false);
     void updateObjectDrag();
     // Writes the drag (one transaction) or drops it. The message a hand sees goes
     // to the command history, exactly as a typed command's does.

@@ -53,6 +53,41 @@ const char* dragKindName(DragKind kind);
 
 // What a press at a point would grab — the answer `query ui` publishes and the
 // canvas arms its gesture with, so hover, press and a headless driver agree.
+//
+// PCB-20 — A TRACK END THAT SITS INSIDE A PAD. On S5M0PCBA1 a track ends inside a
+// pad almost every time, and `hittest::pickTopmost` gives the pad the press
+// (a pad is the terminal a draughtsman clicks, render/HitTest.h rule 2). The pad
+// therefore wins the CLICK — which is what "click a pad to light its net" needs —
+// and it also won the DRAG, so the hand that meant to stretch the track moved the
+// PART and left the copper torn.
+//
+// The two claims are both legitimate and they land on the same pixels, so neither
+// can simply outrank the other: measured on the board, 94 of 202 pads have a
+// net-carrying end within the click tolerance of their centre, and 10 of 48 parts
+// would keep no pad left to grab if the end won everywhere. The arbitration is
+// therefore EXPLICIT rather than silent — the gesture says which claim it means:
+//
+//   DragIntent::Select       what a click would have grabbed (unchanged default);
+//   DragIntent::StretchEnd   the END of the straight track under the pointer,
+//                            whatever covers it — the Shift+drag gesture.
+//
+// Whichever claim the press arms, `stretch` NAMES the other one when it exists,
+// so a report (and the command bar) can say "net MCLR ends on this pad: Shift+drag
+// stretches it" instead of letting the hand find out by tearing the copper.
+struct StretchClaim {
+    EntityId id = kInvalidEntityId; // the straight track whose end is here
+    QString net;
+    int layer = 0;
+    Vec2d node;      // the end the gesture would move
+    bool atStart = false;
+    bool valid() const { return id != kInvalidEntityId; }
+};
+
+enum class DragIntent {
+    Select,     // the CLICK's answer — the default, byte for byte what it was
+    StretchEnd, // Shift+drag: reach for the track end under the pointer
+};
+
 struct DragTarget {
     DragKind kind = DragKind::None;
     EntityId id = kInvalidEntityId; // the grabbed entity (a track; a pad or text)
@@ -65,6 +100,10 @@ struct DragTarget {
     // Non-empty: there IS something here but it cannot be dragged, and this is
     // why (a via end, a masked pad, a part not on the board).
     QString refusal;
+    // PCB-20 — the OTHER claim on this point, when there is one: a track end that
+    // the armed gesture is not moving. Empty (id == kInvalidEntityId) when the
+    // press is not on a track end and nothing was set aside.
+    StretchClaim stretch;
 };
 
 // The plan of a drag: every entity it touches and, for a polyline whose vertices
@@ -100,7 +139,20 @@ struct DragPlan {
 
 // Which object a press at `point` grabs. `tolerance` is the canvas pick
 // tolerance in millimetres, so the gesture grabs what it would have selected.
-DragTarget dragTargetAt(const Document& doc, const Vec2d& point, double tolerance);
+//
+// `intent` is the gesture's own statement of what it means when two claims share
+// the point (see DragIntent): Select is the click's answer and the default, so
+// every existing caller keeps its behaviour exactly. StretchEnd reaches for the
+// track END under the pointer and falls back to Select when there is none.
+DragTarget dragTargetAt(const Document& doc, const Vec2d& point, double tolerance,
+                        DragIntent intent = DragIntent::Select);
+
+// The track END the pointer is on, if any: the nearest end of a STRAIGHT track
+// within `tolerance`, net-carrying ends first at equal distance, then the higher
+// layer in the paint order. Returned invalid when no end is in reach. This is the
+// claim `DragIntent::StretchEnd` arms and the one a Select answer reports as
+// `stretch`, so the two can never disagree about where it is.
+StretchClaim stretchEndAt(const Document& doc, const Vec2d& point, double tolerance);
 
 // The three plans. `from` is where the object was grabbed, `to` where the
 // pointer is: the drag is the translation `to - from`, so a part keeps its

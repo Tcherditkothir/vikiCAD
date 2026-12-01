@@ -159,10 +159,60 @@ const char* dragKindName(DragKind kind)
     return "none";
 }
 
-DragTarget dragTargetAt(const Document& doc, const Vec2d& point, double tolerance)
+// PCB-20 — the track END under the pointer, if any. The END is a point of the
+// copper, not an area, so "nearest end" is a plain distance; equal distances are
+// broken the way a copper-aware eye would: a NET-carrying end (real copper that
+// means something) before an artwork track's, then the layer painted last. A pad
+// or a pour that covers the point does NOT disqualify the end: it is exactly the
+// case this claim exists for, and `DragIntent::StretchEnd` is the hand saying it
+// means the copper underneath.
+namespace {
+
+StretchClaim bestEnd(const Document& doc, const Vec2d& point, double tol)
+{
+    StretchClaim best;
+    double bestDist = 0.0;
+    bool bestNet = false;
+    int bestRank = 0;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e || !doc.entityBounds(*e).inflated(tol).contains(point))
+            continue;
+        const PolylineEntity* p = straightTrack(e);
+        if (!p)
+            continue;
+        const Layer* layer = doc.layer(e->layerId());
+        const int rank = layer ? layer->rank : 0;
+        const QString net = netOf(*e);
+        const bool carries = !net.isEmpty();
+        for (int k = 0; k < 2; ++k) {
+            const Vec2d end = p->vertices()[size_t(k)].pos;
+            const double d = (end - point).length();
+            if (d > tol)
+                continue;
+            const bool better =
+                !best.valid() || d < bestDist - 1e-9
+                || (std::abs(d - bestDist) <= 1e-9
+                    && ((carries && !bestNet) || (carries == bestNet && rank > bestRank)));
+            if (!better)
+                continue;
+            best.id = id;
+            best.net = net;
+            best.layer = layerOf(*e);
+            best.node = end;
+            best.atStart = (k == 0);
+            bestDist = d;
+            bestNet = carries;
+            bestRank = rank;
+        }
+    }
+    return best;
+}
+
+// The CLICK's answer, unchanged: what hittest::pickTopmost says, read as a gesture.
+DragTarget selectTarget(const Document& doc, const Vec2d& point, double tol)
 {
     DragTarget t;
-    const double tol = tolerance > 0.0 ? tolerance : 1e-3;
 
     // The object under the point, with the CLICK priority the board uses
     // (render/HitTest.h): the drag grabs what a click would have selected, so
@@ -232,6 +282,44 @@ DragTarget dragTargetAt(const Document& doc, const Vec2d& point, double toleranc
     }
     t.refusal = QStringLiteral("a %1 is not something a drag moves")
                     .arg(role.isEmpty() ? QLatin1String(e->typeName()) : role);
+    return t;
+}
+
+} // namespace
+
+StretchClaim stretchEndAt(const Document& doc, const Vec2d& point, double tolerance)
+{
+    return bestEnd(doc, point, tolerance > 0.0 ? tolerance : 1e-3);
+}
+
+DragTarget dragTargetAt(const Document& doc, const Vec2d& point, double tolerance,
+                        DragIntent intent)
+{
+    const double tol = tolerance > 0.0 ? tolerance : 1e-3;
+    const StretchClaim claim = bestEnd(doc, point, tol);
+
+    // The hand said WHICH claim it means. A press with no end in reach is not an
+    // error: it falls through to the click's answer, so the gesture never grabs
+    // less than it did before.
+    if (intent == DragIntent::StretchEnd && claim.valid()) {
+        DragTarget t;
+        t.kind = DragKind::Endpoint;
+        t.id = claim.id;
+        t.net = claim.net;
+        t.layer = claim.layer;
+        t.anchor = claim.node;
+        t.atStart = claim.atStart;
+        t.object = objectLabel(claim.net, claim.layer);
+        return t;
+    }
+
+    DragTarget t = selectTarget(doc, point, tol);
+    // The other claim, NAMED. A part drag over a pad that a net ends on is the very
+    // gesture that used to tear the copper in silence; from here on the report says
+    // where the end is and what grabs it.
+    if (claim.valid()
+        && !(t.kind == DragKind::Endpoint && t.id == claim.id && t.atStart == claim.atStart))
+        t.stretch = claim;
     return t;
 }
 

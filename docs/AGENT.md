@@ -2220,7 +2220,8 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   règles de propagation, et le rapport nomme ce qui reste au nœud quitté.
 
   Côté vue, `query ui` publie l'état du geste — `drag{active, kind, object, ref,
-  anchor, from, to, deltaMm, gridSnap, preview{ok,entities,followed,error},
+  anchor, from, to, deltaMm, gridSnap, stretch{net,layer,node,atStart},
+  preview{ok,entities,followed,error},
   transaction{open,commitsOnRelease,undo}}` — et `lastDrag{entities, followed,
   transactions:1, undo:"PCBDRAG", drc{before,after,named}}`. La transaction est dite,
   pas suggérée : l'aperçu n'est pas une mutation (`open:false`), le relâchement en
@@ -2282,8 +2283,11 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   (la priorité du ROUTEUR, où une pastille gagne sur une piste) : mesuré,
   `PCBDRAG END 134.100,30.100` répondait « no track under » alors que la même
   presse dans la fenêtre arme une extrémité. Quand la presse tomberait sur une
-  pièce (une pastille couvre le cuivre), la commande le dit maintenant par son
-  nom : « that press grabs component R116 — a pad covers the copper there ».
+  pièce (une pastille couvre le cuivre), la commande le disait par son nom :
+  « that press grabs component R116 — a pad covers the copper there ». **Depuis
+  PCB-20 (issue #20) elle ne s'arrête plus là** : `END` est la phrase « je veux
+  l'extrémité », donc il demande `dragTargetAt` avec cette intention et trouve
+  l'extrémité sous la pastille (voir l'entrée PCB-20 plus bas).
 
   ```sh
   $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG END 134.1,30.1 134.1,30.3"
@@ -2306,6 +2310,75 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   `lastDrag.refused=true, transactions:0`, message nommé, digest inchangé. Le
   balayage `[.proof]` (340 extrémités saisissables) est l'invariant : aucune ne
   déchire un net en silence.
+
+- **PCB-20 — deux prétentions sur un même pixel : le CLIC garde la pastille, SHIFT
+  prend l'extrémité (issue #20).** Sur `S5M0PCBA1`, une extrémité de piste se termine
+  presque toujours DANS une pastille, et `hittest::pickTopmost` donne la presse à la
+  pastille (règle 2 : « une pastille est le terminal qu'un dessinateur clique », ce
+  qui est aussi ce qui fait marcher « clique une pastille, allume son net »). Le
+  DRAG héritait de cette réponse : la main qui voulait étirer la piste déplaçait la
+  PIÈCE et laissait le cuivre séparé. Les deux prétentions sont légitimes et elles
+  tombent sur les mêmes pixels ; aucune ne peut donc écraser l'autre en silence.
+
+  L'arbitrage est donc EXPLICITE, et c'est le geste qui parle :
+
+  - `pcb::DragIntent::Select` (défaut, **rien ne change**) : ce que le CLIC aurait
+    saisi ;
+  - `pcb::DragIntent::StretchEnd` — **`Shift`+glisser** : l'EXTRÉMITÉ de la piste
+    droite sous le pointeur, quelle que soit la pastille ou le pour qui la couvre.
+    Sans extrémité à portée, la presse retombe sur la réponse du clic : le modificateur
+    ne retire jamais rien.
+
+  Quelle que soit la prétention armée, l'autre est **NOMMÉE** sur la cible
+  (`DragTarget::stretch{id,net,layer,node,atStart}`), donc le rapport (et la barre)
+  peut dire « net MCLR ends here at (164.925, 49.250): Shift+drag stretches it »
+  au lieu de laisser la main l'apprendre en déchirant le cuivre.
+
+  **Ce que la mesure a tranché** (les 202 pastilles et les extrémités du board, tol.
+  de clic 6 px) :
+
+  | question | chiffre |
+  |---|---|
+  | pastilles dont le CENTRE est à moins de la tolérance d'une extrémité de net | **94 / 202** |
+  | pièces qui perdraient TOUTE pastille saisissable si l'extrémité gagnait partout | **10 / 48** (R101-R104, R110, R112, R114-R116, U-A2-Accel) |
+  | extrémités de net distinctes sur le board | **434** |
+  | … armables par une presse ORDINAIRE (cadrage 8,7 px/mm, tol. 0,69 mm) | **71** (16 %) |
+  | … armables par `Shift` | **434** (100 %), **0** perdue |
+  | ce que la presse ordinaire prend à la place | une pastille ou la sérigraphie d'une pièce (259), un autre segment (41), rien (63) |
+
+  La règle 4 du projet (« jamais retirer un feature pour corriger un bug ») et ces
+  deux chiffres (94 pastilles, 10 pièces) écartent l'option « l'extrémité gagne
+  partout » ; la priorité par distance pure est écartée par la mesure de l'issue
+  (un texte de sérigraphie à 0,05 mm d'une piste gagnerait le clic). Le choix livré
+  est donc le seul qui **ajoute** sans retirer — le défaut reste au praticien.
+
+  ```sh
+  # ce que la presse ordinaire prend, et l'extrémité qu'elle met de côté
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG PICK 164.925,49.25"
+  #   PCBDRAG PICK (164.925, 49.250): component R101, anchor (164.925, 48.500),
+  #   net MCLR, layer 1 — net MCLR ends here at (164.925, 49.250): Shift+drag
+  #   (PICK … STRETCH) stretches it
+  # la même presse, avec l'intention « je veux l'extrémité » (le jumeau du Shift)
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG PICK 164.925,49.25 STRETCH"
+  #   PCBDRAG PICK (164.925, 49.250): endpoint MCLR on layer 1, anchor (164.925, 49.250),
+  #   net MCLR, layer 1
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG END 164.925,49.25 165.125,49.25"
+  #   2 entit(ies) moved, 1 followed · net MCLR: 1 island(s) before, 1 after — still joined
+  #   PCBDRC: 0 violation(s) after the drag (0 before) — nothing was introduced
+  ```
+
+  `PCBDRAG PICK <x,y> [STRETCH]` est le jumeau headless du modificateur (`SELECT`
+  est accepté et redondant). `PCBDRAG END` demande désormais la même intention —
+  `END` EST la phrase « je veux l'extrémité » — et réussit donc là où il répondait
+  « a pad covers the copper there ». **Mesuré par de vrais mouvements X11**
+  (`scripts/pcb-ux3-endpoint-under-pad.sh`, socket privé, xdotool sous Xvfb,
+  `43/43`) : au cadrage ajusté, la presse ordinaire arme ce que `PCBDRAG PICK`
+  annonce (et l'extrémité est nommée dans `drag.stretch`) ; au cadrage serré
+  (35,5 px/mm, tol. 0,169 mm) la presse ordinaire saisit `component R101`, la même
+  presse avec `Shift` arme `endpoint MCLR` et écrit `entities=2, followed=1,
+  transactions=1, join{1→1}`, `PCBRATSNEST NET MCLR` → `edges=0`, `UNDO` → digest
+  `882dc44f…`. Suite : **822 cas · 813 verts · 9 sautés · 24 380 assertions** ;
+  `gui-smoke` 513 vérifications vertes.
 
 - **Copper zones: create, edit the contour, rebuild the fill against the clearances
   (step PCB-A4).** `core/pcb/Polygon.{h,cpp}` — a poured zone IS what the .PcbDoc

@@ -10,7 +10,7 @@
 
 // PCB-A3 — the DRAG gesture, proved without a mouse.
 //
-//   PCBDRAG PICK <x,y>
+//   PCBDRAG PICK <x,y> [STRETCH]
 //   PCBDRAG COMPONENT <ref> <fromX,fromY> <toX,toY> [GRID <mm>] [NODRC]
 //   PCBDRAG SEGMENT <fromX,fromY> <toX,toY> [GRID <mm>] [NODRC]
 //   PCBDRAG END <fromX,fromY> <toX,toY> [GRID <mm>] [NODRC]
@@ -23,6 +23,12 @@
 // PICK says what a press at a point would grab, in the same words the canvas
 // publishes through `query ui` — that is how a harness checks its target before
 // it drags it (a press on a pad whose centre is 6 px from nothing is not a grab).
+//
+// PCB-20 — PICK STRETCH is the same question asked by the Shift+press: "the track
+// END under the pointer, whatever pad or pour covers it". Without it, a press on a
+// pad that a track terminates in answers the PART (that is the CLICK's rule and it
+// is what lights a pad's net), and the report NAMES the end it set aside so the
+// hand learns the gesture where it matters.
 //
 // GRID <mm> snaps the DELTA (the translation), which is what the canvas does when
 // the grid snap toggle is on: the part keeps its sub-grid offset and moves by
@@ -47,8 +53,8 @@ public:
     {
         return Step::cont(
             InputKind::Text,
-            QStringLiteral("PCBDRAG PICK <x,y> | COMPONENT <ref> <from> <to> | SEGMENT <from> "
-                           "<to> | END <from> <to>  [GRID <mm>] [NODRC]:"));
+            QStringLiteral("PCBDRAG PICK <x,y> [STRETCH] | COMPONENT <ref> <from> <to> | SEGMENT "
+                           "<from> <to> | END <from> <to>  [GRID <mm>] [NODRC]:"));
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
@@ -95,8 +101,23 @@ public:
 
         const double tol = std::max(ctx.pickTolerance(), 1e-3);
         if (verb == QLatin1String("PICK")) {
+            // PCB-20 — `PICK <x,y> [STRETCH]`: the same two answers the canvas gives
+            // a plain press and a Shift+press. STRETCH is the headless twin of the
+            // modifier, so "the gesture is armable here" is a thing a script can ask
+            // instead of a thing a hand has to try.
+            pcb::DragIntent intent = pcb::DragIntent::Select;
+            for (int i = words.size() - 1; i >= 0; --i) {
+                const QString w = words.at(i).toUpper();
+                if (w == QLatin1String("STRETCH")) {
+                    intent = pcb::DragIntent::StretchEnd;
+                    words.removeAt(i);
+                } else if (w == QLatin1String("SELECT")) {
+                    intent = pcb::DragIntent::Select;
+                    words.removeAt(i);
+                }
+            }
             if (words.size() != 1) {
-                ctx.info(QStringLiteral("PCBDRAG PICK: one point, <x,y>"));
+                ctx.info(QStringLiteral("PCBDRAG PICK: one point, <x,y> [STRETCH]"));
                 return Step::cancelled();
             }
             const auto p = parsePointToken(words.at(0), ctx.lastPoint(), ctx.unitFactor());
@@ -104,7 +125,7 @@ public:
                 ctx.info(QStringLiteral("PCBDRAG PICK: '%1' is not a point").arg(words.at(0)));
                 return Step::cancelled();
             }
-            reportTarget(ctx, *p, tol);
+            reportTarget(ctx, *p, tol, intent);
             return Step::done();
         }
 
@@ -156,9 +177,18 @@ public:
             // S5M0PCBA1, `PCBDRAG END 134.100,30.100` answered "no track under"
             // while the same press in the window arms an ENDPOINT drag. One press,
             // one answer, both faces.
-            const pcb::DragTarget target = pcb::dragTargetAt(ctx.doc(), *from, tol);
             const pcb::DragKind want =
                 verb == QLatin1String("SEGMENT") ? pcb::DragKind::Segment : pcb::DragKind::Endpoint;
+            // PCB-20 — `END` IS the statement "I mean the track end", so it asks the
+            // same question the Shift+press asks: the end under the point, whatever
+            // pad covers it. Without this the command and the modifier disagreed on
+            // exactly the pads the issue is about (measured: 148 of 429 net-carrying
+            // ends were answered "a pad covers the copper there"). SEGMENT keeps the
+            // click's answer: a body press is already unambiguous.
+            const pcb::DragIntent intent = want == pcb::DragKind::Endpoint
+                                               ? pcb::DragIntent::StretchEnd
+                                               : pcb::DragIntent::Select;
+            const pcb::DragTarget target = pcb::dragTargetAt(ctx.doc(), *from, tol, intent);
             if (target.kind != want) {
                 QString why;
                 if (target.kind == pcb::DragKind::Component) {
@@ -207,8 +237,13 @@ public:
                 plan.object = plan.ref;
             } else {
                 // Same press, same answer: the re-plan asks dragTargetAt too, so a
-                // grid step cannot change WHICH object the gesture holds.
-                const pcb::DragTarget again = pcb::dragTargetAt(ctx.doc(), plan.from, tol);
+                // grid step cannot change WHICH object the gesture holds — and with
+                // the intent the press was armed with (PCB-20), not another one.
+                const pcb::DragIntent againIntent = plan.kind == pcb::DragKind::Endpoint
+                                                        ? pcb::DragIntent::StretchEnd
+                                                        : pcb::DragIntent::Select;
+                const pcb::DragTarget again =
+                    pcb::dragTargetAt(ctx.doc(), plan.from, tol, againIntent);
                 plan = plan.kind == pcb::DragKind::Segment
                            ? pcb::planSegmentDrag(ctx.doc(), again.id, plan.from, to, tol)
                            : pcb::planEndpointDrag(ctx.doc(), again.id, plan.from, to, tol);
@@ -283,18 +318,33 @@ public:
     }
 
 private:
-    void reportTarget(CommandContext& ctx, const Vec2d& p, double tol)
+    void reportTarget(CommandContext& ctx, const Vec2d& p, double tol,
+                      pcb::DragIntent intent)
     {
-        const pcb::DragTarget t = pcb::dragTargetAt(ctx.doc(), p, tol);
+        const pcb::DragTarget t = pcb::dragTargetAt(ctx.doc(), p, tol, intent);
+        // PCB-20 — the claim this press did NOT take, said out loud: it is what the
+        // hand needs to know when it pressed a pad to stretch a track and got the
+        // part (or the other way round). Named, never silent.
+        const QString other =
+            t.stretch.valid()
+                ? QStringLiteral(" — net %1 ends here at (%2, %3): %4")
+                      .arg(t.stretch.net.isEmpty() ? QStringLiteral("(none)") : t.stretch.net,
+                           QString::number(t.stretch.node.x, 'f', 3),
+                           QString::number(t.stretch.node.y, 'f', 3),
+                           intent == pcb::DragIntent::StretchEnd
+                               ? QStringLiteral("that end is what this press grabbed")
+                               : QStringLiteral("Shift+drag (PICK … STRETCH) stretches it"))
+                : QString();
         if (t.kind == pcb::DragKind::None) {
-            ctx.info(QStringLiteral("PCBDRAG PICK (%1, %2): nothing draggable%3")
+            ctx.info(QStringLiteral("PCBDRAG PICK (%1, %2): nothing draggable%3%4")
                          .arg(p.x, 0, 'f', 3)
                          .arg(p.y, 0, 'f', 3)
                          .arg(t.refusal.isEmpty() ? QString()
-                                                  : QStringLiteral(" — %1").arg(t.refusal)));
+                                                  : QStringLiteral(" — %1").arg(t.refusal))
+                         .arg(other));
             return;
         }
-        ctx.info(QStringLiteral("PCBDRAG PICK (%1, %2): %3 %4, anchor (%5, %6), net %7, layer %8")
+        ctx.info(QStringLiteral("PCBDRAG PICK (%1, %2): %3 %4, anchor (%5, %6), net %7, layer %8%9")
                      .arg(p.x, 0, 'f', 3)
                      .arg(p.y, 0, 'f', 3)
                      .arg(QLatin1String(pcb::dragKindName(t.kind)))
@@ -302,7 +352,8 @@ private:
                      .arg(t.anchor.x, 0, 'f', 3)
                      .arg(t.anchor.y, 0, 'f', 3)
                      .arg(t.net.isEmpty() ? QStringLiteral("(none)") : t.net)
-                     .arg(t.layer));
+                     .arg(t.layer)
+                     .arg(other));
     }
 };
 

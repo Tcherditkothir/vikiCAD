@@ -6,6 +6,7 @@
 #include <QJsonObject>
 
 #include <algorithm>
+#include <map>
 #include <cmath>
 #include <vector>
 
@@ -689,4 +690,265 @@ TEST_CASE("PCBUX2 proof on S5M0PCBA1: no END gesture tears a net silently", "[pc
     CHECK(armable > 0);
     CHECK(written > 0);
     CHECK(queryjson::documentDigest(doc) == before);
+}
+
+// PCB-20 — TWO CLAIMS ON ONE POINT. A track end almost always lands inside a pad,
+// and the pad wins the pick (render/HitTest.h rule 2, which is what lets a click
+// light a pad's net). The DRAG inherited that answer and moved the PART, leaving
+// the copper torn — the gesture the practitioner wanted was unreachable exactly
+// where it is most useful.
+//
+// The arbitration is EXPLICIT: DragIntent::Select is the click's answer, byte for
+// byte what it was; DragIntent::StretchEnd is Shift. Whichever one a press arms,
+// the OTHER claim is NAMED on the target, so a report can say where the end is and
+// what grabs it. What is asserted here:
+//
+//   * a press on a pad a net ends on answers the PART and names the END;
+//   * the same press with StretchEnd arms the END, with its net and its node;
+//   * a press with no end in reach answers the same thing either way (the modifier
+//     never takes anything away);
+//   * on the reference board, the three pads the issue measured behave that way,
+//     and the stretch that was impossible there writes, keeps the net joined and
+//     costs one undo;
+//   * over the whole board, EVERY net-carrying end is armable with StretchEnd and
+//     nothing Select armed is lost.
+TEST_CASE("PCB20: a track end inside a pad — the click takes the pad, Shift takes the end",
+          "[pcb][drag][pcb20]")
+{
+    Board b;
+    b.doc.beginTransaction(QStringLiteral("route"));
+    // NetA ends at U1.1's centre (0,0) and runs away to the left; NetB is untouched.
+    const EntityId track = addTrack(b.doc, {0.0, 0.0}, {-10.0, 0.0}, 0.25, 1,
+                                    QStringLiteral("NetA"));
+    b.doc.commitTransaction();
+    const QString before = queryjson::documentDigest(b.doc);
+    const double tol = 0.05;
+
+    // (1) the CLICK's answer: the part — and the end it set aside, named.
+    pcb::DragTarget t = pcb::dragTargetAt(b.doc, {0.0, 0.0}, tol);
+    CHECK(t.kind == pcb::DragKind::Component);
+    CHECK(t.ref == QStringLiteral("U1"));
+    REQUIRE(t.stretch.valid());
+    CHECK(t.stretch.id == track);
+    CHECK(t.stretch.net == QStringLiteral("NetA"));
+    CHECK(t.stretch.node.x == Approx(0.0));
+    CHECK(t.stretch.node.y == Approx(0.0));
+    CHECK(t.stretch.atStart); // the track's FIRST vertex
+    CHECK(t.stretch.layer == 1);
+
+    // (2) Shift: the END, whatever covers it.
+    t = pcb::dragTargetAt(b.doc, {0.0, 0.0}, tol, pcb::DragIntent::StretchEnd);
+    CHECK(t.kind == pcb::DragKind::Endpoint);
+    CHECK(t.id == track);
+    CHECK(t.net == QStringLiteral("NetA"));
+    CHECK(t.anchor.x == Approx(0.0));
+    CHECK(t.atStart);
+    CHECK_FALSE(t.stretch.valid()); // nothing set aside: this press IS the end
+
+    // (3) the modifier takes nothing away. U1.2 (5,0) has no track on it, and the
+    // middle of the track is a segment: both intents answer as they always did.
+    for (const pcb::DragIntent intent :
+         {pcb::DragIntent::Select, pcb::DragIntent::StretchEnd}) {
+        const pcb::DragTarget pad = pcb::dragTargetAt(b.doc, {5.0, 0.0}, tol, intent);
+        CHECK(pad.kind == pcb::DragKind::Component);
+        CHECK(pad.ref == QStringLiteral("U1"));
+        CHECK_FALSE(pad.stretch.valid());
+
+        const pcb::DragTarget body = pcb::dragTargetAt(b.doc, {-5.0, 0.0}, tol, intent);
+        CHECK(body.kind == pcb::DragKind::Segment);
+        CHECK(body.id == track);
+
+        const pcb::DragTarget nowhere = pcb::dragTargetAt(b.doc, {40.0, 40.0}, tol, intent);
+        CHECK(nowhere.kind == pcb::DragKind::None);
+    }
+
+    // (4) nothing above wrote: arming is a question, not a mutation.
+    CHECK(queryjson::documentDigest(b.doc) == before);
+
+    // (5) the gesture the Shift press arms is the one PCBDRAG END writes.
+    // Inside the pad (r = 0.5) the stretch keeps the copper joined and is written;
+    // outside it the net would come apart on the pad, and the join guard REFUSES it
+    // by name and writes nothing — the arbitration never trades one tear for another.
+    const pcb::DragPlan inside =
+        pcb::planEndpointDrag(b.doc, track, {0.0, 0.0}, {0.0, 0.25}, tol);
+    REQUIRE(inside.ok);
+    const pcb::DragOutcome written = pcb::performDrag(b.doc, inside, false);
+    REQUIRE(written.plan.ok);
+    CHECK(written.join.ran);
+    CHECK(written.join.islandsAfter == written.join.islandsBefore);
+    b.doc.undo();
+    CHECK(queryjson::documentDigest(b.doc) == before);
+
+    const pcb::DragPlan plan = pcb::planEndpointDrag(b.doc, track, {0.0, 0.0}, {0.0, 2.0}, tol);
+    REQUIRE(plan.ok);
+    const pcb::DragOutcome out = pcb::performDrag(b.doc, plan, false);
+    CHECK_FALSE(out.plan.ok);
+    CHECK(out.plan.error.startsWith(QStringLiteral("refused")));
+    CHECK(out.join.refused);
+    // A refusal writes NOTHING: the board is already back, and undoing would go one
+    // step too far (that is the difference between "refused" and "written").
+    CHECK(queryjson::documentDigest(b.doc) == before);
+}
+
+TEST_CASE("PCB20 on S5M0PCBA1: the three pads the issue measured", "[pcb][drag][pcb20]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+
+    // Two tolerances, because the issue's three lines were measured at a TIGHTER one
+    // than the canvas uses, and the difference is worth pinning down:
+    //   tight (0.1 mm, the headless default): only the pad is in reach, so the press
+    //     answers the PART — the three lines quoted by the issue, reproduced here;
+    //   canvas (6 px at 8.7 px/mm): the pick also reaches the silkscreen legend and
+    //     the copper that crosses the point, so the press can answer a text or a
+    //     segment instead. What must hold there is the CLAIM, not the winner.
+    const double tight = 0.1;
+    const double canvas = 6.0 / 8.7;
+    struct Case {
+        const char* ref;
+        double x, y;
+    };
+    // The three presses quoted by the issue, verbatim.
+    const Case cases[] = {{"R116", 141.900, 50.650},
+                          {"R101", 164.925, 49.250},
+                          {"C118", 166.250, 46.300}};
+    for (const Case& c : cases) {
+        const Vec2d p{c.x, c.y};
+        // (a) the issue's own measurement, at the tolerance that produces it.
+        const pcb::DragTarget sel = pcb::dragTargetAt(doc, p, tight);
+        INFO(QStringLiteral("%1 at (%2, %3): click arms %4")
+                 .arg(QString::fromLatin1(c.ref))
+                 .arg(c.x)
+                 .arg(c.y)
+                 .arg(QLatin1String(pcb::dragKindName(sel.kind)))
+                 .toStdString());
+        CHECK(sel.kind == pcb::DragKind::Component);
+        CHECK(sel.ref == QString::fromLatin1(c.ref));
+        // The end the pad took is NAMED, with its net and its node.
+        REQUIRE(sel.stretch.valid());
+        CHECK_FALSE(sel.stretch.net.isEmpty());
+        CHECK((sel.stretch.node - p).length() <= tight);
+
+        // (b) at the canvas's own tolerance the winner can be a text or a segment;
+        // the END must still be what Shift arms, and the same one either way.
+        const pcb::DragTarget selCanvas = pcb::dragTargetAt(doc, p, canvas);
+        const pcb::DragTarget stretch =
+            pcb::dragTargetAt(doc, p, canvas, pcb::DragIntent::StretchEnd);
+        CHECK(stretch.kind == pcb::DragKind::Endpoint);
+        CHECK(stretch.id == sel.stretch.id);
+        CHECK(stretch.net == sel.stretch.net);
+        CHECK(stretch.atStart == sel.stretch.atStart);
+        // Whatever the click took, the other claim was named on it.
+        if (selCanvas.kind != pcb::DragKind::Endpoint)
+            CHECK(selCanvas.stretch.valid());
+    }
+
+    // The gesture the issue could not arm: R101's pad, the MCLR end inside it,
+    // stretched 0.2 mm along the track. It writes, the net stays in one island, and
+    // one undo puts the board back.
+    const QString before = queryjson::documentDigest(doc);
+    const Vec2d node{164.925, 49.250};
+    const pcb::DragTarget armed =
+        pcb::dragTargetAt(doc, node, canvas, pcb::DragIntent::StretchEnd);
+    REQUIRE(armed.kind == pcb::DragKind::Endpoint);
+    CHECK(armed.net == QStringLiteral("MCLR"));
+    const pcb::DragPlan plan =
+        pcb::planEndpointDrag(doc, armed.id, node, node + Vec2d{0.2, 0.0}, canvas);
+    REQUIRE(plan.ok);
+    const pcb::DragOutcome out = pcb::performDrag(doc, plan, false);
+    REQUIRE(out.plan.ok);
+    CHECK(out.plan.entities >= 2); // the track and the neighbour that follows it
+    CHECK(out.join.ran);
+    CHECK(out.join.islandsBefore == 1);
+    CHECK(out.join.islandsAfter == 1);
+    CHECK(queryjson::documentDigest(doc) != before);
+    doc.undo();
+    CHECK(queryjson::documentDigest(doc) == before);
+}
+
+// PCB-20 — THE CENSUS, over the whole board: how many net-carrying track ends a
+// press can arm, before and after. It is a `[.proof]` case because it asks the
+// whole board twice; excluded from the default suite.
+TEST_CASE("PCB20 proof on S5M0PCBA1: every net-carrying end is armable, none is lost",
+          "[pcb][drag][pcb20][.proof]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    const Document& doc = *imp.document;
+    const double tol = 6.0 / 8.7;
+
+    // Every DISTINCT end of a net-carrying straight track (a corner is one point).
+    std::vector<Vec2d> ends;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        const auto* p = e ? dynamic_cast<const PolylineEntity*>(e) : nullptr;
+        if (!p || p->vertices().size() != 2)
+            continue;
+        if (e->extra().value(QStringLiteral("pcb.net")).toString().isEmpty())
+            continue;
+        for (int k = 0; k < 2; ++k) {
+            const Vec2d v = p->vertices()[size_t(k)].pos;
+            const bool seen = std::any_of(ends.begin(), ends.end(), [&](const Vec2d& q) {
+                return (q - v).length() <= 1e-6;
+            });
+            if (!seen)
+                ends.push_back(v);
+        }
+    }
+    REQUIRE(ends.size() > 100);
+
+    int armedByClick = 0;
+    int armedByShift = 0;
+    int lost = 0;
+    int namedElsewhere = 0;
+    // WHO took the press when the end did not: the issue blames the pad, and the
+    // count says how much of the gap that is. Three buckets, because a report needs
+    // a number a reader can act on, not 48 designators.
+    std::map<QString, int> takenBy;
+    for (const Vec2d& v : ends) {
+        const pcb::DragTarget sel = pcb::dragTargetAt(doc, v, tol);
+        const pcb::DragTarget str =
+            pcb::dragTargetAt(doc, v, tol, pcb::DragIntent::StretchEnd);
+        const bool a = sel.kind == pcb::DragKind::Endpoint;
+        const bool s = str.kind == pcb::DragKind::Endpoint;
+        armedByClick += a ? 1 : 0;
+        armedByShift += s ? 1 : 0;
+        if (a && !s)
+            lost += 1;
+        if (!a) {
+            const QString who = sel.kind == pcb::DragKind::Component
+                                     ? QStringLiteral("a pad or a part's silk")
+                                     : sel.kind == pcb::DragKind::Segment
+                                           ? QStringLiteral("another segment")
+                                           : QStringLiteral("nothing (a pour, a text "
+                                                            "box, or a refusal)");
+            takenBy[who] += 1;
+        }
+        // Where the click armed something else, the end is still NAMED on the target.
+        if (!a && sel.stretch.valid())
+            namedElsewhere += 1;
+    }
+    QStringList breakdown;
+    for (const auto& [k, n] : takenBy)
+        breakdown << QStringLiteral("%1 (%2)").arg(k).arg(n);
+    INFO(QStringLiteral("S5M0PCBA1 stretch census: %1 distinct net-carrying ends, "
+                        "%2 armable by the click, %3 by Shift, %4 lost, "
+                        "%5 named on a click that armed something else; "
+                        "the click took: %6")
+             .arg(ends.size())
+             .arg(armedByClick)
+             .arg(armedByShift)
+             .arg(lost)
+             .arg(namedElsewhere)
+             .arg(breakdown.join(QStringLiteral(", ")))
+             .toStdString());
+    CHECK(armedByShift == int(ends.size())); // every one of them
+    CHECK(lost == 0);                        // and nothing the click armed is lost
+    CHECK(armedByClick < int(ends.size())); // the gap this card is about
+    CHECK(namedElsewhere == int(ends.size()) - armedByClick);
 }
