@@ -4,6 +4,81 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-RT1b / CROSS franchit le hop du CLI : le fill n'est pas un mur pour la NÉGOCIATION non plus, et le rapport dit enfin la découpe (carte `t_7dc7febb`)
+
+**Mandat.** Carte `t_7dc7febb`, fille de la vérification de jalon `t_ff124dc5`. Le jalon avait mesuré,
+**avec les deux binaires**, que la commande documentée de PCB-RT1 ne reproduisait pas par le CLI ce que
+`tests/test_pcb_cross.cpp` affirme sur la même carte et les mêmes points :
+
+    $ vikicad-cli open S5M0PCBA1.PcbDoc \
+        --exec "PCBROUTE CONFLICT CROSS NET NetPIC24F_4 LAYER 1 WIDTH 0.2 ANGLE 90 170.05,43.3 162.375,45.15"
+      written    0 segment(s), 1 corner(s), 0 via(s)
+      refused    1 segment(s) — … refused: no lateral offset clears the copper (the nearest side is
+                 15.9038 mm out, past the 25.0000 mm limit, …); no layer change clears it either:
+                 the two barrels would not fit inside a 7.6750 mm hop
+
+alors que le cas unitaire affichait le **même hop franchi** (vias 1-32 à `165.902, 43.300` et
+`164.498, 43.300`). La carte laissait deux lectures à trancher par la mesure, (A) un état laissé par les
+trois refus précédents du même cas, (B) une `RouteRequest` différente entre le CLI et le test.
+
+**Les deux lectures sont écartées par la mesure, et la vraie variable est une troisième.** Un cas ajouté
+(`CROSS on S5M0PCBA1 with the file's own pours…`, tag `[pours]`) rejoue CROSS **en premier**, sur un
+import frais, avec la **requête exacte du cas qui passe** (`{a,0},{b,0}`, layer 1, width 0.2, angle 90) :
+il refusait avec le message du CLI mot pour mot. Donc ni l'état, ni la requête : la différence est que
+`BoardSite::open` du fichier de test **retire les pours** (`PcbPourFixture.h`, PCB-POURS-B) avant de
+router, alors que le CLI route le document tel qu'importé, `Z1`/`Z2` compris (293 entités de fill).
+
+**La cause.** `placeSegmentInMode` (PCB-POURS-D) ne traitait le fill comme découpable que dans le cas
+« **tous** les obstacles sont des pours carveables » (`poursOnly`) ; sur un ensemble **mixte** — le fill
+*et* une piste — le fill restait dans `inTheWay`, donc dans l'enveloppe latérale et dans l'extension
+`u` lue par CROSS : 15,9038 mm d'enveloppe pour un obstacle réel de 0,2 mm, et zéro place pour un barillet
+sur un hop de 7,675 mm que la carte sans fill traverse avec deux barillets à 1,404 mm l'un de l'autre.
+
+**Le correctif, une seule règle.** La négociation lit maintenant **le tableau que l'écriture laissera** :
+`isCarveablePour` + `NegotiationProbe` (`segmentForNegotiation` = capsule, `diskForNegotiation` = disque,
+la question exacte que posent `placeSegment`/`placeVia`) écartent les pours carveables ; `inTheWay` est
+filtré une fois, `plannedGeometryClears` (détour élargi, PUSHSHOVE) lit la même mesure, et la branche
+« changement de couche » re-mesure le run et les deux barillets de la même façon. Les mots des refus sont
+inchangés (`the run on layer 32 would leave … , 0.2000 mm required`), pour que les cas existants pincent
+toujours la même chose. La découpe, elle, est **comptée** : `LaidSegment`/`RouteReport` portent
+`carvedHops`/`carvedArea`, agrégés par hop, barillets compris.
+
+**Second sujet — le rapport dit enfin la découpe, et ne confond plus marge et distance.**
+`routeToText` n'imprimait **ni** la ligne `carved` (le détail du `SegmentPlacement` était jeté pour un hop
+simplement posé, et `PCBPOLY SHOW Z1` lit la même chose avant et après une découpe : rien ne la montrait
+depuis le CLI), **ni** ne distinguait `r.worstMargin` (une marge, négative) de la distance que `PCBDRC`
+publie. Le rapport porte désormais `carved <mm²> …` (+ le message nommé « segment … carved: carved
+0.6239 mm² out of pour Z1 (GND, TOP) … »), et la ligne `closest` publie la **distance** avec le minimum
+de règle : `closest 0.1016 mm to net GND — 0.1016 mm required by the rules`, ce qui est le même nombre,
+le même signe et la même grandeur que `PCBDRC` (`closest 0.1016 mm between +5V_reg / GND (track/fill
+pair, layer 1)`). La marge publiée pour un hop découpé est celle du cuivre **écrit** (re-mesuré après la
+découpe), plus celle du candidat bloqué par le fill.
+
+**Les chiffres, sortie brute** (arbre de travail `bigb/pcb-rt1b`, `S5M0PCBA1`) :
+
+    avant  refused 1 segment(s) … the two barrels would not fit inside a 7.6750 mm hop
+    après  written    4 segment(s), 1 corner(s), 2 via(s); 9.525 mm of copper
+           crossed    1 hop(s) went THROUGH by a layer change, 2 via(s): 1→32 by 2 vias
+           carved     2.5197 mm² of pour fill removed under 1 hop(s) of this route
+           · segment (170.050, 43.300) → (162.375, 43.300) crossed: via pair 1-32 at
+             (165.902, 43.300) and (164.498, 43.300), the run laid on layer 32
+    DRC    0 violation(s) avant → 0 après (1118 objets, 263 667 paires ; closest 0.1016 mm)
+    suite  829 cas / 825 verts / 4 sautés / 25 353 assertions  →  830 / 826 / 4 / 25 368, 0 échec
+
+**Les fichiers.** `core/pcb/Route.cpp` (négociation carve-aware, agrégation de la découpe, `routeToText`),
+`core/pcb/Route.h` (`worstMarginRequired`, `carvedHops`, `carvedArea` du `RouteReport`),
+`tests/test_pcb_cross.cpp` (`BoardSite::open(…, keepPours)`, un cas `[pours]` qui rejoue CROSS en premier
+sur le document importé). Aucune assertion existante relâchée : les refus déjà pinnés le sont toujours,
+et le nouveau cas pin les deux barillets (mêmes coordonnées au micron près que sur la carte sans fill) —
+c'est la preuve que le fill n'a pas bougé la géométrie du franchissement.
+
+**Limite nommée.** Le hop **mixte** (fill + piste) est désormais franchi par découpe **du fill** et
+négociation sur la piste, mais PUSHSHOVE ne découpe que dans `placeSegment` : pousser une piste *et*
+découper un fill dans le même mouvement reste hors périmètre (côté export : `PCB-POURS-EXPORT`, carte
+`t_2eb75b4c`).
+
+---
+
 ## 2026-12-01 — PCB-POURS-D / ACTIVEROUTE traverse de nouveau un pour : la voie DÉCOUPE le fill, dans tous les modes (carte `t_9cd05c8d`)
 
 **Mandat.** Carte `t_9cd05c8d`, fille de la vérification de jalon `t_ff124dc5`. Le jalon avait trouvé
