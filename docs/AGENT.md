@@ -912,6 +912,9 @@ mise à jour schéma→PCB partielle — j'accepte les nouveaux nets, je refuse 
 
 ```
 ECODIFF [<sch.vkd|.SchDoc>] [JSON]   le diff du PCB ouvert contre ce schéma, gardé en session
+ECODIFF <sch> LIB <f.PcbLib|.IntLib> [AT <x>,<y> [ROT <deg>]]
+                                     + la bibliothèque d'empreintes et le point où poser les
+                                       pièces ajoutées (état de SESSION, comme le diff)
 ECO                                  les statuts de la session (fait / refusé + raison / en attente)
 ECO JSON                             le même, pour une machine
 ECO APPLY <id> [<id>…] | ALL         applique ces entrées, UNE TRANSACTION CHACUNE
@@ -933,7 +936,7 @@ APPLY <id>` s'écrit à la main.
 | `net.ren` | aucune règle de conception n'est visée sur l'ANCIEN nom | une règle `InNet('<ancien>')` : renommer la re-ciblerait silencieusement sur rien |
 | `net.chg` | tous les pads manquants existent et sont libres | un pad absent / déjà sur un autre net ; les pads EN TROP sont nommés mais non effacés (c'est l'affaire d'une autre entrée) |
 | `comp.rm` | aucun net de la pièce n'est routé | ses pads sont sur des nets ROUTÉS (N objets) : supprimer la pièce laisserait du cuivre sur rien |
-| `comp.add` | jamais : les pads d'une pièce viennent d'une empreinte (`.PcbLib`), qu'aucun document ici ne porte — le refus **nomme** l'empreinte que la feuille énonce | — |
+| `comp.add` | la feuille énonce l'empreinte, une bibliothèque nommée la porte (`ECODIFF … LIB`), les **noms de pastilles** du motif sont ceux des broches de la feuille, et une position est énoncée (`AT x,y [ROT deg]`) : verse pads, contour et texte de désignateur en **une transaction** | pas d'empreinte énoncée / pas de bibliothèque nommée / le motif absent de la bibliothèque (liste imprimée) / noms de pastilles divergents / pas de position — le refus **nomme** ce qui manque, dans cet ordre |
 | `comp.desig` | toujours (même jeu de pads, candidat unique) : réécrit `pcb.comp`, le TEXTE de désignateur (Texts6) et la ligne de la table | — |
 | `fp.chg` | jamais : la table porte un NOM d'empreinte, pas sa géométrie. **Aucune entrée sur `S5M0PCBA1`** : les 41 désignateurs partagés énoncent le MÊME nom des deux côtés | — |
 | `val.chg` | la carte énonce une valeur (une carte native peut ; Components6 n'écrit que PATTERN) — sinon **aucune entrée**, et le rapport le dit une fois | — |
@@ -966,6 +969,35 @@ avant/après reste à **0 violation** (largeur 400 objets mesurés, clearance 70
 l'entrée qu'on vient d'appliquer, pas les autres. `ECO` garde le statut de chaque entrée pour la
 session : une entrée déjà appliquée n'est pas réappliquée par `ALL`, une entrée refusée garde sa
 raison.
+
+**`comp.add` applique depuis PCB-ECO3 / `t_b2749249`.** La géométrie vient d'une bibliothèque Altium
+nommée par la session (`ECODIFF <sch> LIB <f.PcbLib|.IntLib>`), lue une fois ; le point vient de
+`AT x,y [ROT deg]` — une feuille n'énonce aucune coordonnée de carte, donc **sans `AT` l'entrée reste
+refusée** (le comportement d'avant, « 26 applicables », est préservé à l'identique). Le versement
+passe par le **même** code qu'une empreinte de `share/footprints` : `io/altium/PcbLibBlock.cpp` verse
+le résultat de lecture du `.PcbLib` dans un `BlockDef` (pastilles par `pcb::padGeometry`, arcs en
+polyligne à 16 segments comme `PcbDocIo::addArc`, murs/rectangles/textes = entités du lecteur), puis
+`pcb::insertPcbLibFootprint` le pose avec les tags `pcb.comp`/`pcb.pad`/`pcb.net=""` et la ligne
+`Components6` — **une seule transaction, un seul UNDO**. Le motif est re-résolu à l'apply (la
+bibliothèque peut avoir changé), et les **noms de pastilles** du motif sont comparés aux broches de la
+feuille **avant** tout versement : un motif dont les pads ne sont pas les broches placerait une pièce
+inconnectable, c'est un refus nommé.
+
+**Mesuré sur la paire S5M0 et le vrai `LDL1117S50R_.IntLib`** (sha256 `7299eeea…c55`) :
+`ECODIFF … LIB <intlib> AT 88,78` → **46 entrées · 27 applicables** (26 sans `LIB`/`AT`),
+`comp.add:VREG-5V` applicable ; `ECO APPLY comp.add:VREG-5V` → **1 appliquée · 0 refusée**,
+**+21 entités** (4 pastilles + 14 traits + 2 arcs + le texte de désignateur), pastilles posées à
+(84.985, 80.300), (84.985, 78.000), (84.985, 75.700), (91.015, 78.000) — l'ancre et les offsets de la
+bibliothèque, rotation 0 ; `UNDO` restitue le digest (`882dc44fda37dbfa…`) et la même entrée se
+réapplique ensuite (donc la pièce avait bien disparu).
+
+**Limite nommée du DRC, et comment elle a été mesurée.** `PCBDRC` **ne mesure pas** une pastille sans
+net (`Drc.cpp` `collectObjects` : `pcb.net` vide ⇒ `continue`), donc « 0 violation avant / 0 après »
+est vrai mais ne juge pas le placement. Le placement a donc été jugé séparément, dans un processus
+jetable : verser la pièce, **re-diffuser**, appliquer les `net.add`/`net.chg` qui donnent leurs nets à
+ses 4 pastilles, puis DRC → **1122 objets mesurés, 266 147 paires, 0 violation** (contre 1110 / 259 066
+avant : les 12 objets neufs sont bien mesurés). C'est ce chiffre-là qui dit que la position `(88,78)`
+est propre ; le 0/0 de la preuve d'acceptation dit seulement que le versement n'a rien cassé d'autre.
 
 ### M9 — les dimensions de pad par couche : `PCBPADSTACK` (PCB-B5)
 

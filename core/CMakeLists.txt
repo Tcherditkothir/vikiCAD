@@ -148,6 +148,7 @@ add_library(vikicore STATIC
     io/altium/Cfb.cpp
     io/altium/CfbWriter.cpp
     io/altium/PcbLibIo.cpp
+    io/altium/PcbLibBlock.cpp
     io/GerberWriter.cpp
     io/ExcellonIo.cpp
     io/ExcellonWriter.cpp

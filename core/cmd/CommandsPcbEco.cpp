@@ -16,11 +16,19 @@
 // (verdict of 2026-11-29): ONE ENTRY PER CHANGE, EACH WITH ITS OWN STATUS, and a
 // PARTIAL APPLICATION that never trades one change for another.
 //
-//   ECODIFF [<sch.vkd|.SchDoc>] [JSON]
+//   ECODIFF [<sch.vkd|.SchDoc>] [JSON] [LIB <file.PcbLib|.IntLib>]
+//           [AT <x>,<y> [ROT <deg>]]
 //        the diff of the OPEN BOARD against that schematic file, computed and
 //        kept in the session; one line per entry with its id, its status and
 //        what it will do (or why it cannot). JSON is the machine twin.
-//        `ECODIFF` alone recomputes against the file the session already used.
+//        `ECODIFF` alone recomputes against the file the session already used —
+//        and against the library and the placement it already carries.
+//
+//        LIB is what makes `comp.add` applicable: the pads of a part come from a
+//        footprint library (.PcbLib or .IntLib), which no board document carries.
+//        AT is where such a part goes: a schematic states no board coordinate, so
+//        an entry whose session states none stays refused rather than landing at
+//        a convenient origin. Both are SESSION state, like the diff itself.
 //
 //   ECO                       the session's statuses, reprinted (what was applied,
 //                             what was refused and why, what is still pending)
@@ -72,6 +80,7 @@ public:
     {
         return Step::cont(InputKind::Text,
                           QStringLiteral("ECODIFF [<sch.vkd|.SchDoc>] [JSON] "
+                                         "[LIB <file.PcbLib|.IntLib>] [AT <x>,<y> [ROT <deg>]] "
                                          "<blank = recompute against the session's schematic>:"));
     }
 
@@ -87,11 +96,54 @@ public:
 
         QString path;
         bool json = false;
-        for (const QString& a : args) {
-            if (a.compare(QLatin1String("JSON"), Qt::CaseInsensitive) == 0)
+        QString libPath;
+        bool havePlacement = false;
+        pcb::EcoPlacement placement;
+        for (int i = 0; i < args.size(); ++i) {
+            const QString& a = args.at(i);
+            const QString up = a.toUpper();
+            if (up == QLatin1String("JSON")) {
                 json = true;
-            else
+            } else if (up == QLatin1String("LIB")) {
+                if (i + 1 >= args.size()) {
+                    ctx.info(QStringLiteral("ECODIFF: LIB needs a path — the .PcbLib or .IntLib the "
+                                            "added parts' footprints come from"));
+                    return Step::cancelled();
+                }
+                libPath = args.at(++i);
+            } else if (up == QLatin1String("AT")) {
+                if (i + 1 >= args.size()) {
+                    ctx.info(QStringLiteral("ECODIFF: AT needs a point — `AT x,y [ROT deg]`"));
+                    return Step::cancelled();
+                }
+                const QStringList xy =
+                    args.at(++i).split(QLatin1Char(','), Qt::SkipEmptyParts);
+                bool okX = false, okY = false;
+                if (xy.size() == 2) {
+                    placement.position.x = xy.at(0).toDouble(&okX);
+                    placement.position.y = xy.at(1).toDouble(&okY);
+                }
+                if (!okX || !okY) {
+                    ctx.info(QStringLiteral("ECODIFF: AT '<1>' is not a point — expected x,y in "
+                                            "millimetres").arg(xy.join(QLatin1Char(','))));
+                    return Step::cancelled();
+                }
+                placement.stated = havePlacement = true;
+            } else if (up == QLatin1String("ROT")) {
+                if (i + 1 >= args.size()) {
+                    ctx.info(QStringLiteral("ECODIFF: ROT needs an angle in degrees"));
+                    return Step::cancelled();
+                }
+                bool okRot = false;
+                placement.rotationDeg = args.at(++i).toDouble(&okRot);
+                if (!okRot) {
+                    ctx.info(QStringLiteral("ECODIFF: ROT '<1>' is not a number").arg(args.at(i)));
+                    return Step::cancelled();
+                }
+                placement.stated = havePlacement = true;
+            } else {
                 path = a;
+            }
         }
 
         const pcb::DocSide side = pcb::sideOf(ctx.doc());
@@ -103,6 +155,24 @@ public:
         }
 
         pcb::EcoSession& session = ctx.eco();
+        // The library and the placement are SESSION state: naming them once is
+        // enough, and a bare `ECODIFF` re-runs the diff against them.
+        if (!libPath.isEmpty()) {
+            session.geometry = pcb::loadEcoGeometry(libPath);
+            if (!session.geometry.loaded)
+                ctx.info(QStringLiteral("ECODIFF: the footprint library '%1' could not be read — %2")
+                             .arg(libPath, session.geometry.error));
+            else
+                ctx.info(QStringLiteral("ECODIFF: library '%1' — %2 footprint(s): %3")
+                             .arg(libPath)
+                             .arg(int(session.geometry.names().size()))
+                             .arg(session.geometry.names().join(QLatin1Char(' '))));
+        }
+        if (havePlacement) {
+            session.placement = placement;
+            ctx.info(QStringLiteral("ECODIFF: added parts go to %1").arg(session.placement.text()));
+        }
+
         if (path.isEmpty())
             path = session.sheetPath;
         if (path.isEmpty()) {
@@ -126,7 +196,9 @@ public:
         }
 
         session.diff = pcb::buildEcoDiff(*opened.document, QFileInfo(path).fileName(), ctx.doc(),
-                                         QStringLiteral("open board"));
+                                         QStringLiteral("open board"),
+                                         session.geometry.loaded ? &session.geometry : nullptr,
+                                         session.placement);
         session.sheetPath = path;
         session.valid = true;
 
@@ -242,7 +314,8 @@ public:
         int refused = 0;
         for (pcb::EcoEntry* e : targets) {
             QString error;
-            if (pcb::applyEcoEntry(ctx.doc(), *e, &error)) {
+            if (pcb::applyEcoEntry(ctx.doc(), *e, &error,
+                                   session->geometry.loaded ? &session->geometry : nullptr)) {
                 ++applied;
                 ctx.info(QStringLiteral("  applied %1 — %2").arg(e->id, e->outcome));
             } else {

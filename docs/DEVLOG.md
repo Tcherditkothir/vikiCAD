@@ -4,6 +4,109 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-ECO3-applique / `comp.add:VREG-5V` versé depuis le `.PcbLib`, DRC 0/0 et UNDO propre (carte `t_b2749249`) ✅
+
+**Mandat.** Carte `t_b2749249`, troisième fille de PCB-ECO3 (`t_184903a6`) : brancher le lecteur
+`.PcbLib` dans le **chemin ECO**, pour que l'entrée `comp.add:VREG-5V` de `S5M0PCBA1.SchDoc` ↔
+`.PcbDoc` trouve la géométrie de `SOT230P700X180-4N` dans `LDL1117S50R_.IntLib` et **l'applique**.
+Preuves exigées : (1) `ECO APPLY comp.add:VREG-5V` pose pads et contour au bon endroit (rotation et
+point d'ancrage de l'empreinte respectés) et `UNDO` la défait proprement ; (2) `PCBDRC` 0 violation
+avant **et** après ; (3) `ECODIFF` passe de 26 applicables / 0 appliquée à 1 appliquée.
+
+**Ce qui manquait, exactement.** Le lecteur (`t_b68ad103`, `cc35bbf`) rendait la géométrie, le socle
+natif (`t_133fd31e`, `583d0cd`) savait poser une empreinte, la fixture (`t_c96a1e1b`, `af7b643`)
+jugeait la lecture — mais rien ne reliait les deux : `pcb/Eco.cpp` refusait `comp.add` sur un motif
+fixe (« its pads come from the footprint '…' (.PcbLib), which no document here carries ») et
+`applyEcoEntry` n'avait pas de branche pour ce type.
+
+**Livré.**
+
+1. `io/altium/PcbLibBlock.{h,cpp}` — le **pont** : un `PcbLibFootprint` (résultat de lecture) devient
+   un `BlockDef` (le modèle d'empreinte du dépôt, LIB-1). Les pastilles passent par
+   `pcb::padGeometry` — c'est-à-dire l'outline exact des pads du `.PcbDoc`, pas une seconde
+   géométrie ; les traits sont des polylignes à la largeur du record, les arcs une polyligne à
+   16 segments (l'approximation déclarée de `PcbDocIo::addArc`), les fills/regions des polylignes
+   fermées, les textes des `TextEntity`. La métadonnée du bloc (nom, hauteur, courtyard, côté) est
+   celle que le lecteur a **dérivée**, jamais une valeur plausible inventée.
+2. `pcb::padShapeFromAltium` dans `PadStack` — la règle « code 1 = cercle (ovale si les côtés
+   diffèrent), 2 = rect, 3 = octogone » était un `static` de `PcbDocIo.cpp` ; elle est maintenant
+   partagée par le lecteur `.PcbDoc`, les ouvertures de masque et le pont, donc les trois ne peuvent
+   plus diverger.
+3. `pcb/FootprintLib` : `pourBlock()` extrait de `insertFootprint`, et `insertPcbLibFootprint()` —
+   **le même versement** pour les deux sources d'empreinte (`.vkd` de `share/footprints` et
+   `.PcbLib`), mêmes tags `pcb.comp`/`pcb.pad`/`pcb.net=""`, même ligne `Components6`, une seule
+   transaction.
+4. `pcb/Eco` : `EcoGeometry` (bibliothèque lue **une fois** par session) et `EcoPlacement` ;
+   `comp.add` est applicable quand la feuille énonce l'empreinte **et** qu'une bibliothèque nommée la
+   porte **et** que les noms de pastilles concordent **et** qu'une position est énoncée. Le motif est
+   **re-résolu à l'apply** (le diff est un instantané).
+5. Grammaire : `ECODIFF <sch> [LIB <f.PcbLib|.IntLib>] [AT <x>,<y> [ROT <deg>]]`, bibliothèque et
+   point conservés en session (`docs/AGENT.md`).
+
+**La seule décision de conception, et pourquoi elle est là.** Une pièce ajoutée n'a **aucune**
+coordonnée de carte : le schéma n'en porte pas. `AT` est donc obligatoire, et son absence est un
+**refus nommé** — pas de pièce déposée à l'origine « en attendant ». Conséquence voulue : sans
+`LIB`/`AT`, les compteurs d'avant sont préservés à l'identique (46 entrées, **26 applicables**),
+donc cette carte ne change rien pour qui n'a pas de bibliothèque à nommer.
+
+**Preuve, sortie brute.** Fichiers : le `.PcbDoc` du vault est copié dans `/tmp` et **jamais**
+réécrit; la bibliothèque est le vrai fichier
+`/mnt/ssd120/LSB/_3_Ressources/25-PCB_Desing/Library_and_schematic/ALTIUM/Composantes_Telecharges/LDL1117S50R_.IntLib`
+(sha256 `7299eeead8ef04f3c222a92ae461d88a58e2fb8a318e59c80ac2298cab107c55`).
+
+    ECODIFF … LIB <intlib>                 : 46 entrées · 26 applicables · 1 comp.add refusé
+    ECODIFF … LIB <intlib> AT 88,78        : 46 entrées · 27 applicables · comp.add:VREG-5V applicable
+    ECO APPLY comp.add:VREG-5V             : 1 applied · 0 refused · 45 still pending
+      entities sha256 882dc44fda37dbfa → 7e0759f34a3705b6 · design inchangé
+      'VREG-5V' poured from 'SOT230P700X180-4N' … 4 pad(s), 21 entities
+    PCBINSPECT COMPONENT VREG-5V           : x=88 · y=78 · rotation=0 · footprint SOT230P700X180-4N
+                                             · pads 1 2 3 4 · layer PCB_Cu_Top
+    PCBDRC                                 : width 400 objets 0 violation · clearance 1110 objets,
+                                             259 066 paires, 0 violation
+    UNDO                                   : undid ECO comp.add VREG-5V
+    ECODIFF (recalcul) + ré-apply          : 882dc44fda37dbfa de retour, la même entrée s'applique
+                                             encore (donc la pièce avait disparu)
+
+Les quatre pastilles tombent exactement sur l'ancre **plus** les offsets de la bibliothèque —
+(84.985, 80.300), (84.985, 78.000), (84.985, 75.700), (91.015, 78.000) pour une pose en (88,78) —
+et un second essai en rotation 90° les envoie en (100.000, 47.460), (100.000, 52.540),
+(97.460, 53.810) pour une pose en (100,50) : c'est la rotation de l'empreinte autour de son point
+d'ancrage, mesurée et non supposée (cas `[compadd]`).
+
+**LA LIMITE QUE LA CARTE NE DIT PAS, ET QUI CHANGE CE QUE LE 0/0 PROUVE.** `PCBDRC` **ne mesure pas**
+une pastille sans net : `Drc.cpp` `collectObjects` fait `if (net.isEmpty()) continue;`. Une pièce
+fraîchement versée porte `pcb.net=""` (les nets sont l'affaire des entrées `net.add`/`net.chg`, pas du
+versement), donc « 0 violation avant / 0 après » est **vrai mais ne juge pas le placement**. Le
+placement a donc été jugé **séparément**, dans un processus jetable : verser la pièce, **re-diffuser**
+(ses pads existent maintenant), appliquer `ALL` — les `net.add`/`net.chg` qui lui donnent ses nets
+deviennent applicables — puis `PCBDRC` : **1122 objets mesurés · 266 147 paires · 0 violation**
+(contre 1110 / 259 066 avant : les 12 objets neufs sont bien mesurés). C'est ce chiffre qui dit que
+`(88,78)` est propre ; le 0/0 de la preuve d'acceptation dit seulement que le versement n'a rien cassé
+d'autre. À ouvrir comme carte si l'on veut que le DRC voie le cuivre sans net (le même angle mort que
+le DRC a sur les pours sans net, déjà nommé dans son rapport).
+
+**Pièges.**
+
+- **Un motif dont les pastilles ne sont pas les broches de la feuille est refusé avant le
+  versement** : sinon on place une pièce inconnectable et le DRC ne le verra pas (pastilles sans
+  net). La comparaison se fait sur les noms, normalisés comme partout (`normPad`), pas sur l'ordre —
+  l'ordre des records d'une bibliothèque Altium n'est pas un contrat (mesuré 4,3,2,1).
+- **`AT` est une position d'ANCRE, pas un barycentre** : le pont ne recale rien. La fixture du test
+  `[compadd]` est volontairement hors centre — pastilles en (-2.54, 0), (2.54, 0) et (3.81, 2.54),
+  donc un barycentre en (1.27, 0.847) et pas à l'origine — pour qu'une ancre devinée échoue.
+- **Le `.PcbDoc` du vault ne doit jamais être le document de travail** : la preuve tourne sur une
+  copie dans `/tmp`, non sauvée. `open … --save` sur un fichier importé écrirait un `.vkd`, pas le
+  `.PcbDoc` — mais on ne le tente pas.
+
+**Compteurs.** debug : **856 cas · 852 verts · 4 sautés · 25 983 assertions · 0 échec** (base sur
+`main` : 853 / 849 / 4 / 25 887 — +3 cas, +96 assertions, tous dans `tests/test_pcb_eco.cpp`) ;
+release reconstruit : **856 / 852 / 4 / 25 983 / 0** sous `xvfb-run`, et le **chemin de la CI**
+(`ctest --test-dir build/release`) : **100% tests passed, 0 tests failed out of 856 (82,58 s)**.
+`[pcblib]` reste à **6 cas · 236 assertions** après extraction de la charpente de fixture dans
+`tests/AltiumLibFixture.h` (une seule définition des records Altium pour les deux fichiers de test).
+Contrôle de mutation sur le pont : décaler les pastilles de 1 mm (`p.position.x + 1.0`) fait tomber
+**2 cas sur 3** (65/67 assertions), puis le fichier est restauré octet pour octet.
+
 ## 2026-12-01 — IO-PCBLIB-fixture / la fixture `.PcbLib` générée et le test qui juge la géométrie (carte `t_c96a1e1b`) ✅
 
 **Mandat.** Carte `t_c96a1e1b`, fille de PCB-ECO3 (`t_184903a6`) : une fixture `.PcbLib` **écrite par

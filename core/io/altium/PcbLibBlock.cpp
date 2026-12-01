@@ -1,0 +1,194 @@
+#include "io/altium/PcbLibBlock.h"
+
+#include <algorithm>
+#include <cmath>
+#include <memory>
+#include <vector>
+
+#include <QJsonArray>
+#include <QJsonObject>
+
+#include "doc/Annotations.h"
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
+#include "pcb/FootprintLib.h"
+#include "pcb/PadStack.h"
+
+namespace viki {
+namespace {
+
+constexpr double kDegToRad = M_PI / 180.0;
+
+void tagLayerAndRole(Entity& e, int layer, const char* role)
+{
+    // The tag the pour reads to put the entity on a board layer: an INT, not a
+    // string (pcb/FootprintLib.cpp insertFootprint reads it with toInt()).
+    e.setExtraValue(QStringLiteral("pcb.role"), QString::fromLatin1(role));
+    e.setExtraValue(QStringLiteral("pcb.layer"), layer);
+}
+
+void addStroke(BlockDef& block, const std::vector<Vec2d>& pts, bool closed, double width,
+               int layer, const char* role, PcbLibBlockResult& res)
+{
+    if (pts.size() < 2)
+        return;
+    std::vector<PolyVertex> verts;
+    verts.reserve(pts.size());
+    for (const Vec2d& p : pts)
+        verts.push_back(PolyVertex{p, 0.0});
+    auto poly = std::make_unique<PolylineEntity>(std::move(verts), closed);
+    if (width > 0.0)
+        poly->setWidth(width);
+    tagLayerAndRole(*poly, layer, role);
+    block.entities.push_back(std::move(poly));
+    ++res.strokes;
+}
+
+} // namespace
+
+PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
+{
+    PcbLibBlockResult res;
+    block.entities.clear();
+    block.meta = QJsonObject();
+
+    const QString name = fp.name.trimmed();
+    if (name.isEmpty()) {
+        res.error = QStringLiteral("the footprint states no name: a block cannot be named after it");
+        return res;
+    }
+    block.name = name;
+    block.basePoint = fp.anchor;
+    res.basePoint = fp.anchor;
+
+    // ------------------------------------------------------------------ pads
+    int throughPads = 0;
+    double largestHole = 0.0;
+    for (const PcbLibPad& p : fp.pads) {
+        const Vec2d size = p.topSize; // the DRAWN size: the library states no stack
+        if (size.x <= 0.0 || size.y <= 0.0) {
+            res.notes << QStringLiteral("pad '%1' states no drawn size: not carried")
+                             .arg(p.designator);
+            continue;
+        }
+        const pcb::PadShape shape = pcb::padShapeFromAltium(size, p.shape);
+        const pcb::PadGeometry g = pcb::padGeometry(
+            p.position, pcb::PadSize{size.x, size.y}, p.rotationDeg * kDegToRad, shape);
+
+        std::unique_ptr<Entity> e;
+        if (g.circle) {
+            e = std::make_unique<CircleEntity>(g.centre, g.radius);
+        } else {
+            std::vector<PolyVertex> verts;
+            verts.reserve(g.outline.size());
+            for (const Vec2d& v : g.outline)
+                verts.push_back(PolyVertex{v, 0.0});
+            e = std::make_unique<PolylineEntity>(std::move(verts), true);
+        }
+        e->setExtraValue(QStringLiteral("pcb.pad"), p.designator);
+        tagLayerAndRole(*e, p.layer, "pad");
+        block.entities.push_back(std::move(e));
+        ++res.pads;
+        if (p.holeSize > 0.0) {
+            ++throughPads;
+            largestHole = std::max(largestHole, p.holeSize);
+        }
+    }
+    if (throughPads > 0)
+        res.notes << QStringLiteral("%1 through-hole pad(s), largest hole %2 mm: the document model "
+                                    "states a pad's OUTLINE, so the drill is not carried here")
+                         .arg(throughPads)
+                         .arg(largestHole, 0, 'f', 3);
+
+    // -------------------------------------------------------------- contours
+    for (const PcbLibTrack& t : fp.tracks)
+        addStroke(block, {t.start, t.end}, false, t.width, t.layer, "track", res);
+
+    for (const PcbLibArc& a : fp.arcs) {
+        if (a.radius <= 0.0)
+            continue;
+        double sweep = (a.endDeg - a.startDeg) * kDegToRad;
+        while (sweep <= 0.0)
+            sweep += 2.0 * M_PI;
+        // The reader's declared approximation, with its count: an arc becomes a
+        // 16-segment polyline (io/PcbDocIo.cpp `addArc`), so a library arc and a
+        // board arc are the same entity.
+        constexpr int kSegments = 16;
+        std::vector<Vec2d> pts;
+        pts.reserve(kSegments + 1);
+        for (int i = 0; i <= kSegments; ++i) {
+            const double ang = a.startDeg * kDegToRad + sweep * double(i) / double(kSegments);
+            pts.push_back(Vec2d{a.center.x + a.radius * std::cos(ang),
+                                a.center.y + a.radius * std::sin(ang)});
+        }
+        addStroke(block, pts, false, a.width, a.layer, "arc", res);
+    }
+
+    for (const PcbLibFill& f : fp.fills) {
+        const double c = std::cos(f.rotationDeg * kDegToRad);
+        const double s = std::sin(f.rotationDeg * kDegToRad);
+        const Vec2d mid{(f.corner1.x + f.corner2.x) / 2.0, (f.corner1.y + f.corner2.y) / 2.0};
+        const double hx = std::abs(f.corner2.x - f.corner1.x) / 2.0;
+        const double hy = std::abs(f.corner2.y - f.corner1.y) / 2.0;
+        std::vector<Vec2d> pts;
+        for (const Vec2d& k : {Vec2d{-hx, -hy}, Vec2d{hx, -hy}, Vec2d{hx, hy}, Vec2d{-hx, hy}})
+            pts.push_back(Vec2d{mid.x + k.x * c - k.y * s, mid.y + k.x * s + k.y * c});
+        addStroke(block, pts, true, 0.0, f.layer, "fill", res);
+    }
+
+    for (const PcbLibRegion& r : fp.regions) {
+        addStroke(block, r.outline, true, 0.0, r.layer, "region", res);
+        if (r.holes > 0)
+            res.notes << QStringLiteral("a region on layer %1 states %2 hole(s): the ring is "
+                                        "carried, the holes are not")
+                             .arg(r.layer)
+                             .arg(r.holes);
+    }
+
+    // ----------------------------------------------------------------- texts
+    for (const PcbLibText& t : fp.texts) {
+        if (t.text.trimmed().isEmpty() || t.height <= 0.0)
+            continue;
+        auto text = std::make_unique<TextEntity>(t.position, t.height, t.rotationDeg * kDegToRad,
+                                                t.text);
+        tagLayerAndRole(*text, t.layer, "text");
+        block.entities.push_back(std::move(text));
+        ++res.texts;
+    }
+
+    // ------------------------------------------------------------- metadata
+    // The bag pcb/FootprintLib.h reads (kBlockMetaKey). Height, courtyard and the
+    // copper side are the READER's derived answers; a footprint that states none
+    // gets 0 and says so, never a plausible-looking number.
+    QJsonObject meta;
+    meta[QStringLiteral("name")] = name;
+    meta[QStringLiteral("height_mm")] = fp.heightMm;
+    meta[QStringLiteral("description")] = fp.description;
+    meta[QStringLiteral("reference_layer")] = fp.referenceLayer();
+    Vec2d lo, hi;
+    if (fp.courtyard(lo, hi)) {
+        meta[QStringLiteral("courtyard")] = QJsonObject{
+            {QStringLiteral("w"), hi.x - lo.x},
+            {QStringLiteral("h"), hi.y - lo.y},
+        };
+    }
+    block.meta[QString::fromLatin1(pcb::kBlockMetaKey)] = meta;
+
+    if (!fp.models.empty()) {
+        QStringList refs;
+        for (const PcbLibModel& m : fp.models)
+            refs << QStringLiteral("%1{%2}").arg(m.name, m.id);
+        res.notes << QStringLiteral("3D body stated by the library, carried as a REFERENCE only "
+                                    "(no geometry): %1")
+                         .arg(refs.join(QLatin1Char(' ')));
+    }
+    if (block.entities.empty()) {
+        res.error = QStringLiteral("footprint '%1' states nothing a block could carry: no pad, no "
+                                   "contour, no text").arg(name);
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+} // namespace viki

@@ -15,6 +15,8 @@
 #include "io/altium/CfbWriter.h"
 #include "io/altium/PcbLibIo.h"
 
+#include "AltiumLibFixture.h"
+
 // IO-PCBLIB — the Altium footprint library reader (.PcbLib and .IntLib).
 //
 // Two fixtures, the same split the .PcbDoc writer's tests use:
@@ -41,110 +43,10 @@ using namespace viki;
 
 namespace {
 
-qint32 units(double mm) { return qint32(std::llround(mm / (0.0254 * 1e-4))); }
-
-void put32(QByteArray& d, int v)
-{
-    for (int i = 0; i < 4; ++i)
-        d.append(char((v >> (8 * i)) & 0xFF));
-}
-
-// The frame every Altium property record uses: u32 length, then the ASCII text.
-QByteArray propRecord(const char* body)
-{
-    QByteArray out;
-    put32(out, int(std::strlen(body)));
-    out.append(body);
-    return out;
-}
-
-// Sub-record 5 of a pad: the drawn geometry, at the offsets io/PcbDocIo.cpp
-// decodes (layer 0, position 13, sizes 21/29/37, hole 45, shapes 49-51,
-// rotation 52, plated 60, pad mode 62). 110 bytes = the short form, so the
-// hole-rotation field is absent and the reader must answer 0 for it.
-QByteArray padSub5(int layer, Vec2d pos, Vec2d size, int shape)
-{
-    QByteArray s(110, '\0');
-    const auto w8 = [&s](int at, int v) { s[at] = char(v & 0xFF); };
-    const auto w16 = [&s](int at, int v) {
-        s[at] = char(v & 0xFF);
-        s[at + 1] = char((v >> 8) & 0xFF);
-    };
-    const auto w32 = [&s](int at, int v) {
-        for (int i = 0; i < 4; ++i)
-            s[at + i] = char((v >> (8 * i)) & 0xFF);
-    };
-    w8(0, layer);
-    w16(3, 0xFFFF);  // no net: a library pad is on none
-    w16(5, 0xFFFF);  // no polygon
-    w16(7, 0xFFFF);  // no component
-    w32(13, units(pos.x));
-    w32(17, units(pos.y));
-    w32(21, units(size.x));
-    w32(25, units(size.y));
-    w32(29, units(size.x));
-    w32(33, units(size.y));
-    w32(37, units(size.x));
-    w32(41, units(size.y));
-    w32(45, 0);     // no hole
-    w8(49, shape);
-    w8(50, shape);
-    w8(51, shape);
-    char rot[8] = {0};
-    std::memcpy(s.data() + 52, rot, 8);
-    w8(60, 1);      // plated (the file's flag; the reader keeps it)
-    w8(62, 0);      // simple pad
-    return s;
-}
-
-// One pad record: type byte 2, then SIX length-prefixed sub-records.
-QByteArray padRecord(const char* designator, Vec2d pos, Vec2d size, int layer = 1,
-                     int shape = 1)
-{
-    QByteArray out;
-    out.append(char(2));
-    // sub-record 1: the designator, u8 length + characters.
-    QByteArray name;
-    name.append(char(std::strlen(designator)));
-    name.append(designator);
-    put32(out, name.size());
-    out += name;
-    for (int i = 0; i < 3; ++i) { // sub-records 2, 3, 4: empty in this fixture
-        put32(out, 0);
-    }
-    const QByteArray sub5 = padSub5(layer, pos, size, shape);
-    put32(out, sub5.size());
-    out += sub5;
-    put32(out, 0); // sub-record 6: the per-layer table, absent here
-    return out;
-}
-
-// One track record: type byte 4, one sub-record (layer, net at 3, ends 13/21,
-// width 29).
-QByteArray trackRecord(int layer, Vec2d a, Vec2d b, double widthMm)
-{
-    QByteArray sub(36, '\0');
-    sub[0] = char(layer);
-    const auto w16 = [&sub](int at, int v) {
-        sub[at] = char(v & 0xFF);
-        sub[at + 1] = char((v >> 8) & 0xFF);
-    };
-    const auto w32 = [&sub](int at, int v) {
-        for (int i = 0; i < 4; ++i)
-            sub[at + i] = char((v >> (8 * i)) & 0xFF);
-    };
-    w16(3, 0xFFFF);
-    w32(13, units(a.x));
-    w32(17, units(a.y));
-    w32(21, units(b.x));
-    w32(25, units(b.y));
-    w32(29, units(widthMm));
-    QByteArray out;
-    out.append(char(4));
-    put32(out, sub.size());
-    out += sub;
-    return out;
-}
+// The record framing (units, put32, propRecord, padRecord, trackRecord, the
+// zlib wrapper) lives in tests/AltiumLibFixture.h: the bridge's test builds its
+// libraries from the same file, and one definition is what keeps them honest.
+using namespace altiumfixture;
 
 // A complete, minimal .PcbLib: one footprint, four pads (the shape of the
 // measured SOT-23-4: three on one side, one wide tab), one silkscreen track.
@@ -237,19 +139,6 @@ QByteArray syntheticQuadLib()
     QByteArray out;
     QString error;
     REQUIRE(altium::writeCfb(streams, out, error));
-    return out;
-}
-
-QByteArray deflateBytes(const QByteArray& in)
-{
-    uLongf cap = compressBound(uLong(in.size()));
-    QByteArray out(int(cap), '\0');
-    if (compress2(reinterpret_cast<Bytef*>(out.data()), &cap,
-                  reinterpret_cast<const Bytef*>(in.constData()), uLong(in.size()),
-                  Z_BEST_COMPRESSION)
-        != Z_OK)
-        return QByteArray();
-    out.resize(int(cap));
     return out;
 }
 

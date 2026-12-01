@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **`comp.add` applies: a schematic part is poured onto the board from its Altium footprint
+  (PCB-ECO3-applique, card `t_b2749249`).** The one ECO entry that could never be applied now is.
+  `ECODIFF <sch> LIB <file.PcbLib|.IntLib> [AT <x>,<y> [ROT <deg>]]` names the footprint library and
+  where an added part goes (a schematic states no board coordinate, so `AT` is required and its
+  absence is a NAMED refusal — without `LIB`/`AT` the old counters are preserved exactly: 46 entries,
+  26 applicable). The geometry is read once and poured through the **one** block model:
+  `io/altium/PcbLibBlock.cpp` turns a `PcbLibFootprint` into a `BlockDef` (pads through
+  `pcb::padGeometry` — the .PcbDoc reader's own outline — arcs as the reader's 16-segment polyline,
+  tracks/fills/regions/texts as the reader's entities), and `pcb::insertPcbLibFootprint` places it with
+  the same `pcb.comp`/`pcb.pad`/`pcb.net=""` tags and the same `Components6` row as `FOOTPRINT`, in ONE
+  transaction. The pattern's pad NAMES are compared to the sheet's pins before any pour (a pattern
+  whose pads are not the pins would place an unconnectable part). `pcb::padShapeFromAltium` is now the
+  single definition of Altium's shape codes (reader, mask apertures, bridge). Measured on
+  `S5M0PCBA1` ↔ `S5M0PCBA1.SchDoc` with `LDL1117S50R_.IntLib` (sha256 `7299eeea…c55`): 27 applicable
+  with `LIB`+`AT` (26 without), `ECO APPLY comp.add:VREG-5V` → 1 applied / 0 refused, +21 entities,
+  pads at (84.985, 80.300), (84.985, 78.000), (84.985, 75.700), (91.015, 78.000) for a placement at
+  (88,78) — anchor plus the library's own offsets; `UNDO` restores the entity digest; `PCBDRC` 0
+  before / 0 after. The DRC does **not** measure a net-less pad, so the placement was judged
+  separately with the part's nets attached: 1122 objects / 266 147 pairs / 0 violations (vs 1110 /
+  259 066 before). Suite 856/852/4/25 983 in Debug and Release, `ctest` Release 856/856.
+
 - **The `.PcbLib` reader is judged on geometry by a fixture we generate (IO-PCBLIB-fixture).** The
   Altium library test no longer leans on the vendor sample for the numbers it asserts:
   `tests/test_pcblib.cpp` builds a second `.PcbLib` with our own `CfbWriter` — footprint `QUAD-TEST`,
