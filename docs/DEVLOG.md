@@ -4,6 +4,103 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-POURS-B : un pour EST du cuivre, et le DRC le mesure — ce qui a corrigé le moteur de remplissage ✅
+
+**Mandat.** Carte `t_a1f0727d`, LOT B de PCB-POURS (`t_954b462f`), chaînée derrière `t_28e81001` (LOT A :
+le contour lu depuis `Polygons6`). `PCBDRC` sur `S5M0PCBA1.PcbDoc` disait `293 pour object(s) skipped:
+regions are read as outlines and cannot be measured` : le remplissage que le fichier déclare n'était pas
+du cuivre pour la garde de **toutes** les cartes de routage. C'est ce compteur-là que la carte change.
+
+**Mesuré AVANT, avec le binaire release d'`origin/main` (`fe69255…`, 14:15)** — les chiffres de la carte
+(`709 → 997 objets`, `131 075 → 222 941 paires`) viennent d'un binaire plus ancien qu'elle ; sur celui-ci :
+
+```
+PCBDRC FILE S5M0PCBA1.PcbDoc
+  clearance  822 object(s), 159904 pair(s) of different nets, 0 violation(s)
+  closest    0.1016 mm (+5V_reg / NetL_AVG_2, track/via, layer 32)
+  note: 293 pour object(s) skipped: regions are read as outlines and cannot be measured
+```
+
+Les 822 viennent de PCB-M8v (113 barils mesurés sur les deux couches qu'ils joignent) ; les 293 pours, dont
+**288 portent un net** (174 sur TOP, 114 sur BOTTOM) et 5 sont des dessins sans net sur les couches 35/69.
+
+**Livré.**
+
+1. **`collectObjects` ne saute plus les pours** (`core/pcb/Drc.cpp`). Un `region` / `region_hole` est
+   collecté comme les autres objets de cuivre (`Obj::build` fermait déjà la polyligne fermée : rien à
+   ajouter, le test le prouve), étiqueté `pour Z1` / `pour Z1 hole` quand la zone a un nom, et mesuré sur
+   **sa frontière** — c'est l'endroit exact où le cuivre s'arrête. Corollaire dans `typeOfRole` : un pour
+   est un **Fill** dans le vocabulaire de la matrice, il tombait sur `Pad` — ce qui faussait aussi la paire
+   que `computeFill` interroge pour calculer son propre retrait (`region/pad` au lieu de `fill/pad`).
+2. **Deux compteurs mesurés, pas un warning éteint.** `DrcReport::poursMeasured` et `pourPairs` (une carte
+   avec des pours et zéro sur le second est un chemin mort, pas une carte propre) ; `poursSkipped` garde
+   son sens et ne compte plus que ce qui ne peut pas être mesuré (sans net, ou hors couches de cuivre).
+   La phrase « cannot be measured » disparaît et est remplacée par `pours 288 object(s) measured as
+   copper, 99162 pair(s) with a pour; 5 object(s) not measured` **et** par la limite nommée : un objet
+   entièrement *dans* un pour d'un autre net est un court-circuit qu'une distance de frontière ne sait pas
+   dire (en-tête de `Drc.h`, plus le note du rapport).
+3. **Défaut voisin corrigé, avec un test qui échoue avant.** `objOnLayer` reconstruisait l'outline d'un
+   pad depuis sa table par couche avec `padGeometry`, qui **ne répète pas** le premier point, et
+   `Obj::build` ne crée que les segments i→i+1 : le côté du dernier sommet vers le premier n'était **jamais
+   mesuré**. Un cuivre pouvait s'y asseoir et la couche se lire propre. Fermé ; le cas
+   « a pad's per-layer copper has FOUR sides, not three » rapporte 0 violation avant, 1 après.
+
+**Le vrai risque de la carte — tranché par la mesure, pas au feeling.** La carte de référence est posée
+exactement sur sa règle (0,1015978 mm pour 0,1016) et demandait : (a) garder `d < gap − kEps`, ou (b)
+donner au pour sa propre tolérance numérique. La mesure dit **ni l'un ni l'autre** : un remplissage
+recalculé par `computeFill` n'atterrissait pas « dans la tolérance », il laissait du cuivre **à 0,0500 mm**
+d'un cuivre étranger là où la règle en exige 0,1016 — et fragmentait le fill en 2 à 4 îlots. Cause :
+`cut()` passait à OCCT un **compound de faces qui se recouvrent** (la face de l'obstacle + une capsule par
+arête, toutes gonflées de la clearance) ; quand un outil traverse la frontière du contour près d'un coin,
+le booléen laisse des résidus. Corrigé en soustrayant **un outil à la fois** (`core/pcb/Polygon.cpp`). Les
+quatre contours qui produisaient des résidus donnent maintenant 0 violation et un seul îlot correctement
+rentré (35,6670 mm² sur 36, 0,6992 sur 0,7695, 35,9838 sur 36, 24,8318 sur 25). **Donc : la comparaison
+reste `d < gap − kEps`, aucune tolérance spécifique aux pours, et un fill correct passe son propre DRC**
+— c'est le cas « a fill computed here lands exactly on the rule » (minClearance = 0,2000 mm pour une
+règle de 0,2, 0 violation).
+
+**Deuxième défaut trouvé en chemin : la garde de routage était plus stricte que le DRC.** `Route.cpp` et
+`ActiveRoute.cpp` portaient `kDrcEps = 1e-6` avec le commentaire « the DRC's own tolerance (pcb/Drc.cpp) »,
+alors que le DRC compare à `2,54e-5` (une unité de fichier). Sur une carte posée sur sa règle, un
+sentier qui retrace un cuivre existant mesure `−2,2e-6` de marge : le DRC l'accepte, le probe le refusait.
+Les trois garde-fous (route, active route, gloss) prennent désormais `kDrcToleranceMm`, exporté par `Drc.h`.
+
+**Conséquence assumée, et c'est un renforcement : sur cette carte, on ne route plus DANS le fill.** Le
+remplissage importé est celui du fichier (POURS-A : non recalculé, non éditable), donc un nouveau cuivre
+posé dedans est du cuivre dans du cuivre : le probe le refuse **par son nom** (« 0.0000 mm to net GND
+(track/fill) », ou pour un shove « is a COPPER POUR, not a track to push ») et `PCBDRC` le nomme. Les
+cartes de routage déjà `done` gardent leur preuve, mais **leur « DRC 0 avant → 0 après » portait sur
+131 075 paires ; la garde en couvre 259 066** — et comme un sentier neuf dans un fill statique est
+maintenant refusé, les cas de MÉCANISME (routage, gloss, net index, CROSS, push-and-shove, ACTIVEROUTE)
+sortent les pours de leur fixture d'abord (`tests/PcbPourFixture.h`, un appel commenté par site), le cas
+du ratsnest les garde (c'est le fill qui fait des 32 nets un seul îlot) et repose le net **le long du
+chemin que le fichier déclare**. Rouvrir le routage dans un pour importé demande un re-remplissage, qui
+n'existe pas : carte de suite `t_608b1b55`.
+
+**Preuve brute (binaire release reconstruit, `build/release/cli/vikicad-cli` sha256 `5613d725…`).**
+
+```
+S5M0PCBA1 : clearance 1110 object(s), 259066 pair(s), 0 violation(s) · closest 0.1016 mm
+            pours 288 measured, 99162 pair(s) with a pour, 5 not measured
+            note: 288 pour object(s) measured as copper on their BOUNDARY … INSIDE a pour … not seen
+            note: 5 pour object(s) NOT measured: they carry no net, or they sit on no copper layer
+S5M0PCBB1 : clearance 1350 object(s), 317155 pair(s), 0 violation(s) · closest 0.1016 mm
+            pours 244 measured, 74896 pair(s) with a pour, 26 not measured
+```
+
+Suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **806 cas · 802 verts · 4 sautés · 21 606
+assertions · 0 échec** (baseline de la carte : 768 · 764 · 4 · 19 405 ; les 38 cas de plus sont ceux
+fusionnés depuis, les 4 miens sont les cas `[pour]`). `gui-smoke.sh` : **547/547 ALL GREEN, rc=0**.
+
+**Ce qui reste ouvert, nommé.** (1) `t_608b1b55` : re-remplir un pour importé (ou donner au routage un
+moyen d'éditer le fill qu'il traverse) — c'est ce qui rouvre le routage sur une carte pourvue. (2) La
+limite du DRC reste celle d'une distance de frontière : un objet entièrement dans un pour d'un autre net
+est un court-circuit non vu (nommé dans l'en-tête, dans le rapport et dans le DEVLOG). (3) `cut()` reste
+un booléen OCCT : un fill dont un obstacle **traverse** la frontière est maintenant correct, mais un cas
+pathologique (outil tangent à un sommet) n'a pas été cherché.
+
+---
+
 ## 2026-11-30 — PCB-POURS-A : le contour d'un pour importé est lu, nommé — et son fill reste celui du fichier ✅
 
 **Mandat.** Carte `t_28e81001`, LOT A de PCB-POURS (`t_954b462f`), ouvert après la fusion de PCB-WDOC2

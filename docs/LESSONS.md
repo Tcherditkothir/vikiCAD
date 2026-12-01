@@ -4,6 +4,53 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — une garde plus stricte que la règle refuse tout, et un booléen qui reçoit des faces qui se recouvrent laisse des résidus
+
+Cinq leçons de PCB-POURS-B (`t_a1f0727d`), toutes trouvées **en mesurant**, pas en relisant le diff.
+
+- **Une garde-fou doit prendre la tolérance du contrôle qu'elle prédit, pas la sienne.**
+  `Route.cpp` et `ActiveRoute.cpp` portaient `kDrcEps = 1e-6` avec le commentaire « the DRC's own
+  tolerance (pcb/Drc.cpp) » — alors que `Drc.cpp` compare à **2,54e-5** (une unité de fichier).
+  Sur une carte posée exactement sur sa règle (0,1015978 mm pour 0,1016), un sentier qui retrace un
+  cuivre existant mesure −2,2e-6 de marge : le DRC l'accepte, le probe le refusait, et **tout le
+  routage de la carte de référence est devenu impossible** dès que les pours ont été mesurées. La
+  valeur est maintenant exportée (`kDrcToleranceMm`, `Drc.h`) et les trois garde-fous la partagent.
+  Corollaire : un commentaire qui cite une constante d'un autre fichier est une affirmation à
+  vérifier, pas une décoration — c'est exactement le genre de phrase qui survit des mois.
+
+- **`BRepAlgoAPI_Cut(base, compound_de_faces_qui_se_recouvrent)` n'est pas la même question que
+  N fois `Cut(base, face)`.** `computeFill` gonfle chaque obstacle en une face + une capsule par
+  arête (toutes chevauchantes) et les passait d'un coup : là où un outil **traverse la frontière du
+  contour** près d'un coin, le résultat garde du cuivre **dans** l'outil (mesuré 0,0500 mm d'un
+  cuivre étranger là où la règle exige 0,1016) et fragmente le fill en 2 à 4 îlots. Soustraction
+  **un outil à la fois** : même intention, résultat correct (un îlot, 0 violation). Le piège du
+  diagnostic : le fill avait l'air plausible (`fill 35.9890 mm²` au lieu de 36 — « ça a bien
+  mordu quelque part »), et c'est le **DRC** qui a dit où.
+
+- **Un « skip » dans un contrôle est une dette qui se paie ailleurs.** Les pours étaient sautés par
+  le DRC depuis des mois ; le jour où on les mesure, le moteur de remplissage du projet apparaît
+  faux (deux défauts : le booléen ci-dessus et un côté de pad jamais mesuré). Le corollaire utile :
+  quand on branche un contrôle sur un objet qu'il ignorait, **lancer la suite entière avant de
+  conclure quoi que ce soit sur le code touché** — ici 9 cas de routage sont tombés, et leur
+  échec (0.0000 mm to net GND) était l'information la plus utile de la carte.
+
+- **Un cas de « mécanisme » ne doit pas dépendre d'une donnée que le produit refuse désormais.**
+  Les cas de routage/gloss/CROSS reposaient sur un sentier NEUF tracé à travers un fill statique.
+  Plutôt que d'affaiblir leurs assertions, ils sortent les pours de leur fixture d'abord
+  (`tests/PcbPourFixture.h`, un appel commenté par site) ; le cas du ratsnest, lui, les GARDE (c'est
+  le fill qui fait des 32 nets un seul îlot) et repose le net le long du chemin que le fichier
+  déclare. La règle : ce qui prouve un mécanisme ne doit pas dépendre du contenu d'une donnée dont
+  une autre carte est propriétaire.
+
+- **Un test « qui échoue avant » doit être vérifié en l'exécutant sans le correctif.** Le cas du
+  quatrième côté d'un pad passait même sans le correctif, parce que le cuivre était posé près d'un
+  COIN : les deux points du côté manquant suffisaient à donner la bonne distance. Il a fallu
+  raccourcir le cuivre pour qu'il n'approche que le **milieu** du côté. Deuxième exécution sans le
+  correctif = 0 violation, avec = 1 : c'est cette paire de sorties qui fait la preuve, pas la
+  lecture du code.
+
+---
+
 ## 2026-11-30 — un message qui dit « ce document ne porte pas X » est une affirmation datée
 
 - **Leçon (le mensonge qui survit à son motif)** : trois messages justifiaient

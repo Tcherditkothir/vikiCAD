@@ -1834,7 +1834,8 @@ an assembly exploded across the scene).
   · 9 skipped · 10 931 assertions · 0 failure** (M5a baseline 566 · 557 · 9 ·
   10 780), no existing assertion touched. Not done, and named: the matrix is a
   last link, not a first one, so it never overrides a rule; the scope subset is
-  still S6's; pours are still outlines only.
+  still S6's; pours are still outlines only *(corrigé depuis : depuis PCB-POURS-B, 2026-11-30, un
+  pour EST mesuré, sur sa frontière — voir la section « Pours are copper » plus bas)*.
 
 - **Constraints are stated on the SCHEMATIC and carried by the project document
   (step M5c, the third and last gap R1 named against KiCad 9).**
@@ -2004,7 +2005,7 @@ an assembly exploded across the scene).
   vias"; moving a via is a different operation with its own guardrails),
   differential pairs are left intact rather than retraced as a pair, the corridor
   is a single number for the whole run (not per net class), and every measurement
-  inherits the DRC's declared limits — pours are outlines, pad holes are not
+  inherits the DRC's declared limits — (depuis PCB-POURS-B les pours SONT mesurés) pad holes are not
   modelled, arcs are 16-segment polylines.
 
 - **Routing: lay and edit copper, with the board's own rules as the only source of
@@ -2354,6 +2355,37 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   stricter tools do — convert first (`python3 -c "from PIL import Image;
   Image.open('iso.png').save('iso_real.png')"`). The 2D canvas grab is a
   real PNG.
+
+- **A POUR IS COPPER, and `PCBDRC` measures it (PCB-POURS-B, 2026-11-30).** A poured zone is
+  the `Regions6` copper the file states: `region` is one island, `region_hole` one cut-out, and
+  the ring is the exact place the copper stops — so it is measured **on its boundary**, like any
+  other copper object. The report carries three counters and never says "cannot be measured" any
+  more:
+
+  ```
+  $ vikicad-cli open S5M0PCBA1.PcbDoc --exec "PCBDRC FILE S5M0PCBA1.PcbDoc"
+    clearance  1110 object(s), 259066 pair(s) of different nets, 0 violation(s); rule 'Clearance [altium-import]'
+    closest    0.1016 mm between +5V_reg / GND (track/fill pair, layer 1)
+    pours      288 object(s) measured as copper, 99162 pair(s) with a pour; 5 object(s) not measured
+    note: 288 pour object(s) measured as copper on their BOUNDARY (99162 pair(s) involving a pour); an
+      object lying entirely INSIDE a pour of another net is not seen — that is a boundary distance's
+      blind spot, not a pass
+    note: 5 pour object(s) NOT measured: they carry no net, or they sit on no copper layer (Regions6 artwork)
+  ```
+
+  What to expect from it:
+  * `poursMeasured` / `pourPairs` are the two numbers that separate "measured and clean" from
+    "measured nothing" — a board with pours and `pourPairs = 0` is a dead path;
+  * a violation against a pour names the pour (`pour Z1`, `pour Z1 hole`) and the pair is
+    `pad/fill`, `track/fill`, … — a pour is a FILL in the clearance vocabulary, never a pad;
+  * **a new path inside the fill of another net is REFUSED by the routing probe** (`PCBROUTE`,
+    `PCBGLOSS`, CROSS, push-and-shove, `ACTIVEROUTE`): an imported pour's fill is the FILE's and
+    this build does not re-pour it, so copper inside it is copper inside copper. The refusal names
+    it (`0.0000 mm to net GND (track/fill)`, or `is a COPPER POUR, not a track to push`). Card
+    `t_608b1b55` is the one that will lift this;
+  * the DRC's own tolerance is `kDrcToleranceMm` (`Drc.h`, 2,54e-5 mm = one file unit) and every
+    guardrail that predicts this check uses THAT constant — a stricter one refuses copper the
+    check accepts.
 
 ---
 
