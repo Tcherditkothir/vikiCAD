@@ -2,6 +2,7 @@
 
 #include "io/altium/Cfb.h"
 
+#include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
 #include <QHash>
@@ -639,6 +640,7 @@ void readLibraryContainer(const altium::Cfb& cfb, PcbLibLibrary& lib)
                     m.streamPath = path;
                     m.streamBytes = int(body.size());
                     m.streamCompressed = body.size() > 1 && quint8(body.at(0)) == 0x78;
+                    m.body = body; // carried so a writer can put the same body back
                 } else if (m.embedded) {
                     lib.warnings.append(
                         QStringLiteral("PcbLib: '%1': model '%2' states EMBED but the container "
@@ -873,6 +875,118 @@ QStringList PcbLibFootprint::padDescription() const
                        .arg(p.layer));
     }
     return out;
+}
+
+namespace {
+
+// One number at a stated resolution. The value is rounded to that resolution
+// FIRST, so a coordinate that came back as -1e-17 (the noise of a bridge that
+// averaged two vertices) prints as 0.000000 and not as "-0.000000": at the
+// format's own precision the two are the same place, and a digest that split
+// them would refuse a round trip over a bit nobody can draw.
+QString num(double v, int decimals)
+{
+    const double scale = std::pow(10.0, decimals);
+    double rounded = std::round(v * scale) / scale;
+    if (rounded == 0.0)
+        rounded = 0.0; // -0.0 folds into +0.0
+    return QString::number(rounded, 'f', decimals);
+}
+
+QString pt(const Vec2d& p) { return num(p.x, 6) + QLatin1Char(',') + num(p.y, 6); }
+
+} // namespace
+
+QStringList pcbLibFootprintDigestLines(const PcbLibFootprint& fp)
+{
+    // Lengths to 1 nm (6 decimals of a millimetre), angles to 1e-4 degree: the
+    // resolution the format itself holds, so a value written to a file and read
+    // back lands on the same string instead of on a different last bit.
+    QStringList lines;
+    lines.reserve(8 + int(fp.pads.size() + fp.tracks.size() + fp.arcs.size() + fp.fills.size()
+                           + fp.regions.size() + fp.texts.size() + fp.models.size()));
+    lines << QStringLiteral("pcblib-1");
+    lines << QStringLiteral("name %1").arg(fp.name);
+    lines << QStringLiteral("pattern %1").arg(fp.statedPattern);
+    lines << QStringLiteral("description %1").arg(fp.description);
+    lines << QStringLiteral("height %1").arg(num(fp.heightMm, 6));
+    lines << QStringLiteral("anchor %1").arg(pt(fp.anchor));
+    lines << QStringLiteral("skipped %1").arg(fp.skippedRecords);
+
+    for (const PcbLibPad& p : fp.pads) {
+        lines << QStringLiteral("pad %1 L%2 at %3 %4/%5/%6 hole %7 shape %8 rot %9 plated %10 "
+                                "mode %11 paste %12 m%13 solder %14 m%15 holerot %16 to %17 "
+                                "from %18")
+                     .arg(p.designator)
+                     .arg(p.layer)
+                     .arg(pt(p.position), pt(p.topSize), pt(p.midSize), pt(p.botSize))
+                     .arg(num(p.holeSize, 6))
+                     .arg(p.shape)
+                     .arg(num(p.rotationDeg, 4))
+                     .arg(p.plated ? 1 : 0)
+                     .arg(p.padMode)
+                     .arg(num(p.pasteExpansion, 6))
+                     .arg(p.pasteMode)
+                     .arg(num(p.solderExpansion, 6))
+                     .arg(p.solderMode)
+                     .arg(num(p.holeRotationDeg, 4))
+                     .arg(p.toLayer)
+                     .arg(p.fromLayer);
+    }
+    for (const PcbLibTrack& t : fp.tracks)
+        lines << QStringLiteral("track L%1 %2 -> %3 w %4")
+                     .arg(t.layer)
+                     .arg(pt(t.start), pt(t.end), num(t.width, 6));
+    for (const PcbLibArc& a : fp.arcs)
+        lines << QStringLiteral("arc L%1 c %2 r %3 %4..%5 w %6")
+                     .arg(a.layer)
+                     .arg(pt(a.center))
+                     .arg(num(a.radius, 6))
+                     .arg(num(a.startDeg, 4), num(a.endDeg, 4), num(a.width, 6));
+    for (const PcbLibFill& f : fp.fills)
+        lines << QStringLiteral("fill L%1 %2 %3 rot %4")
+                     .arg(f.layer)
+                     .arg(pt(f.corner1), pt(f.corner2), num(f.rotationDeg, 4));
+    for (const PcbLibRegion& r : fp.regions) {
+        QString ring;
+        for (const Vec2d& v : r.outline)
+            ring += pt(v) + QLatin1Char(';');
+        lines << QStringLiteral("region L%1 holes %2 ring %3").arg(r.layer).arg(r.holes).arg(ring);
+    }
+    for (const PcbLibText& t : fp.texts)
+        lines << QStringLiteral("text L%1 at %2 h %3 rot %4 '%5'")
+                     .arg(t.layer)
+                     .arg(pt(t.position), num(t.height, 6), num(t.rotationDeg, 4), t.text);
+    for (const PcbLibModel& m : fp.models) {
+        const QString body =
+            m.body.isEmpty()
+                ? QStringLiteral("none")
+                : QString::fromLatin1(
+                      QCryptographicHash::hash(m.body, QCryptographicHash::Sha256).toHex());
+        lines << QStringLiteral("model %1 id %2 embed %3 sum %4 2d %5 rot2d %6 3d %7/%8/%9 dz %10 "
+                                "type %11 stream %12 %13 bytes %14 compressed %15 body %16")
+                     .arg(m.name, m.id)
+                     .arg(m.embedded ? 1 : 0)
+                     .arg(m.checksum)
+                     .arg(pt(m.offset2d))
+                     .arg(num(m.rotation2d, 4))
+                     .arg(num(m.rotX, 4), num(m.rotY, 4), num(m.rotZ, 4))
+                     .arg(num(m.dz, 6))
+                     .arg(m.modelType)
+                     .arg(m.streamPath)
+                     .arg(m.streamBytes)
+                     .arg(m.streamCompressed ? 1 : 0)
+                     .arg(body);
+    }
+
+    return lines;
+}
+
+QString pcbLibFootprintDigest(const PcbLibFootprint& fp)
+{
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(pcbLibFootprintDigestLines(fp).join(QLatin1Char('\n')).toUtf8());
+    return QString::fromLatin1(hash.result().toHex());
 }
 
 const PcbLibFootprint* PcbLibLibrary::find(const QString& name) const

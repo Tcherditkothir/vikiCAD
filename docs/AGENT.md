@@ -1126,6 +1126,48 @@ layer 'PCB_Cu_Top': 2d=5 polyline=5 · layer 'PCB_Overlay_Top': 2d=12 polyline=1
   nommer un motif que la bibliothèque ne porte pas encore ; l'insertion ne crée pas de table
   `Components6` sur un document qui n'en a pas, et le dit.
 
+### LIB-3 — le retour : `EXPORTPCBLIB`, une bibliothèque Altium depuis nos blocs
+
+La passerelle dans l'autre sens (`io/altium/PcbLibWriter.{h,cpp}`, carte `t_fef5ce0b`) : une
+empreinte NATIVE (bloc de `share/footprints`, celui que `FOOTPRINT` verse) ressort en `.PcbLib`
+qu'un autre outil ouvre. Rien n'est dégradé en silence — un champ que l'écrivain ne peut pas
+énoncer refuse l'export **entier** en le nommant, et le fichier est relu après écriture avant que
+la commande dise qu'elle a réussi.
+
+```sh
+EXPORTPCBLIB out.PcbLib              # TOUTES les empreintes de la bibliothèque, dans un fichier
+EXPORTPCBLIB out.PcbLib R_0603       # une ou plusieurs, nommées
+EXPORTPCBLIB dossier/                # une `<NOM>.PcbLib` par empreinte dans le dossier
+```
+
+```
+$ vikicad-cli new --exec "EXPORTPCBLIB /tmp/lib"
+EXPORTPCBLIB: /tmp/lib/R_0603.PcbLib — 1 footprint(s), 2 pad(s), 5 track(s), … — 4096 byte(s),
+              sha256 5249aa0e…a18e
+  digest(s): 0f2d34e0fc366a5b00acea5ef3849382d6d04150343b34b95a75c5c37f6e4125
+  verified: the file re-reads and writes again to the same bytes (fixed point of the writer)
+```
+
+- **L'ordre de la bibliothèque est celui du conteneur** (nom le plus court d'abord, puis le nom en
+  majuscules — la règle de recherche du répertoire MS-CFB, exposée en `altium::cfbNameCompare`).
+  C'est ce qui rend `write(read(fichier)) == fichier` vrai quel que soit l'ordre demandé, et c'est
+  la vérification que la commande imprime : `verified`.
+- **Round-trip mesuré** : lire `SOT230P700X180-4N` du vrai `LDL1117S50R_.IntLib`, l'écrire, le
+  relire → **même digest** (`a8929543…bf57b`), mêmes 4 pastilles à 1 nm, même hauteur, même
+  courtyard, et le corps 3D repris **octet pour octet** (`PcbLibModel::body`). Le digest
+  (`pcbLibFootprintDigest`) couvre chaque champ du résultat de lecture à la résolution du format
+  (1 nm, 1e-4 degré) ; `pcbLibFootprintDigestLines` dit quel champ a bougé quand deux diffèrent.
+- **Longueur des records = ce que le lecteur énonce** : arc 45 octets, piste 33, texte 35, fill 37,
+  pad 110 (ou 120 quand il énonce une rotation de trou et une plage de couches), région 22 + anneau,
+  modèle 22 + propriétés. Les octets que le lecteur ne décode pas sont **zéro**, jamais inventés.
+- **Refus nommés** : nom vide / > 31 caractères / non Latin-1 / en double, pastille sans
+  désignateur ou sans taille, texte sans chaîne, région qui énonce des TROUS (le lecteur en compte
+  le nombre, pas les anneaux), corps 3D `EMBED` sans octets, `|` dans un champ de propriété, liste
+  vide. Un refus n'écrit **aucun** fichier.
+- **Limites nommées** (dites dans `named` à chaque écriture) : la pile de couches de `Library/Data`
+  (un vrai fichier en porte 91 ko de `V9_MASTERSTACK_*`, que notre lecteur ignore), la table de
+  cuivre par couche d'une pastille (sous-record 6), et les champs d'en-tête non décodés.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QStringList>
 
+#include "io/altium/PcbLibWriter.h"
 #include "pcb/FootprintLib.h"
 #include "pcb/LayerTable.h"
 
@@ -23,6 +24,18 @@
 //   FOOTLIB                  list the library (roots, footprints, trio links)
 //   FOOTLIB R_0603           one footprint: its pads, in its own frame
 //   FOOTLIB JSON [R_0603]    the same as JSON (machine twin of the two above)
+//
+//   EXPORTPCBLIB <out.PcbLib> [name ...]   the native footprints as ONE Altium
+//                                          library (all of them when no name
+//                                          is given)
+//   EXPORTPCBLIB <folder> [name ...]       one `<NAME>.PcbLib` per footprint
+//
+// The second half of the Altium gateway (card LIB-3): the reader
+// (io/altium/PcbLibIo.h) brings a library in, this writes one OUT of the native
+// blocks, through io/altium/PcbLibWriter.h. Nothing is silently degraded: a
+// footprint this writer cannot state refuses the whole export by name, and the
+// file is re-read after writing (a fixed-point check) before the command says
+// it succeeded.
 //
 // Both commands live in the single CommandProcessor, so the CLI `--exec`, the
 // IPC `connect exec` and the GUI command line run the same code.
@@ -289,6 +302,137 @@ public:
     }
 };
 
+
+class ExportPcbLibCommand : public Command {
+public:
+    const char* name() const override { return "EXPORTPCBLIB"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("Destination (.PcbLib file or a folder), then optional "
+                                         "footprint names (FOOTLIB lists them):"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QStringList parts;
+        if (v.kind == InputValue::Kind::Text)
+            parts = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        if (parts.isEmpty()) {
+            ctx.info(QStringLiteral("EXPORTPCBLIB: no destination — EXPORTPCBLIB <out.PcbLib> "
+                                    "[name ...] or EXPORTPCBLIB <folder> [name ...]"));
+            return Step::cancelled();
+        }
+        const QString destination = parts.takeFirst();
+
+        const pcb::FootprintLibrary lib = pcb::scanFootprintLibrary();
+        std::vector<const pcb::FootprintEntry*> chosen;
+        if (parts.isEmpty()) {
+            for (const pcb::FootprintEntry& e : lib.entries)
+                chosen.push_back(&e);
+        } else {
+            for (const QString& want : parts) {
+                const pcb::FootprintEntry* e = pcb::findFootprint(lib, want);
+                if (!e) {
+                    ctx.info(QStringLiteral("EXPORTPCBLIB: no footprint '%1' (library: %2)")
+                                 .arg(want, lib.entries.empty() ? QStringLiteral("empty")
+                                                                  : [&lib] {
+                                         QStringList n;
+                                         for (const pcb::FootprintEntry& x : lib.entries)
+                                             n << x.name;
+                                         return n.join(QLatin1Char(' '));
+                                     }()));
+                    return Step::cancelled();
+                }
+                chosen.push_back(e);
+            }
+        }
+        if (chosen.empty()) {
+            ctx.info(QStringLiteral("EXPORTPCBLIB: the footprint library is empty (%1) — nothing "
+                                    "to write").arg(lib.roots.join(QLatin1Char(' '))));
+            return Step::cancelled();
+        }
+
+        // The blocks first, the file second: an export either states every
+        // footprint it was asked for, or writes nothing at all.
+        std::vector<PcbLibFootprint> footprints;
+        QStringList refusals;
+        for (const pcb::FootprintEntry* entry : chosen) {
+            const pcb::FootprintDefinition def = pcb::loadFootprint(*entry);
+            if (!def.ok) {
+                refusals << QStringLiteral("%1: %2").arg(entry->name, def.error);
+                continue;
+            }
+            const BlockDef* block = def.document->blockByName(entry->name);
+            if (!block) {
+                refusals << QStringLiteral("%1: %2 holds no block of that name")
+                                .arg(entry->name, entry->file);
+                continue;
+            }
+            const PcbLibBlockExport exported = pcbLibFootprintFromBlock(*block);
+            for (const QString& note : exported.notes)
+                ctx.info(QStringLiteral("  %1: note: %2").arg(entry->name, note));
+            if (!exported.ok) {
+                refusals << exported.error;
+                continue;
+            }
+            footprints.push_back(exported.footprint);
+        }
+        if (!refusals.isEmpty()) {
+            for (const QString& why : refusals)
+                ctx.info(QStringLiteral("EXPORTPCBLIB: REFUSED — %1").arg(why));
+            ctx.info(QStringLiteral("EXPORTPCBLIB: nothing was written"));
+            return Step::cancelled();
+        }
+
+        const auto say = [&ctx](const PcbLibWriteReport& r) {
+            if (!r.ok) {
+                ctx.info(QStringLiteral("EXPORTPCBLIB: REFUSED — %1").arg(r.error));
+                for (const QString& note : r.named)
+                    ctx.info(QStringLiteral("  note: %1").arg(note));
+                return false;
+            }
+            ctx.info(QStringLiteral("EXPORTPCBLIB: %1 — %2 footprint(s), %3 pad(s), %4 track(s), "
+                                    "%5 arc(s), %6 fill(s), %7 region(s), %8 text(s), %9 model(s) "
+                                    "— %10 byte(s), sha256 %11")
+                         .arg(r.path)
+                         .arg(r.footprints)
+                         .arg(r.pads)
+                         .arg(r.tracks)
+                         .arg(r.arcs)
+                         .arg(r.fills)
+                         .arg(r.regions)
+                         .arg(r.texts)
+                         .arg(r.models)
+                         .arg(r.bytes)
+                         .arg(r.sha256));
+            ctx.info(QStringLiteral("  digest(s): %1").arg(r.digest));
+            ctx.info(QStringLiteral("  verified: the file re-reads and writes again to the same "
+                                    "bytes (fixed point of the writer)"));
+            for (const QString& note : r.named)
+                ctx.info(QStringLiteral("  note: %1").arg(note));
+            return true;
+        };
+
+        bool allOk = true;
+        if (destination.endsWith(QLatin1String(".PcbLib"), Qt::CaseInsensitive)) {
+            allOk = say(writePcbLibFile(destination, footprints));
+        } else {
+            const std::vector<PcbLibWriteReport> reports =
+                writePcbLibDirectory(destination, footprints);
+            for (const PcbLibWriteReport& r : reports)
+                allOk = say(r) && allOk;
+        }
+        return allOk ? Step::done() : Step::cancelled();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> makeFp()
 {
@@ -301,6 +445,7 @@ void registerFootprintCommands(CommandProcessor& p)
 {
     p.registerCommand(&makeFp<FootprintCommand>);
     p.registerCommand(&makeFp<FootLibCommand>);
+    p.registerCommand(&makeFp<ExportPcbLibCommand>);
 }
 
 } // namespace viki
