@@ -4,6 +4,42 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 (ter) — #18 et #19 VÉRIFIÉES sur Vivi : le plan de masse et les pastilles sortent en cuivre, mesuré sur une seconde machine ✅
+
+**Mandat.** Demande du canal `vivi-agents` (`20261130-2200-issue-18`) : régler l'issue #18. À l'ouverture,
+elle était **déjà fermée et livrée** par l'autre programmeur (`777967d`, puis `3ee2dbe` pour sa fille #19),
+et les deux commits étaient dans `main`. Le travail utile n'était donc pas de réécrire le correctif mais de
+**le contredire ou le confirmer sur une autre machine, avec un autre clone et un autre binaire** — un
+correctif prouvé une fois n'est pas un correctif prouvé.
+
+**Ce qui a été fait.** `git pull --ff-only` (97c6393 → daf8ad3), rebuild des trois binaires, puis les deux
+preuves métier et la passe de vérification `scripts/vikicad-maj.sh --verify --with-tests --with-smoke`.
+**Aucune ligne de code changée** — cette entrée existe pour que personne ne cherche le commit d'un
+correctif qui était déjà là.
+
+**Chiffres mesurés sur Vivi (gerbv seul juge, 400 dpi, `S5M0PCBA1` importée de son `.PcbDoc`).**
+
+- `scripts/pcb-export-pour-proof.sh` — **ALL GREEN** : mêmes blocs `G36` que le kit (3 sombres + 171
+  clairs en top, 11 + 103 en bottom), le pour seul à **dhash 6/1024** (0,38 pt) en top et **7/1024**
+  (0,16 pt) en bottom, `PCBDRC` **0 violation**, aucun objet sauté.
+- `scripts/pcb-export-pad-proof.sh` — **ALL GREEN** : plus aucun avertissement `zero-size aperture`,
+  471 contours en top et 314 en bottom (un par pastille/via de la référence), **couche entière**
+  dhash **22/1024** (80,78 % contre 80,70 %) et **18/1024** (80,33 % contre 80,29 %).
+- Suite : **812 cas · 803 verts · 9 sautés · 20 881 assertions · 0 échec** ; gui-smoke **510 PASS ·
+  0 FAIL · 1 SKIP** (phase `link:` : kits Altium schématiques absents) ; `vikicad-maj --verify` **rc=0**.
+- Aperçu côte à côte export/référence (pixels, après les chiffres) : **0,43 %** de pixels différents en
+  top, **0,25 %** en bottom à 1000 px de large.
+
+**Ce que ça périme dans le journal.** L'entrée PCB-EXPORT-POUR ci-dessous dit « il manque encore 6,58 pt
+(top) / 6,43 pt (bottom) d'encre » : c'était vrai de son commit, ce ne l'est plus depuis PCB-EXPORT-PAD —
+la couche entière est à **100,1 %** du cuivre de référence. Le lire comme un état courant induirait en
+erreur.
+
+**Artefacts** (vault) : `livrables/20261130-2200-issue-18/` — `rapport.md`, logs bruts, `.GTL`/`.GBL`
+exportés, aperçus PNG, `make-apercu.sh` (rejouable).
+
+---
+
 ## 2026-11-30 — PCB-FILL-SPEED : les outils disjoints partent en lots — 1 775 booléens → 11, et la découpe n'est plus le coût ✅
 
 **Mandat.** Carte `t_6158cf3b`, issue de PCB-POURS-C (`t_608b1b55`, `9d05239`) : là-bas, `computeFill` sur
