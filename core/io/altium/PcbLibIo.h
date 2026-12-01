@@ -182,6 +182,12 @@ struct PcbLibModel {
     QString streamPath;    // "Library/Models/0" when the body is in the file
     int streamBytes = 0;
     bool streamCompressed = false; // the body stream starts with a zlib header
+    // The body's bytes EXACTLY as the container holds them (zlib-deflated when
+    // `streamCompressed`). Nothing here parses them — no caller places or meshes
+    // a model — but they are carried so the writer can put the same body back:
+    // the reference alone is all a record states, and dropping the bytes would
+    // make a written library a weaker file than the one it came from.
+    QByteArray body;
 };
 
 // The extent of the artwork DRAWN on one Altium layer (tracks, arcs, fills,
@@ -264,6 +270,20 @@ struct PcbLibLibrary {
     const PcbLibFootprint* find(const QString& name) const;
     QStringList names() const;
 };
+
+// THE IDENTITY OF A FOOTPRINT, as the reader states it: every field of the read
+// result, at the resolution the format can hold (lengths to 1 nm, angles to
+// 1e-4 degree, codes as integers), folded with sha256. It exists for one job —
+// the writer's round trip (io/altium/PcbLibWriter.h): two reads that agree
+// field by field have the same digest, so "the file reads back as it was
+// written" is one string comparison instead of a list of assertions that can
+// drift away from the struct.
+QString pcbLibFootprintDigest(const PcbLibFootprint& fp);
+
+// The lines the digest is folded from, in order. Same contract, but readable:
+// when two digests disagree, this says WHICH field moved instead of handing back
+// two hashes that differ.
+QStringList pcbLibFootprintDigestLines(const PcbLibFootprint& fp);
 
 // Reads a .PcbLib, or an .IntLib (the zlib-compressed PCB libraries it holds).
 // A file that is neither is refused with a named reason.

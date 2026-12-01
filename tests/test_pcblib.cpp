@@ -13,7 +13,9 @@
 #include <zlib.h>
 
 #include "io/altium/CfbWriter.h"
+#include "io/altium/PcbLibBlock.h"
 #include "io/altium/PcbLibIo.h"
+#include "io/altium/PcbLibWriter.h"
 
 #include "AltiumLibFixture.h"
 
@@ -549,4 +551,460 @@ TEST_CASE("PcbLib: the real SOT230P700X180-4N library answers with its full geom
     // A stream walked to its exact end raises no framing warning: on this file
     // there must be none at all.
     CHECK(lib.warnings.isEmpty());
+}
+
+
+// ---------------------------------------------------------------------------
+// LIB-3 — THE WRITER (io/altium/PcbLibWriter.h).
+//
+// The reader above is judged on files built by tests/AltiumLibFixture.h, whose
+// framing is written INDEPENDENTLY of the writer: a symmetric bug in both would
+// otherwise cancel out. These cases are the other direction, and they close the
+// loop: a footprint STATED here, written, read back, compared field by field and
+// by digest — and for the real library, read, written, read again, same digest.
+namespace {
+
+// A footprint that exercises every record kind the writer encodes. Every number
+// is a multiple of Altium's unit (1/10 000 mil), so the read back can be compared
+// EXACTLY rather than approximately.
+PcbLibPad testPad(const char* designator, double x, double y, double sx, double sy, int shape,
+                  int layer)
+{
+    PcbLibPad p;
+    p.designator = QString::fromLatin1(designator);
+    p.position = Vec2d{x, y};
+    p.topSize = p.midSize = p.botSize = Vec2d{sx, sy};
+    p.shape = shape;
+    p.layer = layer;
+    return p;
+}
+
+PcbLibFootprint richFootprint()
+{
+    PcbLibFootprint fp;
+    fp.name = QStringLiteral("RICH-1");
+    fp.statedPattern = fp.name;
+    fp.description = QStringLiteral("written by the writer's own test");
+    fp.heightMm = 0.635;
+
+    fp.pads.push_back(testPad("1", -0.8255, 0.0, 1.905, 0.635, 2, 1)); // rect
+    fp.pads.push_back(testPad("2", 0.8255, 0.0, 1.905, 0.635, 1, 1));  // oval (code 1, two sides)
+    PcbLibPad through = testPad("3", 0.0, 2.54, 1.27, 1.27, 1, 74);    // through-hole
+    through.holeSize = 0.635;
+    through.plated = true;
+    fp.pads.push_back(through);
+
+    PcbLibTrack track;
+    track.start = Vec2d{-1.27, -0.9525};
+    track.end = Vec2d{1.27, -0.9525};
+    track.width = 0.127;
+    track.layer = 33;
+    fp.tracks.push_back(track);
+
+    PcbLibArc arc;
+    arc.center = Vec2d{-2.54, 0.0};
+    arc.radius = 0.254;
+    arc.startDeg = 0.0;
+    arc.endDeg = 360.0;
+    arc.width = 0.127;
+    arc.layer = 33;
+    fp.arcs.push_back(arc);
+
+    PcbLibFill fill;
+    fill.corner1 = Vec2d{-0.635, 1.27};
+    fill.corner2 = Vec2d{0.635, 1.905};
+    fill.rotationDeg = 0.0;
+    fill.layer = 71;
+    fp.fills.push_back(fill);
+
+    PcbLibRegion region;
+    region.outline = {Vec2d{-3.81, -3.81}, Vec2d{3.81, -3.81}, Vec2d{3.81, 3.81},
+                      Vec2d{-3.81, 3.81}};
+    region.layer = 69;
+    fp.regions.push_back(region);
+
+    PcbLibText text;
+    text.text = QStringLiteral("R1");
+    text.position = Vec2d{0.0, -1.524};
+    text.height = 1.27;
+    text.rotationDeg = 90.0;
+    text.layer = 33;
+    fp.texts.push_back(text);
+
+    return fp;
+}
+
+// When two digests disagree, say WHICH field moved: a hash mismatch with no
+// explanation costs an hour of bisecting.
+QString digestDifference(const PcbLibFootprint& a, const PcbLibFootprint& b)
+{
+    const QStringList la = pcbLibFootprintDigestLines(a);
+    const QStringList lb = pcbLibFootprintDigestLines(b);
+    QString out;
+    for (int i = 0; i < std::max(la.size(), lb.size()); ++i) {
+        const QString x = i < la.size() ? la.at(i) : QStringLiteral("<none>");
+        const QString y = i < lb.size() ? lb.at(i) : QStringLiteral("<none>");
+        if (x != y)
+            out += QStringLiteral("line %1: '%2' vs '%3'\n").arg(i).arg(x, y);
+    }
+    return out.isEmpty() ? QStringLiteral("(<no line differs: the digest input is the same)") : out;
+}
+
+} // namespace
+
+TEST_CASE("PcbLib writer: a stated footprint comes back field by field with the same digest",
+          "[pcblib][writer]")
+{
+    const PcbLibFootprint stated = richFootprint();
+
+    QByteArray bytes;
+    QString error;
+    REQUIRE(writePcbLibBytes({stated}, bytes, error));
+    INFO(error.toStdString());
+
+    // REPRODUCIBLE: the same input hands back the same bytes, so nothing here
+    // depends on where the writer happens to put a sector.
+    QByteArray again;
+    REQUIRE(writePcbLibBytes({stated}, again, error));
+    CHECK(again == bytes);
+    const char cfbMagic[4] = {char(0xD0), char(0xCF), char(0x11), char(0xE0)};
+    CHECK(bytes.startsWith(QByteArray(cfbMagic, 4)));
+
+    const PcbLibLibrary lib = readPcbLibBytes(bytes, QStringLiteral("written.PcbLib"));
+    INFO(lib.error.toStdString());
+    REQUIRE(lib.ok);
+    // A stream the writer built must not need a special tolerance: the Header
+    // agrees with the walk, the name record agrees with the storage, the
+    // PATTERN agrees with the name — no warning at all.
+    CHECK(lib.warnings.isEmpty());
+    REQUIRE(lib.stats.footprints == 1);
+    CHECK(lib.names() == QStringList{QStringLiteral("RICH-1")});
+
+    const PcbLibFootprint* back = lib.find(QStringLiteral("RICH-1"));
+    REQUIRE(back != nullptr);
+
+    // THE DIGEST IS THE CONTRACT: every field of the read result, at the
+    // resolution the format holds, folded into one string.
+    INFO("stated " << pcbLibFootprintDigest(stated).toStdString() << " read "
+                   << pcbLibFootprintDigest(*back).toStdString());
+    INFO(digestDifference(stated, *back).toStdString());
+    // The number the card asks for, printed even on success: Catch2's WARN is not
+    // an assertion, and a round-trip proof whose digest is invisible in the log
+    // is a proof nobody can quote.
+    WARN("RICH-1 digest " << pcbLibFootprintDigest(stated).toStdString() << " -> "
+                          << pcbLibFootprintDigest(*back).toStdString());
+    CHECK(pcbLibFootprintDigest(*back) == pcbLibFootprintDigest(stated));
+
+    // …and field by field, so a failure says WHICH record went wrong.
+    CHECK(back->heightMm == Catch::Approx(0.635).margin(1e-9));
+    CHECK(back->description == stated.description);
+    CHECK(back->statedPattern == stated.statedPattern);
+    CHECK(back->skippedRecords == 0);
+    REQUIRE(back->pads.size() == 3);
+    const double tol = 2.6e-6; // one Altium unit
+    CHECK(back->pads.at(0).designator == QStringLiteral("1"));
+    CHECK(back->pads.at(0).position.x == Catch::Approx(-0.8255).margin(tol));
+    CHECK(back->pads.at(0).topSize.x == Catch::Approx(1.905).margin(tol));
+    CHECK(back->pads.at(0).shape == 2);
+    CHECK_FALSE(back->pads.at(0).isOval());
+    CHECK(back->pads.at(1).shape == 1);
+    CHECK(back->pads.at(1).isOval()); // 1.905 x 0.635 = a stadium
+    CHECK(back->pads.at(2).layer == 74);
+    CHECK(back->pads.at(2).holeSize == Catch::Approx(0.635).margin(tol));
+    CHECK(back->pads.at(2).plated);
+    CHECK(back->pads.at(2).toLayer == -1); // the short form states no range
+    CHECK(back->pads.at(2).holeRotationDeg == 0.0);
+    REQUIRE(back->tracks.size() == 1);
+    CHECK(back->tracks.at(0).layer == 33);
+    CHECK(back->tracks.at(0).width == Catch::Approx(0.127).margin(tol));
+    CHECK(back->tracks.at(0).start.y == Catch::Approx(-0.9525).margin(tol));
+    REQUIRE(back->arcs.size() == 1);
+    CHECK(back->arcs.at(0).radius == Catch::Approx(0.254).margin(tol));
+    CHECK(back->arcs.at(0).startDeg == 0.0);
+    CHECK(back->arcs.at(0).endDeg == 360.0);
+    REQUIRE(back->fills.size() == 1);
+    CHECK(back->fills.at(0).corner1.y == Catch::Approx(1.27).margin(tol));
+    CHECK(back->fills.at(0).corner2.x == Catch::Approx(0.635).margin(tol));
+    REQUIRE(back->regions.size() == 1);
+    CHECK(back->regions.at(0).outline.size() == 4);
+    CHECK(back->regions.at(0).holes == 0);
+    REQUIRE(back->texts.size() == 1);
+    CHECK(back->texts.at(0).text == QStringLiteral("R1"));
+    CHECK(back->texts.at(0).height == Catch::Approx(1.27).margin(tol));
+    CHECK(back->texts.at(0).position.y == Catch::Approx(-1.524).margin(tol));
+    CHECK(back->texts.at(0).rotationDeg == Catch::Approx(90.0).margin(1e-9));
+
+    // The courtyard is DERIVED from layer 71 — this fixture draws one there.
+    Vec2d courtLo, courtHi;
+    REQUIRE(back->courtyard(courtLo, courtHi));
+    CHECK(courtLo.x == Catch::Approx(-0.635).margin(tol));
+    CHECK(courtHi.y == Catch::Approx(1.905).margin(tol));
+
+    // THE FILE ON DISK, and the report that says it reads back.
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("RICH-1.PcbLib"));
+    const PcbLibWriteReport report = writePcbLibFile(path, {stated});
+    INFO(report.error.toStdString());
+    REQUIRE(report.ok);
+    CHECK(report.verified);
+    CHECK(report.footprints == 1);
+    CHECK(report.pads == 3);
+    CHECK(report.tracks == 1);
+    CHECK(report.arcs == 1);
+    CHECK(report.fills == 1);
+    CHECK(report.regions == 1);
+    CHECK(report.texts == 1);
+    CHECK(report.models == 0);
+    CHECK(report.bytes > 0);
+    CHECK(report.sha256.size() == 64);
+    CHECK(report.digest == pcbLibFootprintDigest(stated));
+    CHECK(looksLikePcbLib(path));
+    CHECK_FALSE(report.named.isEmpty()); // the layer stack is always named
+}
+
+TEST_CASE("PcbLib writer: the native block bridge exports geometry that reads back as the same "
+          "footprint",
+          "[pcblib][writer]")
+{
+    // THE NATIVE PATH: a footprint block (what share/footprints/*.vkd holds and
+    // what FOOTPRINT pours) becomes a library file.
+    const PcbLibFootprint invented = richFootprint();
+    BlockDef block;
+    const PcbLibBlockResult forward = buildPcbLibBlock(invented, block);
+    INFO(forward.error.toStdString());
+    REQUIRE(forward.ok);
+
+    const PcbLibBlockExport exported = pcbLibFootprintFromBlock(block);
+    INFO(exported.error.toStdString());
+    REQUIRE(exported.ok);
+    CHECK(exported.footprint.name == invented.name);
+    CHECK(exported.footprint.heightMm == Catch::Approx(0.635).margin(1e-9));
+
+    // Pads: designator, position, size, shape and layer survive the round trip
+    // through the block and back — through pcb::padFrame, never a private copy.
+    REQUIRE(exported.footprint.pads.size() == 3);
+    const double tol = 2.6e-6;
+    for (int i = 0; i < 3; ++i) {
+        INFO("pad index " << i);
+        const PcbLibPad& a = invented.pads[size_t(i)];
+        const PcbLibPad& b = exported.footprint.pads[size_t(i)];
+        CHECK(b.designator == a.designator);
+        CHECK(b.position.x == Catch::Approx(a.position.x).margin(tol));
+        CHECK(b.position.y == Catch::Approx(a.position.y).margin(tol));
+        CHECK(b.topSize.x == Catch::Approx(a.topSize.x).margin(tol));
+        CHECK(b.topSize.y == Catch::Approx(a.topSize.y).margin(tol));
+        CHECK(b.shape == a.shape); // circle/oval = 1, rect = 2, octagon = 3
+        CHECK(b.layer == a.layer);
+    }
+    // The contour, the pin-1 marker circle, the fill, the region and the text.
+    REQUIRE(exported.footprint.tracks.size() == 1);
+    CHECK(exported.footprint.tracks.at(0).start.y == Catch::Approx(-0.9525).margin(tol));
+    REQUIRE(exported.footprint.arcs.size() == 1);
+    CHECK(exported.footprint.arcs.at(0).radius == Catch::Approx(0.254).margin(1e-6));
+    CHECK(exported.footprint.arcs.at(0).center.x == Catch::Approx(-2.54).margin(1e-6));
+    CHECK(exported.footprint.arcs.at(0).startDeg == Catch::Approx(0.0).margin(1e-6));
+    CHECK(exported.footprint.arcs.at(0).endDeg == Catch::Approx(360.0).margin(1e-6));
+    REQUIRE(exported.footprint.fills.size() == 1);
+    CHECK(exported.footprint.fills.at(0).corner1.y == Catch::Approx(1.27).margin(tol));
+    REQUIRE(exported.footprint.regions.size() == 1);
+    CHECK(exported.footprint.regions.at(0).outline.size() == 4);
+    REQUIRE(exported.footprint.texts.size() == 1);
+    CHECK(exported.footprint.texts.at(0).text == QStringLiteral("R1"));
+    CHECK(exported.footprint.texts.at(0).rotationDeg == Catch::Approx(90.0).margin(1e-6));
+
+    // WRITE IT, READ IT, and build the block again: the digest of what the file
+    // states is a FIXED POINT of the bridge. That is the property that makes the
+    // export reproducible instead of "close enough".
+    QByteArray bytes;
+    QString error;
+    REQUIRE(writePcbLibBytes({exported.footprint}, bytes, error));
+    const PcbLibLibrary lib = readPcbLibBytes(bytes, QStringLiteral("bridge.PcbLib"));
+    INFO(lib.error.toStdString());
+    REQUIRE(lib.ok);
+    CHECK(lib.warnings.isEmpty());
+    const PcbLibFootprint* back = lib.find(QStringLiteral("RICH-1"));
+    REQUIRE(back != nullptr);
+
+    BlockDef second;
+    const PcbLibBlockResult forwardAgain = buildPcbLibBlock(*back, second);
+    REQUIRE(forwardAgain.ok);
+    const PcbLibBlockExport again = pcbLibFootprintFromBlock(second);
+    INFO(again.error.toStdString());
+    REQUIRE(again.ok);
+    INFO("read " << pcbLibFootprintDigest(*back).toStdString() << " exported "
+                 << pcbLibFootprintDigest(again.footprint).toStdString());
+    INFO(digestDifference(*back, again.footprint).toStdString());
+    WARN("bridge fixed point " << pcbLibFootprintDigest(*back).toStdString() << " -> "
+                               << pcbLibFootprintDigest(again.footprint).toStdString());
+    CHECK(pcbLibFootprintDigest(again.footprint) == pcbLibFootprintDigest(*back));
+}
+
+// THE CARD'S ACCEPTANCE CASE, in the other direction: the real library's
+// footprint, written to a NEW .PcbLib, reads back with the same geometry AND the
+// same digest — 3D body included, byte for byte.
+TEST_CASE("PcbLib writer: the real SOT230P700X180-4N round-trips with the same digest",
+          "[pcblib][writer][ref]")
+{
+    if (!QFile::exists(QString::fromLatin1(kRealIntLib)))
+        SKIP("LDL1117S50R_.IntLib is not on this machine (vault mount absent)");
+
+    const PcbLibLibrary source = readPcbLib(QString::fromLatin1(kRealIntLib));
+    INFO(source.error.toStdString());
+    REQUIRE(source.ok);
+    const PcbLibFootprint* fp = source.find(QStringLiteral("SOT230P700X180-4N"));
+    REQUIRE(fp != nullptr);
+    // The source file itself raises no warning; the copy must not either.
+    CHECK(source.warnings.isEmpty());
+    const QString before = pcbLibFootprintDigest(*fp);
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("SOT230.PcbLib"));
+    const PcbLibWriteReport report = writePcbLibFile(path, {*fp});
+    INFO(report.error.toStdString());
+    REQUIRE(report.ok);
+    CHECK(report.verified);
+    CHECK(report.footprints == 1);
+    CHECK(report.pads == 4);
+    CHECK(report.tracks == 14);
+    CHECK(report.arcs == 2);
+    CHECK(report.models == 1);
+    CHECK(looksLikePcbLib(path));
+
+    const PcbLibLibrary back = readPcbLib(path);
+    INFO(back.error.toStdString());
+    REQUIRE(back.ok);
+    CHECK(back.warnings.isEmpty());
+    CHECK(back.names() == QStringList{QStringLiteral("SOT230P700X180-4N")});
+    const PcbLibFootprint* fp2 = back.find(QStringLiteral("SOT230P700X180-4N"));
+    REQUIRE(fp2 != nullptr);
+
+    INFO("digest " << before.toStdString() << " -> "
+                   << pcbLibFootprintDigest(*fp2).toStdString());
+    INFO(digestDifference(*fp, *fp2).toStdString());
+    WARN("SOT230P700X180-4N digest " << before.toStdString() << " -> "
+                                     << pcbLibFootprintDigest(*fp2).toStdString());
+    CHECK(pcbLibFootprintDigest(*fp2) == before);
+
+    // The numbers the card names, on the copy: pad count, sizes, positions to
+    // 1 nm, layers, height, courtyard.
+    REQUIRE(fp2->padCount() == 4);
+    const double tol = 1e-6; // 1 nm
+    struct Expect {
+        const char* designator;
+        double x, y, sx, sy;
+    } const expected[4] = {{"1", -3.015, 2.300, 1.98, 0.93},
+                           {"2", -3.015, 0.000, 1.98, 0.93},
+                           {"3", -3.015, -2.300, 1.98, 0.93},
+                           {"4", 3.015, 0.000, 1.98, 3.23}};
+    for (const Expect& e : expected) {
+        const PcbLibPad* p = nullptr;
+        for (const PcbLibPad& candidate : fp2->pads)
+            if (candidate.designator == QString::fromLatin1(e.designator))
+                p = &candidate;
+        INFO("pad " << e.designator);
+        REQUIRE(p != nullptr);
+        CHECK(p->position.x == Catch::Approx(e.x).margin(tol));
+        CHECK(p->position.y == Catch::Approx(e.y).margin(tol));
+        CHECK(p->topSize.x == Catch::Approx(e.sx).margin(tol));
+        CHECK(p->topSize.y == Catch::Approx(e.sy).margin(tol));
+        CHECK(p->layer == 1);
+        CHECK(p->holeSize == 0.0);
+    }
+    CHECK(fp2->heightMm == Catch::Approx(fp->heightMm).margin(1e-9));
+    Vec2d lo1, hi1, lo2, hi2;
+    REQUIRE(fp->courtyard(lo1, hi1));
+    REQUIRE(fp2->courtyard(lo2, hi2));
+    CHECK(lo2.x == Catch::Approx(lo1.x).margin(tol));
+    CHECK(hi2.x == Catch::Approx(hi1.x).margin(tol));
+    CHECK(lo2.y == Catch::Approx(lo1.y).margin(tol));
+    CHECK(hi2.y == Catch::Approx(hi1.y).margin(tol));
+
+    // THE 3D BODY: the reference is a record, the body is the vendor's STEP
+    // stream. It travels VERBATIM — same bytes, same compression flag — because
+    // the read result carries them; nothing here invents a body.
+    REQUIRE(fp2->models.size() == 1);
+    CHECK(fp2->models.at(0).id == fp->models.at(0).id);
+    CHECK(fp2->models.at(0).name == fp->models.at(0).name);
+    CHECK(fp2->models.at(0).embedded);
+    CHECK(fp2->models.at(0).body == fp->models.at(0).body);
+    CHECK(fp2->models.at(0).streamCompressed);
+    CHECK(fp2->models.at(0).streamBytes == fp->models.at(0).streamBytes);
+}
+
+TEST_CASE("PcbLib writer: what cannot be written faithfully is refused by name",
+          "[pcblib][writer]")
+{
+    QByteArray bytes;
+    QString error;
+
+    CHECK_FALSE(writePcbLibBytes({}, bytes, error));
+    CHECK(error.contains(QStringLiteral("at least one")));
+
+    // Two footprints cannot share a storage name.
+    const PcbLibFootprint one = richFootprint();
+    CHECK_FALSE(writePcbLibBytes({one, one}, bytes, error));
+    CHECK(error.contains(QStringLiteral("two footprints")));
+
+    // A region whose HOLES the read result counts but does not carry.
+    {
+        PcbLibFootprint fp = richFootprint();
+        fp.regions[0].holes = 2;
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("hole")));
+    }
+    // A pad with no designator: the reader would rename it '(unnumbered)'.
+    {
+        PcbLibFootprint fp = richFootprint();
+        fp.pads[0].designator.clear();
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("designator")));
+    }
+    // An embedded body without its bytes is a file that lies about itself.
+    {
+        PcbLibFootprint fp = richFootprint();
+        PcbLibModel model;
+        model.name = QStringLiteral("part.STEP");
+        model.id = QStringLiteral("{11111111-2222-3333-4444-555555555555}");
+        model.embedded = true;
+        fp.models.push_back(model);
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("EMBED")));
+    }
+    // A text with no string is dropped by the reader, so it cannot round-trip.
+    {
+        PcbLibFootprint fp = richFootprint();
+        fp.texts[0].text.clear();
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("no string")));
+    }
+    // A name that is not Latin-1 would differ between the record and the
+    // directory, which is exactly the kind of quiet mismatch this refuses.
+    {
+        PcbLibFootprint fp = richFootprint();
+        fp.name = QStringLiteral("Ø60-Ω");
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("Latin-1")));
+    }
+
+    // A footprint whose anchor is not the origin would MOVE: a library states no
+    // anchor, the origin is the frame.
+    {
+        PcbLibFootprint fp = richFootprint();
+        fp.anchor = Vec2d{1.0, 0.0};
+        CHECK_FALSE(writePcbLibBytes({fp}, bytes, error));
+        CHECK(error.contains(QStringLiteral("anchor")));
+    }
+
+    // A REFUSAL LEAVES NO FILE BEHIND.
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("refused.PcbLib"));
+    PcbLibFootprint broken = richFootprint();
+    broken.regions[0].holes = 1;
+    const PcbLibWriteReport report = writePcbLibFile(path, {broken});
+    CHECK_FALSE(report.ok);
+    CHECK_FALSE(report.error.isEmpty());
+    CHECK_FALSE(QFile::exists(path));
 }

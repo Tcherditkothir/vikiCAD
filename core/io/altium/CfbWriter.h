@@ -43,5 +43,12 @@ struct CfbStreamBytes {
 // than the 31 UTF-16 characters the directory can hold).
 bool writeCfb(const std::vector<CfbStreamBytes>& streams, QByteArray& out, QString& error);
 
+// The comparison an MS-CFB directory is SEARCHED with: shorter name first, then
+// the upper-cased UTF-16 name. Exposed because it is also the order a reader
+// gets the entries back in — so a writer that wants its output REPRODUCIBLE
+// (write, read, write again to the same bytes) sorts with this rule rather than
+// keeping a second copy of it.
+int cfbNameCompare(const QString& a, const QString& b);
+
 } // namespace altium
 } // namespace viki

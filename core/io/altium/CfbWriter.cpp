@@ -49,22 +49,6 @@ struct Node {
     quint32 left = kNoEntry, right = kNoEntry, child = kNoEntry;
 };
 
-// The comparison the CFB directory is SEARCHED with: the shorter name first,
-// then the upper-cased UTF-16 name. A tree built on any other order is
-// unreadable by olefile/7-Zip even though it is a valid tree.
-int cfbCompare(const QString& a, const QString& b)
-{
-    if (a.size() != b.size())
-        return a.size() < b.size() ? -1 : 1;
-    for (int i = 0; i < a.size(); ++i) {
-        const ushort ca = a.at(i).toUpper().unicode();
-        const ushort cb = b.at(i).toUpper().unicode();
-        if (ca != cb)
-            return ca < cb ? -1 : 1;
-    }
-    return 0;
-}
-
 // Balanced BST over an already-sorted range: every reader walks the directory
 // as a search tree, and a degenerate chain would work but is a hazard for a
 // recursive walker. All nodes are BLACK (named in the header).
@@ -80,6 +64,22 @@ int buildTree(std::vector<Node>& nodes, QVector<int>& ids, int lo, int hi)
 }
 
 } // namespace
+
+// The comparison the CFB directory is SEARCHED with: the shorter name first,
+// then the upper-cased UTF-16 name. A tree built on any other order is
+// unreadable by olefile/7-Zip even though it is a valid tree.
+int cfbNameCompare(const QString& a, const QString& b)
+{
+    if (a.size() != b.size())
+        return a.size() < b.size() ? -1 : 1;
+    for (int i = 0; i < a.size(); ++i) {
+        const ushort ca = a.at(i).toUpper().unicode();
+        const ushort cb = b.at(i).toUpper().unicode();
+        if (ca != cb)
+            return ca < cb ? -1 : 1;
+    }
+    return 0;
+}
 
 bool writeCfb(const std::vector<CfbStreamBytes>& streams, QByteArray& out, QString& error)
 {
@@ -246,7 +246,7 @@ bool writeCfb(const std::vector<CfbStreamBytes>& streams, QByteArray& out, QStri
             continue;
         QVector<int> ids = n.children;
         std::sort(ids.begin(), ids.end(), [&nodes](int a, int b) {
-            return cfbCompare(nodes[size_t(a)].name, nodes[size_t(b)].name) < 0;
+            return cfbNameCompare(nodes[size_t(a)].name, nodes[size_t(b)].name) < 0;
         });
         n.child = quint32(buildTree(nodes, ids, 0, ids.size() - 1));
     }

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **A `.PcbLib` can be WRITTEN: the Altium gateway now runs both ways (LIB-3, card `t_fef5ce0b`).**
+  `core/io/altium/PcbLibWriter.{h,cpp}` turns the reader's own result back into a library, and
+  `EXPORTPCBLIB <out.PcbLib> [name …]` (or a folder: one `<NAME>.PcbLib` per pattern) writes the
+  native `share/footprints` blocks through the inverse bridge `pcbLibFootprintFromBlock` — pads
+  recovered by `pcb::padFrame`, the inverse of `pcbGeometry`, never a private copy of the numbers.
+  Each record is written at exactly the length the reader states (arc 45 bytes, track 33, text 35,
+  fill 37, pad 110 — or 120 when the pad states a hole rotation and a layer range —, region
+  22 + ring, model 22 + properties); the bytes the reader does not decode are ZERO, and what cannot
+  be stated faithfully is REFUSED by name (a region that counts holes, an embedded 3D body without
+  its bytes, a pad with no designator, a name that is not Latin-1 or is duplicated, `|` inside a
+  property field, an empty library) — a refusal writes no file. The library is written in CONTAINER
+  order (`altium::cfbNameCompare`, now the single definition of the MS-CFB search rule), which makes
+  the output a FIXED POINT: the file is re-read after writing and written again, and the command
+  reports success only when the bytes match. `pcbLibFootprintDigest` states a footprint's identity
+  at the format's own resolution (1 nm, 1e-4 degree) and `pcbLibFootprintDigestLines` says which
+  field moved; the read result now also carries the 3D body's bytes (`PcbLibModel::body`) so a
+  copied library keeps the vendor's STEP stream instead of a reference to nothing. Measured:
+  `SOT230P700X180-4N` read from `LDL1117S50R_.IntLib` (sha256 `7299eeea…c55`), written to a new
+  `.PcbLib`, read again → **same digest** (`a8929543…bf57b`), 4 pads at 1 nm, same height and
+  courtyard, body byte-identical; `R_0603` and `SOT23` exported from `share/footprints` and verified
+  (7-Zip reads the produced container: 10 streams). Suite 860/856/4/26 177 in Debug and
+  `ctest` Release 860/860; `PCBDRC` on
+  `S5M0PCBA1` unchanged (width 400 objects / 0 violation, clearance 1110 objects / 259 066 pairs /
+  0 violation).
+
 - **`comp.add` applies: a schematic part is poured onto the board from its Altium footprint
   (PCB-ECO3-applique, card `t_b2749249`).** The one ECO entry that could never be applied now is.
   `ECODIFF <sch> LIB <file.PcbLib|.IntLib> [AT <x>,<y> [ROT <deg>]]` names the footprint library and
