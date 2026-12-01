@@ -86,6 +86,15 @@ struct FillResult {
     // itself (counted, and named in `notes`). A pour plane over a routed area is
     // exactly this, so it is a number a caller can report, not a silent clip.
     int carvedCopper = 0;
+    // The work the subtractor did, counted because "the fill got faster" is a
+    // claim a proof has to READ, not believe (PCB-FILL-SPEED): `obstacles` is the
+    // number of tool faces the outline was cut against (an obstacle's own face
+    // plus one capsule per edge, each grown by the clearance), `booleanOps` the
+    // number of boolean operations they cost. Subtracting one tool at a time is
+    // `booleanOps == obstacles`; grouping tools whose boxes do not overlap into
+    // one compound is what makes the count fall.
+    int obstacles = 0;
+    int booleanOps = 0;
 };
 
 // The pure geometry, exposed so a test can ask the fill without writing: the
