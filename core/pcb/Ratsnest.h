@@ -4,6 +4,7 @@
 #include <QString>
 #include <QStringList>
 
+#include <memory>
 #include <vector>
 
 #include "doc/Document.h"
@@ -88,9 +89,85 @@ struct RatsnestReport {
     QStringList warnings;
 };
 
+// PCB-UX1 — THE PENDING PLACEMENT.
+//
+// A drag is a PLAN before it is a mutation (pcb/Drag.h): while the hand moves a
+// part, the document still holds the old geometry, so a ratsnest computed from
+// the document alone ends its lines where the part USED to be. That is exactly
+// the practitioner's complaint — « le ratsnest ne bouge pas sous ses yeux » —
+// and it is the information that drives the placement.
+//
+// A move says what the preview shows for one entity, in the same terms as
+// pcb::DragItem: a translation (the whole object, polyline empty) or a new
+// vertex ring (a track whose shape changes). The ratsnest of the preview is the
+// ratsnest of that geometry, computed by the same code, so the edges cannot
+// disagree with where the copper will land.
+struct RatsnestMove {
+    EntityId id = kInvalidEntityId;
+    Vec2d delta;
+    std::vector<Vec2d> polyline; // non-empty: replaces the ring (a track's new shape)
+};
+
 // The whole board. `netFilter` empty = every net; a name restricts the work to
 // that net (the report then carries that one net even when it is complete).
-RatsnestReport computeRatsnest(const Document& doc, const QString& netFilter = QString());
+// `moves` empty = the document as it is; non-empty = the geometry the preview
+// shows, entities not named being left alone.
+RatsnestReport computeRatsnest(const Document& doc, const QString& netFilter = QString(),
+                               const std::vector<RatsnestMove>& moves = {});
+
+// PCB-UX1 — THE LIVE RATSNEST.
+//
+// On a board that is being placed, the full recompute is NOT a frame: measured
+// 2026-12-01 in release, one computeRatsnest costs ~38 ms on S5M0PCBA1 (685
+// copper objects) and ~145 ms on W0010P_V0 (4 773 objects, 219 nets). Repainting
+// that on every mouse move is impossible, and recomputing it after every
+// gesture stalls the hand.
+//
+// The connectivity of one net depends on that net's copper ONLY (two nets are
+// never joined — that is A1's contract), so the answer is kept PER NET and a
+// net is recomputed only when its own copper changed. A part moved by one grid
+// step touches a handful of nets; the rest of the board is reused as it was.
+//
+// `update()` is the committed board (the canvas calls it when the document
+// changed); `preview()` is a pending placement and is RETURNED, never stored —
+// a preview must not become the answer. Both are timed, and both are exact:
+// the test compares their digest with a full computeRatsnest on the same
+// geometry, so the incremental path can never be "fast and wrong".
+class RatsnestCache {
+public:
+    RatsnestCache();
+    ~RatsnestCache();
+    RatsnestCache(const RatsnestCache&) = delete;
+    RatsnestCache& operator=(const RatsnestCache&) = delete;
+
+    // Brings the report up to date. Returns true when the answer changed (a net
+    // was recomputed, appeared or vanished) — false means nothing the ratsnest
+    // depends on moved, and the previous report still stands.
+    bool update(const Document& doc);
+
+    // The report the PREVIEW would show: the moves applied, the nets they touch
+    // recomputed, every other net reused from the cache. Never stored.
+    RatsnestReport preview(const Document& doc, const std::vector<RatsnestMove>& moves);
+
+    const RatsnestReport& report() const { return m_report; }
+    bool built() const { return m_built; }
+
+    // Proof material. `lastUpdateMicros` is the cost of the last CALL (a no-op
+    // refresh is the price of asking the document what changed, not the price of
+    // thinking); the last* trio describes the last call that actually computed.
+    qint64 lastUpdateMicros = 0;  // the WHOLE call
+    qint64 lastCollectMicros = 0; // the board read alone: the floor every refresh pays
+    int lastNetsRecomputed = 0;
+    int lastNetsTotal = 0;
+    int lastObjects = 0;
+    bool lastRescan = false; // the first build, or something the cache could not reuse
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> m_impl;
+    RatsnestReport m_report;
+    bool m_built = false;
+};
 
 // Human lines: counters, digest, then NET <name> groups/edges and one line per
 // edge with both ends, the length and the layer — exactly what the canvas paints.

@@ -2596,6 +2596,34 @@ tracks, 223 pads, 36 components), 5 samples each:
 | object family off (tracks) — 9.3 ms of it | **9.3 ms** |
 | Top Overlay alone (105 of 1657 objects) | **4.4 ms** |
 
+**The ratsnest is LIVE — and `query ui` says what it cost.**
+
+`query ui` publishes `result.ratsnest`:
+
+```sh
+$CLI connect query ui | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["ratsnest"])'
+# {"visible":true,"preview":false,"pending":false,"edges":0,"nets":32,"incomplete":0,
+#  "digest":"sha256:e3b0c442…","micros":3178,"collectMicros":2983,"netsRecomputed":0,
+#  "netsTotal":32,"objects":685,"rescan":false,"pauseMs":40}
+```
+
+`preview:true` means the answer on screen is the **pending placement** (the plan the release
+will write), not the committed board; `pending:true` means a plan is in flight. `micros` is the
+cost of the last refresh and `collectMicros` the part of it that is only reading the board — the
+floor every refresh pays. `netsRecomputed` vs `netsTotal` is the whole point of the cache: a moved
+part redraws a handful of nets, not the board.
+
+While the hand drags, the preview is recomputed **on a pause** (`pauseMs`, 40 ms: each pointer move
+restarts the timer), never on a pixel. On release (or `UNDO`) the preview is dropped and the
+committed answer takes over. `scripts/pcb-ux1-ratsnest-live.sh` proves the whole chain with real
+X11 mouse gestures: during the pause the published digest is EXACTLY the one the board publishes
+once the plan is written, and `UNDO` brings the original digest back.
+
+Cost on S5M0PCBA1 (32 nets, 685 copper objects, release): full `computeRatsnest` **36 ms**, board
+read alone **2.6 ms**, incremental refresh after a drag **5.9 ms** (31.5 ms when the moved part sits
+on GND, the big net with the pour). On W0010P_V0 (219 nets, 4773 copper objects): full recompute
+**145 ms**, board read alone **13 ms**.
+
 **Fidelity against the plot.** `scripts/pcb-canvas-fidelity.py` compares one
 NAMED landmark in the canvas PIXELS with the Gerber's ink corner for the same
 text (the Gerber side comes from `scripts/pcb-silk-alignment.py`'s frame fit,

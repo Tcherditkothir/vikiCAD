@@ -6,6 +6,7 @@
 #include <QStringList>
 
 #include <algorithm>
+#include <chrono>
 #include <vector>
 
 #include "cmd/CommandProcessor.h"
@@ -13,6 +14,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "io/PcbDocIo.h"
+#include "pcb/Drag.h"
 #include "pcb/Drc.h"
 #include "pcb/Ratsnest.h"
 #include "pcb/Route.h"
@@ -567,4 +569,275 @@ TEST_CASE("ratsnest: the colours are a function of the net name, stable across s
     }
     // Distinct nets of one real board do not collapse onto one colour.
     CHECK(pcb::ratsnestColor(QStringLiteral("GND")) != pcb::ratsnestColor(QStringLiteral("MCLR")));
+}
+
+
+// ------------------------------------------------------- PCB-UX1, the live half
+
+// The practitioner's friction (card V1, 2026-11-30): « le ratsnest ne bouge pas
+// sous ses yeux » — five parts placed, and the lines that decide where the next
+// one goes stay where they were until the file is reopened.
+//
+// Three claims, each one built so it can FAIL:
+//
+//   * the answer follows the BOARD, with no click, no fit, no reopen: after a
+//     gesture the cached report is the report of the new geometry;
+//   * it follows the HAND before the write: a PENDING placement (pcb::RatsnestMove)
+//     gives the same digest a full computation of that geometry gives — the canvas
+//     paints the truth about where the copper is going, not an approximation;
+//   * it is the SAME answer a full recompute gives — an incremental path that is
+//     fast and wrong would be worse than a slow one — and only the nets whose
+//     copper moved are redone (one net here, not the two of the board).
+TEST_CASE("ratsnest live: a moved part enters the display without a click, and UNDO puts it back",
+          "[pcb][ux1][ratsnest]")
+{
+    Document doc;
+    doc.beginTransaction(QStringLiteral("board"));
+    copperLayer(doc, QStringLiteral("PCB_Cu_Top"), 1);
+
+    // Net N1: R1.1 and R2.1, half joined by a track — two islands, one 5 mm edge.
+    // Net N2: two pads and nothing between them — one edge that must NOT be
+    // recomputed when N1 moves. That is the whole point of a per-net cache.
+    addRectPad(doc, {0, 0}, 1.0, 1, QStringLiteral("N1"), QStringLiteral("R1"),
+               QStringLiteral("1"));
+    addRectPad(doc, {10, 0}, 1.0, 1, QStringLiteral("N1"), QStringLiteral("R2"),
+               QStringLiteral("1"));
+    addTrack(doc, {0, 0}, {5, 0}, 0.2, 1, QStringLiteral("N1"));
+    addRectPad(doc, {0, 5}, 1.0, 1, QStringLiteral("N2"), QStringLiteral("R3"),
+               QStringLiteral("1"));
+    addRectPad(doc, {10, 5}, 1.0, 1, QStringLiteral("N2"), QStringLiteral("R4"),
+               QStringLiteral("1"));
+    doc.commitTransaction();
+
+    pcb::RatsnestCache cache;
+    CHECK(cache.update(doc));
+    const pcb::RatsnestReport base = cache.report();
+    CHECK(base.nets == 2);
+    CHECK(base.edges == 2);
+    CHECK(cache.lastNetsRecomputed == 2);
+    CHECK(cache.lastRescan); // the first answer is a full build, and it says so
+    // The cache and a full computation are one answer, not two.
+    CHECK(base.digest == pcb::computeRatsnest(doc).digest);
+
+    // A refresh that finds nothing new recomputes NOTHING and keeps the answer.
+    CHECK_FALSE(cache.update(doc));
+    CHECK(cache.lastNetsRecomputed == 0);
+    CHECK(cache.report().digest == base.digest);
+
+    // ---- the PENDING placement: what the canvas paints while the hand moves R2.
+    // The moves are exactly what CanvasWidget::refreshDragRatsnest builds from the
+    // plan pcb/Drag.h produced, so this is the canvas's own path.
+    std::vector<pcb::RatsnestMove> moves;
+    {
+        const pcb::DragPlan plan =
+            pcb::planComponentDrag(doc, QStringLiteral("R2"), {10, 0}, {9, 0});
+        REQUIRE(plan.ok);
+        for (const pcb::DragItem& item : plan.items) {
+            pcb::RatsnestMove m;
+            m.id = item.id;
+            m.polyline = item.polyline;
+            if (m.polyline.empty())
+                m.delta = plan.delta;
+            moves.push_back(std::move(m));
+        }
+    }
+    REQUIRE(moves.size() == 1); // R2 is one pad and nothing else on this toy board
+    const pcb::RatsnestReport shown = cache.preview(doc, moves);
+    CHECK(shown.edges == 2);
+    // The preview is the truth about that geometry: a full computation with the
+    // same moves gives the same digest.
+    CHECK(shown.digest == pcb::computeRatsnest(doc, QString(), moves).digest);
+    // ... and it is NOT the committed answer: the line moved with the hand.
+    CHECK(shown.digest != base.digest);
+    // The cache's own answer did not become the preview (a preview must never be
+    // stored as the board's state).
+    CHECK(cache.report().digest == base.digest);
+    // The previews of a net nobody touched are reused, not recomputed.
+    CHECK(cache.lastNetsRecomputed == 1);
+
+    // ---- the WRITE: R2.1 lands on the track's end, so N1 is complete.
+    const pcb::DragPlan plan =
+        pcb::planComponentDrag(doc, QStringLiteral("R2"), {10, 0}, {5, 0});
+    REQUIRE(plan.ok);
+
+    // BEFORE writing: the preview of THAT plan. It must be the answer the board
+    // will give once the plan is written — the invariant the canvas relies on, and
+    // the one a measured GUI run broke (a shifted pad whose segments had not been
+    // rebuilt answered "still connected" in the preview and "1 edge" once written).
+    std::vector<pcb::RatsnestMove> planMoves;
+    for (const pcb::DragItem& item : plan.items) {
+        pcb::RatsnestMove m;
+        m.id = item.id;
+        m.polyline = item.polyline;
+        if (m.polyline.empty())
+            m.delta = plan.delta;
+        planMoves.push_back(std::move(m));
+    }
+    const pcb::RatsnestReport promised = cache.preview(doc, planMoves);
+    CHECK(promised.edges == 1); // seen before it is written
+
+    const pcb::DragOutcome out = pcb::performDrag(doc, plan, false);
+    REQUIRE(out.plan.ok);
+
+    // No click, no fit, no reopen: one refresh and the display is the board.
+    CHECK(cache.update(doc));
+    CHECK(cache.lastNetsRecomputed == 1); // N2 was not touched, so it was not redone
+    CHECK(cache.report().edges == 1);
+    CHECK(cache.report().digest != base.digest);
+    CHECK(cache.report().digest == pcb::computeRatsnest(doc).digest);
+    // The promise and the delivery are one answer.
+    CHECK(cache.report().digest == promised.digest);
+    CHECK(cache.report().edges == promised.edges);
+    const pcb::RatsnestNet* n2 = netOf(cache.report(), QStringLiteral("N2"));
+    REQUIRE(n2 != nullptr);
+    CHECK(n2->edges == 1); // the untouched net kept exactly its own answer
+
+    // ---- ONE UNDO, and the identical ratsnest comes back.
+    REQUIRE_FALSE(doc.undo().isEmpty());
+    CHECK(cache.update(doc));
+    CHECK(cache.lastNetsRecomputed == 1);
+    CHECK(cache.report().edges == base.edges);
+    CHECK(cache.report().digest == base.digest); // bit for bit, not "about right"
+    CHECK(cache.report().digest == pcb::computeRatsnest(doc).digest);
+
+    // A1's digest contract survives the cache: three requests, one answer.
+    const QString settled = cache.report().digest;
+    cache.update(doc);
+    cache.update(doc);
+    CHECK(cache.report().digest == settled);
+}
+
+// On the REAL board. S5M0PCBA1 is fully routed, so its ratsnest is empty: moving
+// a part leaves its tracks behind, and the nets the part owns split into two
+// islands each — the missing connections APPEAR, which is exactly what the
+// draughtsman needs to see while placing. The case also pins the cost claim: the
+// incremental refresh redoes a handful of nets, not the board's thirty-two.
+TEST_CASE("ratsnest live on S5M0PCBA1: a part dragged by one grid enters the display, UNDO empties it",
+          "[pcb][ux1][ratsnest][board]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+
+    pcb::RatsnestCache cache;
+    CHECK(cache.update(doc));
+    const pcb::RatsnestReport asRouted = cache.report();
+    REQUIRE(asRouted.nets == 32);
+    REQUIRE(asRouted.edges == 0); // the board is fully routed on this model
+    CHECK(cache.lastNetsRecomputed == 32);
+    CHECK(asRouted.digest == pcb::computeRatsnest(doc).digest);
+
+    // A part with pads on two nets: R104, read on the board, never hard-coded.
+    std::vector<pcb::BoardComponent> comps = pcb::boardComponents(doc);
+    const pcb::BoardComponent* part = pcb::findComponent(comps, QStringLiteral("R104"));
+    REQUIRE(part != nullptr);
+    REQUIRE(part->entities.size() >= 2);
+
+    // One grid step: 1.27 mm (50 mil). The pads leave their tracks, the tracks do
+    // not follow — so both of the part's nets become two islands.
+    const pcb::DragPlan plan =
+        pcb::planComponentDrag(doc, QStringLiteral("R104"), {0, 0}, {1.27, 0});
+    REQUIRE(plan.ok);
+    const pcb::DragOutcome out = pcb::performDrag(doc, plan, false);
+    REQUIRE(out.plan.ok);
+
+    CHECK(cache.update(doc));
+    const pcb::RatsnestReport moved = cache.report();
+    CHECK(moved.edges >= 1);
+    CHECK(moved.incompleteNets >= 1);
+    CHECK(moved.digest != asRouted.digest);
+    // The incremental answer is a full answer: same digest as computing from
+    // scratch on the board that is now in memory.
+    CHECK(moved.digest == pcb::computeRatsnest(doc).digest);
+    // The cost claim, as a bound rather than an opinion: a handful of nets, not 32.
+    CHECK(cache.lastNetsRecomputed >= 1);
+    CHECK(cache.lastNetsRecomputed <= 4);
+    CHECK(cache.lastNetsRecomputed < cache.lastNetsTotal);
+
+    // ONE UNDO puts the board — and its ratsnest — back where it was.
+    REQUIRE_FALSE(doc.undo().isEmpty());
+    CHECK(cache.update(doc));
+    CHECK(cache.report().edges == 0);
+    CHECK(cache.report().digest == asRouted.digest);
+    CHECK(cache.report().digest == pcb::computeRatsnest(doc).digest);
+}
+
+// NOT run by default (`[.]` hides it): a measurement, not a claim.
+//   ./build/debug/tests/vikicad-tests "[.bench-live]"
+TEST_CASE("bench: what a live ratsnest refresh costs on S5M0PCBA1", "[.bench-live]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine");
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+
+    using clock = std::chrono::steady_clock;
+    const auto ms = [](clock::time_point a, clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    };
+
+    pcb::RatsnestCache cache;
+    auto t0 = clock::now();
+    cache.update(doc);
+    auto t1 = clock::now();
+    WARN("full build (32 nets, 685 objects): " << ms(t0, t1) << " ms");
+    t0 = clock::now();
+    cache.update(doc);
+    t1 = clock::now();
+    WARN("no-op refresh (collect only): " << ms(t0, t1) << " ms");
+    t0 = clock::now();
+    pcb::computeRatsnest(doc);
+    t1 = clock::now();
+    WARN("computeRatsnest (reference, full): " << ms(t0, t1) << " ms");
+
+    const pcb::DragPlan plan =
+        pcb::planComponentDrag(doc, QStringLiteral("R104"), {0, 0}, {1.27, 0});
+    REQUIRE(plan.ok);
+    REQUIRE(pcb::performDrag(doc, plan, false).plan.ok);
+    t0 = clock::now();
+    cache.update(doc);
+    t1 = clock::now();
+    WARN("incremental refresh after the drag (" << cache.lastNetsRecomputed << " net(s)): "
+         << ms(t0, t1) << " ms");
+
+    // the same for the preview of a pending plan, on the board as it is now
+    std::vector<pcb::RatsnestMove> moves;
+    const pcb::DragPlan p2 =
+        pcb::planComponentDrag(doc, QStringLiteral("R105"), {0, 0}, {1.27, 0});
+    for (const pcb::DragItem& item : p2.items) {
+        pcb::RatsnestMove m;
+        m.id = item.id;
+        m.polyline = item.polyline;
+        if (m.polyline.empty())
+            m.delta = p2.delta;
+        moves.push_back(std::move(m));
+    }
+    t0 = clock::now();
+    cache.preview(doc, moves);
+    t1 = clock::now();
+    WARN("preview of a pending placement (" << cache.lastNetsRecomputed << " net(s)): "
+         << ms(t0, t1) << " ms");
+
+    // The case the GUI harness drives: C1, whose pads sit on GND (the big net,
+    // with the pour) and V_batt. Its nets are the ones a refresh actually pays for.
+    doc.undo();
+    cache.update(doc);
+    const pcb::DragPlan p3 =
+        pcb::planComponentDrag(doc, QStringLiteral("C1"), {0, 0}, {2.54, 0});
+    REQUIRE(p3.ok);
+    REQUIRE(pcb::performDrag(doc, p3, false).plan.ok);
+    t0 = clock::now();
+    cache.update(doc);
+    t1 = clock::now();
+    WARN("incremental refresh after C1 (2.54 mm, " << cache.lastNetsRecomputed
+         << " net(s), GND included): " << ms(t0, t1) << " ms -> edges "
+         << cache.report().edges);
+    t0 = clock::now();
+    cache.update(doc);
+    t1 = clock::now();
+    WARN("a second call on the SAME state: " << ms(t0, t1) << " ms");
 }

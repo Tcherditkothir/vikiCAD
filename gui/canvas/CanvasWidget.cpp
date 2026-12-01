@@ -16,6 +16,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QTimer>
 #include <QWheelEvent>
 
 #include "cmd/Keymap.h"
@@ -44,6 +45,14 @@ const QColor kHover(255, 255, 255); // E2: the object a click would grab
 // PCB-A3: a drag the shared rule REFUSED (moving this segment would detach a net)
 // — painted in the alert colour, so the hand sees the refusal before letting go.
 const QColor kRefused(235, 82, 82);
+
+// PCB-UX1 — how long the pointer must hold still before the ratsnest of a
+// drag is recomputed. This is the measured answer to « rafraîchir pendant les
+// pauses du geste, pas à chaque pixel de souris »: a refresh costs the whole
+// board's collection (2 ms on S5M0PCBA1, 13 ms on W0010P_V0) plus the nets the
+// part actually touches, so it is worth a pause, not a pixel. 40 ms is under the
+// eye's ~100 ms and well over one frame, so a moving hand never pays for it.
+constexpr int kRatsnestPauseMs = 40;
 } // namespace
 
 CanvasWidget::CanvasWidget(QWidget* parent)
@@ -63,7 +72,7 @@ void CanvasWidget::attach(Document* doc, CommandProcessor* processor, SelectionS
         m_doc->addChangeListener([this] { markDocumentDirty(); });
     m_staticDirty = true;
     m_ratsnestDirty = true;
-    m_ratsnestComputed = false; // another document, another answer
+    m_previewValid = false; // another document, another answer
     update();
 }
 
@@ -239,8 +248,22 @@ void CanvasWidget::updateObjectDrag()
     m_drag.delta = delta;
     if (!m_drag.moved && (m_cursorPx - m_drag.pressPx).manhattanLength() >= 4.0)
         m_drag.moved = true;
-    if (m_drag.moved)
+    if (m_drag.moved) {
         m_drag.plan = dragPlanFor(m_drag.from, m_drag.to);
+        // PCB-UX1 — the ratsnest follows the hand, on the PAUSE and not on the
+        // pixel: each move restarts the timer, so what pays for a refresh is the
+        // moment the pointer holds still (kRatsnestPauseMs), which is also the
+        // moment the eye reads the lines.
+        if (m_drag.plan.ok && !m_drag.plan.items.empty()) {
+            if (!m_ratsnestTimer) {
+                m_ratsnestTimer = new QTimer(this);
+                m_ratsnestTimer->setSingleShot(true);
+                connect(m_ratsnestTimer, &QTimer::timeout, this,
+                        [this] { refreshDragRatsnest(); });
+            }
+            m_ratsnestTimer->start(kRatsnestPauseMs);
+        }
+    }
 }
 
 void CanvasWidget::finishObjectDrag(bool commit)
@@ -249,6 +272,9 @@ void CanvasWidget::finishObjectDrag(bool commit)
         return;
     const ObjectDrag d = m_drag;
     m_drag = ObjectDrag{};
+    // PCB-UX1 — the preview dies with the gesture, whether it was written or
+    // dropped: what stays on screen must be the board as it IS.
+    dropDragRatsnest();
     if (!commit || !m_doc) {
         update();
         return;
@@ -458,14 +484,88 @@ void CanvasWidget::setHighlightedNet(const QString& net)
     update(); // the extinction of the other nets is a repaint, not a rebuild
 }
 
+// PCB-UX1 — the committed report, brought up to date. The cache recomputes only
+// the nets whose copper changed, which is what makes "the ratsnest is current
+// after a gesture" affordable: a full recompute is 38 ms on S5M0PCBA1 and 145 ms
+// on W0010P_V0 (measured in release, docs/DEVLOG.md), a per-net refresh of the
+// two or three nets a moved part touches is one to two orders of magnitude less.
 const pcb::RatsnestReport& CanvasWidget::ratsnest()
 {
-    if (m_ratsnestDirty || !m_ratsnestComputed) {
-        m_ratsnest = m_doc ? pcb::computeRatsnest(*m_doc) : pcb::RatsnestReport{};
+    if (!m_doc)
+        return m_emptyRatsnest;
+    if (m_ratsnestDirty || !m_ratsnestCache.built()) {
+        m_ratsnestCache.update(*m_doc);
         m_ratsnestDirty = false;
-        m_ratsnestComputed = true;
     }
-    return m_ratsnest;
+    return m_ratsnestCache.report();
+}
+
+// What the canvas PAINTS: the preview of a pending placement while the hand is
+// moving a part, the committed answer otherwise. One function, so the picture and
+// `query ui` cannot be two opinions about which one is on screen.
+const pcb::RatsnestReport& CanvasWidget::shownRatsnest()
+{
+    if (m_previewValid && m_drag.active && m_drag.moved && m_drag.plan.ok
+        && !m_drag.plan.items.empty())
+        return m_previewRatsnest;
+    return ratsnest();
+}
+
+// The preview: the plan the release WILL write, turned into the geometry the
+// ratsnest is measured on. A translation carries every entity of the plan; a
+// track whose shape changes carries its new ring (pcb::DragItem says which).
+void CanvasWidget::refreshDragRatsnest()
+{
+    if (!m_doc || !m_drag.active || !m_drag.moved || !m_drag.plan.ok
+        || m_drag.plan.items.empty())
+        return;
+    std::vector<pcb::RatsnestMove> moves;
+    moves.reserve(m_drag.plan.items.size());
+    for (const pcb::DragItem& item : m_drag.plan.items) {
+        pcb::RatsnestMove m;
+        m.id = item.id;
+        m.polyline = item.polyline;
+        if (m.polyline.empty())
+            m.delta = m_drag.plan.delta;
+        moves.push_back(std::move(m));
+    }
+    m_previewRatsnest = m_ratsnestCache.preview(*m_doc, moves);
+    m_previewValid = true;
+    update(); // the pending answer is on screen now, not at the next click
+}
+
+void CanvasWidget::dropDragRatsnest()
+{
+    if (m_ratsnestTimer)
+        m_ratsnestTimer->stop();
+    if (!m_previewValid && m_previewRatsnest.edges == 0)
+        return;
+    m_previewValid = false;
+    m_previewRatsnest = pcb::RatsnestReport{};
+    update();
+}
+
+QJsonObject CanvasWidget::ratsnestJson()
+{
+    const pcb::RatsnestReport& rep = shownRatsnest();
+    QJsonObject o;
+    o[QStringLiteral("visible")] = m_ratsnestVisible;
+    o[QStringLiteral("preview")] = m_previewValid && m_drag.active;
+    o[QStringLiteral("edges")] = rep.edges;
+    o[QStringLiteral("nets")] = rep.nets;
+    o[QStringLiteral("incomplete")] = rep.incompleteNets;
+    o[QStringLiteral("digest")] = rep.digest;
+    // The cost of the last refresh — the number the "live" claim rests on.
+    o[QStringLiteral("micros")] = double(m_ratsnestCache.lastUpdateMicros);
+    o[QStringLiteral("collectMicros")] = double(m_ratsnestCache.lastCollectMicros);
+    o[QStringLiteral("netsRecomputed")] = m_ratsnestCache.lastNetsRecomputed;
+    o[QStringLiteral("netsTotal")] = m_ratsnestCache.lastNetsTotal;
+    o[QStringLiteral("objects")] = m_ratsnestCache.lastObjects;
+    o[QStringLiteral("rescan")] = m_ratsnestCache.lastRescan;
+    o[QStringLiteral("pending")] = m_drag.active && m_drag.moved && m_drag.plan.ok
+                                   && !m_drag.plan.items.empty();
+    o[QStringLiteral("pauseMs")] = kRatsnestPauseMs;
+    return o;
 }
 
 // PCB-A1 — the edges the board still misses, over the copper.
@@ -483,7 +583,11 @@ void CanvasWidget::drawRatsnest(QPainter& painter)
 {
     if (!m_ratsnestVisible || !m_doc)
         return;
-    const pcb::RatsnestReport& rep = ratsnest();
+    drawRatsnestReport(painter, shownRatsnest());
+}
+
+void CanvasWidget::drawRatsnestReport(QPainter& painter, const pcb::RatsnestReport& rep)
+{
     if (rep.edges == 0)
         return;
 

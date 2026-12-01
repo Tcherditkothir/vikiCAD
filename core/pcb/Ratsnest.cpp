@@ -9,6 +9,7 @@
 
 #include <QColor>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QJsonArray>
 
 #include "doc/Entities.h"
@@ -165,10 +166,17 @@ struct Collected {
     QStringList warnings;
 };
 
-Collected collect(const Document& doc)
+Collected collect(const Document& doc, const std::vector<RatsnestMove>& moves = {})
 {
     Collected c;
     std::set<int> copperLayers;
+
+    const auto findMove = [&moves](EntityId id) -> const RatsnestMove* {
+        for (const RatsnestMove& m : moves)
+            if (m.id == id)
+                return &m;
+        return nullptr;
+    };
 
     for (const EntityId id : doc.drawOrder()) {
         const Entity* e = doc.entity(id);
@@ -199,31 +207,59 @@ Collected collect(const Document& doc)
         it.rawLayer = x.value(QStringLiteral("pcb.layer")).toInt(0);
         it.viaLayers = x.value(QStringLiteral("pcb.via_layers")).toString();
 
+        bool closedRing = false;
         if (const auto* circ = dynamic_cast<const CircleEntity*>(e)) {
             it.disk = true;
             it.center = circ->center();
             it.radius = circ->radius();
             it.pts.push_back(it.center);
         } else if (const auto* p = dynamic_cast<const PolylineEntity*>(e)) {
-            const bool closed = p->isClosed();
+            closedRing = p->isClosed();
             for (const PolyVertex& v : p->vertices())
                 it.pts.push_back(v.pos);
             if (it.pts.size() < 2)
                 continue;
-            it.filled = closed && p->width() <= 0.0;
+            it.filled = closedRing && p->width() <= 0.0;
             if (!it.filled)
                 it.radius = p->width() / 2.0;
-            it.segs = segmentsOf(it.pts, closed);
+            it.segs = segmentsOf(it.pts, closedRing);
             if (it.segs.empty())
                 continue;
         } else {
             continue; // not a shape this model knows how to measure
         }
+
+        // PCB-UX1 — the PENDING PLACEMENT, applied here and nowhere else: the
+        // object's copper is moved exactly as the preview shows it, so every
+        // later step (touching, anchors, edges) is computed on the geometry the
+        // hand is about to write. The document is never touched.
+        if (!moves.empty()) {
+            if (const RatsnestMove* mv = findMove(id)) {
+                if (!mv->polyline.empty()) {
+                    it.pts = mv->polyline;
+                    it.segs = segmentsOf(it.pts, closedRing);
+                    if (it.segs.empty())
+                        continue;
+                } else {
+                    for (Vec2d& p : it.pts)
+                        p = Vec2d{p.x + mv->delta.x, p.y + mv->delta.y};
+                    if (it.disk)
+                        it.center = it.pts.front();
+                    // The SEGMENTS are the copper `touches` and `closestPair` measure:
+                    // shifting the vertices without rebuilding them would leave the
+                    // preview's pad at its OLD place while the edge landed at the new
+                    // one — measured 2026-12-01: a pad dragged 10 mm off its track
+                    // still answered "connected" in the preview and "1 edge" once
+                    // written. One geometry, one reconstruction.
+                    it.segs = segmentsOf(it.pts, closedRing);
+                }
+            }
+        }
         // The anchor: a pad / via / fill is a TERMINAL, and its ratsnest edge lands
         // on its centre (bounding-box centre: exact for a rectangle, a circle and
         // a stadium, and never dependent on how the outline was flattened). A
-        // track and a pour have no terminal, so their edge lands on the nearest
-        // point of their spine / outline.
+        // track and a pour have no terminal, so its edge lands on the nearest
+        // point of its spine / outline.
         if (!it.disk
             && (it.role == QLatin1String("pad") || it.role == QLatin1String("fill")
                 || it.role == QLatin1String("via"))) {
@@ -514,170 +550,217 @@ private:
 
 // ---------------------------------------------------------------- the report
 
-RatsnestReport computeRatsnest(const Document& doc, const QString& netFilter)
+namespace {
+
+// PCB-UX1 — ONE NET'S ANSWER, and enough to decide whether it must be redone.
+//
+// The connectivity of a net depends on that net's own copper and on nothing
+// else (two different nets are never joined — A1's contract, proven by a test).
+// So a net is the unit of caching, and its validity is a hash of the geometry it
+// was computed from: an entity moved, added or removed inside the net changes
+// the hash; a net nobody touched keeps its answer.
+struct NetResult {
+    RatsnestNet net;
+    QStringList digestLines;
+    int padsThroughPour = 0;
+    bool sawPour = false;
+    quint64 signature = 0;
+};
+
+// What a recompute has to notice, and nothing else: every field that enters
+// `touches`, `closestPair` or the report. The entity id is deliberately NOT in
+// it — a rebuilt document renumbers ids, and that is not a change of copper.
+quint64 signatureOf(const std::vector<const Item*>& items)
+{
+    quint64 h = 1469598103934665603ULL; // FNV-1a, 64 bit
+    const auto mix = [&h](const void* data, size_t bytes) {
+        const auto* p = static_cast<const unsigned char*>(data);
+        for (size_t i = 0; i < bytes; ++i) {
+            h ^= p[i];
+            h *= 1099511628211ULL;
+        }
+    };
+    for (const Item* it : items) {
+        const QByteArray key = it->key.toUtf8();
+        mix(key.constData(), size_t(key.size()));
+        const QByteArray via = it->viaLayers.toUtf8();
+        mix(via.constData(), size_t(via.size()));
+        mix(&it->radius, sizeof(double));
+        mix(&it->rawLayer, sizeof(int));
+        for (const int l : it->layers)
+            mix(&l, sizeof(int));
+        const unsigned char flags = static_cast<unsigned char>((it->disk ? 1 : 0) | (it->filled ? 2 : 0));
+        mix(&flags, 1);
+        const unsigned char end = 0;
+        mix(&end, 1); // a separator: "ab"+"c" must not hash like "a"+"bc"
+    }
+    return h;
+}
+
+NetResult computeNet(const QString& net, const std::vector<const Item*>& items)
+{
+    NetResult res;
+    RatsnestNet& netOut = res.net;
+    netOut.name = net;
+    netOut.objects = int(items.size());
+    res.signature = signatureOf(items);
+
+    // 1. What already touches: union-find over the net's own copper.
+    Dsu dsu(items.size());
+    // A pad (or a track) counts as "connected through a pour" only when a
+    // pour is the ONE thing joining it: that is the declared approximation
+    // and it is counted, not hidden.
+    std::vector<char> nonPourNeighbour(items.size(), 0);
+    bool hasPour = false;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const Item& a = *items[i];
+        if (a.role == QLatin1String("region"))
+            hasPour = true;
+        for (size_t j = i + 1; j < items.size(); ++j) {
+            const Item& b = *items[j];
+            if (!shareLayer(a, b))
+                continue;
+            if (!touches(a, b))
+                continue;
+            dsu.unite(int(i), int(j));
+            if (a.role != QLatin1String("region") && b.role != QLatin1String("region")) {
+                nonPourNeighbour[i] = 1;
+                nonPourNeighbour[j] = 1;
+            }
+        }
+    }
+    res.sawPour = hasPour;
+
+    // 2. Islands, in canonical (index) order.
+    std::map<int, std::vector<int>> groups;
+    for (size_t i = 0; i < items.size(); ++i)
+        groups[dsu.find(int(i))].push_back(int(i));
+    netOut.groups = int(groups.size());
+
+    if (hasPour) {
+        std::map<int, bool> groupHasPour;
+        for (auto& g : groups)
+            for (const int i : g.second)
+                if (items[size_t(i)]->role == QLatin1String("region"))
+                    groupHasPour[g.first] = true;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i]->role != QLatin1String("pad"))
+                continue;
+            const int root = dsu.find(int(i));
+            if (groupHasPour.count(root) && !nonPourNeighbour[i])
+                res.padsThroughPour += 1;
+        }
+    }
+
+    // 3. One edge per pair of islands to join: the minimum spanning tree over
+    //    the islands, measured centre-line to centre-line.
+    std::vector<std::vector<int>> islandList;
+    islandList.reserve(groups.size());
+    for (auto& g : groups)
+        islandList.push_back(g.second);
+
+    if (islandList.size() > 1) {
+        struct Cand {
+            double d = 0.0;
+            int gi = 0, gj = 0;
+            int itemI = 0, itemJ = 0;
+            Vec2d a, b;
+            int layer = 0;
+        };
+        std::vector<Cand> cands;
+        for (size_t gi = 0; gi < islandList.size(); ++gi) {
+            for (size_t gj = gi + 1; gj < islandList.size(); ++gj) {
+                Cand best;
+                bool have = false;
+                for (const int ii : islandList[gi]) {
+                    const Item& A = *items[size_t(ii)];
+                    for (const int jj : islandList[gj]) {
+                        const Item& B = *items[size_t(jj)];
+                        // NO layer filter here: two islands of the same net
+                        // that share no copper layer MUST still be joined by
+                        // an edge — that is exactly the missing via. The
+                        // common layer is reported (0 = through) but it is
+                        // not a condition.
+                        const Closest c = closestPair(A, B);
+                        if (!have || c.d < best.d - 1e-12) {
+                            best.d = c.d;
+                            best.gi = int(gi);
+                            best.gj = int(gj);
+                            best.itemI = ii;
+                            best.itemJ = jj;
+                            best.a = c.a;
+                            best.b = c.b;
+                            best.layer = commonLayer(A, B);
+                            have = true;
+                        }
+                    }
+                }
+                if (have)
+                    cands.push_back(best);
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) {
+            if (x.d != y.d)
+                return x.d < y.d;
+            if (x.gi != y.gi)
+                return x.gi < y.gi;
+            return x.gj < y.gj;
+        });
+
+        Dsu mst(islandList.size());
+        for (const Cand& c : cands) {
+            if (!mst.unite(c.gi, c.gj))
+                continue;
+            const Item& A = *items[size_t(c.itemI)];
+            const Item& B = *items[size_t(c.itemJ)];
+            RatsnestEdge e;
+            e.net = net;
+            e.a = RatsnestAnchor{c.a, A.id, A.label, A.role, A.rawLayer};
+            e.b = RatsnestAnchor{c.b, B.id, B.label, B.role, B.rawLayer};
+            e.length = c.d;
+            e.layer = c.layer;
+            // The anchor's layer: the object's own code for a track, the via's
+            // start layer, and "multi" for a pad spanning everything.
+            netOut.edgesDetail.push_back(e);
+            if (islandList.size() > 0
+                && int(netOut.edgesDetail.size()) == int(islandList.size()) - 1)
+                break;
+        }
+        netOut.edges = int(netOut.edgesDetail.size());
+    }
+
+    for (const RatsnestEdge& e : netOut.edgesDetail) {
+        res.digestLines << QStringLiteral("%1|%2|%3|%4|%5|%6")
+                               .arg(e.net, e.a.label, fmtPoint(e.a.pos), e.b.label,
+                                    fmtPoint(e.b.pos), fmt(e.length));
+    }
+    return res;
+}
+
+// The report from per-net answers: the counters are sums, the digest is the same
+// sha256 over the same sorted lines, so an incremental answer and a full one are
+// indistinguishable to every caller.
+RatsnestReport assembleReport(const std::map<QString, NetResult>& nets,
+                              const QString& netFilter, int objects, int multiLayerPads,
+                              const QStringList& collectWarnings)
 {
     RatsnestReport rep;
-    const Collected col = collect(doc);
-    rep.multiLayerPads = col.multiLayerPads;
-    rep.objects = int(col.items.size());
-
-    // Group by net name (a map: the report is sorted by name, always).
-    std::map<QString, std::vector<int>> byNet;
-    for (size_t i = 0; i < col.items.size(); ++i) {
-        const Item& it = col.items[i];
-        if (!netFilter.isEmpty() && it.net != netFilter)
-            continue;
-        byNet[it.net].push_back(int(i));
-    }
+    rep.objects = objects;
+    rep.multiLayerPads = multiLayerPads;
 
     QStringList digestLines;
     bool sawPour = false;
-
-    for (auto& kv : byNet) {
-        const QString& net = kv.first;
-        const std::vector<int>& ids = kv.second;
-        RatsnestNet netOut;
-        netOut.name = net;
-        netOut.objects = int(ids.size());
+    for (const auto& kv : nets) {
+        const NetResult& nr = kv.second;
         rep.nets += 1;
-
-        // 1. What already touches: union-find over the net's own copper.
-        Dsu dsu(ids.size());
-        // A pad (or a track) counts as "connected through a pour" only when a
-        // pour is the ONE thing joining it: that is the declared approximation
-        // and it is counted, not hidden.
-        std::vector<char> nonPourNeighbour(ids.size(), 0);
-        bool hasPour = false;
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const Item& a = col.items[size_t(ids[i])];
-            if (a.role == QLatin1String("region"))
-                hasPour = true;
-            for (size_t j = i + 1; j < ids.size(); ++j) {
-                const Item& b = col.items[size_t(ids[j])];
-                if (!shareLayer(a, b))
-                    continue;
-                if (!touches(a, b))
-                    continue;
-                dsu.unite(int(i), int(j));
-                if (a.role != QLatin1String("region") && b.role != QLatin1String("region")) {
-                    nonPourNeighbour[i] = 1;
-                    nonPourNeighbour[j] = 1;
-                }
-            }
-        }
-        if (hasPour)
-            sawPour = true;
-
-        // 2. Islands, in canonical (index) order.
-        std::map<int, std::vector<int>> groups;
-        for (size_t i = 0; i < ids.size(); ++i)
-            groups[dsu.find(int(i))].push_back(int(i));
-        netOut.groups = int(groups.size());
-        rep.groups += netOut.groups;
-
-        if (hasPour) {
-            std::map<int, bool> groupHasPour;
-            for (auto& g : groups)
-                for (const int i : g.second)
-                    if (col.items[size_t(ids[size_t(i)])].role == QLatin1String("region"))
-                        groupHasPour[g.first] = true;
-            for (size_t i = 0; i < ids.size(); ++i) {
-                if (col.items[size_t(ids[i])].role != QLatin1String("pad"))
-                    continue;
-                const int root = dsu.find(int(i));
-                if (groupHasPour.count(root) && !nonPourNeighbour[i])
-                    rep.padsThroughPour += 1;
-            }
-        }
-
-        // 3. One edge per pair of islands to join: the minimum spanning tree over
-        //    the islands, measured centre-line to centre-line.
-        std::vector<std::vector<int>> islandList;
-        islandList.reserve(groups.size());
-        for (auto& g : groups)
-            islandList.push_back(g.second);
-
-        if (islandList.size() > 1) {
-            struct Cand {
-                double d = 0.0;
-                int gi = 0, gj = 0;
-                int itemI = 0, itemJ = 0;
-                Vec2d a, b;
-                int layer = 0;
-            };
-            std::vector<Cand> cands;
-            for (size_t gi = 0; gi < islandList.size(); ++gi) {
-                for (size_t gj = gi + 1; gj < islandList.size(); ++gj) {
-                    Cand best;
-                    bool have = false;
-                    for (const int ii : islandList[gi]) {
-                        const Item& A = col.items[size_t(ids[size_t(ii)])];
-                        for (const int jj : islandList[gj]) {
-                            const Item& B = col.items[size_t(ids[size_t(jj)])];
-                            // NO layer filter here: two islands of the same net
-                            // that share no copper layer MUST still be joined by
-                            // an edge — that is exactly the missing via. The
-                            // common layer is reported (0 = through) but it is
-                            // not a condition.
-                            const Closest c = closestPair(A, B);
-                            if (!have || c.d < best.d - 1e-12) {
-                                best.d = c.d;
-                                best.gi = int(gi);
-                                best.gj = int(gj);
-                                best.itemI = ii;
-                                best.itemJ = jj;
-                                best.a = c.a;
-                                best.b = c.b;
-                                best.layer = commonLayer(A, B);
-                                have = true;
-                            }
-                        }
-                    }
-                    if (have)
-                        cands.push_back(best);
-                }
-            }
-            std::sort(cands.begin(), cands.end(), [](const Cand& x, const Cand& y) {
-                if (x.d != y.d)
-                    return x.d < y.d;
-                if (x.gi != y.gi)
-                    return x.gi < y.gi;
-                return x.gj < y.gj;
-            });
-
-            Dsu mst(islandList.size());
-            for (const Cand& c : cands) {
-                if (!mst.unite(c.gi, c.gj))
-                    continue;
-                const Item& A = col.items[size_t(ids[size_t(c.itemI)])];
-                const Item& B = col.items[size_t(ids[size_t(c.itemJ)])];
-                RatsnestEdge e;
-                e.net = net;
-                e.a = RatsnestAnchor{c.a, A.id, A.label, A.role, A.rawLayer};
-                e.b = RatsnestAnchor{c.b, B.id, B.label, B.role, B.rawLayer};
-                e.length = c.d;
-                e.layer = c.layer;
-                // The anchor's layer: the object's own code for a track, the via's
-                // start layer, and "multi" for a pad spanning everything.
-                netOut.edgesDetail.push_back(e);
-                if (islandList.size() > 0
-                    && int(netOut.edgesDetail.size()) == int(islandList.size()) - 1)
-                    break;
-            }
-            netOut.edges = int(netOut.edgesDetail.size());
-        }
-
-        if (netOut.edges > 0)
+        rep.groups += nr.net.groups;
+        rep.edges += nr.net.edges;
+        if (nr.net.edges > 0)
             rep.incompleteNets += 1;
-        rep.edges += netOut.edges;
-
-        for (const RatsnestEdge& e : netOut.edgesDetail) {
-            digestLines << QStringLiteral("%1|%2|%3|%4|%5|%6")
-                               .arg(e.net, e.a.label, fmtPoint(e.a.pos), e.b.label,
-                                    fmtPoint(e.b.pos), fmt(e.length));
-        }
-
-        rep.netsDetail.push_back(std::move(netOut));
+        rep.padsThroughPour += nr.padsThroughPour;
+        sawPour = sawPour || nr.sawPour;
+        digestLines << nr.digestLines;
+        rep.netsDetail.push_back(nr.net);
     }
 
     // A filtered net that carries no copper still has to be ANSWERED, not
@@ -696,7 +779,7 @@ RatsnestReport computeRatsnest(const Document& doc, const QString& netFilter)
                               "exclusions (%1 pad(s) touch their net through a pour "
                               "only)")
                    .arg(rep.padsThroughPour);
-    rep.warnings << col.warnings; // objects the model could not place on copper
+    rep.warnings << collectWarnings; // objects the model could not place on copper
 
     // The digest covers the edges and nothing else: not the ids, not the order the
     // objects were created in.
@@ -706,6 +789,124 @@ RatsnestReport computeRatsnest(const Document& doc, const QString& netFilter)
                  + QString::fromLatin1(
                      QCryptographicHash::hash(joinedText, QCryptographicHash::Sha256).toHex());
     return rep;
+}
+
+// Groups the collected copper by net, in the report's (name) order.
+std::map<QString, std::vector<const Item*>> groupByNet(const Collected& col,
+                                                       const QString& netFilter)
+{
+    std::map<QString, std::vector<const Item*>> byNet;
+    for (const Item& it : col.items) {
+        if (!netFilter.isEmpty() && it.net != netFilter)
+            continue;
+        byNet[it.net].push_back(&it);
+    }
+    return byNet;
+}
+
+} // namespace
+
+RatsnestReport computeRatsnest(const Document& doc, const QString& netFilter,
+                               const std::vector<RatsnestMove>& moves)
+{
+    const Collected col = collect(doc, moves);
+    const std::map<QString, std::vector<const Item*>> byNet = groupByNet(col, netFilter);
+    std::map<QString, NetResult> nets;
+    for (const auto& kv : byNet)
+        nets.emplace(kv.first, computeNet(kv.first, kv.second));
+    return assembleReport(nets, netFilter, int(col.items.size()), col.multiLayerPads,
+                          col.warnings);
+}
+
+// ---------------------------------------------------------------- the live cache
+
+struct RatsnestCache::Impl {
+    std::map<QString, NetResult> nets;      // by net name, the report's order
+    std::map<QString, quint64> signatures;  // the geometry each answer came from
+};
+
+RatsnestCache::RatsnestCache() : m_impl(new Impl) {}
+RatsnestCache::~RatsnestCache() = default;
+
+bool RatsnestCache::update(const Document& doc)
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    const Collected col = collect(doc);
+    lastCollectMicros = timer.nsecsElapsed() / 1000;
+    const std::map<QString, std::vector<const Item*>> byNet = groupByNet(col, QString());
+
+    std::map<QString, NetResult> next;
+    std::map<QString, quint64> nextSignatures;
+    int recomputed = 0;
+    for (const auto& kv : byNet) {
+        const quint64 signature = signatureOf(kv.second);
+        const auto oldSignature = m_impl->signatures.find(kv.first);
+        auto oldNet = m_impl->nets.find(kv.first);
+        if (oldSignature != m_impl->signatures.end() && oldNet != m_impl->nets.end()
+            && oldSignature->second == signature) {
+            next.emplace(kv.first, std::move(oldNet->second));
+        } else {
+            next.emplace(kv.first, computeNet(kv.first, kv.second));
+            ++recomputed;
+        }
+        nextSignatures.emplace(kv.first, signature);
+    }
+    // A net that lost all its copper is a change too, even though nothing had to
+    // be computed: the report must stop carrying it.
+    const bool vanished = m_built && m_impl->nets.size() != next.size();
+
+    m_impl->nets = std::move(next);
+    m_impl->signatures = std::move(nextSignatures);
+    const bool first = !m_built;
+    m_report = assembleReport(m_impl->nets, QString(), int(col.items.size()),
+                              col.multiLayerPads, col.warnings);
+    m_built = true;
+
+    lastUpdateMicros = timer.nsecsElapsed() / 1000;
+    lastNetsRecomputed = recomputed;
+    lastNetsTotal = int(m_impl->nets.size());
+    lastObjects = int(col.items.size());
+    lastRescan = first;
+    return first || recomputed > 0 || vanished;
+}
+
+RatsnestReport RatsnestCache::preview(const Document& doc,
+                                      const std::vector<RatsnestMove>& moves)
+{
+    QElapsedTimer timer;
+    timer.start();
+
+    const Collected col = collect(doc, moves);
+    lastCollectMicros = timer.nsecsElapsed() / 1000;
+    const std::map<QString, std::vector<const Item*>> byNet = groupByNet(col, QString());
+
+    // The preview is assembled into a LOCAL map: an answer about geometry that
+    // does not exist yet must never become the cache's answer.
+    std::map<QString, NetResult> shown;
+    int recomputed = 0;
+    for (const auto& kv : byNet) {
+        const quint64 signature = signatureOf(kv.second);
+        const auto cachedSignature = m_impl->signatures.find(kv.first);
+        const auto cachedNet = m_impl->nets.find(kv.first);
+        if (cachedSignature != m_impl->signatures.end() && cachedNet != m_impl->nets.end()
+            && cachedSignature->second == signature) {
+            shown.emplace(kv.first, cachedNet->second); // untouched net: reuse as-is
+        } else {
+            shown.emplace(kv.first, computeNet(kv.first, kv.second));
+            ++recomputed;
+        }
+    }
+    RatsnestReport shownReport = assembleReport(shown, QString(), int(col.items.size()),
+                                                 col.multiLayerPads, col.warnings);
+
+    lastUpdateMicros = timer.nsecsElapsed() / 1000;
+    lastNetsRecomputed = recomputed;
+    lastNetsTotal = int(shown.size());
+    lastObjects = int(col.items.size());
+    lastRescan = false;
+    return shownReport;
 }
 
 QString ratsnestToText(const RatsnestReport& r, const QString& source,

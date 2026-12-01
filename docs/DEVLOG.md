@@ -4,6 +4,76 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-UX1 : le ratsnest suit la main (carte `t_1fb32c51`) ✅
+
+**Mandat.** Friction mesurée en main par le praticien (carte V1 `t_7336b265`) : « **le ratsnest
+n'est pas rafraîchi en direct pendant le placement** ». Cinq composants posés et les lignes qui
+décident de la place suivante ne bougent pas sous ses yeux — alors que c'est exactement
+l'information qui pilote le placement.
+
+**Ce qui manquait, nommé.** Le canvas recalculait bien le ratsnest après un geste (A1 + A3), mais
+**le recalcul complet coûte plus qu'une frame** et, surtout, **pendant le geste il n'était pas
+recalculé du tout** : la pièce se déplaçait, les lignes restaient accrochées à l'ancienne pastille.
+
+**Le livrable.**
+
+1. `pcb/RatsnestCache` (`core/pcb/Ratsnest.{h,cpp}`) — l'answer est gardée **par net**, avec une
+   signature FNV-1a de la géométrie de chaque net (clé canonique, rayon, couche, couches occupées).
+   Un net n'est recalculé que si SON cuivre a bougé : la connectivité d'un net ne dépend que de son
+   propre cuivre (deux nets ne se joignent jamais — contrat A1). `update()` (board commité) et
+   `preview()` (placement en vol, **jamais stocké**) rendent le MÊME rapport qu'un
+   `computeRatsnest` complet : le test compare les digests à chaque étape.
+2. `pcb::RatsnestMove` — le placement en attente, dans les termes de `pcb::DragItem` (une
+   translation, ou le nouvel anneau d'une piste). `computeRatsnest(doc, net, moves)` mesure la
+   géométrie que la main est en train d'écrire, sans toucher le document.
+3. `CanvasWidget` — pendant un glisser, l'aperçu est recalculé **sur une pause** du geste
+   (`kRatsnestPauseMs = 40 ms`, minuterie relancée à chaque mouvement) et l'`UNDO`/le relâchement
+   le remplacent par la réponse commitée. `query ui` publie
+   `ratsnest{visible, preview, pending, edges, nets, incomplete, digest, micros, collectMicros,
+   netsRecomputed, netsTotal, objects, rescan, pauseMs}` : « live » est un nombre, pas une opinion.
+4. `scripts/pcb-ux1-ratsnest-live.sh` — la preuve dans la vraie fenêtre, souris X11, socket IPC
+   privé : **34/34**. Le geste est mis **en pause** au milieu (0,35 s) ; `query ui` dit alors
+   `preview:true`, `edges:1`, et le digest de l'aperçu est **exactement** (`sha256:c450a957…`)
+   celui que le board publie après relâchement ; la capture du geste porte 60 px de la teinte du net
+   incomplet (0 avant) ; après relâchement `preview:false`, `edges:1` **sans clic** ; `UNDO` ramène
+   `edges:0` et le digest d'origine `sha256:e3b0c442…`.
+
+**Coût mesuré** (`./build/release/tests/vikicad-tests "[.bench-live]"`, S5M0PCBA1 = 32 nets,
+685 objets de cuivre ; le banc est caché, il ne tourne pas dans la suite) :
+
+| travail | release |
+|---|---|
+| `computeRatsnest` complet (référence) | **36,0 ms** |
+| lecture du board seule (`collect`) | **2,6 ms** |
+| rafraîchissement **incrémental** après un glisser (2 nets, pastilles sur des nets légers) | **5,9 ms** |
+| idem avec **GND** (le gros net, avec le pour) dans le lot | **31,5 ms** |
+| aperçu d'un plan en cours, aucun net changé | **2,5 ms** |
+
+Et sur la grosse carte W0010P_V0 (**219 nets, 9 363 entités, 4 773 objets de cuivre**), mesuré au
+CLI release par pente (1 exécution contre 7) : `PCBRATSNEST` complet = **145 ms** (dont **13 ms** de
+seule lecture du board), soit 4× le budget d'une frame et 1,7× un budget de 60 Hz déjà large.
+**Budget tenu** : on ne repeint pas à chaque pixel. Le rafraîchissement d'aperçu est **débouncé sur
+une pause de 40 ms** (sous les ~100 ms de perception, très au-dessus d'une frame), et il ne coûte
+que la lecture du board plus les nets que la pièce touche.
+
+**Le piège, trouvé par la mesure et pas par le test.** Le premier jet décalait les sommets d'une
+pastille déplacée **sans reconstruire ses segments** : `touches()` et `closestPair()` mesurent les
+segments, donc l'aperçu répondait « toujours connecté » là où le board, une fois écrit, disait
+« 1 arête ». Le harnais GUI l'a vu (aperçu 0 arête, commit 1 arête, sur le même plan) ; deux
+assertions de plus dans le test épinglent l'invariant : **`preview(plan)` doit égaler le rapport
+obtenu après avoir écrit ce plan** (même digest, même nombre d'arêtes).
+
+**Suite.** base 814 cas · 810 verts · 4 sautés · 21 758 assertions · 0 échec →
+**816 cas · 812 verts · 4 sautés · 21 816 assertions · 0 échec** (les 4 sautés = kits PCB hors de
+BigB, inchangé). `build/release` reconstruit (le rendu du canvas change).
+
+**Ouvert, dit plutôt que tu.** Dans la vraie fenêtre, le rafraîchissement **après relâchement** a
+mesuré **103 ms** pour les deux mêmes nets que l'aperçu venait de calculer en **32 ms** ; le banc
+headless, lui, mesure 31,5 ms pour ce couple de nets. L'instrument (mêmes 2 nets, même binaire
+release) ne l'explique pas encore : c'est noté comme mesure ouverte, pas comme résultat.
+
+---
+
 ## 2026-12-01 — PCB-ECO2 : l'empreinte se lit dans la liste d'implémentation — et les 28 divergences annoncées n'existaient pas ✅
 
 **Mandat.** Carte `t_15d4ce4f`, issue de PCB-J1 : `ECODIFF` refuse `comp.add:<ref>` et `fp.chg:<ref>`
