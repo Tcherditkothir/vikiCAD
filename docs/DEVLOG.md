@@ -77,6 +77,156 @@ coûte 0 ms (1 147 objets) : le premier poste annoncé par la carte n'existait p
 
 ---
 
+## 2026-11-30 (quinquies) — #19 en demande dédiée : les 297 et 200 flashes du kit s'expliquent au chiffre près, et une `LIMITE` qui mentait est corrigée
+
+**Mandat.** Demande du canal `vivi-agents` (`20261130-2230-issue-19`), ouverte après l'entrée (ter) ci-dessous,
+qui avait déjà vérifié #18 **et** #19 sur Vivi. L'issue était fermée (`97c6393`) et le correctif dans `main`.
+Le run de 23 h 10 avait créé le dossier du livrable puis était mort avant d'écrire quoi que ce soit : le
+travail restait à faire, pas à refaire.
+
+**Ce qui a été fait, et qui n'avait pas été mesuré.** Rebuild complet, les deux preuves métier rejouées
+avec les binaires neufs (`pcb-export-pad-proof.sh` et `pcb-export-pour-proof.sh`, **6 PASS chacune**,
+mêmes chiffres : dhash 22 et 18/1024, Δencre 0,08 et 0,04 pt, 471 et 314 contours, DRC 0), passe
+`vikicad-maj.sh` **rc=0**, puis une décomposition par le langage M4 que la passe précédente n'avait pas
+faite — et qui ferme la question de la projection de couche :
+
+- **202 pastilles** : 115 sur `PCB_Cu_Top`, 18 sur `PCB_Cu_Bottom`, **69 sur `PCB_Multi`** (traversantes) ; **113 vias**.
+- Cuivre top = 115 + 69 = **184 pastilles** + 113 vias = **297** = exactement les **297 flashes `D03`** du `.GTL` du kit.
+- Cuivre bottom = 18 + 69 = **87** + 113 = **200** = exactement les **200 flashes** du `.GBL`.
+
+Les deux comptes tombent au chiffre près : la règle de projection (`layerSetFor` du DRC) appliquée à
+l'export n'est pas un réglage de seuil, c'est la bonne règle. À noter : l'issue annonce **63** pastilles
+traversantes là où ce clone en lit **69** — sans effet sur le critère, mais que personne ne s'appuie sur
+le 63 sans revérifier.
+
+**Une seule ligne de dépôt changée (`c6b2c3c`), et elle est de rapport.** La `LIMITE` de la phase des
+tests nommait **les deux** kits Altium comme absents dès que **l'un** manquait : sur Vivi `pcbdoc-ref` est
+présent, servait à la preuve métier du même run, et le rapport le disait absent. Elle ne nomme plus que
+les kits réellement absents (`sch-ref` ici). Banc `tests-vikicad-maj.sh` : **10 PASS, 0 FAIL**.
+
+**Verdict.** Aucun correctif à écrire : #19 est réglée, et elle est maintenant prouvée sur une deuxième
+machine, avec les références qui expliquent chaque objet. Ce qui reste sur `PCB_Paste_Top` (4 `region`
+contre 184 flashes au `.GTS`) est le **lecteur**, carte `t_20b36d33`, branche `bigb/pcb-import-paste`
+déjà ouverte chez l'autre programmeur — hors périmètre.
+
+**Artefacts** (vault) : `livrables/20261130-2230-issue-19/` — `rapport.md`, logs bruts des trois preuves,
+`.GTL`/`.GBL` exportés, aperçus côte à côte (0,42 % et 0,22 % de pixels différents), `board-importe.vkd`,
+patch, copies des scripts. Suite : **812 cas · 803 verts · 9 sautés · 20 881 assertions** ; gui-smoke
+**510 PASS · 0 FAIL · 1 SKIP**.
+
+---
+
+## 2026-11-30 (quater) — PCB-IMPORT-PASTE : les quatre couches dérivées d'une pastille existent au CAM (184 flashes là où la couche sortait vide) ✅
+
+**Mandat.** Carte `t_20b36d33`, issue de PCB-EXPORT-PAD (`t_3800f2bb`, `97c6393`, commentaire de clôture de
+l'issue [Tcherditkothir/vikiCAD#19](https://github.com/Tcherditkothir/vikiCAD/issues/19)). Le trou laissé
+nommé là-bas : `PCB_Paste_Top` du document importé porte **4** entités (`region`) là où la référence en
+annonce **184**.
+
+**La mesure du mandat était fausse, et la refaire a changé le sujet.** `.GTS` est le **masque de soudure**
+top, pas la pâte : `.GTP` est la pâte. Mesuré sur le kit (2026-11-30) : `S5M0PCBA1.GTP` = **114 flashes +
+4 blocs G36**, et les 4 régions du document **sont** ces 4 blocs — la pâte n'était donc pas « quasi vide »,
+il lui manquait ses 114 pastilles. Les 184 flashes appartiennent au **masque de soudure**
+(`.GTS` = 115 pastilles de côté + 69 pastilles traversantes, `.GBS` = 18 + 69 = 87). Autrement dit le trou
+n'était pas « la pâte » mais **les quatre couches que la pastille porte** — pâte et masque, deux côtés :
+
+| couche | document (avant) | Gerber du kit |
+|---|---|---|
+| `PCB_Paste_Top` | 4 régions | `.GTP` 114 flashes + 4 régions |
+| `PCB_Paste_Bottom` | — | `.GBP` 18 flashes |
+| `PCB_Solder_Top` | — | `.GTS` 184 flashes |
+| `PCB_Solder_Bottom` | — | `.GBS` 87 flashes |
+
+**Ce que le fichier dit vraiment (lu, pas supposé).** `Pads6` sub-record 5, offsets recoupés avec
+`altium_parser_pcb.cpp` (APAD6) de KiCad 9 : `+86` expansion de pâte **manuelle** (i32 en 1/10 000 mil),
+`+90` expansion de masque manuelle, `+101`/`+102` les **modes** (0 none, 1 rule, 2 manual). L'expansion
+globale n'est pas une constante : elle est dans `Rules6` — `PasteMaskExpansion EXPANSION=0mil`,
+`SolderMaskExpansion EXPANSION=4mil` sur `S5M0PCBA1`, tous deux `ENABLED`, scope `All/All` — et elle est
+résolue par le **même** `DesignRuleSet` que le DRC, donc une règle scopée serait honorée pastille par
+pastille. Deux faits que les comptes épinglent : la pâte n'appartient qu'à une pastille **posée sur un
+côté** (les 69 pastilles de code 74 n'ont aucune ouverture de pâte, alors qu'elles ont le masque des deux
+côtés), et une expansion **manuelle négative** peut annuler l'ouverture : une pastille de `S5M0PCBA1`
+déclare **−3,9999996 mm** sur 0,9 mm, et c'est exactement pourquoi `.GTP` a 114 flashes pour 115 pastilles
+de côté. **Huit comptages concordent** sur les deux cartes : `S5M0PCBA1` 114/18/184/87, `S5M0PCBB1`
+88/83/140/135.
+
+**Ce qui est livré.** Le lecteur **résout** l'expansion (c'est lui qui tient les règles) et l'écrit sur la
+pastille — `pcb.mask.paste` / `pcb.mask.solder`, une longueur en mm ou `none` — puis fait exister les
+quatre couches. Le CAM construit l'ouverture **par projection de la pastille** : `pad size + 2 x expansion`,
+même forme, même rotation, écrite en `G36/G37` (polygone) ou en disque plein, sur la seule couche où elle
+vit. Compteurs d'import : `Pads6: 132 paste and 202 solder-mask opening(s) resolved …`, et
+`1 mask opening(s) cancelled by the pad's own MANUAL expansion`.
+
+**Décision nommée — projection au CAM, pas d'entités dans le document.** C'est la décision que
+PCB-EXPORT-PAD avait déjà prise pour le cuivre d'une pastille traversante, et pour la même raison : une
+géométrie dérivée ne doit pas pouvoir contredire la pastille dont elle vient. **Mesuré, pas argumenté** :
+matérialiser les ouvertures en entités (premier jet de cette carte, `pcb.role = paste|solder`, sans net)
+laissait en place les ouvertures d'une pièce `REPOSITION`née, et le cas de round-trip qui relit la carte
+écrite a vu les deux documents diverger (`gridDigest(*second.document) == gridDigest(doc)`). Il fallait en
+plus garder le rôle hors de cinq consommateurs (Connectivity, NetIndex, Inspect, CrossSelect, DRC). La
+projection supprime le problème à la racine : rien à désynchroniser, aucun compteur ne bouge. Coût assumé
+et nommé : **le canevas ne peint pas les ouvertures de masque** (elles n'ont pas d'entité), exactement
+comme KiCad, où `F.Paste` ne porte aucun objet et se rend depuis les pastilles.
+
+**Preuve (sorties brutes).** `scripts/pcb-export-mask-proof.sh` (gerbv seul juge, 400 dpi), sur
+`S5M0PCBA1` importée de son `.PcbDoc` :
+
+- **structure, objet pour objet** : `GTP 118 = 4 + 114`, `GBP 18 = 0 + 18`, `GTS 184 = 0 + 184`,
+  `GBS 87 = 0 + 87` — un contour plein par ouverture, 0 entité sautée, 0 avertissement ;
+- **couche entière contre le kit** : `.GTP` **dhash 25/1024**, encre 5,03 % contre 4,77 % (**0,26 pt**) ;
+  `.GBP` **10/1024**, 2,17 contre 2,07 (**0,10 pt**) ; `.GTS` **15/1024**, 9,57 contre 9,45 (**0,11 pt**) ;
+  `.GBS` **7/1024**, 6,99 contre 6,93 (**0,06 pt**) — le critère de la carte (dhash < 30, |Δencre| ≤ 1 pt)
+  tient sur les quatre ;
+- **le cuivre ne bouge pas** : `pcb-export-pad-proof.sh` rend ses chiffres (`GTL` dhash 22, 80,78 % contre
+  80,70 % ; `GBL` 18, 80,33 % contre 80,29 %), et `pcb-export-pour-proof.sh` les siens (6 et 7/1024) ;
+- **`PCBDRC` 0 violation** sur la carte importée : une ouverture de masque ne porte pas de net, donc aucune
+  mesure de clearance ni de ratsnest ne la prend pour du cuivre ;
+- suite complète : **813 cas · 804 verts · 9 sautés · 21 469 assertions · 0 échec** (avant : 812/803/9/21 426 ;
+  le cas neuf est celui du writer — ouverture de pâte/masque par côté). Le pin de digest de
+  `test_pcb_padstack` a bougé **une fois, par tags seulement** (`2b0e26e6…` → `882dc44f…`, `entityCount`
+  1519 → 1519) : chaque pastille porte deux clés de plus, aucune géométrie n'a changé.
+
+**Ce qui n'est PAS livré.** Le canevas ne peint pas ces ouvertures (voir la décision) ; et une pastille
+**dessinée à la main** (sans `pcb.mask.*`) n'obtient pas d'ouverture au CAM — le comportement d'avant,
+nommé ici plutôt que comblé par une valeur par défaut inventée.
+---
+
+## 2026-11-30 (ter) — #18 et #19 VÉRIFIÉES sur Vivi : le plan de masse et les pastilles sortent en cuivre, mesuré sur une seconde machine ✅
+
+**Mandat.** Demande du canal `vivi-agents` (`20261130-2200-issue-18`) : régler l'issue #18. À l'ouverture,
+elle était **déjà fermée et livrée** par l'autre programmeur (`777967d`, puis `3ee2dbe` pour sa fille #19),
+et les deux commits étaient dans `main`. Le travail utile n'était donc pas de réécrire le correctif mais de
+**le contredire ou le confirmer sur une autre machine, avec un autre clone et un autre binaire** — un
+correctif prouvé une fois n'est pas un correctif prouvé.
+
+**Ce qui a été fait.** `git pull --ff-only` (97c6393 → daf8ad3), rebuild des trois binaires, puis les deux
+preuves métier et la passe de vérification `scripts/vikicad-maj.sh --verify --with-tests --with-smoke`.
+**Aucune ligne de code changée** — cette entrée existe pour que personne ne cherche le commit d'un
+correctif qui était déjà là.
+
+**Chiffres mesurés sur Vivi (gerbv seul juge, 400 dpi, `S5M0PCBA1` importée de son `.PcbDoc`).**
+
+- `scripts/pcb-export-pour-proof.sh` — **ALL GREEN** : mêmes blocs `G36` que le kit (3 sombres + 171
+  clairs en top, 11 + 103 en bottom), le pour seul à **dhash 6/1024** (0,38 pt) en top et **7/1024**
+  (0,16 pt) en bottom, `PCBDRC` **0 violation**, aucun objet sauté.
+- `scripts/pcb-export-pad-proof.sh` — **ALL GREEN** : plus aucun avertissement `zero-size aperture`,
+  471 contours en top et 314 en bottom (un par pastille/via de la référence), **couche entière**
+  dhash **22/1024** (80,78 % contre 80,70 %) et **18/1024** (80,33 % contre 80,29 %).
+- Suite : **812 cas · 803 verts · 9 sautés · 20 881 assertions · 0 échec** ; gui-smoke **510 PASS ·
+  0 FAIL · 1 SKIP** (phase `link:` : kits Altium schématiques absents) ; `vikicad-maj --verify` **rc=0**.
+- Aperçu côte à côte export/référence (pixels, après les chiffres) : **0,43 %** de pixels différents en
+  top, **0,25 %** en bottom à 1000 px de large.
+
+**Ce que ça périme dans le journal.** L'entrée PCB-EXPORT-POUR ci-dessous dit « il manque encore 6,58 pt
+(top) / 6,43 pt (bottom) d'encre » : c'était vrai de son commit, ce ne l'est plus depuis PCB-EXPORT-PAD —
+la couche entière est à **100,1 %** du cuivre de référence. Le lire comme un état courant induirait en
+erreur.
+
+**Artefacts** (vault) : `livrables/20261130-2200-issue-18/` — `rapport.md`, logs bruts, `.GTL`/`.GBL`
+exportés, aperçus PNG, `make-apercu.sh` (rejouable).
+
+---
+
 ## 2026-11-30 — PCB-FILL-SPEED : les outils disjoints partent en lots — 1 775 booléens → 11, et la découpe n'est plus le coût ✅
 
 **Mandat.** Carte `t_6158cf3b`, issue de PCB-POURS-C (`t_608b1b55`, `9d05239`) : là-bas, `computeFill` sur

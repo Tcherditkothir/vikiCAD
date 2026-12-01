@@ -662,8 +662,23 @@ TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[pads
     // entity JSON, tags included — see pcb/Polygon.h `netGeometryDigest`, whose
     // comment said "tags left out" and was wrong until A4 read the code.)
     CHECK(imp.document->entityCount() == 1519);
+    // PCB-IMPORT-PASTE moved this pin ONCE, and by TAGS ONLY again: every pad now
+    // carries the two openings it owns (`pcb.mask.paste` / `pcb.mask.solder`), so
+    // the entity JSON the digest hashes grew two keys per pad. No geometry moved,
+    // no entity was added or removed — the entity count above and every DRC
+    // counter below are exactly what they were. Measured on 2026-11-30:
+    // 2b0e26e6… → 882dc44f…, entityCount 1519 → 1519.
     CHECK(queryjson::documentDigest(*imp.document)
-          == QLatin1String("2b0e26e62c4983ab40bc93bd71816101d0e8a49a4d52e1254b797f43b9c6a83f"));
+          == QLatin1String("882dc44fda37dbfa657b39761d92d6976a55a8aafab9736771b58dea1c5d0906"));
+    // What the pads state about their mask openings, measured on this board: 132
+    // pads carry a paste opening (114 top + 18 bottom), 202 a solder-mask opening
+    // (115 top + 18 bottom + 69 through pads), and ONE pad cancels its paste
+    // opening with a manual -3.9999996 mm — the very reason the kit's .GTP has 114
+    // flashes while the board has 115 top-side pads.
+    CHECK(imp.stats.pasteOpenings == 132);
+    CHECK(imp.stats.solderOpenings == 202);
+    CHECK(imp.stats.maskOpeningsDropped == 1);
+    CHECK(imp.stats.maskRuleMisses == 0); // both rules are in Rules6 and enabled
     // The pour tags are exactly the delta this pin absorbed: two named zones,
     // both imported, each with one contour.
     CHECK(pcb::zoneNames(*imp.document) == QStringList{QStringLiteral("Z1"), QStringLiteral("Z2")});

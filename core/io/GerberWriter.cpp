@@ -19,6 +19,7 @@
 #include "geom/GeomUtil.h"
 #include "io/GerberIo.h"
 #include "pcb/LayerTable.h"
+#include "pcb/PadStack.h"
 
 namespace viki {
 namespace {
@@ -170,6 +171,8 @@ public:
 
         indexPourRegions();
         writePourRegions();
+        // The paste / solder openings the pads carry, on a mask layer only.
+        writeMaskOpenings();
 
         for (const EntityId id : m_doc.drawOrder()) {
             const Entity* e = m_doc.entity(id);
@@ -636,6 +639,20 @@ private:
         writeStroke(vs, false, 0.0, dark, dcodeTag);
     }
 
+    // A full circle drawn as a FILLED disk: one G36 region whose only contour is
+    // a 360-degree arc. Used by a round pad, a via, a plated drill hit — and by a
+    // mask opening (PCB-IMPORT-PASTE), which has no entity of its own.
+    void writeFilledDisc(const Vec2d& centre, double radius)
+    {
+        const Vec2d start = centre + Vec2d{radius, 0.0};
+        m_body << QStringLiteral("G36*");
+        m_body << xy(start) + QStringLiteral("D02*");
+        forceInterp(3);
+        m_body << xy(start) + ij(centre - start) + QStringLiteral("D01*");
+        m_body << QStringLiteral("G37*");
+        ++m_res.entities;
+    }
+
     void writeCircle(const CircleEntity& c, bool dark, int dcodeTag)
     {
         const Vec2d start = c.center() + Vec2d{c.radius(), 0.0};
@@ -646,12 +663,7 @@ private:
         // nothing at all, and a round pad as its own hairline.
         if (isFilledCircleRole(c, c.extra().value(QLatin1String("pcb.role")).toString())) {
             setDark(dark);
-            m_body << QStringLiteral("G36*");
-            m_body << xy(start) + QStringLiteral("D02*");
-            forceInterp(3);
-            m_body << xy(start) + ij(c.center() - start) + QStringLiteral("D01*");
-            m_body << QStringLiteral("G37*");
-            ++m_res.entities;
+            writeFilledDisc(c.center(), c.radius());
             return;
         }
         const int d = traceAperture(0.0, dcodeTag);
@@ -816,6 +828,15 @@ private:
         ++m_res.entities;
     }
 
+    // A closed ring, filled (G36/G37) — the ONE way an area reaches the file.
+    void writeFilledRing(const std::vector<Vec2d>& ring)
+    {
+        m_body << QStringLiteral("G36*");
+        writeRing(ring);
+        m_body << QStringLiteral("G37*");
+        ++m_res.entities;
+    }
+
     // A pad or a fill: one closed contour, filled (G36/G37). The reader draws
     // every pad shape as an explicit outline — 4 corners for a rect, 8 for an
     // octagon, 34 for a stadium — so the polygon IS the pad, and `padGeometry`
@@ -830,10 +851,93 @@ private:
             return;
         }
         setDark(dark);
-        m_body << QStringLiteral("G36*");
-        writeRing(ring);
-        m_body << QStringLiteral("G37*");
-        ++m_res.entities;
+        writeFilledRing(ring);
+    }
+
+    // ---- pad mask openings (PCB-IMPORT-PASTE, t_20b36d33) --------------------
+    // A .PcbDoc stores no paste and no solder-mask object: Altium DERIVES both
+    // from the pad, as `pad size + 2 x expansion`, same shape and rotation. The
+    // reader resolves the expansion per pad from the file's own fields (Pads6
+    // sub-record 5 offsets 86/90/101/102, cross-read with KiCad 9's APAD6) and
+    // from the board's own rules (Rules6 PasteMaskExpansion / SolderMaskExpansion,
+    // 0mil and 4mil on S5M0PCBA1), then carries the result on the pad as
+    // `pcb.mask.paste` / `pcb.mask.solder` (mm, or "none").
+    //
+    // The opening is written HERE, as a PROJECTION of the pads — the same decision
+    // PCB-EXPORT-PAD took for a through pad's copper on every copper layer, and
+    // for the same reason: derived geometry must not be able to disagree with the
+    // pad it comes from. Measured, not argued: materializing the openings as
+    // entities left those of a REPOSITIONed part behind, and the round-trip case
+    // that re-reads a written board caught the two documents diverging.
+    //
+    // The counts this projection has to reproduce are the kit's own Gerbers
+    // (2026-11-30): S5M0PCBA1 114 = .GTP, 18 = .GBP, 184 = .GTS, 87 = .GBS ;
+    // S5M0PCBB1 88 / 83 / 140 / 135.
+    static bool isMaskLayerCode(int code) { return code >= 35 && code <= 38; }
+
+    // Which pad layer codes take an opening on this mask layer. PASTE belongs to
+    // a pad PLACED ON A SIDE: the 69 pads on the multi-layer code 74 of
+    // S5M0PCBA1 produce no paste flash. A SOLDER opening covers a side AND every
+    // through pad, which is why .GTS carries 184 flashes for 115 top pads + 69.
+    static bool maskTakesPad(int maskCode, int padLayer)
+    {
+        if (maskCode == 35)
+            return padLayer == 1;
+        if (maskCode == 36)
+            return padLayer == 32;
+        if (maskCode == 37)
+            return padLayer == 1 || padLayer == 74;
+        return padLayer == 32 || padLayer == 74;
+    }
+
+    void writeMaskOpenings()
+    {
+        if (!isMaskLayerCode(m_layerCode))
+            return;
+        const char* family = m_layerCode <= 36 ? "paste" : "solder";
+        const QString key = QStringLiteral("pcb.mask.") + QLatin1String(family);
+        for (const EntityId id : m_doc.drawOrder()) {
+            const Entity* e = m_doc.entity(id);
+            if (!e)
+                continue;
+            if (e->extra().value(QLatin1String("pcb.role")).toString() != QLatin1String("pad"))
+                continue;
+            const QString stated = e->extra().value(key).toString();
+            if (stated.isEmpty() || stated == QLatin1String("none"))
+                continue;
+            bool ok = false;
+            const double expansion = stated.toDouble(&ok);
+            if (!ok) {
+                warn(QStringLiteral("pad #%1 states `%2 = %3`, which is not a length — no opening "
+                                    "is drawn for it on '%4'")
+                         .arg(id)
+                         .arg(key, stated, m_layer.name));
+                ++m_res.skipped;
+                continue;
+            }
+            pcb::PadFrame frame;
+            if (!pcb::padFrame(*e, frame)) {
+                warn(QStringLiteral("pad #%1 has an outline this reader does not know — its %2 "
+                                    "opening is not drawn on '%3'")
+                         .arg(id)
+                         .arg(QLatin1String(family), m_layer.name));
+                ++m_res.skipped;
+                continue;
+            }
+            if (!maskTakesPad(m_layerCode, frame.altiumLayer))
+                continue;
+            const pcb::PadSize grown{frame.size.w + 2.0 * expansion,
+                                     frame.size.h + 2.0 * expansion};
+            if (grown.w <= 0.0 || grown.h <= 0.0)
+                continue; // the pad's own manual expansion cancels the opening
+            const pcb::PadGeometry g =
+                pcb::padGeometry(frame.centre, grown, frame.rotation, frame.shape);
+            setDark(true);
+            if (g.circle)
+                writeFilledDisc(g.centre, g.radius);
+            else
+                writeFilledRing(g.outline);
+        }
     }
 
     // ---- pour polyline regions (pcb.role region / region_hole) --------------
