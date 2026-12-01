@@ -697,6 +697,90 @@ TEST_CASE("Gerber writer: a through pad and a via reach every copper layer",
     CHECK(botText.contains(QStringLiteral("X10300000Y5000000"))); // via
 }
 
+TEST_CASE("Gerber writer: a pad's mask openings leave as filled areas, on the right sides",
+          "[gerber][export][pcb]")
+{
+    // PCB-IMPORT-PASTE (t_20b36d33). A .PcbDoc states no paste and no solder-mask
+    // object: the reader resolves the expansion per pad (`pcb.mask.paste` /
+    // `pcb.mask.solder`, mm or "none") and the CAM writes the opening as a
+    // projection of the pad, exactly as it projects a through pad's copper. This
+    // case pins the three rules that projection cannot get wrong:
+    //   * a pad PLACED ON A SIDE takes a paste opening there; a pad on the
+    //     multi-layer code 74 takes NONE (measured on S5M0PCBA1: .GTP 114 flashes
+    //     for 115 side pads, .GTS 184 = 115 + 69 through pads);
+    //   * a pad that states "none" — or states nothing at all — writes nothing;
+    //   * the opening is the pad grown by 2 x the expansion, same shape.
+    Document doc;
+    for (const char* name : {"PCB_Cu_Top", "PCB_Cu_Bottom", "PCB_Multi", "PCB_Paste_Top",
+                             "PCB_Paste_Bottom", "PCB_Solder_Top", "PCB_Solder_Bottom"})
+        doc.ensureLayer(QString::fromLatin1(name));
+    const int64_t top = doc.layerByName(QStringLiteral("PCB_Cu_Top"))->id;
+    const int64_t bottom = doc.layerByName(QStringLiteral("PCB_Cu_Bottom"))->id;
+    const int64_t multi = doc.layerByName(QStringLiteral("PCB_Multi"))->id;
+    {
+        TransactionScope tx(doc, QStringLiteral("T"));
+        // A top SMD pad, 2 x 1 mm: a paste opening of its own size (the board's
+        // paste rule is 0 mil) and a solder opening grown by 4 mil.
+        const EntityId smd = addPadOutline(doc, top, 1, {{0, 0}, {2, 0}, {2, 1}, {0, 1}});
+        doc.entity(smd)->setExtraValue(QStringLiteral("pcb.mask.paste"), QStringLiteral("0"));
+        doc.entity(smd)->setExtraValue(QStringLiteral("pcb.mask.solder"), QStringLiteral("0.1016"));
+        // A pad whose own manual expansion cancels both openings.
+        const EntityId cancelled =
+            addPadOutline(doc, top, 1, {{4, 0}, {6, 0}, {6, 1}, {4, 1}});
+        doc.entity(cancelled)->setExtraValue(QStringLiteral("pcb.mask.paste"),
+                                             QStringLiteral("none"));
+        doc.entity(cancelled)->setExtraValue(QStringLiteral("pcb.mask.solder"),
+                                             QStringLiteral("none"));
+        // A pad that states nothing about masks (a hand-drawn one): nothing.
+        addPadOutline(doc, top, 1, {{8, 0}, {10, 0}, {10, 1}, {8, 1}});
+        // A through pad (code 74): a solder opening on BOTH sides, no paste.
+        const EntityId through = addPcbCircle(doc, multi, {14, 0.5}, 0.5, QStringLiteral("pad"), 74);
+        doc.entity(through)->setExtraValue(QStringLiteral("pcb.mask.paste"),
+                                           QStringLiteral("none"));
+        doc.entity(through)->setExtraValue(QStringLiteral("pcb.mask.solder"),
+                                           QStringLiteral("0.1016"));
+        // A bottom pad, with a paste opening of its own (a 0.05 mm expansion).
+        const EntityId bot = addPadOutline(doc, bottom, 32, {{0, 5}, {1, 5}, {1, 6}, {0, 6}});
+        doc.entity(bot)->setExtraValue(QStringLiteral("pcb.mask.paste"), QStringLiteral("0.05"));
+        doc.entity(bot)->setExtraValue(QStringLiteral("pcb.mask.solder"), QStringLiteral("0.1016"));
+        tx.commit();
+    }
+
+    const auto layerText = [&doc](const char* name) {
+        QByteArray bytes;
+        const GerberExportResult r = writeGerberLayer(doc, QString::fromLatin1(name), bytes);
+        INFO(name << ": " << r.error.toStdString());
+        REQUIRE(r.ok);
+        CHECK(r.skipped == 0);
+        return QString::fromUtf8(bytes);
+    };
+    const QString cuTop = layerText("PCB_Cu_Top");
+    const QString pasteTop = layerText("PCB_Paste_Top");
+    const QString pasteBottom = layerText("PCB_Paste_Bottom");
+    const QString solderTop = layerText("PCB_Solder_Top");
+    const QString solderBottom = layerText("PCB_Solder_Bottom");
+
+    // Copper is what it was: three side pads + the through pad projected onto it.
+    CHECK(filledBlocks(cuTop).size() == 4);
+    // Paste: one opening per side pad that states one — and none for the pad on
+    // the multi-layer code, nor for the cancelled one, nor for the untagged one.
+    CHECK(filledBlocks(pasteTop).size() == 1);
+    CHECK(filledBlocks(pasteBottom).size() == 1);
+    // Each opening is the pad grown by 2 x its expansion: 0 on paste (the ring is
+    // the pad's own), so the top paste block starts at the pad's first corner.
+    CHECK(filledBlocks(pasteTop).front().contains(QStringLiteral("X0Y0D02*")));
+    // 0.05 mm on the bottom paste: the corner moves by exactly that.
+    CHECK(filledBlocks(pasteBottom).front().contains(QStringLiteral("X-50000Y4950000D02*")));
+    // Solder: the side pads AND the through pad, on both sides.
+    CHECK(filledBlocks(solderTop).size() == 2);
+    CHECK(filledBlocks(solderBottom).size() == 2);
+    // 4 mil = 0.1016 mm: the top pad's corner moves to (-0.1016, -0.1016), and
+    // the through pad's disk starts at centre + (0.5 + 0.1016) on the x axis.
+    CHECK(filledBlocks(solderTop).front().contains(QStringLiteral("X-101600Y-101600D02*")));
+    CHECK(solderTop.contains(QStringLiteral("X14601600Y500000D02*")));
+    CHECK(solderBottom.contains(QStringLiteral("X14601600Y500000D02*")));
+}
+
 TEST_CASE("Gerber writer: aperture dedup numbers from D10", "[gerber][export]")
 {
     Document doc;

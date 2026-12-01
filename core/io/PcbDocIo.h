@@ -115,6 +115,26 @@ struct PcbDocStats {
     int padStacks = 0;
     int padShapeDiffs = 0;
     int padStacksUnreadable = 0;
+    // PCB-IMPORT-PASTE (t_20b36d33) — the mask openings a pad CARRIES. Altium
+    // derives both the paste opening and the solder-mask opening from the pad's
+    // own size plus the board's mask rule (Rules6). The reader RESOLVES the
+    // expansion and writes it on the pad (`pcb.mask.paste` / `pcb.mask.solder`,
+    // mm or "none"); the Gerber writer builds the opening as a projection of the
+    // pads, exactly as it projects a through pad's copper onto every copper layer
+    // — derived geometry is not copied into the document, so it cannot go stale.
+    // `pasteOpenings` / `solderOpenings` count the PADS that carry an opening of
+    // that family (S5M0PCBA1: 132 = 114 top + 18 bottom, and 202 = 115 + 18 + 69
+    // through pads); the CAM projection's own per-layer counts are the four the
+    // kit's .GTP/.GBP/.GTS/.GBS Gerbers carry (114 / 18 / 184 / 87);
+    // `maskOpeningsDropped` is the pads
+    // whose MANUAL expansion cancels the opening (S5M0PCBA1 has one, at
+    // -3.9999996 mm, which is why its .GTP has 114 flashes for 115 top-side pads)
+    // and `maskRuleMisses` the pads whose mode is "rule" on a board that states
+    // no rule of that kind (expansion then taken as 0, said out loud).
+    int pasteOpenings = 0;
+    int solderOpenings = 0;
+    int maskOpeningsDropped = 0;
+    int maskRuleMisses = 0;
     int tracks = 0;
     int arcs = 0;
     int vias = 0;
