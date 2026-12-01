@@ -1087,6 +1087,32 @@ TEST_CASE("fill speed proof: grouping tools into lots leaves the fill unchanged"
         // is the thing that must not move.
         CHECK(fill.islands.size() == 6);
         CHECK(orphansOf(fill) == 5);
+        // The packing PCB-FILL-SPEED shipped (the same lots, each boolean run by a
+        // single thread — `VIKICAD_FILL_CUT=lots`) against the one this card ships
+        // (same lots, each boolean's pave filler in parallel), on the SAME contour,
+        // in the SAME binary and the SAME run. The digest is the judge: a faster
+        // engine that moves the fill by one figure is a bug, not a speed-up.
+        // VIKICAD_FILL_CUT_PROOF=1, because the slow side costs what the card is
+        // about (~35 s here).
+        if (qEnvironmentVariableIsSet("VIKICAD_FILL_CUT_PROOF")) {
+            qputenv("VIKICAD_FILL_CUT", "lots");
+            const auto t3 = std::chrono::steady_clock::now();
+            const pcb::FillResult serialCut = pcb::computeFill(doc, zr, net, layer, contour);
+            const long long serialCutMs = msSince(t3);
+            qunsetenv("VIKICAD_FILL_CUT");
+            REQUIRE(serialCut.ok);
+            std::fprintf(stdout,
+                         "fill-speed Z1 lots-one-thread-at-a-time: ops=%d islands=%zu holes=%zu "
+                         "area=%.4f digest=%s verdict=%s ms=%lld\n",
+                         serialCut.booleanOps, serialCut.islands.size(), holeCount(serialCut),
+                         serialCut.area, fillDigest(serialCut).toLatin1().constData(),
+                         orphanVerdict(serialCut).toLatin1().constData(), serialCutMs);
+            std::fflush(stdout);
+            CHECK(fillDigest(serialCut) == fillDigest(fill));
+            CHECK(serialCut.area == Catch::Approx(fill.area).margin(1e-6));
+            CHECK(serialCut.booleanOps == fill.booleanOps);
+            CHECK(orphanVerdict(serialCut) == orphanVerdict(fill));
+        }
         // The same fill through the PCB-POURS-B path (one `Cut` per tool face), on the
         // same binary. It costs the ~6 minutes this card is about, so it is asked for:
         // VIKICAD_FILL_SLOW_PROOF=1.
