@@ -944,11 +944,14 @@ ClearanceProbe probeDisk(const Document& doc, const Vec2d& p, double diameter, c
 // probe's own loop, kept beside it so the two cannot drift apart: both call
 // `requiredGap` and `objDistance` on the same `collectObjects` table, so a
 // shove planned here is judged by exactly the rule chain the DRC will run after.
-std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, const Vec2d& b,
-                                           double width, const QString& net, int layer,
-                                           const NetClassSet& classes,
-                                           const RuleLibrary& rules,
-                                           const ClearanceMatrix& matrix)
+// One body for every candidate shape (a track is a capsule, a barrel is a disk),
+// so `blockingCopper` and `blockingDisk` cannot disagree about the board.
+// `static`: the candidate is an internal `Obj`, so the helper has no business
+// leaving this translation unit.
+static std::vector<BlockingCopper> blockingShapes(const Document& doc, const Obj& candidate, int layer,
+                                                  const NetClassSet& classes,
+                                                  const RuleLibrary& rules,
+                                                  const ClearanceMatrix& matrix)
 {
     std::vector<BlockingCopper> out;
     if (!copper(layer))
@@ -957,18 +960,9 @@ std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, 
     Collected col;
     collectObjects(doc, col);
 
-    Obj candidate;
-    candidate.net = net;
-    candidate.layer = layer;
-    candidate.role = QStringLiteral("track");
-    candidate.label = QStringLiteral("router candidate");
-    candidate.radius = width / 2.0;
-    candidate.points = {a, b};
-    candidate.build();
-
     for (size_t i = 0; i < col.objects.size(); ++i) {
         const Obj& o = col.objects[i];
-        if (o.net == net)
+        if (o.net == candidate.net)
             continue;
         if (std::find(col.layersOf[i].begin(), col.layersOf[i].end(), layer)
             == col.layersOf[i].end())
@@ -999,6 +993,40 @@ std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, 
     std::sort(out.begin(), out.end(),
               [](const BlockingCopper& x, const BlockingCopper& y) { return x.margin < y.margin; });
     return out;
+}
+
+std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, const Vec2d& b,
+                                           double width, const QString& net, int layer,
+                                           const NetClassSet& classes,
+                                           const RuleLibrary& rules,
+                                           const ClearanceMatrix& matrix)
+{
+    Obj candidate;
+    candidate.net = net;
+    candidate.layer = layer;
+    candidate.role = QStringLiteral("track");
+    candidate.label = QStringLiteral("router candidate");
+    candidate.radius = width / 2.0;
+    candidate.points = {a, b};
+    candidate.build();
+    return blockingShapes(doc, candidate, layer, classes, rules, matrix);
+}
+
+std::vector<BlockingCopper> blockingDisk(const Document& doc, const Vec2d& p, double diameter,
+                                         const QString& net, int layer,
+                                         const NetClassSet& classes, const RuleLibrary& rules,
+                                         const ClearanceMatrix& matrix)
+{
+    Obj candidate;
+    candidate.net = net;
+    candidate.layer = layer;
+    candidate.role = QStringLiteral("via");
+    candidate.label = QStringLiteral("via candidate");
+    candidate.circle = true;
+    candidate.radius = diameter / 2.0;
+    candidate.points = {p};
+    candidate.build();
+    return blockingShapes(doc, candidate, layer, classes, rules, matrix);
 }
 
 QString drcToText(const DrcReport& r, const QString& source)

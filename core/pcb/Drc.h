@@ -255,6 +255,17 @@ std::vector<BlockingCopper> blockingCopper(const Document& doc, const Vec2d& a, 
                                            const RuleLibrary& rules,
                                            const ClearanceMatrix& matrix);
 
+// The same enumeration for a BARREL (PCB-POURS-D): `probeDisk` answers "how much,
+// against which net" and stops there, and a caller that has to decide whether the
+// disk may be CARVED into a pour needs to know every object it would break
+// clearance against, by id — not just the closest one. The candidate is a disk of
+// `diameter`, whose role is `via` (the clearance matrix has a pair for it). Same
+// chain, same distance, same rule as `probeDisk`: same-net copper never lands here.
+std::vector<BlockingCopper> blockingDisk(const Document& doc, const Vec2d& p, double diameter,
+                                         const QString& net, int layer,
+                                         const NetClassSet& classes, const RuleLibrary& rules,
+                                         const ClearanceMatrix& matrix);
+
 // THE CLEARANCE CHAIN, ASKED FOR ONE PAIR — the same resolution PCBDRC performs
 // (Clearance rule → set priority → clearance matrix), returned as a value so a
 // caller that has to DRAW copper against that distance (PCB-A4's polygon fill)

@@ -10,6 +10,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "pcb/Drc.h"
+#include "pcb/Polygon.h"
 
 // See Gloss.h for what this is and what it refuses. This file is the mechanism:
 // collect the copper once, walk the node graph, and replace a two-segment node by
@@ -589,6 +590,15 @@ int Glosser::applyPass(GlossReport& rep)
                                  .arg(where));
             continue;
         }
+        // PCB-POURS-D — A CHORD THAT ENTERS A POUR IS STILL REFUSED, and this card
+        // did not change that. It could be carved (the fill stops where other copper
+        // starts, PCB-POURS-C), and measured on S5M0PCBA1 it costs the ACTIVEROUTE
+        // bundle one straightening (2 instead of 3). What stops it is the EXPORT: the
+        // .PcbDoc writer carries `Regions6` unchanged ("a region / pour outline edit is
+        // not carried", core/io/PcbDocWriter.cpp), so a chord carved into the fill
+        // would come back as copper INSIDE the pour the next time the board is opened —
+        // an invisible short, since the DRC measures a pour on its BOUNDARY. A carve the
+        // file cannot carry is named (PCB-POURS-EXPORT) rather than made by the gloss.
         if (const Shape* pour = crossedPour(far1, far2, s1.net, s1.layer)) {
             rep.refusedPour += 1;
             noteRefusal(rep, QStringLiteral("corner at %1: chord crosses the %2 pour on layer %3")
