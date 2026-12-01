@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **A fill's clearance tools are subtracted in LOTS of disjoint tools (PCB-FILL-SPEED).** `cut()`
+  subtracted one tool face at a time — that is what made a fill free of residue (PCB-POURS-B) and what
+  made a real pour cost minutes: `Z1`'s own contour on `S5M0PCBA1` carries **1 775 tool faces**, i.e.
+  1 775 booleans and **4 m 50 s** in release, which left `PCBPOLY` and `REBUILD` unusable on a real
+  board. Tools whose bounding boxes do not overlap cannot interact in the boolean, so they are now
+  partitioned greedily into lots and subtracted **one `Cut` per lot** against a compound; the residue
+  PCB-POURS-B chased came from faces that **do** overlap, and those still never share a lot. A lot
+  OCCT refuses falls back to the one-tool-at-a-time path — a faster engine may never turn a computable
+  fill into a refusal. `FillResult` now **publishes** the work (`obstacles`, `booleanOps`) instead of
+  asking a proof to believe it. Measured in one run of one binary, against the PCB-POURS-B path
+  (`VIKICAD_FILL_SEQUENTIAL=1`), release: **1 775 booleans → 11** and **4 m 41 s → 2 m 36 s (1.80×)**
+  on `Z1`, with the **same digest, area (3 328.6890 mm²), 6 islands and 37 holes**; four dense zones
+  (8/47, 6/43, 9/49, 11/142 booleans) land on the **same digest as the sequential engine**, keep
+  **0 DRC violation**, **one island** and `closest 0.1016` untouched. Suite: 812 cases · 803 passed ·
+  9 skipped · 21 426 assertions · 0 failure. The remaining cost is **named and carded**: 121 s of
+  `Z1`'s 154 s are in `islandsFromShape`'s `touches(face, own)` (a distance against the whole net's
+  copper), 33 s in naming the foreign copper the outline covers — both a different mechanism.
+  `scripts`-free proof: `VIKICAD_FILL_SLOW_PROOF=1 build/release/tests/vikicad-tests "fill speed proof*"`.
+
 - **A pad and a via read from a `.PcbDoc` leave the Gerber as COPPER, on every layer they are copper
   on (PCB-EXPORT-PAD).** The reader draws a non-round pad as a closed polyline of width 0
   (`pcb.role=pad`), a round pad and a via as a `CircleEntity` of the same tag — the writer stroked

@@ -4,6 +4,67 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-FILL-SPEED : les outils disjoints partent en lots — 1 775 booléens → 11, et la découpe n'est plus le coût ✅
+
+**Mandat.** Carte `t_6158cf3b`, issue de PCB-POURS-C (`t_608b1b55`, `9d05239`) : là-bas, `computeFill` sur
+le contour réel de `Z1` de `S5M0PCBA1` coûtait **4 m 50 s** en release (5 m 52 s en debug), ce qui rendait
+`PCBPOLY` (créer un pour) et `REBUILD` inutilisables sur une vraie carte. La cause était nommée : `cut()`
+soustrait **un outil à la fois** — c'est ce qui avait supprimé les résidus mesurés par PCB-POURS-B — mais
+le nombre d'outils est proportionnel aux arêtes d'obstacles, et `Z1` en porte **1 775**.
+
+**Ce qui est livré.** `cut()` (`core/pcb/Polygon.cpp`) partitionne les outils en **lots d'outils
+disjoints** avant le booléen : une boîte englobante par outil (`Bnd_Box`), puis un glouton — chaque outil
+rejoint le premier lot qui ne contient rien qu'il recouvre, sinon il ouvre un lot — et **un seul
+`Cut(base, compound)` par lot**. C'est le même calcul (base moins l'union du lot, un lot étant un
+ensemble indépendant du graphe de recouvrement, l'ordre des lots est donc indifférent) : le résidu de
+PCB-POURS-B venait de faces qui **se recouvrent**, et deux outils dont les boîtes ne se touchent pas ne
+peuvent pas interagir dans un booléen. Un lot qu'OCCT refuse **retombe outil par outil** sur le chemin de
+PCB-POURS-B : un moteur plus rapide ne doit jamais transformer un fill calculable en refus. Le travail du
+soustracteur est **publié** et non cru : `FillResult::obstacles` (faces d'outils) et
+`FillResult::booleanOps` (booléens réellement exécutés).
+
+**Preuve (une seule exécution, un seul binaire, release, arbre propre au commit).** Le cas caché
+`fill speed proof: grouping tools into lots leaves the fill unchanged` (`[.proof]`) remplit **deux fois**
+la même zone — une fois par lots, une fois par le chemin séquentiel de PCB-POURS-B, rendu atteignable dans
+le même binaire par `VIKICAD_FILL_SEQUENTIAL=1` — et **compare les digests** au lieu de les supposer. Le
+`VIKICAD_FILL_SLOW_PROOF=1` ajoute la même comparaison sur `Z1`, qui coûte les minutes de la carte. Sortie
+brute (`/tmp/fill-speed-final-release.log`, 51 assertions, `All tests passed`) :
+
+```
+fill-speed Z1: vertices=12 tools=1775 ops=11 islands=6 holes=37 area=3328.6890 digest=179442702f8c0d9f ms=155962
+fill-speed Z1 sequential: tools=1775 ops=1775 islands=6 holes=37 area=3328.6890 digest=179442702f8c0d9f ms=281144
+fill-speed power:  (47 outils)  ops=8/47   islands=1 holes=0 area=35.6670 digest=e612bc8ff64ed500 = seq  violations=0 closest=0.1016 pourPairs=99555
+fill-speed pic:    (43 outils)  ops=6/43   islands=1 holes=0 area=31.2062 digest=b286aa7ddb54fbd9 = seq  violations=0 closest=0.1016
+fill-speed centre: (49 outils)  ops=9/49   islands=1 holes=0 area=22.3470 digest=954c9823a252b51b = seq  violations=0 closest=0.1016
+fill-speed dense:  (142 outils) ops=11/142 islands=1 holes=0 area=32.8564 digest=e45dff56a2313b07 = seq  violations=0 closest=0.1016
+```
+
+- **`Z1` : 1 775 booléens → 11, 4 m 41 s → 2 m 36 s (1,80×)**, digest, aire (3 328,6890 mm²), îlots (6) et
+  trous (37) **identiques** au chemin séquentiel. Une mesure isolée du même avant, sur une machine moins
+  chargée, donnait 347 719 ms (5 m 48 s), soit 2,23× — c'est la même comparaison, vue sous une autre charge.
+- **Les quatre zones denses** (la population d'où PCB-POURS-B avait tiré ses quatre contours à résidus,
+  dont `35,6670 mm² sur 36` qu'on retrouve ici) : digests **égaux** entre les deux moteurs, **0 violation**,
+  **1 îlot**, `closest 0,1016` inchangé, 99 555 paires de pours mesurées — le remplissage passe toujours
+  son propre DRC.
+- Suite entière, arbre propre : **810 cas · 801 verts · 9 sautés · 21 398 assertions · 0 échec** (le cas
+  neuf est caché `[.proof]` : il coûte des minutes, il ne rentre pas dans la suite par défaut).
+
+**Ce qui a changé dans la lecture du problème, et c'est le vrai enseignement.** Diviser les booléens par
+**161** n'a divisé la durée que par **1,8** : le coût n'était donc pas, ou plus, dans la découpe. Répartition
+mesurée sur `Z1` (release) : `build_tools` **33 s** (dont un `commonArea` par objet pour nommer le cuivre
+étranger recouvert), `cut` **32 s**, `islandsFromShape` **121 s** — soit **78 %** de la carte dans
+`touches(face, own)`, une distance `BRepExtrema` entre chaque îlot et un **compound de tout le cuivre du
+net** sur la couche. C'est un autre mécanisme, hors du périmètre de cette carte : carte fille **`t_e7062f13`**
+(PCB-FILL-ORPHAN) avec les trois chiffres ci-dessus.
+
+**Décision nommée.** Les lots sont bâtis par **boîtes englobantes** et non par une vraie détection
+d'intersection : une boîte est un majorant, donc deux outils « en conflit » peuvent ne pas se toucher —
+on perd des regroupements, jamais la correction. Le contraire (boîtes disjointes mais formes sécantes) est
+impossible, et c'est tout ce dont la sûreté a besoin. Corollaire : le nombre de booléens dépend de la
+densité locale, pas d'un réglage — sur `Z1`, 11 lots pour 1 775 outils (≈161 outils par lot).
+
+---
+
 ## 2026-11-30 — PCB-EXPORT-PAD : une pastille et un via sortent en CUIVRE, sur chaque couche où ils sont du cuivre ✅
 
 **Mandat.** Carte `t_3800f2bb`, issue de PCB-EXPORT-POUR (`t_b67c106d`, `777967d`) et de l'issue

@@ -10,9 +10,11 @@
 #include <QJsonObject>
 #include <QSet>
 
+#include <Bnd_Box.hxx>
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAlgoAPI_Common.hxx>
 #include <BRepAlgoAPI_Cut.hxx>
+#include <BRepBndLib.hxx>
 #include <BRepBuilderAPI_MakeFace.hxx>
 #include <BRepBuilderAPI_MakePolygon.hxx>
 #include <BRepExtrema_DistShapeShape.hxx>
@@ -275,38 +277,145 @@ double shapeArea(const TopoDS_Shape& s)
     }
 }
 
-TopoDS_Shape cut(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& tools)
+// A tool's extent in the plane. Two shapes whose boxes do not overlap cannot
+// overlap, which is all a lot partition needs to know.
+struct ShapeBox {
+    double x0 = 0.0, y0 = 0.0, x1 = 0.0, y1 = 0.0;
+    bool valid = false;
+};
+
+ShapeBox boxOf(const TopoDS_Shape& s)
+{
+    ShapeBox b;
+    if (s.IsNull())
+        return b;
+    try {
+        Bnd_Box bb;
+        BRepBndLib::Add(s, bb);
+        if (bb.IsVoid())
+            return b;
+        double z0 = 0.0, z1 = 0.0;
+        bb.Get(b.x0, b.y0, z0, b.x1, b.y1, z1);
+        b.valid = true;
+    } catch (const Standard_Failure&) {
+        b.valid = false;
+    }
+    return b;
+}
+
+bool boxesOverlap(const ShapeBox& a, const ShapeBox& b)
+{
+    if (!a.valid || !b.valid)
+        return true; // unknown extent: never assume two tools are independent
+    return a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1;
+}
+
+TopoDS_Shape cut(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& tools, int* ops = nullptr)
 {
     if (base.IsNull() || tools.empty())
         return base;
-    // ONE TOOL AT A TIME (PCB-POURS-B). The tools are OVERLAPPING faces by
-    // construction — an obstacle's own face plus one capsule per edge, all grown
-    // by the clearance — and handing OCCT a compound of overlapping faces to cut
-    // in one operation leaves RESIDUE where a tool crosses the base's boundary
-    // near a corner: measured on S5M0PCBA1, a fill that keeps copper 0.0500 mm
-    // from a track where the rule asks 0.1016 mm (the DRC named it — see
-    // docs/DEVLOG.md, 2026-11-30). Subtracting the tools one by one is the same
-    // boolean asked the robust way: each cut is a single face against a single
-    // face, and the intermediate result is always a valid region.
-    TopoDS_Shape result = base;
-    int n = 0;
+    // LOTS OF DISJOINT TOOLS (PCB-FILL-SPEED). Subtracting ONE tool at a time is
+    // what made the fill free of residue (PCB-POURS-B, and the reason is named
+    // below), but the tools are OVERLAPPING faces by construction — an obstacle's
+    // own face plus one capsule per edge, all grown by the clearance — and a real
+    // board has thousands of them: Z1's contour on S5M0PCBA1 is 1 775 tool faces,
+    // i.e. 1 775 booleans and 4 m 50 s in release.
+    //
+    // The residue came from tools that OVERLAP each other. Two tools whose boxes
+    // do not overlap cannot interact in the boolean, so they may be subtracted
+    // together in ONE `Cut` against a compound: same arithmetic (base minus the
+    // union of the lot), one operation instead of dozens. The partition is greedy
+    // and its order does not matter — each tool joins the first lot that holds
+    // nothing it overlaps, otherwise it opens a new lot — so the lots are
+    // independent sets of the overlap graph, and subtracting them one after the
+    // other is exactly the union of all tools.
+    std::vector<TopoDS_Shape> kept;
+    std::vector<ShapeBox> boxes;
+    kept.reserve(tools.size());
+    boxes.reserve(tools.size());
     for (const TopoDS_Shape& t : tools) {
         if (t.IsNull())
             continue;
-        ++n;
+        kept.push_back(t);
+        boxes.push_back(boxOf(t));
+    }
+    if (kept.empty())
+        return base;
+
+    std::vector<std::vector<size_t>> lots;
+    // The PCB-POURS-B path stays reachable so a proof can compare the two engines
+    // INSIDE one binary: `VIKICAD_FILL_SEQUENTIAL=1` puts every tool in its own lot,
+    // i.e. one `Cut` per tool face, which is what the lots have to reproduce. It is
+    // a harness hook, not a mode of operation: no caller sets it in the product.
+    const bool sequential = qEnvironmentVariableIsSet("VIKICAD_FILL_SEQUENTIAL");
+    for (size_t i = 0; i < kept.size(); ++i) {
+        if (sequential) {
+            lots.push_back({i});
+            continue;
+        }
+        bool placed = false;
+        for (std::vector<size_t>& lot : lots) {
+            bool clash = false;
+            for (const size_t j : lot) {
+                if (boxesOverlap(boxes[i], boxes[j])) {
+                    clash = true;
+                    break;
+                }
+            }
+            if (clash)
+                continue;
+            lot.push_back(i);
+            placed = true;
+            break;
+        }
+        if (!placed)
+            lots.push_back({i});
+    }
+
+    TopoDS_Shape result = base;
+    for (const std::vector<size_t>& lot : lots) {
+        TopoDS_Shape tool;
+        if (lot.size() == 1) {
+            tool = kept[lot.front()];
+        } else {
+            BRep_Builder builder;
+            TopoDS_Compound compound;
+            builder.MakeCompound(compound);
+            for (const size_t i : lot)
+                builder.Add(compound, kept[i]);
+            tool = compound;
+        }
+        if (ops)
+            ++*ops;
+        bool done = false;
         try {
-            BRepAlgoAPI_Cut op(result, t);
-            if (!op.IsDone() || op.Shape().IsNull())
-                return TopoDS_Shape(); // the caller reports it; never a silent "empty"
-            result = op.Shape();
-            if (result.IsNull())
-                return TopoDS_Shape();
+            BRepAlgoAPI_Cut op(result, tool);
+            done = op.IsDone() && !op.Shape().IsNull();
+            if (done)
+                result = op.Shape();
         } catch (const Standard_Failure&) {
-            return TopoDS_Shape();
+            done = false;
+        }
+        if (done && !result.IsNull())
+            continue;
+        // A lot OCCT refuses falls back to the path PCB-POURS-B measured, one tool
+        // at a time: a faster engine may never turn a computable fill into a
+        // refusal, and a failure is reported by the caller, never a silent empty.
+        for (const size_t i : lot) {
+            if (ops)
+                ++*ops;
+            try {
+                BRepAlgoAPI_Cut one(result, kept[i]);
+                if (!one.IsDone() || one.Shape().IsNull())
+                    return TopoDS_Shape();
+                result = one.Shape();
+                if (result.IsNull())
+                    return TopoDS_Shape();
+            } catch (const Standard_Failure&) {
+                return TopoDS_Shape();
+            }
         }
     }
-    if (n == 0)
-        return base;
     return result;
 }
 
@@ -1084,7 +1193,8 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
         res.notes << QStringLiteral("%1 copper object(s) carry no net: not measured, as PCBDRC does")
                          .arg(noNet);
 
-    const TopoDS_Shape cut1 = cut(base, tools);
+    const TopoDS_Shape cut1 = cut(base, tools, &res.booleanOps);
+    res.obstacles = int(tools.size());
     if (cut1.IsNull()) {
         res.error = QStringLiteral("the clearance subtraction failed (OCCT returned no result)");
         return res;
