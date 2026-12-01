@@ -4,6 +4,60 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-EXPORT-POUR : un pour importé sort en cuivre REMPLI, pas en trait ✅
+
+**Mandat.** Carte `t_b67c106d`, issue de PCB-POURS-C (`t_608b1b55`, `9d05239`) et de l'issue
+[Tcherditkothir/vikiCAD#18](https://github.com/Tcherditkothir/vikiCAD/issues/18). Le pour mesuré là-bas
+disait que la couche de cuivre exportée depuis un `.PcbDoc` n'avait pas de plan de masse :
+`control vs reference: dhash 636/1024, ink 5.99 % against 80.70 %`. La cause était nommée : le lecteur
+écrit chaque îlot du fill en **polyligne fermée de largeur 0** (`pcb.role = region`) et chaque trou en
+`region_hole`, et `GerberWriter::writeRegion` ne remplit qu'une `HatchEntity` — ces polylignes
+partaient donc en **traits de largeur nulle**.
+
+**Ce qui est livré.** `writePourRegions()` écrit les surfaces du pour en `G36/G37` **avant** le reste
+de la couche : les îlots qui portent des trous (sombre), **tous** leurs trous (`%LPC`), puis les îlots
+qui n'en portent aucun (sombre de nouveau). Un trou se rattache à l'îlot qui le **contient** (jamais
+celui qui le précède dans l'ordre du fichier) ; un trou à l'intérieur d'aucun îlot est **nommé et
+sauté**. Un îlot dégénéré (moins de 3 points) est nommé, pas escamoté.
+
+**Deux idées fausses, tuées par la mesure — c'est elles qui fixent l'ordre.**
+1. **Imbriquer les trous dans un seul `G36/G37`** (contours intérieurs, ce que la spec RS-274X
+   autorise) : gerbv remplit alors le bloc **PLEIN** — 171 trous recouverts, la couche sortait à
+   **100 % d'encre** (mesuré : 81,43 % contre 80,70 % de référence, dhash 238/1024). L'écart de
+   0,73 pt cachait deux erreurs qui se compensaient.
+2. **Tous les îlots puis tous les trous** : le `.GBL` perd **22 512 px** de doigts de cuivre
+   (dhash 58/1024, |Δencre| 3,84 pt), parce qu'un `%LPC` efface **tout** ce qui est dessiné avant
+   lui, y compris les petits îlots d'autres zones. L'ordre d'Altium — îlots porteurs de trous, trous,
+   îlots sans trou — est le seul qui donne à chaque trou le cuivre qu'il découpe : dhash 7/1024.
+
+**Preuves (sorties brutes).** `scripts/pcb-export-pour-proof.sh` (gerbv seul juge, 400 dpi), sur
+`S5M0PCBA1` importée de son `.PcbDoc`, arbre propre au commit `b7c06b9` :
+- **structure, objet pour objet** : l'export porte les mêmes blocs `G36` que le `.GTL`/`.GBL` de
+  référence — **3 sombres + 171 clairs** en top, **11 + 103** en bottom ;
+- **le pour seul** (les deux fichiers coupés à leurs blocs de région, même filtre des deux côtés) :
+  top **dhash 6/1024**, encre 67,24 % contre 67,62 % (**0,38 pt**) ; bottom **dhash 7/1024**,
+  66,58 % contre 66,74 % (**0,16 pt**) ;
+- **couche entière** : top 74,11 % contre 80,70 % de référence = **91,8 %** de son cuivre ; bottom
+  73,86 % contre 80,29 % = **92,0 %** (avant : 5,99 %) ;
+- **`PCBDRC` 0 violation** sur le document importé (width + clearance) ;
+- suite complète, arbre propre : **810 cas · 801 verts · 9 sautés · 21 398 assertions · 0 échec**
+  (avant : 808/799/9/21 380) — les 2 cas neufs sont les tests du writer (pour rempli + trou orphelin) ;
+- `scripts/pcb-pours-carve-proof.sh` reste vert (la découpe coûte 183 px, 0,02 % de l'encre).
+
+**Ce qui n'est PAS livré, et qui est mesuré.** Il manque encore **6,58 pt** (top) et **6,43 pt**
+(bottom) d'encre à ces couches, et ce n'est plus le pour : le document porte **115 `polyline` `role=pad`
+et 113 `circle` `role=via`** que le writer trace aussi en largeur/rayon nul — une pastille sort en
+contour, un via ne sort pas. C'est l'avertissement déjà présent dans chaque export
+(`zero-width stroke(s) exported with a zero-size aperture`). Hors périmètre de cette carte : carte
+fille **`t_3800f2bb`** (PCB-EXPORT-PAD), avec les chiffres ci-dessus et le seuil resserré à atteindre
+(`dhash < 30/1024` et `|Δencre| ≤ 1 pt` sur la couche entière).
+
+**Décision nommée.** Le pour est écrit **le premier** de la couche, avant les pistes et les pastilles :
+ce n'est pas un choix esthétique, c'est la condition pour qu'un trou `%LPC` ne découpe **que** du pour.
+L'écrire à sa place dans l'ordre de peinture du document (Regions6 est lu après les pistes) aurait
+effacé le cuivre que le trou sert justement à dégager.
+
+
 ## 2026-11-30 — PCB-POURS-C : un pour n'est pas un mur — la traversée DÉCOUPE le fill, elle ne le recalcule pas ✅
 
 **Mandat.** Carte `t_608b1b55`, suite de PCB-POURS-B (`t_a1f0727d`) et de l'issue

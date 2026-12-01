@@ -3277,6 +3277,19 @@ BOTH kits (31 rows, ~5 s, SKIP without gerbv/kits) and runs as the final
 gui-smoke stage; it pairs files by SOURCE LAYER using the `fileLayers`
 array the CLI `import` result now carries.
 
+**A pour imported from a `.PcbDoc` is an AREA in the export** (issue #18).
+The reader writes each island of a fill as a closed polyline tagged
+`pcb.role=region` and each cut-out as `region_hole` — those leave as
+`G36/G37`, never as strokes: dark islands that carry cut-outs, all their
+cut-outs in `%LPC`, then the islands that carry none, written BEFORE the
+rest of the layer. `scripts/pcb-export-pour-proof.sh` measures exactly that
+against the reference kit copper: the same 3 dark + 171 clear `G36` blocks
+as `S5M0PCBA1.GTL` (11 + 103 on `.GBL`), the pour alone at dhash 6/1024 and
+7/1024 with |ink delta| 0.38 and 0.16 point, `PCBDRC` 0 after the round
+trip. What still leaves as hairlines on those layers — and the script says
+so — are the **pads and vias** of the `.PcbDoc` path (`zero-width stroke(s)
+exported with a zero-size aperture`, 6.6 point of the layer).
+
 **G3-closure guardrails** (adversarial review of the export stage — every
 behavior below is test-locked):
 
