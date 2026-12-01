@@ -1515,6 +1515,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // did (entities moved, followers, ONE undo, the DRC verdict around it).
             result[QStringLiteral("drag")] = m_canvas->dragJson();
             result[QStringLiteral("lastDrag")] = m_canvas->lastDragJson();
+            // PCB-UX1 — the ratsnest as the canvas is showing it: the edges, and
+            // whether that answer is the preview of a pending placement or the
+            // committed board, with the cost of the last refresh. "Live" is a
+            // number, and this is where the number comes from.
+            result[QStringLiteral("ratsnest")] = m_canvas->ratsnestJson();
             // E1: what the PCB canvas is actually showing, and what it costs
             // to paint at the current zoom. `renderMs` is measured on this
             // query (the committed-entity layer is rebuilt), so a latency

@@ -15,6 +15,8 @@
 #include "query/Mask.h"
 #include "snap/SnapEngine.h"
 
+class QTimer;
+
 namespace viki {
 
 // The 2D drafting viewport: static pixmap of committed entities + dynamic
@@ -134,6 +136,13 @@ public:
     // was grabbed, the preview, and the transaction the release opened.
     QJsonObject dragJson() const;
     QJsonObject lastDragJson() const { return m_lastDrag; }
+    // PCB-UX1 — what the ratsnest cost and what it is showing, published by
+    // `query ui` under "ratsnest": the edges painted, whether the answer is the
+    // PREVIEW of a pending placement, and the cost of the last refresh. A claim
+    // about "live" is a number, and the number comes from the real window.
+    //   {"visible","edges","nets","incomplete","digest","preview",
+    //    "micros","netsRecomputed","netsTotal","rescan","pending"}
+    QJsonObject ratsnestJson();
     // Union of the bounds of the selected entities (invalid when empty).
     BBox2d selectionBounds() const;
     // The pick tolerance a click uses, to world units — so a headless driver can
@@ -348,14 +357,30 @@ private:
     bool m_captionWarn = false;
     bool m_readOnly = false;
 
-    // PCB-A1 — the ratsnest. Recomputed when the document changes (the change
-    // listener already calls markDocumentDirty), never on every repaint.
+    // PCB-A1 / PCB-UX1 — the ratsnest. Recomputed when the document changes (the
+    // change listener already calls markDocumentDirty), never on every repaint;
+    // the cache behind it only redoes the nets whose copper moved, so the refresh
+    // after a gesture is not the 38–145 ms a full recompute costs (docs/DEVLOG.md).
     void drawRatsnest(QPainter& painter);
+    void drawRatsnestReport(QPainter& painter, const pcb::RatsnestReport& rep);
     bool m_ratsnestVisible = true;
     QString m_highlightNet;
     bool m_ratsnestDirty = true;
-    pcb::RatsnestReport m_ratsnest;
-    bool m_ratsnestComputed = false;
+    pcb::RatsnestCache m_ratsnestCache;
+
+    // PCB-UX1 — the ratsnest of the PENDING placement. While the hand drags a
+    // part, the document still holds the old geometry, so the committed answer
+    // would end its lines where the part used to be. The preview is recomputed on
+    // the plan the release will write, on a PAUSE timer (a gesture paints at the
+    // pointer's rate; the ratsnest is not asked to pay for every pixel), and it is
+    // dropped the moment the gesture ends — where the committed answer takes over.
+    void refreshDragRatsnest();
+    void dropDragRatsnest();
+    const pcb::RatsnestReport& shownRatsnest();
+    QTimer* m_ratsnestTimer = nullptr;
+    pcb::RatsnestReport m_previewRatsnest;
+    bool m_previewValid = false;
+    pcb::RatsnestReport m_emptyRatsnest;
 };
 
 } // namespace viki
