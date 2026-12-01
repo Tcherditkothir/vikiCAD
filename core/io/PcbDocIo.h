@@ -121,6 +121,15 @@ struct PcbDocStats {
     int fills = 0;
     int regions = 0;
     int polygons = 0;
+    // A4 — the outlines read out of Polygons6. `polygonContours` counts the
+    // records whose outline could be carried as a closed ring (straight
+    // segments only); `polygonArcs` the records that could not, because the
+    // ring carries no arc (said by name in the warnings, never silently
+    // dropped). `polygonsFiled` counts the polygons whose Regions6 fill is now
+    // filed under a zone name (pcb.zone), so the pours it owns are named.
+    int polygonContours = 0;
+    int polygonArcs = 0;
+    int polygonsFiled = 0;
     int copperObjects = 0;  // tracks+arcs+vias+fills+regions that carry a net
     int tracksWithNet = 0;
     int arcsWithNet = 0;

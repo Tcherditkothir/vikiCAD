@@ -1960,12 +1960,14 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
                                 "written: the M keys are rebuilt in place before '|SELECTED=')")
                      .arg(classes6.count()));
     if (polygons6.framed)
-        ctx.name(QStringLiteral("Polygons6/Data: %1 record(s) carried unchanged — the document "
-                                "holds no polygon DEFINITION (an imported pour's outline lives only "
-                                "in this record; the editor edits the Regions6 copper, not the "
-                                "polygon), so there is nothing to write from. Their NET indices are "
-                                "carried: a net RENAME keeps them true (the file refers to nets by "
-                                "index) and a CREATED net is appended after them")
+        ctx.name(QStringLiteral("Polygons6/Data: %1 record(s) carried unchanged — the document now "
+                                "reads an imported pour's OUTLINE and name out of this record "
+                                "(pcb.zone.contour / pcb.zone, PCB-A4), but not the pour's own "
+                                "settings (GRIDSIZE, TRACKWIDTH, HATCHSTYLE, POURINDEX, "
+                                "AREATHRESHOLD…): re-synthesising the record from the outline would "
+                                "invent those, so the source bytes are carried. Their NET indices "
+                                "are carried too: a net RENAME keeps them true (the file refers to "
+                                "nets by index) and a CREATED net is appended after them")
                      .arg(polygons6.count()));
     if (!arcs6.source.isEmpty())
         ctx.name(QStringLiteral("Arcs6/Data: an arc is never PATCHED — an edited one is refused "
