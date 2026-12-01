@@ -10,6 +10,7 @@
 #include "pcb/Constraints.h"
 #include "pcb/Drc.h"
 #include "pcb/LayerTable.h"
+#include "pcb/Polygon.h"
 
 namespace viki {
 namespace pcb {
@@ -507,13 +508,52 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
         return out;
     }
     out.probe = probeSegment(doc, a, b, width, net, layer, classes, rules, matrix);
+    // A POUR IS NOT A WALL (PCB-POURS-C). Every other object in the way refuses the
+    // candidate before anything is written — same numbers as before. A pour is the
+    // one obstacle a route may CROSS, because its copper can be carved away around
+    // the new track: the fill the file states minus the clearance the rules ask for,
+    // which is the copper a re-pour would leave at that spot. The whole check runs
+    // first, so a refusal still writes NOTHING (no entity, no carve).
+    bool carve = false;
     if (out.probe.measured && out.probe.margin < -kDrcEps && !force) {
-        out.detail = QStringLiteral("%1 mm to net %2 (%3), %4 mm required by the rules")
-                         .arg(out.probe.distance, 0, 'f', 4)
-                         .arg(out.probe.netB)
-                         .arg(out.probe.pair)
-                         .arg(out.probe.required, 0, 'f', 4);
-        return out;
+        if (out.probe.roleB != QLatin1String("region")
+            && out.probe.roleB != QLatin1String("region_hole")) {
+            out.detail = QStringLiteral("%1 mm to net %2 (%3), %4 mm required by the rules")
+                             .arg(out.probe.distance, 0, 'f', 4)
+                             .arg(out.probe.netB)
+                             .arg(out.probe.pair)
+                             .arg(out.probe.required, 0, 'f', 4);
+            return out;
+        }
+        for (const BlockingCopper& bc :
+             blockingCopper(doc, a, b, width, net, layer, classes, rules, matrix)) {
+            if (bc.margin >= -kDrcEps)
+                break; // sorted by margin: past the first one that fits, nothing blocks
+            const bool pour = bc.role == QLatin1String("region")
+                              || bc.role == QLatin1String("region_hole");
+            if (!pour) {
+                out.detail = QStringLiteral("%1 mm to net %2 (%3), %4 mm required by the rules — "
+                                            "and %5 is not a pour, so the route cannot pass it")
+                                 .arg(bc.distance, 0, 'f', 4)
+                                 .arg(bc.net)
+                                 .arg(bc.pair)
+                                 .arg(bc.required, 0, 'f', 4)
+                                 .arg(bc.label);
+                return out;
+            }
+            QString why;
+            if (!pcb::pourCanBeCarved(doc, bc.id, &why)) {
+                out.detail = QStringLiteral("%1 mm to net %2 (%3), %4 mm required by the rules — "
+                                            "%5 cannot be carved: %6")
+                                 .arg(bc.distance, 0, 'f', 4)
+                                 .arg(bc.net)
+                                 .arg(bc.pair)
+                                 .arg(bc.required, 0, 'f', 4)
+                                 .arg(bc.label, why);
+                return out;
+            }
+        }
+        carve = true;
     }
     std::vector<PolyVertex> verts{PolyVertex{a, 0.0}, PolyVertex{b, 0.0}};
     auto poly = std::make_unique<PolylineEntity>(std::move(verts), false);
@@ -524,6 +564,43 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
     poly->setExtraValue(QStringLiteral("pcb.net"), net);
     out.id = doc.addEntity(std::move(poly));
     out.accepted = true;
+    if (carve) {
+        pcb::ZoneRules zr;
+        zr.classes = classes;
+        zr.rules = rules;
+        zr.matrix = matrix;
+        const pcb::CarveReport carved = pcb::carvePoursAround(doc, zr, out.id);
+        QString why = carved.error;
+        if (carved.ok) {
+            // The guardrail is ARMED AGAIN on the board as the carve leaves it: the
+            // pour no longer hides a violation, and nothing else may be violated.
+            const ClearanceProbe after = probeSegment(doc, a, b, width, net, layer, classes,
+                                                      rules, matrix);
+            if (!(after.measured && after.margin < -kDrcEps)) {
+                out.carved = true;
+                out.detail = carved.messages.join(QStringLiteral(" · "));
+                return out;
+            }
+            why = QStringLiteral("%1 mm to net %2 (%3) after the carve, %4 mm required by the "
+                                 "rules — %5 is still in the way")
+                      .arg(after.distance, 0, 'f', 4)
+                      .arg(after.netB)
+                      .arg(after.pair)
+                      .arg(after.required, 0, 'f', 4)
+                      .arg(after.labelB);
+            if (!carved.messages.isEmpty())
+                why += QStringLiteral(" (%1)").arg(carved.messages.join(QStringLiteral(" · ")));
+        }
+        // The candidate does not survive: take the copper back AND put the pour back
+        // exactly as it was. A refused candidate writes NOTHING, carves included.
+        doc.removeEntity(out.id);
+        pcb::restoreCarves(doc, carved);
+        out.id = kInvalidEntityId;
+        out.accepted = false;
+        out.carved = false;
+        out.detail = why;
+        return out;
+    }
     return out;
 }
 

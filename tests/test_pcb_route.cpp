@@ -1,6 +1,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <QDir>
 #include <QFileInfo>
 #include <QJsonObject>
 
@@ -14,10 +15,12 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "io/PcbDocIo.h"
+#include "io/NativeStore.h"
 #include "io/QueryJson.h"
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
 #include "pcb/LayerTable.h"
+#include "pcb/Polygon.h"
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
@@ -1083,4 +1086,297 @@ TEST_CASE("route: the layer step names a one-copper-layer board instead of doing
     REQUIRE(r.pending);
     CHECK(rig.said(QLatin1String("one copper layer")));
     rig.processor.cancelActive();
+}
+
+// ------------------------------------------------- a pour is crossed, not refused
+//
+// PCB-POURS-C. A pour is copper, so since PCB-POURS-B the probe measures it and a
+// new track inside it was refused by name — which made the router unusable on the
+// only real board of the project, outside the holes the file's fill already left.
+// Recomputing the fill is not the answer (measured on S5M0PCBA1: 4 m 50 s, and the
+// result is not the file's fill — 6 islands + 37 holes against 3 + 171, because the
+// file carries Altium's thermal reliefs). The answer is to SUBTRACT: the pour keeps
+// exactly the copper the file states, minus the clearance around the new track.
+TEST_CASE("route: a track crossing a pour carves it and the DRC stays clean",
+         "[pcb][e3][polygon]")
+{
+    Document doc;
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWith(0.25, 0.2);
+    const pcb::ClearanceMatrix matrix;
+    pcb::ZoneRules zr;
+    zr.classes = classes;
+    zr.rules = lib;
+    zr.matrix = matrix;
+
+    EntityId padA = kInvalidEntityId;
+    EntityId padB = kInvalidEntityId;
+    {
+        OpenTx tx(doc);
+        padA = addRectPad(doc, Vec2d{-3.0, 5.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U1"),
+                          QStringLiteral("1"));
+        padB = addRectPad(doc, Vec2d{13.0, 5.0}, 1.0, 1, QStringLiteral("SIG"), QStringLiteral("U2"),
+                          QStringLiteral("2"));
+        // GND has to EXIST as a net for a pour to name: one pad of it, far away.
+        addRectPad(doc, Vec2d{5.0, 30.0}, 1.0, 1, QStringLiteral("GND"), QStringLiteral("U3"),
+                   QStringLiteral("1"));
+    }
+
+    // The GND pour: 10x10 mm of copper, nothing foreign inside it yet.
+    pcb::ZoneReport pour;
+    {
+        OpenTx tx(doc);
+        const pcb::Ring square{{0.0, 0.0}, {10.0, 0.0}, {10.0, 10.0}, {0.0, 10.0}};
+        pour = pcb::createZone(doc, zr, QStringLiteral("GND"), 1, square);
+    }
+    REQUIRE(pour.ok);
+    CHECK(pour.islands == 1);
+    CHECK(pour.fillArea == Approx(100.0).margin(0.01));
+
+    // A candidate crossing the pour is REFUSED while it is measured as a wall…
+    pcb::SegmentPlacement alone;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        alone = pcb::placeSegment(doc, {5.0, -2.0}, {5.0, 12.0}, 0.25, QStringLiteral("SIG"), 1,
+                                  false, classes, lib, matrix);
+        if (alone.accepted)
+            tx.commit();
+        // a refusal writes nothing, carve included: nothing to commit
+    }
+    // …no: it is ACCEPTED, and the pour pays for it. (The old behaviour is what the
+    // card removed; this assertion is the card's own subject.)
+    REQUIRE(alone.accepted);
+    CHECK(alone.carved);
+    CHECK(alone.detail.contains(QStringLiteral("carved")));
+    CHECK(alone.detail.contains(QStringLiteral("Z1")));
+
+    // The pour now carries a channel the track fits through: two islands, and the
+    // copper it kept is the outline minus the clearance on both sides of the track.
+    const std::vector<pcb::ZoneIsland> after = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    CHECK(after.size() == 2);
+    double kept = 0.0;
+    for (const pcb::ZoneIsland& isl : after)
+        kept += isl.area;
+    // 100 mm² of outline minus a 10 mm channel. The tool is the CIRCUMSCRIBED
+    // capsule `capsuleRing` builds (12 segments per cap, radius r/cos(pi/24)), so
+    // it is 0.86 % fatter than the exact capsule: 2 x 0.3278 mm instead of
+    // 2 x 0.325. That is the module's rule — an obstacle is never under-covered, so
+    // a clearance is never shaved — and the arithmetic below is the measurement.
+    const double halfChannel = (0.125 + 0.2) / std::cos(M_PI / 24.0);
+    CHECK(kept == Approx(100.0 - 10.0 * 2.0 * halfChannel).margin(1e-3));
+
+    // The carve is EXACTLY the rule wide, not "about": the probe measures the pour
+    // as it now is, at the clearance the chain asks for, margin zero.
+    const std::vector<pcb::BlockingCopper> still = pcb::blockingCopper(
+        doc, {5.0, -2.0}, {5.0, 12.0}, 0.25, QStringLiteral("SIG"), 1, classes, lib, matrix);
+    bool sawPour = false;
+    for (const pcb::BlockingCopper& bc : still) {
+        if (bc.role != QLatin1String("region") && bc.role != QLatin1String("region_hole"))
+            continue;
+        sawPour = true;
+        // Never UNDER the rule (that would be a shaved clearance), and exactly the
+        // number the circumscribed tool leaves: (0.125 + 0.2)/cos(pi/24) - 0.125.
+        CHECK(bc.distance >= 0.2 - 1e-9);
+        CHECK(bc.distance == Approx(halfChannel - 0.125).margin(1e-4));
+    }
+    CHECK(sawPour);
+
+    // The DRC measures the pour as copper: it must not find a single violation in
+    // the board the carve left behind — the guardrail is re-armed after the carve.
+    const pcb::DrcReport drc = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drc.violations.empty());
+    CHECK(drc.poursMeasured >= 2);
+
+    // A pour too small to survive the carve is NOT quietly deleted: the route is
+    // refused by name and nothing at all is written (the candidate's copper is
+    // taken back AND every pour it carved is put back, so a refusal costs no copper).
+    {
+        Document tiny;
+        const pcb::NetClassSet tclasses = allNetsClassSet();
+        const pcb::RuleLibrary tlib = libraryWith(0.25, 0.2);
+        const pcb::ClearanceMatrix tmatrix;
+        pcb::ZoneRules tzr;
+        tzr.classes = tclasses;
+        tzr.rules = tlib;
+        tzr.matrix = tmatrix;
+        {
+            OpenTx tx(tiny);
+            addRectPad(tiny, Vec2d{30.0, 2.0}, 1.0, 1, QStringLiteral("GND"),
+                       QStringLiteral("U9"), QStringLiteral("1"));
+            addRectPad(tiny, Vec2d{0.0, 2.0}, 1.0, 1, QStringLiteral("SIG"),
+                       QStringLiteral("U1"), QStringLiteral("1"));
+            addRectPad(tiny, Vec2d{10.0, 2.0}, 1.0, 1, QStringLiteral("SIG"),
+                       QStringLiteral("U2"), QStringLiteral("2"));
+        }
+        pcb::ZoneReport speck;
+        {
+            OpenTx tx(tiny);
+            // 0.5 x 0.5 mm: narrower than the 0.65 mm channel a 0.25 mm track brings.
+            speck = pcb::createZone(tiny, tzr, QStringLiteral("GND"), 1,
+                                    pcb::Ring{{5.0, 1.75}, {5.5, 1.75}, {5.5, 2.25}, {5.0, 2.25}});
+        }
+        REQUIRE(speck.ok);
+        const QString speckDigest = queryjson::documentDigest(tiny);
+        pcb::SegmentPlacement eaten;
+        {
+            TransactionScope tx(tiny, QStringLiteral("PCBROUTE"));
+            eaten = pcb::placeSegment(tiny, {0.0, 2.0}, {10.0, 2.0}, 0.25, QStringLiteral("SIG"), 1,
+                                      false, tclasses, tlib, tmatrix);
+        }
+        CHECK_FALSE(eaten.accepted);
+        CHECK_FALSE(eaten.carved);
+        // Refused by name, and the CARVE's own reason is carried: the pour would
+        // have vanished whole, so it was left alone and the track cannot pass.
+        CHECK(eaten.detail.contains(QStringLiteral("still in the way")));
+        CHECK(eaten.detail.contains(QStringLiteral("carved away entirely")));
+        CHECK(queryjson::documentDigest(tiny) == speckDigest); // nothing written, carve included
+        const std::vector<pcb::ZoneIsland> kept = pcb::zoneFillIslands(tiny, QStringLiteral("Z1"));
+        REQUIRE(kept.size() == 1);
+        CHECK(kept.front().area == Approx(0.25).margin(0.01));
+    }
+
+    // And an UNDO takes the carve back with the track: a refused-to-survive change
+    // never leaves copper missing.
+    const QString poured = queryjson::documentDigest(doc);
+    CHECK_FALSE(doc.undo().isEmpty());
+    const std::vector<pcb::ZoneIsland> restored = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    REQUIRE(restored.size() == 1);
+    CHECK(restored.front().area == Approx(100.0).margin(0.01));
+    CHECK(queryjson::documentDigest(doc) != poured);
+    CHECK_FALSE(doc.redo().isEmpty());
+    CHECK(pcb::zoneFillIslands(doc, QStringLiteral("Z1")).size() == 2);
+}
+
+// The card's own measurement (t_608b1b55): on the only real board of the project,
+// a NEW track through the imported GND pour used to be refused by name —
+//   segment (137.795, 56.200) → (137.795, 54.000) refused: 0.0000 mm to net GND
+//   (track/fill), 0.1016 mm required
+// because the fill is the file's. It is the file's still: the carve takes the
+// clearance out of that very copper and puts nothing back. What has to hold is that
+// the board after the route is CLEAN by its own DRC, and that one undo puts both the
+// track and the pour back.
+TEST_CASE("route on S5M0PCBA1: a new track crosses the imported GND pour, carve, DRC 0, one undo",
+          "[pcb][e3][polygon][board]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+    pcb::NetClassSet classes = imp.classSet;
+    pcb::RuleLibrary lib = imp.ruleLibrary;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    const pcb::DrcReport before = pcb::runDrc(doc, classes, lib, matrix);
+    REQUIRE(before.violations.empty());
+    INFO("before: " << drcToText(before, QStringLiteral("S5M0PCBA1")).toStdString());
+    CHECK(before.poursMeasured == 288);
+
+    const std::vector<pcb::ZoneIsland> pourBefore =
+        pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    REQUIRE(pourBefore.size() == 3); // the file's Z1: 3 islands + 171 holes
+    const QString digestBefore = queryjson::documentDigest(doc);
+
+    // The exact segment the card measured as refused, on a net that is not GND.
+    // A segment that crosses Z1's own edge (y = 20, x 155.5..158.5) with the pour
+    // as its ONLY obstacle — measured by `blockingCopper` over every edge of the
+    // contour, so the spot is chosen by measurement, not by eye.
+    const Vec2d a{155.5, 20.0};
+    const Vec2d b{158.5, 20.0};
+    // The width the board's own Width rule resolves for that net — never a number
+    // this test made up (it is the width a route would be laid at).
+    const pcb::RouteStyle style =
+        pcb::resolveRouteStyle(doc, classes, lib, QStringLiteral("+5V_reg"), 1);
+    REQUIRE(style.widthFound);
+    pcb::SegmentPlacement sp;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        sp = pcb::placeSegment(doc, a, b, style.width, QStringLiteral("+5V_reg"), 1, false, classes,
+                               lib, matrix);
+        if (sp.accepted)
+            tx.commit();
+    }
+    INFO("detail: " << sp.detail.toStdString());
+    REQUIRE(sp.accepted);
+    CHECK(sp.carved);
+    CHECK(sp.detail.contains(QStringLiteral("carved")));
+
+    // The pour paid exactly where the track is: Z1 lost copper and gained a wall
+    // between the two halves, and it is still the pour of net GND on layer 1.
+    const std::vector<pcb::ZoneIsland> pourAfter =
+        pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    // The channel does NOT sever the island — both ends of the segment sit inside
+    // the copper — so the count is unchanged; what changed is the copper itself.
+    // A track that ran all the way through would split it in two (the toy case in
+    // this file pins that).
+    CHECK(pourAfter.size() == pourBefore.size());
+    double areaAfter = 0.0;
+    for (const pcb::ZoneIsland& isl : pourAfter)
+        areaAfter += isl.area;
+    double areaBefore = 0.0;
+    for (const pcb::ZoneIsland& isl : pourBefore)
+        areaBefore += isl.area;
+    CHECK(areaAfter < areaBefore);
+
+    // The board's OWN DRC, after: not one violation. The pour is measured as copper
+    // and the new track sits at the clearance the board's chain asks for.
+    const pcb::DrcReport after = pcb::runDrc(doc, classes, lib, matrix);
+    INFO("after: " << drcToText(after, QStringLiteral("S5M0PCBA1")).toStdString());
+    CHECK(after.violations.empty());
+    CHECK(after.minClearance == Approx(before.minClearance).margin(1e-9));
+    CHECK(!after.minClearanceNets.isEmpty());
+
+    // One undo: the track AND the carve are one step for the operator.
+    CHECK_FALSE(doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(doc) == digestBefore);
+    CHECK(pcb::zoneFillIslands(doc, QStringLiteral("Z1")).size() == pourBefore.size());
+    const pcb::DrcReport undone = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(undone.violations.empty());
+}
+
+// The CAM side of the card, reproducible: write TWO documents of the same board —
+// the import untouched, and the import with ONE new track carved through the GND
+// pour — so scripts/pcb-pours-carve-proof.sh can export both and let gerbv judge
+// them. Hidden tag: it writes files under /tmp and must be asked for.
+TEST_CASE("pour carve proof: write the control board and the routed board", "[.proof]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const QString dir = QFileInfo(QString::fromLocal8Bit(qgetenv("VIKICAD_PROOF_DIR")))
+                            .absoluteFilePath();
+    REQUIRE(!dir.isEmpty());
+    QDir().mkpath(dir);
+
+    {
+        const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+        REQUIRE(imp.ok);
+        QString err;
+        REQUIRE(NativeStore::save(*imp.document, dir + QStringLiteral("/control.vkd"), err));
+    }
+    {
+        const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+        REQUIRE(imp.ok);
+        Document& doc = *imp.document;
+        pcb::NetClassSet classes = imp.classSet;
+        pcb::RuleLibrary lib = imp.ruleLibrary;
+        pcb::ClearanceMatrix matrix;
+        pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+        const pcb::RouteStyle style =
+            pcb::resolveRouteStyle(doc, classes, lib, QStringLiteral("+5V_reg"), 1);
+        REQUIRE(style.widthFound);
+        pcb::SegmentPlacement sp;
+        {
+            TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+            sp = pcb::placeSegment(doc, {155.5, 20.0}, {158.5, 20.0}, style.width,
+                                   QStringLiteral("+5V_reg"), 1, false, classes, lib, matrix);
+            REQUIRE(sp.accepted);
+            tx.commit();
+        }
+        WARN("carve: " << sp.detail.toStdString());
+        QString err;
+        REQUIRE(NativeStore::save(doc, dir + QStringLiteral("/routed.vkd"), err));
+    }
+    SUCCEED();
 }

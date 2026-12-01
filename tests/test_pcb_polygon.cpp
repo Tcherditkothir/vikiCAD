@@ -443,48 +443,66 @@ TEST_CASE("pcb polygon: moving a vertex moves that net's digest and no other",
 
 // ----------------------------------------------------------------------- refusals
 
-TEST_CASE("pcb polygon: a contour that covers another net's pad is refused by name",
+TEST_CASE("pcb polygon: a contour that covers another net's copper carves it and names it",
           "[pcb][polygon]")
 {
     Board b; // VCC pad R1.1 at (20,2)
     const pcb::ZoneRules rules = b.rules();
-    const QString gndBefore = pcb::netGeometryDigest(b.doc, QStringLiteral("GND"));
-    const QString docBefore = queryjson::documentDigest(b.doc);
 
-    const pcb::ZoneReport refused =
-        makeZone(b.doc, rules, QStringLiteral("GND"), 1, square(19.0, 1.0, 21.0, 3.0));
-    CHECK_FALSE(refused.ok);
-    // Named: the object, its net, and what to do about it — not a silent clip.
-    CHECK(refused.error.contains(QStringLiteral("covers")));
-    CHECK(refused.error.contains(QStringLiteral("pad")));
-    CHECK(refused.error.contains(QStringLiteral("R1.1")));
-    CHECK(refused.error.contains(QStringLiteral("VCC")));
-    CHECK(refused.digestBefore == refused.digestAfter);
-    CHECK(queryjson::documentDigest(b.doc) == docBefore);
-    CHECK(pcb::zoneNames(b.doc).isEmpty());
-    CHECK(pcb::netGeometryDigest(b.doc, QStringLiteral("GND")) == gndBefore);
+    // A 2x2 mm outline straight over a radius-0.5 VCC pad: the fill stops at the
+    // pad's rim grown by the 0.2 mm the board's chain states, and the pad is a
+    // HOLE in the pour — the shape a real GND plane has (the file's own fill of Z1
+    // on S5M0PCBA1 carries 171 such holes). The object is NAMED in the report.
+    const pcb::Ring outline = square(19.0, 1.0, 21.0, 3.0);
+    const pcb::FillResult fill =
+        pcb::computeFill(b.doc, rules, QStringLiteral("GND"), 1, outline);
+    REQUIRE(fill.ok);
+    CHECK(fill.carvedCopper == 1);
+    CHECK(fill.islands.size() == 1);
+    CHECK(fill.islands.front().holes.size() == 1);
+    // The hole is the disc of radius 0.5 + 0.2, as a CIRCUMSCRIBED 48-gon (a hair
+    // larger than the exact circle): 4 mm² of outline minus ~1.5394 mm².
+    CHECK(fill.area == Approx(4.0 - 1.5394).margin(0.01));
+    const QString notes = fill.notes.join(QLatin1Char(' '));
+    CHECK(notes.contains(QStringLiteral("carved")));
+    CHECK(notes.contains(QStringLiteral("pad")));
+    CHECK(notes.contains(QStringLiteral("R1.1")));
+    CHECK(notes.contains(QStringLiteral("VCC")));
 
-    // The same rule holds on an EDIT: a vertex dragged over that pad is refused and
-    // the outline does not move.
-    REQUIRE(makeZone(b.doc, rules, QStringLiteral("GND"), 1, square(0.0, 0.0, 10.0, 10.0)).ok);
-    const QString afterCreate = queryjson::documentDigest(b.doc);
+    // The verb writes exactly that: one island, one hole, and the report carries
+    // the same naming (a carve is said, never silent).
+    const pcb::ZoneReport made =
+        makeZone(b.doc, rules, QStringLiteral("GND"), 1, outline);
+    REQUIRE(made.ok);
+    CHECK(made.islands == 1);
+    CHECK(made.holes == 1);
+    CHECK(made.messages.join(QLatin1Char(' ')).contains(QStringLiteral("carved")));
+
+    // A vertex dragged over that pad now moves the outline AND carves the pad: the
+    // contour and the fill are written together, so they cannot disagree.
+    Board moved;
+    REQUIRE(makeZone(moved.doc, moved.rules(), QStringLiteral("GND"), 1,
+                     square(0.0, 0.0, 10.0, 10.0)).ok);
     const pcb::ZoneReport drag =
-        applyEdit(b.doc, rules, QStringLiteral("MOVE"), QStringLiteral("Z1"), 1, {30.0, 0.0});
-    CHECK_FALSE(drag.ok);
-    CHECK(drag.error.contains(QStringLiteral("R1.1")));
-    CHECK(queryjson::documentDigest(b.doc) == afterCreate);
-    CHECK(pcb::zoneContour(b.doc, QStringLiteral("Z1"))[2].x == Approx(10.0));
+        applyEdit(moved.doc, moved.rules(), QStringLiteral("MOVE"), QStringLiteral("Z1"), 1,
+                  {30.0, 0.0});
+    REQUIRE(drag.ok);
+    CHECK(pcb::zoneContour(moved.doc, QStringLiteral("Z1")).size() == 4);
+    CHECK(pcb::zoneContour(moved.doc, QStringLiteral("Z1"))[1].x == Approx(30.0));
 
-    // A track of another net INSIDE the contour is refused the same way: a pour
-    // that would cover foreign copper is named, never quietly corrected.
+    // A track of another net running THROUGH the contour splits the pour in two,
+    // each half a named island, and the track is a channel of clearance wide.
     Board wired;
     wired.doc.beginTransaction(QStringLiteral("track"));
     addTrack(wired.doc, {5.0, -1.0}, {5.0, 11.0}, 0.2, 1, QStringLiteral("VCC"));
     wired.doc.commitTransaction();
-    const pcb::ZoneReport overTrack =
-        makeZone(wired.doc, wired.rules(), QStringLiteral("GND"), 1, square(0.0, 0.0, 10.0, 10.0));
-    CHECK_FALSE(overTrack.ok);
-    CHECK(overTrack.error.contains(QStringLiteral("track")));
+    const pcb::FillResult split = pcb::computeFill(wired.doc, wired.rules(),
+                                                   QStringLiteral("GND"), 1,
+                                                   square(0.0, 0.0, 10.0, 10.0));
+    REQUIRE(split.ok);
+    CHECK(split.carvedCopper == 1);
+    CHECK(split.islands.size() == 2);
+    CHECK(split.notes.join(QLatin1Char(' ')).contains(QStringLiteral("track")));
 }
 
 TEST_CASE("pcb polygon: every refusal is named and writes nothing", "[pcb][polygon]")

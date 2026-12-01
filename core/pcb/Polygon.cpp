@@ -73,6 +73,28 @@ double signedArea(const Ring& r)
     return a * 0.5;
 }
 
+// Even-odd point in ring: is `p` inside `ring`? Used to decide WHICH island a
+// `region_hole` belongs to — the file lists a zone's regions first and its
+// `region_hole` records after, so "the hole follows its island" is not an order
+// this reader may assume. Measured on S5M0PCBA1 (PCB-POURS-C): Z1's fill came back
+// as 0 + 0 + 171 holes instead of three islands each carrying its own.
+bool ringContains(const Ring& ring, const Vec2d& p)
+{
+    if (ring.size() < 3)
+        return false;
+    bool in = false;
+    for (size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+        const Vec2d& a = ring[i];
+        const Vec2d& b = ring[j];
+        if ((a.y > p.y) != (b.y > p.y)) {
+            const double x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if (p.x < x)
+                in = !in;
+        }
+    }
+    return in;
+}
+
 // Quantized, de-duplicated, collinear points dropped, and rotated so the ring
 // STARTS at its lexicographically smallest vertex: two runs that produce the
 // same loop must produce the same array, or the idempotence digest would differ
@@ -176,10 +198,20 @@ TopoDS_Face faceFromRingAndHoles(const Ring& outer, const std::vector<Ring>& hol
         BRepBuilderAPI_MakeFace mf(wireFromRing(outer), Standard_True);
         if (!mf.IsDone())
             return TopoDS_Face();
+        // A HOLE MUST RUN THE OTHER WAY ROUND. `cleanRing` turns every ring
+        // counter-clockwise, so a hole read back from the document has the SAME
+        // orientation as its island — and `MakeFace::Add` then produces a face
+        // whose holes are silently NOT subtracted (measured on Z1 of S5M0PCBA1,
+        // PCB-POURS-C: face area 4095.84 mm² for a 3021.10 mm² island, and a cut
+        // against that face changed nothing at all).
+        const bool outerCcw = signedArea(outer) >= 0.0;
         for (const Ring& h : holes) {
             if (h.size() < 3)
                 continue;
-            mf.Add(wireFromRing(h));
+            Ring hole = h;
+            if ((signedArea(hole) >= 0.0) == outerCcw)
+                std::reverse(hole.begin(), hole.end());
+            mf.Add(wireFromRing(hole));
         }
         if (!mf.IsDone())
             return TopoDS_Face();
@@ -348,12 +380,75 @@ Ring ringFromWire(const TopoDS_Wire& w)
     return out;
 }
 
+// The islands a set of cut faces leaves: each FACE is one island, its outer wire
+// the outline, every other wire a hole. `own` is the copper of the pour's own net
+// that is NOT a zone fill — an island that touches none of it is an orphan (named
+// and kept, never deleted). ONE reader for both halves of this module: a fill
+// computed from a contour and a fill carved under new copper are read the same way
+// or the two would disagree about the same faces.
+std::vector<ZoneIsland> islandsFromShape(const TopoDS_Shape& shape, const TopoDS_Compound& own,
+                                         bool hasOwn)
+{
+    std::vector<ZoneIsland> out;
+    if (shape.IsNull())
+        return out;
+    try {
+        for (TopExp_Explorer ex(shape, TopAbs_FACE); ex.More(); ex.Next()) {
+            const TopoDS_Face face = TopoDS::Face(ex.Current());
+            const double outerArea = shapeArea(face);
+            if (outerArea <= kAreaEps)
+                continue;
+            const TopoDS_Wire outerWire = BRepTools::OuterWire(face);
+            ZoneIsland isl;
+            isl.outer = cleanRing(ringFromWire(outerWire), nullptr);
+            if (isl.outer.size() < 3)
+                continue;
+            double holesArea = 0.0;
+            for (TopExp_Explorer wex(face, TopAbs_WIRE); wex.More(); wex.Next()) {
+                const TopoDS_Wire w = TopoDS::Wire(wex.Current());
+                if (w.IsSame(outerWire))
+                    continue;
+                Ring h = cleanRing(ringFromWire(w), nullptr);
+                if (h.size() < 3)
+                    continue;
+                holesArea += std::fabs(signedArea(h));
+                isl.holes.push_back(std::move(h));
+            }
+            // OUTER MINUS HOLES, from the rings. `shapeArea(face)` already integrates
+            // only the trimmed surface (holes excluded), so subtracting the holes from
+            // it counted them twice — invisible until a fill could have a hole at all:
+            // measured 0.9168 mm² for an island that is 2.4606 mm² (PCB-POURS-C).
+            isl.area = std::max(0.0, std::fabs(signedArea(isl.outer)) - holesArea);
+            isl.connected = hasOwn && touches(face, own, 1e-6);
+            out.push_back(std::move(isl));
+        }
+    } catch (const Standard_Failure&) {
+        out.clear();
+        return out;
+    }
+
+    // Canonical order: the biggest island first, then by position. A digest over
+    // the same pour must not depend on the order OCCT happened to emit faces in.
+    std::sort(out.begin(), out.end(), [](const ZoneIsland& a, const ZoneIsland& b) {
+        if (std::fabs(a.area - b.area) > 1e-9)
+            return a.area > b.area;
+        if (!a.outer.empty() && !b.outer.empty()) {
+            if (a.outer.front().x != b.outer.front().x)
+                return a.outer.front().x < b.outer.front().x;
+            return a.outer.front().y < b.outer.front().y;
+        }
+        return false;
+    });
+    return out;
+}
+
 // ------------------------------------------------------------------ copper items
 
 // One copper object of the board, in the shapes a pour has to work with: discs
 // (round pads, vias), rings (rectangular pads, fills, pours — with their holes)
 // and stroked centerlines (tracks, arcs).
 struct Item {
+    EntityId id = kInvalidEntityId;
     QString net;
     QString role;
     QString label; // "pad C101.1 of net +3V3"
@@ -417,6 +512,7 @@ std::vector<Item> collectCopper(const Document& doc)
             continue;
 
         Item it;
+        it.id = id;
         it.role = role;
         it.net = x.value(QStringLiteral("pcb.net")).toString();
         it.zone = x.value(QStringLiteral("pcb.zone")).toString();
@@ -470,17 +566,36 @@ std::vector<Item> collectCopper(const Document& doc)
     for (size_t i = 0; i < out.size(); ++i) {
         if (out[i].role != QLatin1String("region_hole"))
             continue;
-        for (size_t j = i; j-- > 0;) {
-            if (out[j].role == QLatin1String("region") && out[j].net == out[i].net
-                && out[j].layer == out[i].layer && !out[j].pieces.empty()) {
-                for (const Item::Piece& pc : out[i].pieces)
-                    if (!pc.disc && pc.ring.size() >= 3)
-                        out[j].pieces.front().holes.push_back(pc.ring);
-                out[i].pieces.clear();
-                out[i].segments.clear();
+        Ring hole;
+        for (const Item::Piece& pc : out[i].pieces)
+            if (!pc.disc && pc.ring.size() >= 3) {
+                hole = pc.ring;
                 break;
             }
+        if (hole.empty())
+            continue;
+        // The island that CONTAINS it, not the one before it in file order: the
+        // records come regions-first, holes-after (see `ringContains`).
+        size_t owner = out.size();
+        for (size_t j = 0; j < out.size(); ++j) {
+            if (j == i || out[j].role != QLatin1String("region"))
+                continue;
+            if (out[j].net != out[i].net || out[j].layer != out[i].layer)
+                continue;
+            if (out[j].pieces.empty())
+                continue;
+            if (!ringContains(out[j].pieces.front().ring, hole.front()))
+                continue;
+            owner = j;
+            break;
         }
+        if (owner == out.size())
+            continue; // outside every region of its net: not a hole of anything
+        for (const Item::Piece& pc : out[i].pieces)
+            if (!pc.disc && pc.ring.size() >= 3)
+                out[owner].pieces.front().holes.push_back(pc.ring);
+        out[i].pieces.clear();
+        out[i].segments.clear();
     }
     out.erase(std::remove_if(out.begin(), out.end(), [](const Item& it) { return it.empty(); }),
               out.end());
@@ -903,6 +1018,13 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
     std::vector<Item> own;
     QSet<QString> unanswered;
     int noNet = 0;
+    // Copper of another net that the outline COVERS is carved out of the fill —
+    // with the same clearance as everything else — and NAMED. It used to be a
+    // refusal ("move the outline off that copper"), which made any real pour
+    // plane impossible: a GND plane always sits over pads of other nets (the
+    // file's own fill of Z1 on S5M0PCBA1 carries 171 holes for exactly that).
+    QStringList carved;
+    int carvedCount = 0;
 
     for (const Item& it : items) {
         if (!(it.layer == layer || it.layer == 74))
@@ -938,16 +1060,26 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
         const std::vector<TopoDS_Shape> raw = itemShapes(it, 0.0);
         for (const TopoDS_Shape& s : raw) {
             if (commonArea(base, s) > kAreaEps) {
-                res.error = QStringLiteral("the contour covers %1 — refused (move the outline off "
-                                           "that copper, or pour a zone of its net)")
-                                .arg(it.label);
-                return res;
+                ++carvedCount;
+                if (carved.size() < 8)
+                    carved << QStringLiteral("%1 of net %2").arg(it.label, it.net);
+                break; // one naming per object, whatever its shape count
             }
         }
         for (const TopoDS_Shape& s : itemShapes(it, gap))
             tools.push_back(s);
     }
 
+    if (carvedCount > 0) {
+        QString list = carved.join(QStringLiteral(", "));
+        if (carvedCount > carved.size())
+            list += QStringLiteral(", +%1 more").arg(carvedCount - carved.size());
+        res.notes << QStringLiteral("the outline covers %1 object(s) of another net: %2 — carved "
+                                    "out, each grown by the clearance the board states")
+                         .arg(carvedCount)
+                         .arg(list);
+    }
+    res.carvedCopper = carvedCount;
     if (noNet > 0)
         res.notes << QStringLiteral("%1 copper object(s) carry no net: not measured, as PCBDRC does")
                          .arg(noNet);
@@ -974,50 +1106,9 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
     for (const TopoDS_Shape& s : ownShapes)
         ownBuilder.Add(ownComp, s);
 
-    try {
-        for (TopExp_Explorer ex(cut1, TopAbs_FACE); ex.More(); ex.Next()) {
-            const TopoDS_Face face = TopoDS::Face(ex.Current());
-            const double outerArea = shapeArea(face);
-            if (outerArea <= kAreaEps)
-                continue;
-            const TopoDS_Wire outerWire = BRepTools::OuterWire(face);
-            ZoneIsland isl;
-            isl.outer = cleanRing(ringFromWire(outerWire), nullptr);
-            if (isl.outer.size() < 3)
-                continue;
-            double holesArea = 0.0;
-            for (TopExp_Explorer wex(face, TopAbs_WIRE); wex.More(); wex.Next()) {
-                const TopoDS_Wire w = TopoDS::Wire(wex.Current());
-                if (w.IsSame(outerWire))
-                    continue;
-                Ring h = cleanRing(ringFromWire(w), nullptr);
-                if (h.size() < 3)
-                    continue;
-                holesArea += std::fabs(signedArea(h));
-                isl.holes.push_back(std::move(h));
-            }
-            isl.area = std::max(0.0, outerArea - holesArea);
-            isl.connected = ownShapes.empty() ? false : touches(face, ownComp, 1e-6);
-            res.area += isl.area;
-            res.islands.push_back(std::move(isl));
-        }
-    } catch (const Standard_Failure&) {
-        res.error = QStringLiteral("reading the fill back from OCCT failed");
-        return res;
-    }
-
-    // Canonical order: the biggest island first, then by position. A digest over
-    // the same pour must not depend on the order OCCT happened to emit faces in.
-    std::sort(res.islands.begin(), res.islands.end(), [](const ZoneIsland& a, const ZoneIsland& b) {
-        if (std::fabs(a.area - b.area) > 1e-9)
-            return a.area > b.area;
-        if (!a.outer.empty() && !b.outer.empty()) {
-            if (a.outer.front().x != b.outer.front().x)
-                return a.outer.front().x < b.outer.front().x;
-            return a.outer.front().y < b.outer.front().y;
-        }
-        return false;
-    });
+    res.islands = islandsFromShape(cut1, ownComp, !ownShapes.empty());
+    for (const ZoneIsland& isl : res.islands)
+        res.area += isl.area;
 
     if (res.islands.empty()) {
         res.error = QStringLiteral("nothing is left of the contour once the clearances are taken "
@@ -1368,6 +1459,232 @@ int importedPourCount(const Document& doc, const QString& net)
         ++n;
     }
     return n;
+}
+
+// ------------------------------------------------- carving a pour under new copper
+
+std::vector<ZoneIsland> zoneFillIslands(const Document& doc, const QString& zone)
+{
+    // A `region` is an island; a `region_hole` belongs to the island that CONTAINS
+    // it — never to the one before it in file order, which is regions-first,
+    // holes-after (see `ringContains`).
+    std::vector<ZoneIsland> out;
+    std::vector<Ring> holes;
+    for (const ZoneEntity& ze : zoneEntityList(doc, zone)) {
+        Ring r = cleanRing(ze.ring, nullptr);
+        if (r.size() < 3)
+            continue;
+        if (ze.role == QLatin1String("region")) {
+            ZoneIsland isl;
+            isl.outer = std::move(r);
+            out.push_back(std::move(isl));
+        } else if (ze.role == QLatin1String("region_hole")) {
+            holes.push_back(std::move(r));
+        }
+    }
+    for (const Ring& h : holes) {
+        for (ZoneIsland& isl : out) {
+            if (!ringContains(isl.outer, h.front()))
+                continue;
+            isl.holes.push_back(h);
+            break;
+        }
+    }
+    for (ZoneIsland& isl : out) {
+        double holes_ = 0.0;
+        for (const Ring& h : isl.holes)
+            holes_ += std::fabs(signedArea(h));
+        isl.area = std::max(0.0, std::fabs(signedArea(isl.outer)) - holes_);
+    }
+    return out;
+}
+
+CarveReport carvePoursAround(Document& doc, const ZoneRules& rules, EntityId toolId)
+{
+    CarveReport rep;
+    const std::vector<Item> items = collectCopper(doc);
+    const Item* tool = nullptr;
+    for (const Item& it : items) {
+        if (it.id == toolId) {
+            tool = &it;
+            break;
+        }
+    }
+    if (!tool) {
+        rep.error = QStringLiteral("the object to carve around is not a copper object of this "
+                                   "document");
+        return rep;
+    }
+    for (const QString& zone : zoneNames(doc)) {
+        const QString znet = zoneNet(doc, zone);
+        const int zlayer = zoneLayer(doc, zone);
+        if (znet.isEmpty() || znet == tool->net)
+            continue; // same-net copper is a connection, not a clearance question
+        const bool shared = tool->layer == zlayer || tool->layer == 74 || zlayer == 74;
+        if (!shared)
+            continue;
+        const Ring contour = zoneContour(doc, zone);
+        if (contour.size() < 3) {
+            rep.messages << QStringLiteral("%1 has no contour this document carries: its fill is "
+                                           "left exactly as it is (a pour whose outline is unknown "
+                                           "cannot be carved honestly)")
+                                .arg(zone);
+            continue;
+        }
+        const ClearanceRequirement req = requiredClearance(
+            rules.classes, rules.rules, rules.matrix, znet, QStringLiteral("region"), tool->net,
+            tool->role, zlayer);
+        const double gap = req.answered ? std::max(0.0, req.mm) : 0.0;
+
+        const std::vector<ZoneIsland> before = zoneFillIslands(doc, zone);
+        if (before.empty()) {
+            rep.messages << QStringLiteral("%1: no fill could be read from its entities — nothing "
+                                           "to carve")
+                                .arg(zone);
+            continue;
+        }
+        const std::vector<TopoDS_Shape> tools = itemShapes(*tool, gap);
+        if (tools.empty()) {
+            rep.messages << QStringLiteral("%1: the new object has no copper shape to subtract")
+                                .arg(zone);
+            continue;
+        }
+
+        // The pour's own copper, for the orphan test: everything of the net except
+        // the fills of any zone (an island only connects if it reaches real copper).
+        BRep_Builder ownBuilder;
+        TopoDS_Compound ownComp;
+        ownBuilder.MakeCompound(ownComp);
+        bool hasOwn = false;
+        for (const Item& it : items) {
+            if (it.net != znet || !it.zone.isEmpty())
+                continue;
+            for (const TopoDS_Shape& s : itemShapes(it, 0.0)) {
+                ownBuilder.Add(ownComp, s);
+                hasOwn = true;
+            }
+        }
+
+        std::vector<ZoneIsland> after;
+        double beforeArea = 0.0;
+        int unreadable = 0;
+        for (const ZoneIsland& isl : before) {
+            beforeArea += isl.area;
+            const TopoDS_Face face = faceFromRingAndHoles(isl.outer, isl.holes);
+            if (face.IsNull()) {
+                ++unreadable;
+                after.push_back(isl);
+                continue;
+            }
+            std::vector<ZoneIsland> pieces = islandsFromShape(cut(face, tools), ownComp, hasOwn);
+            // No piece means the tool ate this island whole — that is a carve too.
+            for (ZoneIsland& p : pieces)
+                after.push_back(std::move(p));
+        }
+        double afterArea = 0.0;
+        for (const ZoneIsland& isl : after)
+            afterArea += isl.area;
+        if (unreadable > 0) {
+            rep.messages << QStringLiteral("%1: %2 island(s) could not be read back as a face (a "
+                                           "hole not sitting cleanly inside its outline) — left "
+                                           "exactly as the file states them")
+                                .arg(zone)
+                                .arg(unreadable);
+        }
+        if (after.size() == before.size() && std::fabs(beforeArea - afterArea) <= kAreaEps)
+            continue; // the tool never reached this pour
+        if (after.empty()) {
+            rep.messages << QStringLiteral("%1 would be carved away entirely by this copper — the "
+                                           "pour is left as it is (a pour with no copper left is "
+                                           "not a pour)")
+                                .arg(zone);
+            continue;
+        }
+        bool changed = false;
+        QString why;
+        if (!writeFill(doc, zone, znet, zlayer, contour, after, &changed, &why, nullptr)) {
+            rep.messages << QStringLiteral("%1 could not be rewritten: %2").arg(zone, why);
+            continue;
+        }
+        if (!changed)
+            continue;
+        CarveReport::Carved snap;
+        snap.zone = zone;
+        snap.net = znet;
+        snap.layer = zlayer;
+        snap.contour = contour;
+        snap.islands = before;
+        rep.undo.push_back(std::move(snap));
+        ++rep.zones;
+        rep.objects += int(after.size());
+        rep.removed += beforeArea - afterArea;
+        int holes = 0;
+        int orphans = 0;
+        for (const ZoneIsland& isl : after) {
+            holes += int(isl.holes.size());
+            if (!isl.connected)
+                ++orphans;
+        }
+        const QString how = req.answered
+                                ? QStringLiteral("the %1 mm the %2 rule asks for").arg(gap, 0, 'f', 4)
+                                      .arg(req.rule)
+                                : QStringLiteral("0 mm (no rule answered — said, not guessed)");
+        const QString orphanNote =
+            orphans > 0 ? QStringLiteral(" — %1 orphan(s) kept and named, not deleted").arg(orphans)
+                        : QString();
+        rep.messages << QStringLiteral("carved %1 mm² out of pour %2 (%3, %4) by %5: %6 island(s), "
+                                       "%7 hole(s)%8")
+                            .arg(beforeArea - afterArea, 0, 'f', 4)
+                            .arg(zone)
+                            .arg(znet)
+                            .arg(pcbLayerField(zlayer))
+                            .arg(how)
+                            .arg(after.size())
+                            .arg(holes)
+                            .arg(orphanNote);
+    }
+    rep.ok = true;
+    return rep;
+}
+
+void restoreCarves(Document& doc, const CarveReport& rep)
+{
+    for (const CarveReport::Carved& c : rep.undo) {
+        bool changed = false;
+        QString why;
+        writeFill(doc, c.zone, c.net, c.layer, c.contour, c.islands, &changed, &why, nullptr);
+    }
+}
+
+bool pourCanBeCarved(const Document& doc, EntityId id, QString* why)
+{
+    const Entity* e = doc.entity(id);
+    if (!e) {
+        if (why)
+            *why = QStringLiteral("the object is no longer in the document");
+        return false;
+    }
+    const QString role = e->extra().value(kRole).toString();
+    if (!isRegionRole(role)) {
+        if (why)
+            *why = QStringLiteral("it is not a pour");
+        return false;
+    }
+    const QString zone = e->extra().value(kZone).toString();
+    if (zone.isEmpty()) {
+        if (why)
+            *why = QStringLiteral("this pour carries no name in the document, so its outline "
+                                  "cannot be addressed and nothing may be carved out of it");
+        return false;
+    }
+    if (zoneContour(doc, zone).size() < 3) {
+        if (why)
+            *why = QStringLiteral("pour %1 has no outline this document carries, so a carve "
+                                  "would leave fill and outline disagreeing")
+                        .arg(zone);
+        return false;
+    }
+    return true;
 }
 
 QString netGeometryDigest(const Document& doc, const QString& net)
