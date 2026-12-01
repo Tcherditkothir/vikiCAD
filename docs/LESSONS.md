@@ -4,6 +4,37 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — diviser les booléens par 161 n'a divisé la durée que par 1,8 (PCB-FILL-SPEED)
+
+Deux leçons, trouvées en instrumentant `computeFill` sur `Z1` de `S5M0PCBA1` (`t_6158cf3b`).
+
+- **Un compteur d'opérations n'est pas un coût.** Grouper les outils disjoints a fait passer les
+  booléens de **1 775 à 11** (161×) et la durée de **281 s à 156 s** (1,80×) seulement : le coût
+  unitaire d'un `Cut` contre un compound de ~161 faces absorbe presque tout le gain. Le corollaire de
+  méthode : avant de promettre un facteur d'accélération, **mesurer la répartition par phase** (ici un
+  `fprintf` gardé par une variable d'environnement, trois phases, une exécution) — la troisième phase
+  (`islandsFromShape`, 121 s sur 154) était invisible dans le compteur qu'on optimisait. Sans cette
+  mesure, la carte se serait fermée sur « 161× moins d'opérations » et la vraie moitié du problème
+  serait restée non nommée.
+
+- **Deux outils dont les boîtes englobantes sont disjointes ne peuvent pas interagir dans un booléen —
+  c'est ce qui rend un lot licite.** Le résidu mesuré par PCB-POURS-B venait de faces qui se
+  **recouvrent** (la face de l'obstacle + une capsule par arête, toutes gonflées) ; la partition doit
+  donc porter sur le recouvrement, pas sur « des outils différents ». Une boîte est un **majorant** :
+  deux outils jugés « en conflit » peuvent ne pas se toucher — on perd des regroupements, jamais la
+  correction. Mesuré : `Z1` se partage en 11 lots de ~161 outils, et les lots rendent **le même
+  digest** que le chemin séquentiel (6 îlots, 37 trous, 3 328,6890 mm²), sur `Z1` comme sur quatre
+  zones denses où la bordure du DRC est en jeu (0 violation, `closest 0,1016` inchangé).
+
+- **Une preuve « avant/après » sur deux binaires n'est pas une preuve, si l'ancien moteur peut rester
+  atteignable.** Un hook d'environnement (`VIKICAD_FILL_SEQUENTIAL=1`) a permis de faire tourner les
+  **deux** moteurs dans **le même binaire, le même run**, et de comparer les digests au lieu de
+  comparer deux journaux distants de deux heures et de deux charges machine (4 m 50 s / 5 m 48 s pour
+  le même « avant »). Le hook est documenté comme surface de harnais, pas comme mode de
+  fonctionnement.
+
+---
+
 ## 2026-11-30 — un booléen qui « ne change rien » cache trois défauts en chaîne (PCB-POURS-C)
 
 Trois leçons, toutes trouvées en essayant de **découper** un pour importé (`t_608b1b55`), pas en
