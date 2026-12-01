@@ -2095,7 +2095,9 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   (`pcb::carvePoursAround`). Nothing is invented: the pour keeps the copper the file
   states, minus what the new copper costs — the copper a re-pour would leave at that
   spot. Re-deriving the fill was measured and refused as the answer: `computeFill` on
-  `Z1`'s own contour takes **4 m 50 s** and does not reproduce the file's fill (3
+  `Z1`'s own contour took **4 m 50 s** when that was measured and still costs
+  **2 m 36 s** after PCB-FILL-SPEED grouped the disjoint clearance tools into lots
+  (1 775 booleans → 11), and it does not reproduce the file's fill (3
   islands + 171 holes in the file, 6 + 37 computed — the file carries Altium's thermal
   reliefs). The candidate's check runs FIRST, on every blocker: a pad, a via, a track
   or a bend still refuses it before a single entity is written, and a pour that cannot

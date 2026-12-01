@@ -9,7 +9,11 @@
 #include <QStringList>
 #include <QTemporaryDir>
 
+#include <QCryptographicHash>
+
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 
 #include "doc/Document.h"
 #include "doc/Entities.h"
@@ -912,4 +916,218 @@ TEST_CASE("PCB DRC: a pad's per-layer copper has FOUR sides, not three", "[pcb][
     CHECK(rep.violations.front().idB == track);
     CHECK(rep.violations.front().layer == 2);
     CHECK(rep.violations.front().measured == Catch::Approx(0.05).margin(1e-6));
+}
+
+// ------------------------------------------------------- fill speed (PCB-FILL-SPEED)
+//
+// Card t_6158cf3b. `cut()` subtracts ONE tool face at a time — that is what made a
+// fill free of residue (PCB-POURS-B) and what makes a real pour cost minutes: on
+// Z1's own contour of S5M0PCBA1 (12 vertices over the whole ground plane, 3 islands
+// and 171 holes in the file) the engine has 1 775 tool faces to subtract, i.e.
+// 1 775 boolean operations and 4 m 50 s in release.
+//
+// The change this case measures: tools whose bounding boxes do NOT overlap are
+// grouped into lots and subtracted one `Cut` per lot, because the residue
+// PCB-POURS-B chased came from faces that DO overlap. So the case prints, for Z1
+// and for four dense zones, the tool count, the BOOLEAN COUNT OF BOTH ENGINES, the
+// islands and holes, the area, and a DIGEST OF THE FILL'S GEOMETRY — a faster fill is
+// only acceptable if the digest is the same one and the DRC verdict does not move.
+// The PCB-POURS-B path stays reachable in the same binary through
+// `VIKICAD_FILL_SEQUENTIAL=1` (one `Cut` per tool face), so each dense zone is filled
+// twice and the two digests are compared, not assumed. `VIKICAD_FILL_SLOW_PROOF=1`
+// adds the same comparison for Z1, which costs the ~6 minutes this card is about.
+//
+// VIKICAD_FILL_PROBE="x0 y0 x1 y1 ..." switches to a sweep of extra rectangles and
+// skips the timed part: that is how the dense sites below were chosen.
+//
+// Read one run against another:
+//   VIKICAD_PROOF_DIR=/tmp/x build/debug/tests/vikicad-tests "[.proof]" 2>&1 \
+//       | grep fill-speed
+
+namespace {
+
+QString ringText(const pcb::Ring& r)
+{
+    QStringList pts;
+    for (const Vec2d& p : r)
+        pts << QStringLiteral("%1 %2").arg(p.x, 0, 'f', 6).arg(p.y, 0, 'f', 6);
+    return pts.join(QLatin1Char(','));
+}
+
+// What the fill IS, independent of the order the islands come back in.
+QString fillDigest(const pcb::FillResult& f)
+{
+    QStringList islands;
+    for (const pcb::ZoneIsland& isl : f.islands) {
+        QStringList holes;
+        for (const pcb::Ring& h : isl.holes)
+            holes << ringText(h);
+        std::sort(holes.begin(), holes.end());
+        islands << ringText(isl.outer) + QLatin1Char('|') + holes.join(QLatin1Char('+'));
+    }
+    std::sort(islands.begin(), islands.end());
+    return QString::fromLatin1(QCryptographicHash::hash(islands.join(QLatin1Char(';')).toUtf8(),
+                                                        QCryptographicHash::Sha256)
+                                   .toHex()
+                                   .left(16));
+}
+
+struct DenseZone {
+    const char* name;
+    double x0, y0, x1, y1;
+};
+
+// Four zones over dense copper on S5M0PCBA1 (pads, a routed power area, the PIC
+// fan-out): each is bitten into by several clearances at once, which is the
+// population that produced residue before PCB-POURS-B and that a lot-wise cut has
+// to reproduce exactly.
+const DenseZone kDense[] = {
+    {"power", 134.5, 29.7, 140.5, 35.7},
+    {"pic", 152.0, 32.0, 158.0, 38.0},
+    {"centre", 145.0, 33.0, 150.0, 38.0},
+    {"dense", 137.0, 36.0, 143.0, 42.0},
+};
+
+size_t holeCount(const pcb::FillResult& f)
+{
+    size_t n = 0;
+    for (const pcb::ZoneIsland& isl : f.islands)
+        n += isl.holes.size();
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("fill speed proof: grouping tools into lots leaves the fill unchanged", "[.proof]")
+{
+    if (!haveBoard("S5M0PCBA1"))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+
+    const auto msSince = [](std::chrono::steady_clock::time_point t0) {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now() - t0)
+            .count();
+    };
+
+    // A probe sweep, when asked for: one import, computeFill only (it reads).
+    const QStringList probe =
+        QString::fromLocal8Bit(qgetenv("VIKICAD_FILL_PROBE")).split(QLatin1Char(' '),
+                                                                    Qt::SkipEmptyParts);
+    if (probe.size() >= 4) {
+        const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+        REQUIRE(imp.ok);
+        Document& doc = *imp.document;
+        const pcb::ZoneRules zr = pcb::zoneRulesFrom(doc);
+        const QString net = pcb::zoneNet(doc, QStringLiteral("Z1"));
+        const int layer = pcb::zoneLayer(doc, QStringLiteral("Z1"));
+        for (int i = 0; i + 3 < probe.size(); i += 4) {
+            const pcb::Ring contour{{probe[i].toDouble(), probe[i + 1].toDouble()},
+                                    {probe[i + 2].toDouble(), probe[i + 1].toDouble()},
+                                    {probe[i + 2].toDouble(), probe[i + 3].toDouble()},
+                                    {probe[i].toDouble(), probe[i + 3].toDouble()}};
+            const auto t0 = std::chrono::steady_clock::now();
+            const pcb::FillResult fill = pcb::computeFill(doc, zr, net, layer, contour);
+            std::fprintf(stdout,
+                         "fill-probe (%.2f,%.2f)-(%.2f,%.2f): ok=%d tools=%d ops=%d islands=%zu "
+                         "holes=%zu area=%.4f digest=%s ms=%lld\n",
+                         probe[i].toDouble(), probe[i + 1].toDouble(), probe[i + 2].toDouble(),
+                         probe[i + 3].toDouble(), int(fill.ok), fill.obstacles, fill.booleanOps,
+                         fill.islands.size(), holeCount(fill), fill.area,
+                         fill.ok ? fillDigest(fill).toLatin1().constData() : "-",
+                         static_cast<long long>(msSince(t0)));
+            std::fflush(stdout);
+        }
+        SUCCEED();
+        return;
+    }
+
+    // 1. Z1's own contour: the case that costs minutes.
+    {
+        const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+        REQUIRE(imp.ok);
+        Document& doc = *imp.document;
+        const pcb::Ring contour = pcb::zoneContour(doc, QStringLiteral("Z1"));
+        REQUIRE(contour.size() == 12);
+        const QString net = pcb::zoneNet(doc, QStringLiteral("Z1"));
+        const int layer = pcb::zoneLayer(doc, QStringLiteral("Z1"));
+        const pcb::ZoneRules zr = pcb::zoneRulesFrom(doc);
+        const auto t0 = std::chrono::steady_clock::now();
+        const pcb::FillResult fill = pcb::computeFill(doc, zr, net, layer, contour);
+        const long long ms = msSince(t0);
+        REQUIRE(fill.ok);
+        std::fprintf(stdout,
+                     "fill-speed Z1: vertices=%zu tools=%d ops=%d islands=%zu holes=%zu "
+                     "area=%.4f digest=%s ms=%lld\n",
+                     contour.size(), fill.obstacles, fill.booleanOps, fill.islands.size(),
+                     holeCount(fill), fill.area, fillDigest(fill).toLatin1().constData(), ms);
+        std::fflush(stdout);
+        // The same fill through the PCB-POURS-B path (one `Cut` per tool face), on the
+        // same binary. It costs the ~6 minutes this card is about, so it is asked for:
+        // VIKICAD_FILL_SLOW_PROOF=1.
+        if (qEnvironmentVariableIsSet("VIKICAD_FILL_SLOW_PROOF")) {
+            qputenv("VIKICAD_FILL_SEQUENTIAL", "1");
+            const auto t1 = std::chrono::steady_clock::now();
+            const pcb::FillResult slow = pcb::computeFill(doc, zr, net, layer, contour);
+            const long long slowMs = msSince(t1);
+            qunsetenv("VIKICAD_FILL_SEQUENTIAL");
+            REQUIRE(slow.ok);
+            std::fprintf(stdout,
+                         "fill-speed Z1 sequential: tools=%d ops=%d islands=%zu holes=%zu "
+                         "area=%.4f digest=%s ms=%lld\n",
+                         slow.obstacles, slow.booleanOps, slow.islands.size(), holeCount(slow),
+                         slow.area, fillDigest(slow).toLatin1().constData(), slowMs);
+            std::fflush(stdout);
+            CHECK(fillDigest(slow) == fillDigest(fill));
+            CHECK(slow.area == Catch::Approx(fill.area).margin(1e-6));
+        }
+    }
+
+    // 2. Dense zones: each one filled by BOTH engines on the same import, then written
+    //    as a zone and measured by the board's own DRC — so "the same fill" also means
+    //    "the same verdict about it". These are the population PCB-POURS-B chose its
+    //    four residue contours from: a site is dense when several clearances bite into
+    //    it at once, which is what a batch of overlapping tools has to reproduce
+    //    exactly.
+    for (const DenseZone& z : kDense) {
+        const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+        REQUIRE(imp.ok);
+        Document& doc = *imp.document;
+        const pcb::ZoneRules zr = pcb::zoneRulesFrom(doc);
+        const QString net = QStringLiteral("GND");
+        const pcb::Ring contour{{z.x0, z.y0}, {z.x1, z.y0}, {z.x1, z.y1}, {z.x0, z.y1}};
+        qputenv("VIKICAD_FILL_SEQUENTIAL", "1");
+        const pcb::FillResult seq = pcb::computeFill(doc, zr, net, 1, contour);
+        qunsetenv("VIKICAD_FILL_SEQUENTIAL");
+        const auto t0 = std::chrono::steady_clock::now();
+        const pcb::FillResult fill = pcb::computeFill(doc, zr, net, 1, contour);
+        const long long computeMs = msSince(t0);
+        doc.beginTransaction(QStringLiteral("PCBPOLY"));
+        const pcb::ZoneReport zone = pcb::createZone(doc, zr, net, 1, contour);
+        REQUIRE(zone.ok);
+        doc.commitTransaction();
+        const pcb::DrcReport drc = pcb::runDrc(doc, imp.classSet, imp.ruleSet);
+        std::fprintf(stdout,
+                     "fill-speed %s: zones=(%.2f,%.2f)-(%.2f,%.2f) tools=%d ops=%d/%d "
+                     "islands=%d holes=%d area=%.4f digest=%s seq_digest=%s violations=%d "
+                     "closest=%.4f pourPairs=%d compute_ms=%lld\n",
+                     z.name, z.x0, z.y0, z.x1, z.y1, fill.obstacles, fill.booleanOps,
+                     seq.booleanOps, zone.islands, zone.holes, zone.fillArea,
+                     fill.ok ? fillDigest(fill).toLatin1().constData() : "-",
+                     seq.ok ? fillDigest(seq).toLatin1().constData() : "-",
+                     drc.clearanceViolations, drc.minClearance, drc.pourPairs,
+                     static_cast<long long>(computeMs));
+        std::fflush(stdout);
+        REQUIRE(seq.ok);
+        REQUIRE(fill.ok);
+        // The lots must be strictly fewer booleans, and must land on the SAME fill.
+        CHECK(fill.booleanOps < seq.booleanOps);
+        CHECK(fillDigest(fill) == fillDigest(seq));
+        CHECK(fill.area == Catch::Approx(seq.area).margin(1e-6));
+        CHECK(fill.islands.size() == seq.islands.size());
+        CHECK(holeCount(fill) == holeCount(seq));
+        // And the board's own guard reads the fill as one properly inset island.
+        CHECK(drc.clearanceViolations == 0);
+        CHECK(zone.islands == 1);
+    }
+    SUCCEED();
 }
