@@ -4,6 +4,45 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 (quinquies) — #19 en demande dédiée : les 297 et 200 flashes du kit s'expliquent au chiffre près, et une `LIMITE` qui mentait est corrigée
+
+**Mandat.** Demande du canal `vivi-agents` (`20261130-2230-issue-19`), ouverte après l'entrée (ter) ci-dessous,
+qui avait déjà vérifié #18 **et** #19 sur Vivi. L'issue était fermée (`97c6393`) et le correctif dans `main`.
+Le run de 23 h 10 avait créé le dossier du livrable puis était mort avant d'écrire quoi que ce soit : le
+travail restait à faire, pas à refaire.
+
+**Ce qui a été fait, et qui n'avait pas été mesuré.** Rebuild complet, les deux preuves métier rejouées
+avec les binaires neufs (`pcb-export-pad-proof.sh` et `pcb-export-pour-proof.sh`, **6 PASS chacune**,
+mêmes chiffres : dhash 22 et 18/1024, Δencre 0,08 et 0,04 pt, 471 et 314 contours, DRC 0), passe
+`vikicad-maj.sh` **rc=0**, puis une décomposition par le langage M4 que la passe précédente n'avait pas
+faite — et qui ferme la question de la projection de couche :
+
+- **202 pastilles** : 115 sur `PCB_Cu_Top`, 18 sur `PCB_Cu_Bottom`, **69 sur `PCB_Multi`** (traversantes) ; **113 vias**.
+- Cuivre top = 115 + 69 = **184 pastilles** + 113 vias = **297** = exactement les **297 flashes `D03`** du `.GTL` du kit.
+- Cuivre bottom = 18 + 69 = **87** + 113 = **200** = exactement les **200 flashes** du `.GBL`.
+
+Les deux comptes tombent au chiffre près : la règle de projection (`layerSetFor` du DRC) appliquée à
+l'export n'est pas un réglage de seuil, c'est la bonne règle. À noter : l'issue annonce **63** pastilles
+traversantes là où ce clone en lit **69** — sans effet sur le critère, mais que personne ne s'appuie sur
+le 63 sans revérifier.
+
+**Une seule ligne de dépôt changée (`c6b2c3c`), et elle est de rapport.** La `LIMITE` de la phase des
+tests nommait **les deux** kits Altium comme absents dès que **l'un** manquait : sur Vivi `pcbdoc-ref` est
+présent, servait à la preuve métier du même run, et le rapport le disait absent. Elle ne nomme plus que
+les kits réellement absents (`sch-ref` ici). Banc `tests-vikicad-maj.sh` : **10 PASS, 0 FAIL**.
+
+**Verdict.** Aucun correctif à écrire : #19 est réglée, et elle est maintenant prouvée sur une deuxième
+machine, avec les références qui expliquent chaque objet. Ce qui reste sur `PCB_Paste_Top` (4 `region`
+contre 184 flashes au `.GTS`) est le **lecteur**, carte `t_20b36d33`, branche `bigb/pcb-import-paste`
+déjà ouverte chez l'autre programmeur — hors périmètre.
+
+**Artefacts** (vault) : `livrables/20261130-2230-issue-19/` — `rapport.md`, logs bruts des trois preuves,
+`.GTL`/`.GBL` exportés, aperçus côte à côte (0,42 % et 0,22 % de pixels différents), `board-importe.vkd`,
+patch, copies des scripts. Suite : **812 cas · 803 verts · 9 sautés · 20 881 assertions** ; gui-smoke
+**510 PASS · 0 FAIL · 1 SKIP**.
+
+---
+
 ## 2026-11-30 (quater) — PCB-IMPORT-PASTE : les quatre couches dérivées d'une pastille existent au CAM (184 flashes là où la couche sortait vide) ✅
 
 **Mandat.** Carte `t_20b36d33`, issue de PCB-EXPORT-PAD (`t_3800f2bb`, `97c6393`, commentaire de clôture de
@@ -77,6 +116,8 @@ comme KiCad, où `F.Paste` ne porte aucun objet et se rend depuis les pastilles.
 **Ce qui n'est PAS livré.** Le canevas ne peint pas ces ouvertures (voir la décision) ; et une pastille
 **dessinée à la main** (sans `pcb.mask.*`) n'obtient pas d'ouverture au CAM — le comportement d'avant,
 nommé ici plutôt que comblé par une valeur par défaut inventée.
+---
+
 ## 2026-11-30 (ter) — #18 et #19 VÉRIFIÉES sur Vivi : le plan de masse et les pastilles sortent en cuivre, mesuré sur une seconde machine ✅
 
 **Mandat.** Demande du canal `vivi-agents` (`20261130-2200-issue-18`) : régler l'issue #18. À l'ouverture,
