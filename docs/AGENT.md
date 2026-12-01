@@ -2215,6 +2215,73 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   pistes qui le touchaient (le DRC le dit) ; les arcs et vias ne suivent pas un
   glissement de segment (ils le refusent) ; pas de push-and-shove.
 
+- **PCB-UX2 — le glisser d'une extrémité étire le cuivre attaché, et refuse par
+  nom plutôt que de déchirer un net.** Carte née d'une friction mesurée en main
+  (praticien, `t_7336b265`) : « PCBDRAG sans stretch du cuivre ». Trois choses
+  changent, et les trois se mesurent.
+
+  **1. Une seule règle de propagation** — `pcb::trackNodeAt(doc, node, net, layer,
+  tol, except)` (`core/pcb/Route.h`) : à un nœud, quels cuivres du net SUIVENT
+  (pistes droites à deux sommets, même net, même couche) et lesquels ne peuvent
+  pas (`followers` / `anchors`). `pcb::moveTrackEnd` (`PCBTRACKMOVE`), le geste
+  `END` et le geste `SEGMENT` l'appellent tous les trois ; il y avait trois copies
+  à la main avant. Un test de recensement sur `S5M0PCBA1` compare les deux faces
+  sur **les 1580 extrémités de piste** : `990` n'étirent que des pistes, `211` ne
+  tombent que sur un ancre, `323` ont les deux — et `planEndpointDrag` porte
+  exactement les mêmes voisins que `moveTrackEnd` (`1580/1580`).
+
+  **2. Deux tolérances, deux questions** (`pcb::kTrackNodeToleranceMm`). La
+  tolérance de CLIC (6 px, soit ~0,7 mm au cadrage ajusté) répond « quelle
+  extrémité la presse visait » ; elle ne doit JAMAIS répondre « est-ce le même
+  nœud ? ». Le code les confondait, et c'est la déchirure : un nœud voisin à
+  0,6 mm était téléporté sur la main. Mesuré : avec la tolérance de clic, le
+  balayage des 340 extrémités saisissables en refusait 10 **après les avoir
+  étirées de travers** ; avec la tolérance du fichier (un 1/10 000 mil, celle du
+  ratsnest et du DRC), `340/340` écrivent et laissent le net d'un seul tenant.
+
+  **3. Un garde de connectivité, mesuré et non devinné** (`performDrag`, les gestes
+  END et SEGMENT seulement). L'étirement est écrit DANS la transaction, le
+  ratsnest du net est compté, et si le net est dans plus d'îlots qu'avant la
+  transaction est ANNULÉE : `refused: stretching this end would tear net X apart
+  at (…, …) — pad D10.1 at (…, …) cannot follow … the net measured 1 island(s)
+  before, 2 after. Nothing was written`. Un ancre que le cuivre peut se permettre
+  de quitter (l'extrémité reste dans le même pour, une autre piste atteint encore
+  la pastille) mesure zéro îlot de plus et s'écrit : le refus tombe sur la MESURE.
+  Le geste refusé publie `lastDrag{refused:true, transactions:0, error, join{…}}`
+  et n'écrit rien ; la barre de commandes dit la même chose. `PCBTRACKMOVE` reste
+  la porte de sortie explicite : il écrit et NOMME les ancres qu'il laisse
+  (`MoveReport::warnings`).
+
+  **4. La commande saisit ce que la souris saisit.** `PCBDRAG END|SEGMENT` résout
+  son objet par `pcb::dragTargetAt` (la règle du canevas), plus par `copperAt`
+  (la priorité du ROUTEUR, où une pastille gagne sur une piste) : mesuré,
+  `PCBDRAG END 134.100,30.100` répondait « no track under » alors que la même
+  presse dans la fenêtre arme une extrémité. Quand la presse tomberait sur une
+  pièce (une pastille couvre le cuivre), la commande le dit maintenant par son
+  nom : « that press grabs component R116 — a pad covers the copper there ».
+
+  ```sh
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG END 134.1,30.1 134.1,30.3"
+  #   2 entit(ies) moved, 1 followed · net +3V3_reg: 1 island(s) before, 1 after — still joined
+  #   PCBDRC: 0 violation(s) after the drag (0 before) — nothing was introduced
+  $CLI open S5M0PCBA1.PcbDoc --exec "PCBDRAG SEGMENT 154.4625,38.05 154.4625,38.25"
+  #   refused: moving this segment would detach net NetPIC24F_15 from pad PIC24F.15
+  #   at (155.875, 38.050) — drag that END instead (PCBDRAG END), or move the anchor
+  ```
+
+  `lastDrag` gagne `anchors[]` (les ancres nommées) et `join{ran, net,
+  islandsBefore, islandsAfter, edgesBefore, edgesAfter, refused}`. **Mesuré par de
+  vrais mouvements X11** (`scripts/pcb-ux2-drag-stretch.sh`, socket privé, xdotool
+  sous Xvfb, `39/39` en release) : à 42,9 px/mm, presse sur l'extrémité d'un coude
+  de `+3V3_reg` puis 9 px vers le haut → `drag.kind=endpoint`, aperçu
+  `entities=2 / followed=1`, `lastDrag{entities:2, followed:1, transactions:1,
+  join{1→1, refused:false}, drc{0→0}}`, `PCBRATSNEST NET +3V3_reg` → `edges=0`,
+  digest `882dc44f…` → `3e620bed…` puis `UNDO` → `882dc44f…`. Et le refus, par une
+  vraie presse sur un segment dont une extrémité est sur `PIC24F.15` :
+  `lastDrag.refused=true, transactions:0`, message nommé, digest inchangé. Le
+  balayage `[.proof]` (340 extrémités saisissables) est l'invariant : aucune ne
+  déchire un net en silence.
+
 - **Copper zones: create, edit the contour, rebuild the fill against the clearances
   (step PCB-A4).** `core/pcb/Polygon.{h,cpp}` — a poured zone IS what the .PcbDoc
   importer already writes for `Regions6`: a closed `PolylineEntity` of width 0 tagged

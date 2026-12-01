@@ -19,6 +19,7 @@
 #include "pcb/CrossSelect.h"
 #include "pcb/Drag.h"
 #include "pcb/Drc.h"
+#include "pcb/Route.h"
 
 // PCB-A3 — the DRAG gestures, at the level where they are a RULE rather than a
 // mouse event.
@@ -231,7 +232,7 @@ TEST_CASE("PCBDRAG: a segment that would detach a net is REFUSED by name and wri
     CHECK(doc.stateId() == state0);
 }
 
-TEST_CASE("PCBDRAG: dragging an END follows PCBTRACKMOVE's propagation, and says what it leaves",
+TEST_CASE("PCBDRAG: an END that would tear the net is REFUSED by name, and the copper stays",
           "[pcb][drag]")
 {
     Document doc;
@@ -246,23 +247,108 @@ TEST_CASE("PCBDRAG: dragging an END follows PCBTRACKMOVE's propagation, and says
     via->setExtraValue(QStringLiteral("pcb.layer"), 1);
     doc.addEntity(std::move(via));
     doc.commitTransaction();
+    const QString before = queryjson::documentDigest(doc);
+    const uint64_t state0 = doc.stateId();
 
     const pcb::DragPlan plan = pcb::planEndpointDrag(doc, t1, {10.0, 0.0}, {12.0, 1.0}, 1e-3);
-    REQUIRE(plan.ok);
-    CHECK(plan.entities == 2); // t1 and t2, both of NetA on this layer
+    REQUIRE(plan.ok); // the PLAN is legal: t1 and t2 both bend with the hand
+    CHECK(plan.entities == 2);
     CHECK(plan.dragged == 1);
-    CHECK_FALSE(plan.notes.join(QLatin1Char(' ')).isEmpty());
-    // The via that stays behind is NAMED, not silently forgotten.
-    CHECK(plan.notes.join(QLatin1Char(' ')).contains(QStringLiteral("via")));
+    // What cannot follow is NAMED in the plan, and the plan says what the release
+    // will do about it.
+    CHECK(plan.anchors.size() == 1);
+    CHECK(plan.anchors.at(0).contains(QStringLiteral("via at (10.000, 0.000)")));
+    CHECK(plan.notes.join(QLatin1Char(' ')).contains(QStringLiteral("REFUSES")));
 
-    REQUIRE(pcb::performDrag(doc, plan, false).plan.ok);
+    // The RELEASE measures the net (pcb::trackNodeAt + the net's own ratsnest) and
+    // rolls the whole move back: the via would be stranded, so NetA would need a
+    // connection it does not need now. Nothing is written.
+    const pcb::DragOutcome out = pcb::performDrag(doc, plan, false);
+    CHECK_FALSE(out.plan.ok);
+    CHECK(out.join.ran);
+    CHECK(out.join.refused);
+    CHECK(out.join.net == QStringLiteral("NetA"));
+    CHECK(out.join.islandsBefore == 1);
+    CHECK(out.join.islandsAfter == 2);
+    CHECK(out.plan.error.contains(QStringLiteral("refused")));
+    CHECK(out.plan.error.contains(QStringLiteral("NetA")));
+    CHECK(out.plan.error.contains(QStringLiteral("via at (10.000, 0.000)")));
+    CHECK(out.plan.error.contains(QStringLiteral("1 island(s) before, 2 after")));
+
+    // Never half a gesture: the geometry, the digest and the journal are untouched.
     const auto* p1 = dynamic_cast<const PolylineEntity*>(doc.entity(t1));
     const auto* p2 = dynamic_cast<const PolylineEntity*>(doc.entity(t2));
     const auto* p3 = dynamic_cast<const PolylineEntity*>(doc.entity(t3));
+    REQUIRE(p1);
+    REQUIRE(p2);
+    REQUIRE(p3);
+    CHECK(p1->vertices()[1].pos.x == Approx(10.0));
+    CHECK(p2->vertices()[0].pos.x == Approx(10.0));
+    CHECK(p3->vertices()[0].pos.x == Approx(10.0)); // another net: never followed
+    CHECK(queryjson::documentDigest(doc) == before);
+    CHECK(doc.stateId() == state0);
+    CHECK_FALSE(doc.inTransaction());
+
+    // The typed face is the escape hatch and says the same thing: `PCBTRACKMOVE`
+    // carries the tracks that can follow and NAMES the anchor it leaves behind.
+    pcb::MoveReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBTRACKMOVE"));
+        rep = pcb::moveTrackEnd(doc, t1, {10.0, 0.0}, {12.0, 1.0}, 1e-3,
+                                QStringLiteral("NetA"), 1);
+        CHECK(rep.ok);
+        CHECK(rep.moved == 2);
+        tx.commit();
+    }
+    REQUIRE(doc.entity(t1) != nullptr);
+    CHECK(dynamic_cast<const PolylineEntity*>(doc.entity(t1))->vertices()[1].pos.x == Approx(12.0));
+    // The anchor is named rather than silently left: it is what stays at the node.
+    CHECK(rep.warnings.size() == 1);
+    CHECK(rep.warnings.at(0).contains(QStringLiteral("via at (10.000, 0.000)")));
+}
+
+TEST_CASE("PCBDRAG: an END that keeps the net joined is WRITTEN, and one undo puts it back",
+          "[pcb][drag]")
+{
+    Document doc;
+    doc.beginTransaction(QStringLiteral("build"));
+    // Two tracks of one net meeting at a bend, and no copper of that net that
+    // cannot follow: the stretch is legal and lands.
+    const EntityId t1 = addTrack(doc, {0.0, 0.0}, {10.0, 0.0}, 0.25, 1, QStringLiteral("NetA"));
+    const EntityId t2 = addTrack(doc, {10.0, 0.0}, {10.0, 10.0}, 0.25, 1, QStringLiteral("NetA"));
+    // A pad of ANOTHER net nearby: it is not an anchor of NetA and must not matter.
+    addCirclePad(doc, {0.0, 20.0}, 1.0, 1, QStringLiteral("NetB"), QStringLiteral("U1"),
+                 QStringLiteral("1"));
+    doc.commitTransaction();
+    const QString before = queryjson::documentDigest(doc);
+
+    const pcb::DragPlan plan = pcb::planEndpointDrag(doc, t1, {10.0, 0.0}, {12.0, 1.0}, 1e-3);
+    REQUIRE(plan.ok);
+    CHECK(plan.anchors.isEmpty());
+    CHECK(plan.entities == 2);
+
+    const pcb::DragOutcome out = pcb::performDrag(doc, plan, false);
+    REQUIRE(out.plan.ok);
+    CHECK(out.join.ran);
+    CHECK_FALSE(out.join.refused);
+    CHECK(out.join.islandsBefore == 1);
+    CHECK(out.join.islandsAfter == 1); // still ONE island: the net did not come apart
+    CHECK(out.join.edgesAfter == 0);
+
+    const auto* p1 = dynamic_cast<const PolylineEntity*>(doc.entity(t1));
+    const auto* p2 = dynamic_cast<const PolylineEntity*>(doc.entity(t2));
     CHECK(p1->vertices()[1].pos.x == Approx(12.0));
+    CHECK(p1->vertices()[1].pos.y == Approx(1.0));
     CHECK(p2->vertices()[0].pos.x == Approx(12.0));
-    // The other net's track, which merely TOUCHED the node, did not move.
-    CHECK(p3->vertices()[0].pos.x == Approx(10.0));
+    CHECK(p2->vertices()[0].pos.y == Approx(1.0));
+    // The far ends did not move: a bend, not a translation.
+    CHECK(p1->vertices()[0].pos.x == Approx(0.0));
+    CHECK(p2->vertices()[1].pos.y == Approx(10.0));
+
+    // One gesture, one undo.
+    CHECK(queryjson::documentDigest(doc) != before);
+    doc.undo();
+    CHECK(queryjson::documentDigest(doc) == before);
 }
 
 TEST_CASE("PCBDRAG: a part carries its Components6 origin, and one undo restores it",
@@ -415,4 +501,192 @@ TEST_CASE("PCBDRAG on S5M0PCBA1: a real part, one undo, and PCBDRC named around 
     CHECK(queryjson::documentDigest(doc) != before);
     doc.undo();
     CHECK(queryjson::documentDigest(doc) == before); // ONE undo
+}
+
+// ---------------------------------------------------------------- PCB-UX2
+//
+// The card that follows A3 asked for the hand's gesture to STRETCH the attached
+// copper, on the SAME propagation rule as `PCBTRACKMOVE` rather than a second
+// implementation, and for a NAMED refusal instead of a torn net.
+//
+// So this case is a CENSUS of the reference board, not a pinned example: every
+// straight track end is asked what the rule says about it, and the two faces —
+// `moveTrackEnd` (the typed command) and `planEndpointDrag` (the gesture) — must
+// carry the SAME followers. A rule that drifts between the two is the defect the
+// card named.
+
+TEST_CASE("PCBUX2 on S5M0PCBA1: one node rule, and both faces carry the same followers",
+          "[pcb][drag][board]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+
+    // THE node tolerance, the one the rule itself uses (pcb/Route.h): the board's own
+    // file quantum — never the click tolerance.
+    const double tol = pcb::kTrackNodeToleranceMm;
+    int ends = 0;
+    int stretching = 0;
+    int anchored = 0;
+    int both = 0;
+    int sameFollowers = 0;
+    int compared = 0;
+    int sampledCommands = 0;
+
+    const QString before = queryjson::documentDigest(doc);
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const auto* p = dynamic_cast<const PolylineEntity*>(e);
+        if (!p || p->vertices().size() != 2)
+            continue;
+        if (e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("track"))
+            continue;
+        const QString net = e->extra().value(QStringLiteral("pcb.net")).toString();
+        const int layer = e->extra().value(QStringLiteral("pcb.layer")).toInt(0);
+        for (int k = 0; k < 2; ++k) {
+            const Vec2d node = p->vertices()[k].pos;
+            const pcb::TrackNode n = pcb::trackNodeAt(doc, node, net, layer, tol, id);
+            ends += 1;
+            if (!n.followers.empty() && n.anchors.empty())
+                stretching += 1;
+            if (n.followers.empty() && !n.anchors.empty())
+                anchored += 1;
+            if (!n.followers.empty() && !n.anchors.empty())
+                both += 1;
+
+            // The gesture asks the same function: its plan is the track itself plus
+            // exactly those followers, and it carries every anchor by name.
+            const pcb::DragPlan plan =
+                pcb::planEndpointDrag(doc, id, node, node + Vec2d{0.0, 1e-2}, tol);
+            if (!plan.ok) {
+                CHECK(plan.error.contains(QStringLiteral("no end")));
+                continue;
+            }
+            compared += 1;
+            CHECK(int(plan.items.size()) == 1 + int(n.followers.size()));
+            CHECK(int(plan.anchors.size()) == int(n.anchors.size()));
+            bool same = true;
+            for (size_t i = 0; i < n.followers.size(); ++i)
+                same = same && plan.items[i + 1].id == n.followers[i];
+            sameFollowers += same ? 1 : 0;
+
+            // A sampled end is also replayed through the TYPED command, inside a
+            // transaction that is rolled back: same ids, same count.
+            if (sampledCommands < 24 && (compared % 37) == 0) {
+                sampledCommands += 1;
+                doc.beginTransaction(QStringLiteral("census"));
+                const pcb::MoveReport rep = pcb::moveTrackEnd(
+                    doc, id, node, node + Vec2d{0.0, 1e-2}, tol, net, layer);
+                CHECK(rep.ok);
+                CHECK(int(rep.ids.size()) == 1 + int(n.followers.size()));
+                CHECK(int(rep.warnings.size()) == int(n.anchors.size()));
+                doc.rollbackTransaction();
+            }
+        }
+    }
+
+    CHECK(ends > 1000); // the census saw the board, not an empty document
+    CHECK(compared == ends);
+    CHECK(sameFollowers == compared); // the two faces never disagree
+    CHECK(stretching > 0);
+    CHECK(anchored > 0);
+    INFO("S5M0PCBA1: " << ends << " track ends; " << stretching << " stretch only, " << anchored
+                       << " anchored only, " << both << " both; " << sampledCommands
+                       << " replayed through PCBTRACKMOVE");
+
+    // A rollback inside the loop must have left the board exactly as it was.
+    CHECK(queryjson::documentDigest(doc) == before);
+}
+
+// PCB-UX2 — THE INVARIANT, over the whole board rather than one pinned node: for
+// every press that arms an END drag, the release either WRITES it and leaves the
+// net in ONE island, or REFUSES it by name and writes nothing. No third outcome.
+//
+// It is a `[.proof]` case because it is a sweep, not a gate: each armable end
+// costs the net's own ratsnest before and after (the guard's price), so the run
+// is seconds, not milliseconds. Excluded from the default suite; run it with
+// `vikicad-tests "[.proof]"`.
+TEST_CASE("PCBUX2 proof on S5M0PCBA1: no END gesture tears a net silently", "[pcb][drag][.proof]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+
+    const double tol = 6.0 / 8.7; // the canvas's 6 px at the fitted zoom, in mm
+    const QString before = queryjson::documentDigest(doc);
+    int armable = 0;
+    int written = 0;
+    int refused = 0;
+    int notArmed = 0;
+    QStringList refusedAt;
+
+    // The list is built FIRST (arming does not mutate), then each armed end is
+    // asked to perform the gesture inside the document, and undone.
+    std::vector<std::pair<EntityId, Vec2d>> ends;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        const auto* p = e ? dynamic_cast<const PolylineEntity*>(e) : nullptr;
+        if (!p || p->vertices().size() != 2)
+            continue;
+        for (int k = 0; k < 2; ++k)
+            ends.emplace_back(id, p->vertices()[k].pos);
+    }
+    for (const auto& [id, node] : ends) {
+        if (pcb::dragTargetAt(doc, node, tol).kind != pcb::DragKind::Endpoint) {
+            notArmed += 1;
+            continue;
+        }
+        armable += 1;
+        const pcb::DragPlan plan =
+            pcb::planEndpointDrag(doc, id, node, node + Vec2d{0.25, 0.0}, tol);
+        if (!plan.ok) {
+            // A plan that cannot even be made (a masked or odd end) writes nothing.
+            refused += 1;
+            refusedAt << QStringLiteral("%1, %2 (plan)").arg(node.x, 0, 'f', 3).arg(node.y, 0, 'f', 3);
+            continue;
+        }
+        const pcb::DragOutcome out = pcb::performDrag(doc, plan, /*checkDrc=*/false);
+        if (out.plan.ok) {
+            written += 1;
+            // The written gesture left the net in one island — that is the card. A
+            // net-LESS drawing (the importer's artwork tracks) has nothing to keep
+            // joined and says so by not running the guard at all.
+            if (!plan.net.isEmpty()) {
+                CHECK(out.join.ran);
+                CHECK(out.join.islandsAfter <= out.join.islandsBefore);
+            } else {
+                CHECK_FALSE(out.join.ran);
+            }
+            doc.undo();
+        } else {
+            refused += 1;
+            // A refusal names its object and its rule, and it left the board alone.
+            CHECK(out.plan.error.startsWith(QStringLiteral("refused")));
+            CHECK(out.join.refused);
+            CHECK(out.plan.error.contains(QStringLiteral("island(s) before")));
+            refusedAt << QStringLiteral("%1, %2 → %3")
+                             .arg(node.x, 0, 'f', 3)
+                             .arg(node.y, 0, 'f', 3)
+                             .arg(plan.net);
+            CHECK(queryjson::documentDigest(doc) == before);
+        }
+    }
+    QString census = QStringLiteral("S5M0PCBA1 END census: %1 armable, %2 written, %3 refused, "
+                                     "%4 not armed as an end")
+                         .arg(armable)
+                         .arg(written)
+                         .arg(refused)
+                         .arg(notArmed);
+    if (!refusedAt.isEmpty())
+        census += QStringLiteral(" — refused at: ") + refusedAt.join(QStringLiteral(" | "));
+    INFO(census.toStdString());
+    CHECK(armable > 0);
+    CHECK(written > 0);
+    CHECK(queryjson::documentDigest(doc) == before);
 }

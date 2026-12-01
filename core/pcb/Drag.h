@@ -90,6 +90,12 @@ struct DragPlan {
     int entities = 0;  // entities whose geometry the plan changes
     int dragged = 0;   // items that FOLLOWED another one (neighbours), not counted apart
     QStringList notes; // named consequences: what did NOT follow, and why
+    // PCB-UX2 — the NODE the stretch turns on (an end, or the two joints' first) and
+    // the same-net copper sitting there that CANNOT follow, named with its point
+    // ("pad D10.1 at (166.250, 46.300)"). The plan NAMES them; the release MEASURES
+    // whether the net actually came apart (DragOutcome::join) and refuses by name.
+    Vec2d node;
+    QStringList anchors;
 };
 
 // Which object a press at `point` grabs. `tolerance` is the canvas pick
@@ -127,6 +133,31 @@ struct DragOutcome {
     int violationsAfter = 0;
     QStringList namedAfter;   // every violation present after the move, by name
     int notListedAfter = 0;   // the report's cap: how many were not spelled out
+
+    // PCB-UX2 — THE CONNECTIVITY GUARD, and it is the card's own instrument.
+    //
+    // A stretch gesture answers for the net it stretches. The copper that CANNOT
+    // follow an end (a pad, a via, an arc: pcb::trackNodeAt's `anchors`) stays
+    // where it is, so the move could tear the net in two — and a torn net is
+    // exactly the practitioner's complaint (« le cuivre se retrouve séparé »).
+    // The honest answer is not a guess from shapes but the measurement A1 already
+    // gave us: the net's own ratsnest. The move is written INSIDE the transaction,
+    // the net is counted, and if it is in more islands than before the transaction
+    // is ROLLED BACK and the gesture is refused by name — never half a gesture,
+    // never a tear written silently.
+    //
+    // An anchor the copper can AFFORD to leave (the end stays inside the same
+    // pour, another track still reaches that pad) measures zero new island and
+    // commits: the guard refuses on the measurement, not on the shape.
+    struct JoinGuard {
+        bool ran = false; // the net was measured (an END or SEGMENT drag with a net)
+        QString net;
+        int islandsBefore = 0;
+        int islandsAfter = 0; // 0 when the guard did not run
+        int edgesBefore = 0;
+        int edgesAfter = 0;
+        bool refused = false;
+    } join;
 };
 DragOutcome performDrag(Document& doc, const DragPlan& plan, bool checkDrc = true);
 
