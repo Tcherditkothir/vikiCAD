@@ -1611,15 +1611,29 @@ fi
 # canvas paints it, the five object families can be hidden and shown again
 # WITHOUT touching the document (the digest must not move), one layer can be
 # isolated, the drafting grid is settable, and every paint reports what it
-# cost. Numbers asserted here were measured on this board: 11 layer rows,
-# 1657 entities, 105 of them on the Top Overlay alone.
+# cost. Numbers asserted here were measured on this board: 1657 entities, 105
+# of them on the Top Overlay alone.
+# LAYER ROWS: 11 until PCB-IMPORT-PASTE (a26dcd0) gave a pad's paste and
+# solder-mask openings a CAM home — the four paste/solder rows joined
+# (PCB_Paste_Top, PCB_Paste_Bottom, PCB_Solder_Top, PCB_Solder_Bottom), so 15.
+# Those four hold NO entity by design (an opening rides on its pad as
+# `pcb.mask.*` and the CAM derives it when the layer is exported): measured on
+# this board, the 11 rows with objects are exactly the 11 of before, and the
+# only empty ones are the four above. Which is why the count alone no longer
+# proves "no phantom layer" — the assertion below pins the NAMES, so a layer
+# invented by the reader, a duplicated row or the old phantom "0" still fails.
 PCBDOC=/home/lex/computer/pcbdoc-ref/S5M0PCBB1.PcbDoc
 if [[ -f "$PCBDOC" ]]; then
     out="$(rpc open "$PCBDOC")"
     assert_eq "pcb: open S5M0PCBB1 (IPC)" True "$(jget "$out" "d['result'].get('ok')")"
     layers="$(rpc query layers)"
-    assert_eq "pcb: 11 layer rows, no phantom layer" 11 \
+    assert_eq "pcb: 15 layer rows, none invented" 15 \
         "$(jget "$layers" "len(d['result']['layers'])")"
+    assert_eq "pcb: the layer table is the board's own" \
+        "PCB_Cu_Bottom PCB_Cu_Top PCB_KeepOut PCB_Mech1 PCB_Mech13 PCB_Mech15 PCB_Mech16 PCB_Mech4 PCB_Multi PCB_Overlay_Bottom PCB_Overlay_Top PCB_Paste_Bottom PCB_Paste_Top PCB_Solder_Bottom PCB_Solder_Top" \
+        "$(jget "$layers" "' '.join(sorted(l['name'] for l in d['result']['layers']))")"
+    assert_eq "pcb: the four CAM mask/paste rows are there for the openings" 4 \
+        "$(jget "$layers" "len([l for l in d['result']['layers'] if l['name'] in ('PCB_Paste_Bottom','PCB_Solder_Top','PCB_Solder_Bottom','PCB_Paste_Top')])")"
     assert_eq "pcb: no layer named 0" "[]" \
         "$(jget "$layers" "[l['name'] for l in d['result']['layers'] if l['name']=='0']")"
     assert_eq "pcb: top copper is the current layer" "PCB_Cu_Top" \
