@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+- **A pad and a via read from a `.PcbDoc` leave the Gerber as COPPER, on every layer they are copper
+  on (PCB-EXPORT-PAD).** The reader draws a non-round pad as a closed polyline of width 0
+  (`pcb.role=pad`), a round pad and a via as a `CircleEntity` of the same tag — the writer stroked
+  them with a zero-size aperture, so a pad exported as its own hairline outline and a via as nothing
+  at all. Measured on `S5M0PCBA1`: **6.58 pt of the top layer and 6.43 pt of the bottom** were
+  missing. They are `G36/G37` areas now (a disk for a round pad or a via). Three measurements shaped
+  the fix:
+  1. **The layer projection was missing too.** The writer kept only the entities whose document layer
+     was the exported one, so the **63 through pads** (one entity on the multi-layer code 74) and the
+     **113 vias** (drawn once, span `1-32`) reached *neither* copper layer — 4 pt the fill alone could
+     never recover. The CAM export now applies the rule `pcb/Drc.cpp` has always applied: a pad on 74
+     is copper on every copper layer the board uses, and a via on every layer its span joins.
+  2. **gerbv does not carry the interpolation mode INTO a `G36` block.** The first attempt emitted
+     `G03` once and relied on the modal state; of **176** full-circle pad/via regions only the **6**
+     that stated their own `G03` drew anything — the 170 others came out as zero-length straight
+     lines, i.e. as nothing (the layer gained 2.5 pt instead of 6.6). Every region contour now states
+     its own mode (`G01` for a polygon, `G03` for a disk), and a unit test pins it.
+  3. **The object counts match the reference block for block**: one filled contour per pad and per
+     via here, one flash there — **471 = 174 pour areas + 297 flashes** on `.GTL`, **314 = 114 + 200**
+     on `.GBL`.
+  Proof, gerbv as the only judge, whole layer against the kit's own copper:
+  **`.GTL` dhash 22/1024, 80.78 % ink against 80.70 % (0.08 pt)**; **`.GBL` dhash 18/1024, 80.33 %
+  against 80.29 % (0.04 pt)** — the card's criteria were dhash < 30 and |Δink| ≤ 1 pt. `PCBDRC` stays
+  **0 violation**. `scripts/pcb-export-pad-proof.sh` reproduces all of it; the pour's own proof keeps
+  its numbers (dhash 6 and 7/1024, 0.38 and 0.16 pt). Suite: **812 cases · 803 passed · 9 skipped ·
+  21 426 assertions · 0 failure** (was 810 / 801 / 9 / 21 398). Still open, measured and carded
+  apart: `PCB_Paste_Top` of the same board carries **4** regions where the reference `.GTS` has **184**
+  flashes — paste pads are not synthesized from `Pads6`, which is a READER subject, not the writer's.
+
 - **A pour read from a `.PcbDoc` leaves the Gerber as FILLED copper (PCB-EXPORT-POUR).** The reader
   writes each island of a pour's fill as a closed polyline of width 0 tagged `pcb.role=region`, and
   each cut-out as another one tagged `region_hole` — and the writer only filled `HatchEntity`. Those

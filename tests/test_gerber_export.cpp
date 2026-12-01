@@ -28,6 +28,7 @@
 #include "doc/Annotations.h"
 #include "doc/Block.h"
 #include "doc/Document.h"
+#include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "io/GerberIo.h"
 #include "io/GerberWriter.h"
@@ -537,6 +538,164 @@ TEST_CASE("Gerber writer: a pour cut-out inside no island is not copper",
     CHECK(!text.contains(QStringLiteral("%LPC*%")));
 }
 
+
+// ---------------------------------------------------------------------------
+// PCB-EXPORT-PAD (issue #19) — a pad read from a .PcbDoc is a closed polyline of
+// width 0 (a rect, an octagon, a stadium) or a CircleEntity (a round pad), and a
+// via is a CircleEntity. They are AREAS: stroked with a zero-size aperture a pad
+// left as its own hairline and a via as nothing at all. And the copper of a pad
+// on the multi-layer code 74, or of a via's span, is copper on EVERY copper layer
+// the board uses — not only on the layer the entity is drawn on.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+EntityId addPadOutline(Document& doc, int64_t lid, int altiumLayer,
+                       std::vector<Vec2d> ring)
+{
+    std::vector<PolyVertex> vs;
+    vs.reserve(ring.size());
+    for (const Vec2d& p : ring)
+        vs.push_back(PolyVertex{p, 0.0});
+    auto pl = std::make_unique<PolylineEntity>(std::move(vs), true);
+    pl->setLayerId(lid);
+    pl->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("pad"));
+    pl->setExtraValue(QStringLiteral("pcb.layer"), altiumLayer);
+    return doc.addEntity(std::move(pl));
+}
+
+EntityId addPcbCircle(Document& doc, int64_t lid, Vec2d centre, double radius,
+                      const QString& role, int altiumLayer)
+{
+    auto c = std::make_unique<CircleEntity>(centre, radius);
+    c->setLayerId(lid);
+    c->setExtraValue(QStringLiteral("pcb.role"), role);
+    c->setExtraValue(QStringLiteral("pcb.layer"), altiumLayer);
+    return doc.addEntity(std::move(c));
+}
+
+// The G36...G37 contours of an exported file, one entry per block.
+std::vector<QString> filledBlocks(const QString& text)
+{
+    std::vector<QString> out;
+    const QStringList lines = text.split(QLatin1Char('\n'));
+    QString cur;
+    bool in = false;
+    for (const QString& line : lines) {
+        if (line.startsWith(QLatin1String("G36"))) {
+            in = true;
+            cur.clear();
+        } else if (line.startsWith(QLatin1String("G37")) && in) {
+            in = false;
+            out.push_back(cur);
+        } else if (in) {
+            cur += line + QLatin1Char('\n');
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("Gerber writer: a pad, a fill and a via leave as solid copper",
+          "[gerber][export][pcb]")
+{
+    // The image the reference Gerber gives the same objects: a filled surface.
+    // Measured on S5M0PCBA1, a stroked pad was its own OUTLINE and a via was
+    // nothing — 6.58 pt of ink missing from the top copper layer.
+    Document doc;
+    doc.ensureLayer(QStringLiteral("L"));
+    const int64_t lid = doc.layerByName(QStringLiteral("L"))->id;
+    {
+        TransactionScope tx(doc, QStringLiteral("T"));
+        addPadOutline(doc, lid, 1, {{0, 0}, {2, 0}, {2, 1}, {0, 1}});
+        addPadOutline(doc, lid, 1, {{4, 0}, {6, 0}, {6, 1}, {4, 1}});
+        addPadOutline(doc, lid, 1, {{8, 0}, {9, 0}, {9, 1}, {8, 1}});
+        addPcbCircle(doc, lid, {12, 0.5}, 0.4, QStringLiteral("via"), 1);
+        addPcbCircle(doc, lid, {14, 0.5}, 0.4, QStringLiteral("via"), 1);
+        addPcbCircle(doc, lid, {16, 0.5}, 0.5, QStringLiteral("pad"), 1);
+        // A track keeps leaving as a stroke.
+        auto track = std::make_unique<PolylineEntity>(
+            std::vector<PolyVertex>{{{0, 3}, 0.0}, {{10, 3}, 0.0}}, false);
+        track->setWidth(0.25);
+        track->setLayerId(lid);
+        track->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("track"));
+        doc.addEntity(std::move(track));
+        tx.commit();
+    }
+
+    GerberExportResult res;
+    const QString text = QString::fromUtf8(exportLayer(doc, &res));
+    const std::vector<QString> blocks = filledBlocks(text);
+
+    CHECK(res.entities == 7); // 6 areas + the track
+    CHECK(res.skipped == 0);
+    CHECK(blocks.size() == 6); // one contour per pad / via
+    // Nothing is drawn with a zero-size aperture any more.
+    CHECK(res.warnings.filter(QStringLiteral("zero-width")).isEmpty());
+    CHECK(!text.contains(QStringLiteral("C,0*%")));
+    // The track is still a stroke of its own width.
+    CHECK(text.contains(QStringLiteral("%ADD10C,0.25*%")));
+
+    // EVERY contour states its own interpolation mode: gerbv does not carry the
+    // modal state INTO a G36 block — a full circle that relied on it was drawn as
+    // a zero-length straight line, i.e. as nothing (measured: 6 of 176 disks
+    // survived). A polygon contour states G01, a disk G03, inside its own block.
+    for (const QString& b : blocks) {
+        const bool disk = b.count(QLatin1Char('\n')) == 3; // D02, D01, and a word
+        CHECK((b.contains(QStringLiteral("G03")) == disk));
+        CHECK(b.contains(QStringLiteral("G01")) != disk);
+    }
+}
+
+TEST_CASE("Gerber writer: a through pad and a via reach every copper layer",
+          "[gerber][export][pcb]")
+{
+    Document doc;
+    doc.ensureLayer(QStringLiteral("PCB_Cu_Top"));
+    doc.ensureLayer(QStringLiteral("PCB_Cu_Bottom"));
+    doc.ensureLayer(QStringLiteral("PCB_Multi"));
+    const int64_t top = doc.layerByName(QStringLiteral("PCB_Cu_Top"))->id;
+    const int64_t multi = doc.layerByName(QStringLiteral("PCB_Multi"))->id;
+    {
+        TransactionScope tx(doc, QStringLiteral("T"));
+        // A through pad: one entity, drawn on the multi-layer code 74.
+        addPcbCircle(doc, multi, {5, 5}, 0.8, QStringLiteral("pad"), 74);
+        // A via drawn on the top layer, joining both layers of this board.
+        const EntityId via =
+            addPcbCircle(doc, top, {10, 5}, 0.3, QStringLiteral("via"), 1);
+        doc.entity(via)->setExtraValue(QStringLiteral("pcb.via_layers"),
+                                       QStringLiteral("1-32"));
+        // A track belongs to its own layer only.
+        auto track = std::make_unique<PolylineEntity>(
+            std::vector<PolyVertex>{{{0, 0}, 0.0}, {{20, 0}, 0.0}}, false);
+        track->setWidth(0.25);
+        track->setLayerId(top);
+        track->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("track"));
+        doc.addEntity(std::move(track));
+        tx.commit();
+    }
+
+    GerberExportResult topRes;
+    QByteArray topBytes;
+    topRes = writeGerberLayer(doc, QStringLiteral("PCB_Cu_Top"), topBytes);
+    REQUIRE(topRes.ok);
+    const QString topText = QString::fromUtf8(topBytes);
+    GerberExportResult botRes;
+    QByteArray botBytes;
+    botRes = writeGerberLayer(doc, QStringLiteral("PCB_Cu_Bottom"), botBytes);
+    REQUIRE(botRes.ok);
+    const QString botText = QString::fromUtf8(botBytes);
+
+    CHECK(topRes.entities == 3);    // pad + via + track
+    CHECK(botRes.entities == 2);    // pad + via, no track
+    CHECK(filledBlocks(topText).size() == 2);
+    CHECK(filledBlocks(botText).size() == 2);
+    CHECK(botText.contains(QStringLiteral("%ADD10C,0.25*%")) == false);
+    // The bottom carries the SAME two disks (same centres).
+    CHECK(botText.contains(QStringLiteral("X5800000Y5000000")));  // pad, start = c + r
+    CHECK(botText.contains(QStringLiteral("X10300000Y5000000"))); // via
+}
 
 TEST_CASE("Gerber writer: aperture dedup numbers from D10", "[gerber][export]")
 {

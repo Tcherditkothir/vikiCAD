@@ -3286,9 +3286,45 @@ rest of the layer. `scripts/pcb-export-pour-proof.sh` measures exactly that
 against the reference kit copper: the same 3 dark + 171 clear `G36` blocks
 as `S5M0PCBA1.GTL` (11 + 103 on `.GBL`), the pour alone at dhash 6/1024 and
 7/1024 with |ink delta| 0.38 and 0.16 point, `PCBDRC` 0 after the round
-trip. What still leaves as hairlines on those layers — and the script says
-so — are the **pads and vias** of the `.PcbDoc` path (`zero-width stroke(s)
-exported with a zero-size aperture`, 6.6 point of the layer).
+trip. At the time of that card the pads and vias of the `.PcbDoc` path still
+left as hairlines (`zero-width stroke(s) exported with a zero-size aperture`,
+6.6 point of the layer); the next paragraph is their card.
+
+**A pad and a via are AREAS, on every layer they are copper on** (issue #19).
+The reader draws a non-round pad as a closed polyline of width 0
+(`pcb.role=pad`), a round pad and a via as a `CircleEntity` of the same tag;
+`writeFilledArea()` emits them as `G36/G37` and `writeCircle()` emits a
+**filled disk** for a round pad or a via — the same image the reference flash
+gives them. Two rules the CAM side owed and did not have:
+
+```sh
+# One filled contour per pad and per via, so the object counts match the
+# reference block for block: 471 = 174 pour areas + 297 flashes on .GTL,
+# 314 = 114 + 200 on .GBL.
+scripts/pcb-export-pad-proof.sh
+#   PASS  GTL whole layer vs the kit: dhash 22/1024, ink 80.78 % vs 80.70 %
+#   PASS  GBL whole layer vs the kit: dhash 18/1024, ink 80.33 % vs 80.29 %
+```
+
+- **Layer projection.** A through pad is ONE entity drawn on the
+  multi-layer code 74, and a via is drawn once, on the layer it starts
+  from — both are copper on every copper layer they join. `pcb/Drc.cpp`
+  has said so since M8v (`layerSetFor`, `pcb.via_layers`); the export
+  applies the same rule (`producesOnThisLayer`) instead of copying the
+  entity onto each layer, which would double what the DRC and the ratsnest
+  measure. Measured: 63 through pads and 113 vias reached neither copper
+  layer before, 4 pt of the layer.
+- **Every `G36` contour states its own interpolation mode.** gerbv does not
+  carry the modal state INTO a region: of 176 full-circle pad/via regions,
+  only the 6 that emitted their own `G03` drew anything, the other 170 came
+  out as zero-length straight lines (the layer gained 2.5 pt instead of
+  6.6). `forceInterp()` re-emits `G01`/`G03` inside every contour, and a
+  unit test pins it.
+
+Still open and measured, a READER subject: `PCB_Paste_Top` of the same board
+carries 4 regions where the reference `.GTS` has 184 flashes — paste pads are
+not synthesized from `Pads6`, so exporting that layer stays incomplete
+whatever the writer does.
 
 **G3-closure guardrails** (adversarial review of the export stage — every
 behavior below is test-locked):

@@ -31,6 +31,13 @@ namespace viki {
 //    writes for Regions6, issue #18): G36/G37 areas, written BEFORE the rest of
 //    the layer — islands that carry cut-outs dark, those cut-outs in %LPC, then
 //    islands without cut-outs dark again;
+//  - pad (a closed width-0 polyline, or a CircleEntity, tagged `pcb.role=pad`)
+//    and fill (`pcb.role=fill`): G36/G37 areas — a pad is a SURFACE, and a round
+//    pad or a via (a CircleEntity) is a filled disk (issue #19);
+//  - LAYER PROJECTION: a pad on the multi-layer code 74 and a via whose span
+//    (`pcb.via_layers`) covers this layer leave copper HERE even though the
+//    document keeps them on the layer they are drawn on — a through pad and a
+//    barrel are one object with two copper images;
 //  - definitions are deduplicated on (shape, params rounded to 1e-6 mm,
 //    hole) and numbered from D10 in first-use order.
 // Entities that have no Gerber image (text, dimensions, non-solid hatches,

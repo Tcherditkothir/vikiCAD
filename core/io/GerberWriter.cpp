@@ -18,6 +18,7 @@
 #include "doc/EntitiesEx.h"
 #include "geom/GeomUtil.h"
 #include "io/GerberIo.h"
+#include "pcb/LayerTable.h"
 
 namespace viki {
 namespace {
@@ -71,6 +72,37 @@ bool isPourRole(const QString& role)
     return role == QLatin1String("region") || role == QLatin1String("region_hole");
 }
 
+// PCB-EXPORT-PAD (issue #19) — the same mistake, on the two families the pour
+// work left behind. The .PcbDoc reader draws a non-round pad as a CLOSED
+// polyline of width 0 tagged `pcb.role = pad`, a fill as another one tagged
+// `fill`, and a round pad / a via as a CircleEntity of the same tags. All of
+// them are AREAS: stroked with a zero-size aperture a pad came out as its own
+// hairline outline and a via as nothing at all — measured on S5M0PCBA1 as
+// 6.58 pt (top) / 6.43 pt (bottom) of missing copper. They leave as G36/G37
+// filled contours now, the image the reference Gerber gives the same objects.
+bool isFilledStrokeRole(const QString& role)
+{
+    return role == QLatin1String("pad") || role == QLatin1String("fill");
+}
+
+// A circle that is an AREA rather than a drawn circle: a drill hit (the Excellon
+// importer's `plated` tag), a round pad, a via.
+bool isFilledCircleRole(const Entity& e, const QString& role)
+{
+    return e.extra().contains(QLatin1String("plated")) ||
+           role == QLatin1String("via") || role == QLatin1String("pad");
+}
+
+// The Altium layer code of a document layer, 0 when the name is not in the
+// table (a plain Gerber layer called "L", say).
+int altiumCodeOf(const QString& layerName)
+{
+    for (int code = 1; code <= 74; ++code)
+        if (pcb::pcbLayerInfo(code).name == layerName)
+            return code;
+    return 0;
+}
+
 // Even-odd containment — the rule `pcb::ringContains` gives the pour model, and
 // the only thing that says which island a cut-out belongs to (the file lists a
 // zone's islands first and its holes after, so "the one before it" is wrong).
@@ -118,6 +150,15 @@ public:
         // macros can never collide with one emitted later.
         for (auto it = m_camMacros.constBegin(); it != m_camMacros.constEnd(); ++it)
             m_macroNames.insert(it.key());
+        // Which copper layers this board actually has, by Altium code — the same
+        // set the DRC uses to place a multi-layer pad and a via's span.
+        m_layerCode = altiumCodeOf(layer.name);
+        for (const Layer& l : doc.layers()) {
+            const int code = altiumCodeOf(l.name);
+            if (pcb::isCopperLayer(code))
+                m_boardCopper.push_back(code);
+        }
+        std::sort(m_boardCopper.begin(), m_boardCopper.end());
     }
 
     GerberExportResult run(QByteArray& out)
@@ -132,7 +173,7 @@ public:
 
         for (const EntityId id : m_doc.drawOrder()) {
             const Entity* e = m_doc.entity(id);
-            if (!e || e->layerId() != m_layer.id)
+            if (!e || !producesOnThisLayer(*e))
                 continue;
             writeEntity(*e);
         }
@@ -228,6 +269,17 @@ private:
     {
         if (g == m_interp)
             return;
+        m_body << QStringLiteral("G0%1*").arg(g);
+        m_interp = g;
+    }
+    // The same word, unconditionally: INSIDE a G36 region the interpolation mode
+    // is NOT read from the previous block by every consumer — measured with gerbv
+    // on S5M0PCBA1 (PCB-EXPORT-PAD, issue #19): 176 full-circle pad/via regions,
+    // only the 6 that carried their own G03 drew anything; the 170 followers,
+    // which relied on the modal state, came out as zero-length straight lines,
+    // i.e. as nothing. Every contour therefore states its own mode.
+    void forceInterp(int g)
+    {
         m_body << QStringLiteral("G0%1*").arg(g);
         m_interp = g;
     }
@@ -420,6 +472,39 @@ private:
         return -1.0;
     }
 
+    // Which entities LEAVE copper on this layer. Ownership of the document layer
+    // is the first answer, but a board's copper is not one entity per layer:
+    //  - a pad on the multi-layer code 74 (`pcb.layer`) is copper on EVERY copper
+    //    layer the board uses — a through pad has one entity, two images;
+    //  - a via is copper on every layer its span joins (`pcb.via_layers`, "1-32"),
+    //    not only on the one it is drawn from.
+    // Measured on S5M0PCBA1 (PCB-EXPORT-PAD, issue #19): 63 through pads and 113
+    // vias were reaching neither copper layer, i.e. 4 pt of ink the export could
+    // never carry. This is the DRC's own rule (pcb/Drc.cpp `layerSetFor`), applied
+    // to the CAM side; the document stays one entity per physical object.
+    bool producesOnThisLayer(const Entity& e) const
+    {
+        if (e.layerId() == m_layer.id)
+            return true;
+        if (!pcb::isCopperLayer(m_layerCode))
+            return false;
+        if (e.extra().value(QLatin1String("pcb.layer")).toInt(0) == 74)
+            return true;
+        if (e.extra().value(QLatin1String("pcb.role")).toString() != QLatin1String("via"))
+            return false;
+        const QStringList span =
+            e.extra().value(QLatin1String("pcb.via_layers")).toString().split(QLatin1Char('-'));
+        if (span.size() != 2)
+            return false;
+        const int a = span[0].toInt(), b = span[1].toInt();
+        if (m_layerCode < std::min(a, b) || m_layerCode > std::max(a, b))
+            return false;
+        // The board's OWN copper layers only: a 1-32 via on a two-layer board is
+        // measured on 1 and 32, not on the 30 layers between that carry no copper.
+        return std::find(m_boardCopper.begin(), m_boardCopper.end(), m_layerCode) !=
+               m_boardCopper.end();
+    }
+
     // ---- entity writers ----------------------------------------------------
     void writeEntity(const Entity& e)
     {
@@ -430,10 +515,17 @@ private:
                                  : -1;
 
         if (const auto* pl = dynamic_cast<const PolylineEntity*>(&e)) {
+            const QString role = e.extra().value(QLatin1String("pcb.role")).toString();
             // A pour polyline is an AREA, written (with its cut-outs) by
             // writePourRegions() before the rest of the layer — never a stroke.
-            if (isPourRole(e.extra().value(QLatin1String("pcb.role")).toString()))
+            if (isPourRole(role))
                 return;
+            // A pad and a fill are closed AREAS too (issue #19): stroking them
+            // with a zero-size aperture drew a hairline outline instead of copper.
+            if (isFilledStrokeRole(role)) {
+                writeFilledArea(*pl, dark);
+                return;
+            }
             writeStroke(pl->vertices(), pl->isClosed(), pl->width(), dark, dcodeTag);
             return;
         }
@@ -547,13 +639,16 @@ private:
     void writeCircle(const CircleEntity& c, bool dark, int dcodeTag)
     {
         const Vec2d start = c.center() + Vec2d{c.radius(), 0.0};
-        // Drill hits (tagged "plated" by the Excellon importer) render as
-        // FILLED disks — exported as a full-circle region, same image.
-        if (c.extra().contains(QLatin1String("plated"))) {
+        // A circle that is COPPER — a drill hit (tagged "plated" by the Excellon
+        // importer), a round pad, a via — is a FILLED disk, exported as a
+        // full-circle region (the same image the reference flash gives it).
+        // PCB-EXPORT-PAD: a via used to leave as a zero-aperture arc, i.e. as
+        // nothing at all, and a round pad as its own hairline.
+        if (isFilledCircleRole(c, c.extra().value(QLatin1String("pcb.role")).toString())) {
             setDark(dark);
             m_body << QStringLiteral("G36*");
             m_body << xy(start) + QStringLiteral("D02*");
-            setInterp(3);
+            forceInterp(3);
             m_body << xy(start) + ij(c.center() - start) + QStringLiteral("D01*");
             m_body << QStringLiteral("G37*");
             ++m_res.entities;
@@ -710,13 +805,33 @@ private:
         }
         setDark(dark);
         m_body << QStringLiteral("G36*");
-        setInterp(1);
+        forceInterp(1);
         for (const auto* ring : rings) {
             m_body << xy((*ring)[0]) + QStringLiteral("D02*");
             for (size_t k = 1; k < ring->size(); ++k)
                 m_body << xy((*ring)[k]) + QStringLiteral("D01*");
             m_body << xy((*ring)[0]) + QStringLiteral("D01*"); // close the contour
         }
+        m_body << QStringLiteral("G37*");
+        ++m_res.entities;
+    }
+
+    // A pad or a fill: one closed contour, filled (G36/G37). The reader draws
+    // every pad shape as an explicit outline — 4 corners for a rect, 8 for an
+    // octagon, 34 for a stadium — so the polygon IS the pad, and `padGeometry`
+    // (the DRC's and the commands' own function) hands the same points back.
+    void writeFilledArea(const PolylineEntity& pl, bool dark)
+    {
+        const std::vector<Vec2d> ring = ringOf(pl);
+        if (ring.size() < 3) {
+            warn(QStringLiteral("pad/fill #%1 has fewer than 3 points — skipped")
+                     .arg(pl.id()));
+            ++m_res.skipped;
+            return;
+        }
+        setDark(dark);
+        m_body << QStringLiteral("G36*");
+        writeRing(ring);
         m_body << QStringLiteral("G37*");
         ++m_res.entities;
     }
@@ -840,7 +955,7 @@ private:
     {
         if (ring.size() < 3)
             return;
-        setInterp(1);
+        forceInterp(1);
         m_body << xy(ring[0]) + QStringLiteral("D02*");
         for (size_t k = 1; k < ring.size(); ++k)
             m_body << xy(ring[k]) + QStringLiteral("D01*");
@@ -873,6 +988,12 @@ private:
         std::vector<std::vector<Vec2d>> rings; // island first, then its holes
     };
     std::vector<PourIsland> m_pour;
+
+    // PCB-EXPORT-PAD: the Altium code of this document layer (0 when the name is
+    // not a board layer) and the board's own copper codes — the two things that
+    // say whether a multi-layer pad or a via's span reaches this layer.
+    int m_layerCode = 0;
+    std::vector<int> m_boardCopper;
 
     QStringList m_body;
     int m_curAp = 0;     // no aperture selected yet
