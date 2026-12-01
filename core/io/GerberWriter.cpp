@@ -795,8 +795,13 @@ private:
     {
         const auto hasHoles = [](const PourIsland& isl) { return isl.rings.size() > 1; };
         const auto island = [this](const PourIsland& isl) {
-            if (isl.rings.front().size() < 3)
+            if (isl.rings.front().size() < 3) {
+                warn(QStringLiteral("pour island #%1 has fewer than 3 points — "
+                                    "skipped")
+                         .arg(isl.id));
+                ++m_res.skipped;
                 return;
+            }
             setDark(isl.dark);
             m_body << QStringLiteral("G36*");
             writeRing(isl.rings.front());

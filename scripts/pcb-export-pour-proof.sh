@@ -193,7 +193,10 @@ def load(path):
 
 
 def ink(m):
-    return m.histogram()[255]
+    # Same rule as scripts/gerber-export-diff.sh and pcb-pours-carve-proof.sh: a
+    # resampled pixel is ink when it is brighter than the halfway mark, so a
+    # normalized (antialiased) edge counts by what it covers.
+    return sum(1 for v in m.getdata() if v > 127)
 
 
 def norm(m):
