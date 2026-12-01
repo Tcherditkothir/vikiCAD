@@ -686,7 +686,26 @@ TEST_CASE("PcbDoc: S5M0PCBB1 opens as a two-sided stack, every layer distinct",
     for (const Layer& l : doc.layers())
         colours.insert(l.rgb);
     REQUIRE(int(colours.size()) == int(doc.layers().size()));
-    REQUIRE(doc.layers().size() == 11); // 2 copper + 2 silk + Multi + KeepOut + 5 Mech
+    // The stack the board's own streams name. The assertion is "this board's
+    // layers are all there and each row is distinguishable", not a frozen
+    // snapshot of how many rows a reader version creates: PCB-IMPORT-PASTE made
+    // the four mask families exist (paste 35/36, solder 37/38, because the pads
+    // carry openings on them), which is why this board went from 11 rows to 15.
+    for (const char* name : {"PCB_Cu_Top", "PCB_Cu_Bottom", "PCB_Overlay_Top",
+                             "PCB_Overlay_Bottom", "PCB_Multi", "PCB_KeepOut",
+                             "PCB_Paste_Top", "PCB_Paste_Bottom", "PCB_Solder_Top",
+                             "PCB_Solder_Bottom"})
+        REQUIRE(doc.layerByName(QString::fromLatin1(name)) != nullptr);
+    REQUIRE(doc.layers().size() == 15); // 2 copper + 2 silk + Multi + KeepOut + 5 Mech
+                                        // + 4 mask (paste/solder × 2 sides)
+
+    // PCB-IMPORT-PASTE — the same four openings, on the second reference board.
+    // 171 = 88 top-side + 83 bottom-side pads carry a paste opening, and all 223
+    // pads carry a solder-mask one (88 + 83 side pads + 52 through pads): the kit's
+    // own .GTP/.GBP/.GTS/.GBS carry 88, 83, 140 = 88 + 52 and 135 = 83 + 52.
+    REQUIRE(r.stats.pasteOpenings == 171);
+    REQUIRE(r.stats.solderOpenings == 223);
+    REQUIRE(r.stats.maskOpeningsDropped == 0); // no cancelled opening on this board
 }
 
 // ------------------------------------------------- PCB-A4 — a pour's outline

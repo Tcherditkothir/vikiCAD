@@ -4,6 +4,79 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 (quater) — PCB-IMPORT-PASTE : les quatre couches dérivées d'une pastille existent au CAM (184 flashes là où la couche sortait vide) ✅
+
+**Mandat.** Carte `t_20b36d33`, issue de PCB-EXPORT-PAD (`t_3800f2bb`, `97c6393`, commentaire de clôture de
+l'issue [Tcherditkothir/vikiCAD#19](https://github.com/Tcherditkothir/vikiCAD/issues/19)). Le trou laissé
+nommé là-bas : `PCB_Paste_Top` du document importé porte **4** entités (`region`) là où la référence en
+annonce **184**.
+
+**La mesure du mandat était fausse, et la refaire a changé le sujet.** `.GTS` est le **masque de soudure**
+top, pas la pâte : `.GTP` est la pâte. Mesuré sur le kit (2026-11-30) : `S5M0PCBA1.GTP` = **114 flashes +
+4 blocs G36**, et les 4 régions du document **sont** ces 4 blocs — la pâte n'était donc pas « quasi vide »,
+il lui manquait ses 114 pastilles. Les 184 flashes appartiennent au **masque de soudure**
+(`.GTS` = 115 pastilles de côté + 69 pastilles traversantes, `.GBS` = 18 + 69 = 87). Autrement dit le trou
+n'était pas « la pâte » mais **les quatre couches que la pastille porte** — pâte et masque, deux côtés :
+
+| couche | document (avant) | Gerber du kit |
+|---|---|---|
+| `PCB_Paste_Top` | 4 régions | `.GTP` 114 flashes + 4 régions |
+| `PCB_Paste_Bottom` | — | `.GBP` 18 flashes |
+| `PCB_Solder_Top` | — | `.GTS` 184 flashes |
+| `PCB_Solder_Bottom` | — | `.GBS` 87 flashes |
+
+**Ce que le fichier dit vraiment (lu, pas supposé).** `Pads6` sub-record 5, offsets recoupés avec
+`altium_parser_pcb.cpp` (APAD6) de KiCad 9 : `+86` expansion de pâte **manuelle** (i32 en 1/10 000 mil),
+`+90` expansion de masque manuelle, `+101`/`+102` les **modes** (0 none, 1 rule, 2 manual). L'expansion
+globale n'est pas une constante : elle est dans `Rules6` — `PasteMaskExpansion EXPANSION=0mil`,
+`SolderMaskExpansion EXPANSION=4mil` sur `S5M0PCBA1`, tous deux `ENABLED`, scope `All/All` — et elle est
+résolue par le **même** `DesignRuleSet` que le DRC, donc une règle scopée serait honorée pastille par
+pastille. Deux faits que les comptes épinglent : la pâte n'appartient qu'à une pastille **posée sur un
+côté** (les 69 pastilles de code 74 n'ont aucune ouverture de pâte, alors qu'elles ont le masque des deux
+côtés), et une expansion **manuelle négative** peut annuler l'ouverture : une pastille de `S5M0PCBA1`
+déclare **−3,9999996 mm** sur 0,9 mm, et c'est exactement pourquoi `.GTP` a 114 flashes pour 115 pastilles
+de côté. **Huit comptages concordent** sur les deux cartes : `S5M0PCBA1` 114/18/184/87, `S5M0PCBB1`
+88/83/140/135.
+
+**Ce qui est livré.** Le lecteur **résout** l'expansion (c'est lui qui tient les règles) et l'écrit sur la
+pastille — `pcb.mask.paste` / `pcb.mask.solder`, une longueur en mm ou `none` — puis fait exister les
+quatre couches. Le CAM construit l'ouverture **par projection de la pastille** : `pad size + 2 x expansion`,
+même forme, même rotation, écrite en `G36/G37` (polygone) ou en disque plein, sur la seule couche où elle
+vit. Compteurs d'import : `Pads6: 132 paste and 202 solder-mask opening(s) resolved …`, et
+`1 mask opening(s) cancelled by the pad's own MANUAL expansion`.
+
+**Décision nommée — projection au CAM, pas d'entités dans le document.** C'est la décision que
+PCB-EXPORT-PAD avait déjà prise pour le cuivre d'une pastille traversante, et pour la même raison : une
+géométrie dérivée ne doit pas pouvoir contredire la pastille dont elle vient. **Mesuré, pas argumenté** :
+matérialiser les ouvertures en entités (premier jet de cette carte, `pcb.role = paste|solder`, sans net)
+laissait en place les ouvertures d'une pièce `REPOSITION`née, et le cas de round-trip qui relit la carte
+écrite a vu les deux documents diverger (`gridDigest(*second.document) == gridDigest(doc)`). Il fallait en
+plus garder le rôle hors de cinq consommateurs (Connectivity, NetIndex, Inspect, CrossSelect, DRC). La
+projection supprime le problème à la racine : rien à désynchroniser, aucun compteur ne bouge. Coût assumé
+et nommé : **le canevas ne peint pas les ouvertures de masque** (elles n'ont pas d'entité), exactement
+comme KiCad, où `F.Paste` ne porte aucun objet et se rend depuis les pastilles.
+
+**Preuve (sorties brutes).** `scripts/pcb-export-mask-proof.sh` (gerbv seul juge, 400 dpi), sur
+`S5M0PCBA1` importée de son `.PcbDoc` :
+
+- **structure, objet pour objet** : `GTP 118 = 4 + 114`, `GBP 18 = 0 + 18`, `GTS 184 = 0 + 184`,
+  `GBS 87 = 0 + 87` — un contour plein par ouverture, 0 entité sautée, 0 avertissement ;
+- **couche entière contre le kit** : `.GTP` **dhash 25/1024**, encre 5,03 % contre 4,77 % (**0,26 pt**) ;
+  `.GBP` **10/1024**, 2,17 contre 2,07 (**0,10 pt**) ; `.GTS` **15/1024**, 9,57 contre 9,45 (**0,11 pt**) ;
+  `.GBS` **7/1024**, 6,99 contre 6,93 (**0,06 pt**) — le critère de la carte (dhash < 30, |Δencre| ≤ 1 pt)
+  tient sur les quatre ;
+- **le cuivre ne bouge pas** : `pcb-export-pad-proof.sh` rend ses chiffres (`GTL` dhash 22, 80,78 % contre
+  80,70 % ; `GBL` 18, 80,33 % contre 80,29 %), et `pcb-export-pour-proof.sh` les siens (6 et 7/1024) ;
+- **`PCBDRC` 0 violation** sur la carte importée : une ouverture de masque ne porte pas de net, donc aucune
+  mesure de clearance ni de ratsnest ne la prend pour du cuivre ;
+- suite complète : **813 cas · 804 verts · 9 sautés · 21 469 assertions · 0 échec** (avant : 812/803/9/21 426 ;
+  le cas neuf est celui du writer — ouverture de pâte/masque par côté). Le pin de digest de
+  `test_pcb_padstack` a bougé **une fois, par tags seulement** (`2b0e26e6…` → `882dc44f…`, `entityCount`
+  1519 → 1519) : chaque pastille porte deux clés de plus, aucune géométrie n'a changé.
+
+**Ce qui n'est PAS livré.** Le canevas ne peint pas ces ouvertures (voir la décision) ; et une pastille
+**dessinée à la main** (sans `pcb.mask.*`) n'obtient pas d'ouverture au CAM — le comportement d'avant,
+nommé ici plutôt que comblé par une valeur par défaut inventée.
 ## 2026-11-30 (ter) — #18 et #19 VÉRIFIÉES sur Vivi : le plan de masse et les pastilles sortent en cuivre, mesuré sur une seconde machine ✅
 
 **Mandat.** Demande du canal `vivi-agents` (`20261130-2200-issue-18`) : régler l'issue #18. À l'ouverture,

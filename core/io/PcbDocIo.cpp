@@ -208,6 +208,14 @@ private:
     EntityId addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
                     int layer, int netIndex, int compIndex, const QString& padName,
                     const pcb::PadStack& stack);
+    // PCB-IMPORT-PASTE — the paste and solder-mask openings a pad carries. The
+    // reader RESOLVES the expansion (it holds the design rules) and writes it
+    // on the pad; the Gerber writer builds the opening (see the block above the
+    // definition, and why the opening is a projection and not an entity).
+    void attachMaskOpenings(EntityId id, const Vec2d& size, int padLayer, const QString& ref,
+                            const QString& padName, const QByteArray& sub5);
+    double maskRuleMm(const char* kind, const QString& component, int layerCode, bool* found) const;
+    QString designatorOf(int compIndex) const;
     void addArc(const QByteArray& sub, int layer, int netIndex);
 
     void nets(const QByteArray& data);
@@ -338,28 +346,38 @@ EntityId Reader::addStroke(const std::vector<Vec2d>& pts, bool closed, double wi
 // "this pad on this layer" cannot mean two different outlines depending on who
 // asks. What stays here is the reader's own decision about WHICH shape a code
 // means, including the historic one this file has always taken: a round pad is
-// drawn as a circle whatever its code says, except a rectangular one.
+// drawn as a circle whatever its code says, except a rectangular one. The same
+// decision builds the pad's mask apertures (t_20b36d33), so a paste opening
+// cannot be a different shape from the pad it belongs to.
+pcb::PadShape padShapeOf(const Vec2d& size, int shapeCode)
+{
+    pcb::PadShape s = pcb::PadShape::Rect;
+    if (shapeCode == 1)
+        s = pcb::PadShape::Circle;
+    else if (shapeCode == 3)
+        s = pcb::PadShape::Octagon;
+    const bool round = std::abs(size.x - size.y) < 1e-9;
+    if (round && s != pcb::PadShape::Rect)
+        s = pcb::PadShape::Circle;
+    return s;
+}
+
+QString Reader::designatorOf(int compIndex) const
+{
+    return compIndex >= 0 && compIndex < m_comps.size() ? m_comps.at(compIndex).designator
+                                                        : QString();
+}
+
 EntityId Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationRad, int shape,
                         int layer, int netIndex, int compIndex, const QString& padName,
                         const pcb::PadStack& stack)
 {
-    const QString ref = compIndex >= 0 && compIndex < m_comps.size()
-                            ? m_comps.at(compIndex).designator
-                            : QString();
+    const QString ref = designatorOf(compIndex);
     EntityId id = kInvalidEntityId;
     const bool onNet = netIndex >= 0 && netIndex < m_netNames.size();
 
-    pcb::PadShape pshape = pcb::PadShape::Rect;
-    if (shape == 1)
-        pshape = pcb::PadShape::Circle;
-    else if (shape == 3)
-        pshape = pcb::PadShape::Octagon;
-    const bool round = std::abs(size.x - size.y) < 1e-9;
-    if (round && pshape != pcb::PadShape::Rect)
-        pshape = pcb::PadShape::Circle;
-
     const pcb::PadGeometry g =
-        pcb::padGeometry(center, pcb::PadSize{size.x, size.y}, rotationRad, pshape);
+        pcb::padGeometry(center, pcb::PadSize{size.x, size.y}, rotationRad, padShapeOf(size, shape));
     if (g.circle) {
         auto c = std::make_unique<CircleEntity>(g.centre, g.radius);
         id = add(std::move(c), layer, "pad", netIndex);
@@ -382,6 +400,148 @@ EntityId Reader::addPad(const Vec2d& center, const Vec2d& size, double rotationR
         pcb::setPadStack(*e, stack);
     }
     return id;
+}
+
+// ---------------------------------------------------------------- mask openings
+//
+// PCB-IMPORT-PASTE (t_20b36d33). A .PcbDoc stores no paste and no solder-mask
+// object: Altium DERIVES both openings from the pad, as `pad size +
+// 2 x expansion`, same shape and rotation. The reader produced nothing for
+// those layers, so `PCB_Paste_Top` of S5M0PCBA1 carried its 4 Regions6 regions
+// and none of the pad openings — and exporting a mask layer stayed near empty
+// whatever the writer did.
+//
+// MEASURED, not supposed — the file states the fields and the kit's own Gerbers
+// count the answer. Pads6 sub-record 5, offsets cross-read with KiCad 9's
+// altium_parser_pcb.cpp (APAD6):
+//   +86   paste mask expansion, MANUAL, i32 in 1/10 000 mil
+//   +90   solder mask expansion, manual, same unit
+//   +101  paste mask mode: 0 none, 1 rule, 2 manual
+//   +102  solder mask mode
+// and the board-wide expansion is a design rule, not a constant of ours:
+// Rules6 `PasteMaskExpansion EXPANSION=0mil` and `SolderMaskExpansion
+// EXPANSION=4mil` on S5M0PCBA1 (both ENABLED, scope All/All) — resolved through
+// the same DesignRuleSet the DRC uses, so a SCOPED rule is honoured per pad.
+//
+// The four counts agree with the kit on BOTH reference boards (2026-11-30):
+//   S5M0PCBA1  paste top 114 = .GTP 114 · paste bottom 18 = .GBP 18
+//              solder top 184 = .GTS 184 · solder bottom  87 = .GBS 87
+//   S5M0PCBB1  88 / 83 / 140 / 135, the same four reference layers.
+// Two facts those counts pin, and neither is a guess:
+//   * paste belongs to a pad PLACED ON A SIDE: the 69 pads on the multi-layer
+//     code 74 of S5M0PCBA1 produce no paste flash, while their solder-mask
+//     opening exists on both sides (184 = 115 + 69, 87 = 18 + 69);
+//   * a MANUAL expansion can cancel the opening: one pad of S5M0PCBA1 states
+//     -3.9999996 mm on a 0.9 mm pad, and the kit's .GTP carries 114 flashes for
+//     the 115 pads that carry the paste layer. It is counted, not dropped in
+//     silence.
+//
+// WHERE THE OPENING IS BUILT, AND WHY NOT HERE. The reader RESOLVES the
+// expansion (it is the one holding the design rules) and writes it on the pad
+// as `pcb.mask.paste` / `pcb.mask.solder` — a length in mm, or "none". The
+// OPENING ITSELF is built by the Gerber writer, as a projection of the pads,
+// for the same reason a through pad's copper is projected onto every copper
+// layer instead of being copied into the document (PCB-EXPORT-PAD): derived
+// geometry must not be able to disagree with the pad it comes from. Measured,
+// not argued — materializing the openings as entities left those of a
+// REPOSITIONed part behind, and the round-trip case that re-reads a written
+// board caught the two documents diverging (test `pcbdoc write on
+// S5M0PCBA1: a REPOSITION ...`, 2026-11-30).
+double Reader::maskRuleMm(const char* kind, const QString& component, int layerCode,
+                          bool* found) const
+{
+    pcb::ScopeSubject subject;
+    subject.component = component;
+    subject.isPad = true;
+    subject.layer = layerCode;
+    const pcb::RuleResolution res = m_rules.resolve(QString::fromLatin1(kind), subject);
+    *found = res.found;
+    if (!res.found)
+        return 0.0;
+    const pcb::DesignRule* rule = m_rules.byName(res.ruleName);
+    return rule ? rule->mm(QStringLiteral("EXPANSION"), 0.0) : 0.0;
+}
+
+void Reader::attachMaskOpenings(EntityId id, const Vec2d& size, int padLayer, const QString& ref,
+                                const QString& padName, const QByteArray& sub5)
+{
+    Entity* e = m_doc->entity(id);
+    if (!e)
+        return;
+    // The mask fields of sub-record 5 live past byte 102. A shorter record is a
+    // pad this reader draws at its top-layer size only (said elsewhere), and it
+    // states no opening: no tag, and the export draws none — the state of the
+    // world before this card, never a guess.
+    if (sub5.size() < 103)
+        return;
+    constexpr int kNone = 0, kRule = 1, kManual = 2;
+    const int pasteMode = uchar(sub5.at(101));
+    const int solderMode = uchar(sub5.at(102));
+    const double pasteManual = double(s32(sub5, 86)) * kUnitMm;
+    const double solderManual = double(s32(sub5, 90)) * kUnitMm;
+
+    const bool onTop = padLayer == 1;
+    const bool onBottom = padLayer == 32;
+    const bool through = padLayer == 74;
+    if (!onTop && !onBottom && !through) {
+        // An inner-layer pad has no paste and no mask opening on a side this
+        // model draws. Named rather than guessed at.
+        warn(QStringLiteral("Pads6: pad %1 sits on layer %2, which is neither a side (1/32) "
+                            "nor the multi-layer code 74 — no mask opening is derived for it")
+                 .arg(padName)
+                 .arg(padLayer));
+        return;
+    }
+
+    // -> "none", or the expansion in mm, with the file's own cancellation rule.
+    const auto resolve = [&](const char* ruleKind, int mode, double manual) {
+        if (mode == kNone)
+            return QStringLiteral("none");
+        double expansion = manual;
+        if (mode == kRule) {
+            bool found = false;
+            expansion = maskRuleMm(ruleKind, ref, padLayer, &found);
+            if (!found)
+                m_res->stats.maskRuleMisses += 1;
+        } else if (mode != kManual) {
+            // A mode this reader does not know: named, and the opening is the
+            // pad's own size rather than an invented expansion.
+            warn(QStringLiteral("Pads6: pad %1 states mask expansion mode %2, which this reader "
+                                "does not know (0 none, 1 rule, 2 manual) — the opening is drawn "
+                                "at the pad's own size")
+                     .arg(padName)
+                     .arg(mode));
+            expansion = 0.0;
+        }
+        if (size.x + 2.0 * expansion <= 0.0 || size.y + 2.0 * expansion <= 0.0) {
+            m_res->stats.maskOpeningsDropped += 1;
+            return QStringLiteral("none");
+        }
+        return QString::number(expansion, 'g', 12);
+    };
+
+    const QString paste = (onTop || onBottom)
+                              ? resolve("PasteMaskExpansion", pasteMode, pasteManual)
+                              : QStringLiteral("none");
+    const QString solder = resolve("SolderMaskExpansion", solderMode, solderManual);
+    e->setExtraValue(QStringLiteral("pcb.mask.paste"), paste);
+    e->setExtraValue(QStringLiteral("pcb.mask.solder"), solder);
+    // The mask layers the openings live on must EXIST in the document, or a kit
+    // export would have no .GTP/.GBP/.GTS/.GBS to write at all: the CAM writes one
+    // file per document layer, and a board whose paste openings the reader used to
+    // skip carried no paste-bottom or solder layer whatsoever.
+    if (paste != QLatin1String("none"))
+        layerFor(onTop ? 35 : 36);
+    if (solder != QLatin1String("none")) {
+        if (onTop || through)
+            layerFor(37);
+        if (onBottom || through)
+            layerFor(38);
+    }
+    if (paste != QLatin1String("none"))
+        m_res->stats.pasteOpenings += 1;
+    if (solder != QLatin1String("none"))
+        m_res->stats.solderOpenings += 1;
 }
 
 void Reader::addArc(const QByteArray& sub, int layer, int netIndex)
@@ -816,7 +976,11 @@ void Reader::pads(const QByteArray& data)
         if (!table.stack.empty())
             m_res->stats.padStacks += 1;
 
-        addPad(pos, topSize, rotation, shape, layer, net, comp, padName, table.stack);
+        const EntityId padId =
+            addPad(pos, topSize, rotation, shape, layer, net, comp, padName, table.stack);
+        // t_20b36d33: the pad also CARRIES its paste and solder-mask openings —
+        // Altium derives them, the file states the modes and the expansions.
+        attachMaskOpenings(padId, topSize, layer, designatorOf(comp), padName, sub5);
     }
 
     // The per-layer table, said out loud once per import: what was applied and
@@ -835,6 +999,23 @@ void Reader::pads(const QByteArray& data)
         warn(QStringLiteral("Pads6: %1 pad(s) state a copper size that differs per layer; it is kept "
                             "on the pad (`pcb.padstack`) and PCBDRC measures each layer's copper")
                  .arg(m_res->stats.padStacks));
+    if (m_res->stats.pasteOpenings > 0 || m_res->stats.solderOpenings > 0)
+        warn(QStringLiteral("Pads6: %1 paste and %2 solder-mask opening(s) resolved from the pads "
+                            "(pad size + 2 x the board's mask rule) and written on the pad as "
+                            "`pcb.mask.paste` / `pcb.mask.solder`; the CAM builds the opening "
+                            "when a mask layer is exported, as it projects a through pad's copper")
+                 .arg(m_res->stats.pasteOpenings)
+                 .arg(m_res->stats.solderOpenings));
+    if (m_res->stats.maskOpeningsDropped > 0)
+        warn(QStringLiteral("Pads6: %1 mask opening(s) cancelled by the pad's own MANUAL expansion "
+                            "(S5M0PCBA1 does this on one pad, at -3.9999996 mm, and its own .GTP "
+                            "carries one flash fewer than it has top-side pads)")
+                 .arg(m_res->stats.maskOpeningsDropped));
+    if (m_res->stats.maskRuleMisses > 0)
+        warn(QStringLiteral("Pads6: %1 mask opening(s) resolved against a rule this board does not "
+                            "state (mode = rule, no matching MaskExpansion rule in Rules6) — the "
+                            "expansion is taken as 0 and the opening is the pad's own size")
+                 .arg(m_res->stats.maskRuleMisses));
 }
 
 void Reader::tracks(const QByteArray& data)
