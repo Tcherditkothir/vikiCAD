@@ -2076,6 +2076,9 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 13
 #   angle 45° (rule 'RoutingCorners' CORNERSTYLE = 45-Degree) · 3 segment(s), 1 corner(s), 4.255 mm
 #   ends start pad D10.1 · end pad R114.1     (both on the net: the copper lands ON the pads)
 #   closest 0.5184 mm to net NetD10_2
+$CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET +5V_reg LAYER 1 155.5,20 158.5,20"
+#   carved    0.6239 mm² out of pour Z1 (GND, TOP) by the 0.1016 mm the Clearance rule asks for
+#             (the pour is copper that STOPS where the new track starts — see below)
 $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 LAYER 1 137.795,56.2 137.3,52.15 VIA 32 137.3,53.0"
 #   4 segments, 1 via: "via 0.7000 mm (drill 0.3000 mm) joining layers 1-32"
 $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE NET NetD10_1 WIDTH 0.05 137.795,56.2 137.9,50"
@@ -2084,6 +2087,27 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
 #   conflict   PUSHSHOVE · written 1 segment(s) — and, if a track of another net was in
 #   the way, "pushed    1 existing track(s) aside — their ends stay anchored"
 ```
+
+  **A POUR IS NOT A WALL (PCB-POURS-C).** A pour is copper, so the probe measures it;
+  but it is copper that STOPS where other copper starts, so a candidate whose only
+  blockers are pours of another net is ACCEPTED, and the pour's fill is **carved**
+  around the new object by exactly the clearance the board's chain asks for
+  (`pcb::carvePoursAround`). Nothing is invented: the pour keeps the copper the file
+  states, minus what the new copper costs — the copper a re-pour would leave at that
+  spot. Re-deriving the fill was measured and refused as the answer: `computeFill` on
+  `Z1`'s own contour takes **4 m 50 s** and does not reproduce the file's fill (3
+  islands + 171 holes in the file, 6 + 37 computed — the file carries Altium's thermal
+  reliefs). The candidate's check runs FIRST, on every blocker: a pad, a via, a track
+  or a bend still refuses it before a single entity is written, and a pour that cannot
+  be carved (no outline this document carries) refuses it by name. After the carve the
+  guardrail is **re-armed** on the board as the carve leaves it; a candidate that still
+  does not fit is taken back together with the carve, and a pour that would vanish
+  entirely is left alone — so a refused candidate still writes NOTHING. The carve is
+  reported (`carved 0.6239 mm² out of pour Z1 (GND, TOP) by the 0.1016 mm the Clearance
+  rule asks for: 3 island(s), 171 hole(s) — 2 orphan(s) kept and named, not deleted`),
+  it is one undo with the track, and `scripts/pcb-pours-carve-proof.sh` measures with
+  gerbv that the exported board differs from the untouched one inside a 3.37 x 0.51 mm
+  window around the segment (203 px, 0.24 % of the layer's ink).
 
   With no points on the line the same command IS the interactive gesture — a start
   point, a point per click, `Enter` (or a double-click) to end, `Escape` to abandon,
@@ -2216,9 +2240,13 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   and every result is quantized to a nanometre and canonically ordered so that the same
   question asked twice answers the same digits. Refusals are NAMES: a layer that is not
   copper, a net the document does not have, a contour that encloses no area or crosses
-  itself, and a contour that COVERS another net's copper (measured, on S5M0PCBA1:
-  `the contour covers pad C118.1 of net +5V_reg — refused`, digest unchanged) — a pour
-  is never quietly corrected. An island that touches no copper of its own net is named
+  itself. A contour that COVERS another net's copper is **carved**, and what it carved
+  is named (`the outline covers 3 object(s) of another net: pad C118.1 of net +5V_reg,
+  … — carved out, each grown by the clearance the board states`, `FillResult::carvedCopper`)
+  — a pour is never quietly corrected, and a refusal is never a wall where subtraction
+  will do (PCB-POURS-C: the old refusal made any real pour plane impossible, since a
+  GND plane always sits over pads of other nets — the file's own fill of `Z1` carries
+  171 holes for exactly that). An island that touches no copper of its own net is named
   as an orphan and **kept**. `REBUILD` is idempotent: a zone already exactly right
   writes nothing at all (no entity ids churn, no undo step). **Imported pours are
   named, outlined and NOT rebuilt** : depuis A4 le lecteur lit leur contour dans le

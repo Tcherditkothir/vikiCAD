@@ -4,6 +4,90 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-POURS-C : un pour n'est pas un mur — la traversée DÉCOUPE le fill, elle ne le recalcule pas ✅
+
+**Mandat.** Carte `t_608b1b55`, suite de PCB-POURS-B (`t_a1f0727d`) et de l'issue
+[Tcherditkothir/vikiCAD#17](https://github.com/Tcherditkothir/vikiCAD/issues/17). Depuis que le DRC
+mesure les pours comme du cuivre, **on ne peut plus poser de cuivre dans le fill importé** : sur
+`S5M0PCBA1`, un sentier neuf à travers `Z1` était refusé par son nom (`0.0000 mm to net GND
+(track/fill), 0.1016 mm required`). Le routeur devenait inutilisable sur la seule vraie carte du
+projet, hors des trous que le fichier laisse déjà.
+
+**Les trois options de la carte, tranchées par la mesure — et la mesure a écarté la carte elle-même.**
+
+- **A — re-remplir** : d'abord le contour de `Z1` était **refusé par le moteur de remplissage**
+  (`the contour covers pad VREG_5V.01 of net V_batt — refused`) : `computeFill` refusait tout
+  contour qui enferme du cuivre étranger, donc tout plan réel. Une fois cette découpe ouverte
+  (ci-dessous), le re-remplissage est mesuré : **4 m 50 s** en release pour `Z1` (découpes
+  séquentielles, une par arête d'obstacle), et le résultat **n'est pas le fill du fichier** —
+  **3 îlots + 171 trous** au fichier contre **6 + 37** calculés. La raison est nommée : le fichier
+  porte des **liaisons thermiques** (thermal reliefs) autour des pastilles du même net, que ce
+  module ne modélise pas. A est donc **faux**, pas seulement lent.
+- **B — marquer `stale`** : sans un re-remplissage que le CAM accepte, un pour `stale` rend le
+  document **inexportable pour toujours**. B seul est un piège ; il n'a pas été retenu.
+- **C — ne rien ouvrir** : c'est ce que la carte laissait comme sortie, mais l'intention de la
+  chaîne (rendre le routeur utilisable sur la vraie carte) y perdait tout.
+
+**Livré — la quatrième voie, que la mesure impose : SOUSTRAIRE.** Le pour garde exactement le cuivre
+que le fichier énonce, **moins** la clearance autour du nouvel objet — c'est le cuivre qu'un
+re-remplissage laisserait à cet endroit, et rien n'est inventé.
+
+1. **`computeFill` découpe au lieu de refuser** — le contour qui couvre du cuivre étranger le
+   **découpe** (avec la clearance de la paire) et **nomme ce qu'il a découpé**
+   (`FillResult::carvedCopper` + une ligne de notes). C'était le « trou assumé » de PCB-A4 : un plan
+   au-dessus d'une zone routée est désormais possible.
+2. **`pcb::carvePoursAround(doc, rules, toolId)`** — tout pour d'un AUTRE net sur une couche
+   partagée est coupé par l'objet neuf, gonflé de la clearance de la paire, son fill réécrit sur
+   place (même zone, même nom, **un seul undo**) et la découpe nommée :
+   `carved 0.6239 mm² out of pour Z1 (GND, TOP) by the 0.1016 mm the Clearance rule asks for:
+   3 island(s), 171 hole(s) — 2 orphan(s) kept and named, not deleted`.
+3. **Le routeur traverse.** `placeSegment` accepte un candidat dont **tous** les bloquants sont des
+   pours ; le contrôle tourne **avant** la moindre écriture (`pcb::pourCanBeCarved`) ; après la
+   découpe le garde-fou est **réarmé** sur la carte telle qu'elle est ; un candidat qui ne passe
+   toujours pas est retiré **avec** sa découpe (`pcb::restoreCarves`), et un pour qui disparaîtrait
+   entièrement est laissé tel quel — **un candidat refusé n'écrit toujours rien**.
+
+**Trois défauts trouvés en chemin, chacun couvert par un test.**
+(a) `faceFromRingAndHoles` passait à `MakeFace::Add` des fils de trou **tournant dans le même sens**
+que le contour (`cleanRing` met tout anneau en sens direct) : les trous n'étaient alors **pas
+soustraits du tout** (aire de face 4095,84 mm² pour un îlot de 3021,10 mm², et une découpe contre
+cette face ne changeait **rien**) — mesuré sur `Z1`. Corrigé en inversant les trous.
+(b) Les `region_hole` étaient rattachés au `region` **précédent** : les enregistrements arrivent
+régions d'abord, trous ensuite, donc `Z1` se lisait **0 + 0 + 171** au lieu de trois îlots portant
+chacun les leurs ; ils se rattachent maintenant à l'îlot qui les **contient** (même correction dans
+`collectCopper`, où elle faussait la géométrie d'un pour utilisé comme obstacle).
+(c) L'aire d'un îlot soustrayait ses trous **deux fois** (`shapeArea` d'une face déjà découpée les
+exclut) : invisible tant qu'un fill n'avait pas de trou — 0,9168 mm² mesurés pour un îlot de
+2,4606 mm².
+
+**Preuves (sorties brutes).**
+- Suite complète : **808 cas · 799 verts · 9 sautés · 21 380 assertions · 0 échec** (avant :
+  806/797/9/21 326).
+- Deux cas neufs : `route: a track crossing a pour carves it and the DRC stays clean` (32 assertions,
+  canal de **0,65 mm** — capsule circonscrite, `r/cos(pi/24)`, jamais sous-couverte —, DRC 0,
+  UNDO/REDO, et un pour de 0,5 mm qui serait **avalé entier** : refus nommé, **rien d'écrit**) ;
+  `route on S5M0PCBA1: a new track crosses the imported GND pour, carve, DRC 0, one undo`
+  (17 assertions : `PCBDRC` **0 violation**, closest **0,1016 mm** inchangé, 288 pours toujours
+  mesurés, un undo qui restaure le digest **et** le fill).
+- `scripts/pcb-pours-carve-proof.sh` (gerbv seul juge, 400 dpi) : la carte routée diffère de la
+  carte intacte de **203 px**, **0,24 %** de l'encre de la couche, dans une fenêtre de
+  **3,37 × 0,51 mm** autour du segment de 3 mm.
+- **Trouvé par ce même script, hors périmètre et carte ouverte séparément** : le chemin
+  `.PcbDoc` → gerber écrit le contour fermé d'un pour comme un **trait de largeur nulle** au lieu
+  d'un `G36/G37` rempli — la couche exportée porte **5,99 %** d'encre contre **80,70 %** à la
+  référence : **le plan de masse manque à l'export**. Pré-existant (le kit gerber, lui, passe par
+  `HatchEntity` et reste vert dans `gerber-export-diff`).
+- `computeFill` sur `Z1` (contour réel) : **4 m 50 s** en release (5 m 52 s en debug) — la découpe
+  séquentielle est le coût ; à regrouper par outils disjoints, carte ouverte séparément.
+
+**Décisions nommées.** (1) On **ne re-remplit pas** un pour importé : le moteur ne sait pas encore
+reproduire les liaisons thermiques du fichier, et le mesureur le dit. (2) La découpe est **locale et
+exacte** : elle ne touche que ce que le nouveau cuivre coûte. (3) Un pour **sans contour** dans le
+document reste intouchable : refus nommé, jamais une découpe devinée. (4) Le refus nommé de
+`PUSHSHOVE` sur un pour reste (on ne pousse pas un fill), mais il n'est plus atteint par une route
+droite : la traversée passe par la découpe.
+
+
 ## 2026-11-30 — PCB-POURS-B : un pour EST du cuivre, et le DRC le mesure — ce qui a corrigé le moteur de remplissage ✅
 
 **Mandat.** Carte `t_a1f0727d`, LOT B de PCB-POURS (`t_954b462f`), chaînée derrière `t_28e81001` (LOT A :

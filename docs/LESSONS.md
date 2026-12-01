@@ -4,6 +4,41 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un booléen qui « ne change rien » cache trois défauts en chaîne (PCB-POURS-C)
+
+Trois leçons, toutes trouvées en essayant de **découper** un pour importé (`t_608b1b55`), pas en
+relisant le code. La première s'est présentée comme « la découpe retourne exactement la même face ».
+
+- **`MakeFace::Add` ne soustrait pas un trou qui tourne dans le même sens que son contour, et rien
+  ne le dit.** `cleanRing` ramène **tout** anneau en sens direct, donc un trou relu du document a la
+  même orientation que son îlot ; `BRepBuilderAPI_MakeFace(outer).Add(hole)` produit alors une face
+  dont les trous ne sont **pas** exclus, `IsDone()` reste vrai, et `BRepAlgoAPI_Cut(face, outil)`
+  rend la face **inchangée**. Mesuré sur `Z1` de `S5M0PCBA1` : aire de face **4095,84 mm²** pour un
+  îlot de **3021,10 mm²**, et zéro changement après une découpe qui touchait pourtant le cuivre.
+  Le diagnostic qui a tranché : imprimer `commonArea(face, outil)` **et** `shapeArea(face)` côte à
+  côte — 0 de recouvrement sur une face dont la boîte contient l'outil ne peut vouloir dire qu'une
+  chose. Corrigé : inverser les fils de trou quand ils tournent comme le contour.
+
+- **Un ordre de fichier n'est pas une structure.** Les `region_hole` d'un pour étaient rattachés au
+  `region` **précédent** ; le fichier liste les régions d'abord et les trous ensuite, donc `Z1` se
+  lisait « 0 trou, 0 trou, 171 trous » au lieu de trois îlots portant chacun les leurs. Le
+  rattachement se fait maintenant par **contenance** (`ringContains`). Le piège est silencieux : les
+  nombres restent plausibles (`3 îlots + 171 trous`, exactement ce que dit le fichier) et seule la
+  géométrie d'une découpe révèle que les trous sont sur le mauvais îlot.
+
+- **Une aire calculée sur une face OCCT déjà découpée n'a pas besoin qu'on lui resoustraie ses
+  trous.** `shapeArea(face)` intègre la surface **découpée** (trous exclus) ; le code faisait
+  `outerArea - holesArea` et comptait donc les trous deux fois. Invisible tant qu'aucun fill ne
+  pouvait avoir de trou : mesuré 0,9168 mm² pour un îlot de 2,4606 mm². Corollaire : une branche
+  qu'aucune donnée n'emprunte n'est pas « couverte » — elle est inconnue.
+
+- **Un moteur qui ne peut pas reproduire le fichier ne doit pas le réécrire.** `computeFill` sur le
+  contour réel de `Z1` prend **4 m 50 s** et rend **6 îlots + 37 trous** là où le fichier en porte
+  **3 + 171** (liaisons thermiques non modélisées). La bonne réponse n'était pas d'accélérer le
+  recalcul mais de **soustraire** : le fill du fichier moins la clearance du cuivre neuf. Mesurer
+  l'option « re-remplir » avant de l'implémenter a évité une carte entière de travail faux.
+
+
 ## 2026-11-30 — une garde plus stricte que la règle refuse tout, et un booléen qui reçoit des faces qui se recouvrent laisse des résidus
 
 Cinq leçons de PCB-POURS-B (`t_a1f0727d`), toutes trouvées **en mesurant**, pas en relisant le diff.
