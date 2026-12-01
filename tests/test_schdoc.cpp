@@ -3,6 +3,8 @@
 
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonObject>
+#include <QMap>
 #include <QTemporaryDir>
 
 #include "doc/Annotations.h"
@@ -177,6 +179,44 @@ QStringList goldenRecords()
     };
 }
 
+// A sheet that states its footprints the modern Altium way: no
+// `NAME=Footprint` parameter anywhere, one implementation list (RECORD=44) per
+// component, and one RECORD=45 per model. S5M0PCBA1 has exactly this shape —
+// 44 component records, 185 model records, 0 footprint parameters — so a reader
+// that only looks at the parameter calls every part unplaced.
+QStringList modelLinkRecords()
+{
+    return {
+        QStringLiteral("|HEADER=Protel for Windows - Schematic Capture Binary File "
+                       "Version 5.0|"),
+        QStringLiteral("|RECORD=31|FONTIDCOUNT=1|SIZE1=10|FONTNAME1=Times New Roman|"
+                       "CUSTOMX=1000|CUSTOMY=800|BORDERON=T|"),
+        // VREG-5V: an SI model, a STALE PCBLIB model, then the CURRENT one.
+        QStringLiteral("|RECORD=1|LIBREFERENCE=VREG|LOCATION.X=300|LOCATION.Y=200|"
+                       "CURRENTPARTID=1|"),
+        QStringLiteral("|RECORD=34|OWNERINDEX=2|LOCATION.X=300|LOCATION.Y=230|"
+                       "TEXT=VREG-5V|FONTID=1|COLOR=8388608|"),
+        QStringLiteral("|RECORD=41|OWNERINDEX=2|NAME=Value|TEXT=*|FONTID=1|ISHIDDEN=T|"),
+        QStringLiteral("|RECORD=44|OWNERINDEX=2|"),
+        QStringLiteral("|RECORD=45|OWNERINDEX=5|MODELTYPE=SI|MODELNAME=VREG_TS2937|"
+                       "ISCURRENT=T|"),
+        QStringLiteral("|RECORD=45|OWNERINDEX=5|MODELTYPE=PCBLIB|MODELNAME=RESC2012X65N|"),
+        QStringLiteral("|RECORD=45|OWNERINDEX=5|MODELTYPE=PCBLIB|"
+                       "MODELNAME=SOT230P700X180-4N|ISCURRENT=T|"),
+        // TOF_AVG: one PCBLIB model and no ISCURRENT at all — the only one there
+        // is is still the pattern.
+        QStringLiteral("|RECORD=1|LIBREFERENCE=Header 6|LOCATION.X=500|LOCATION.Y=200|"),
+        QStringLiteral("|RECORD=34|OWNERINDEX=9|LOCATION.X=500|LOCATION.Y=230|"
+                       "TEXT=TOF_AVG|FONTID=1|COLOR=8388608|"),
+        QStringLiteral("|RECORD=44|OWNERINDEX=9|"),
+        QStringLiteral("|RECORD=45|OWNERINDEX=11|MODELTYPE=PCBLIB|MODELNAME=HDR1X6|"),
+        // D7: no implementation list at all — its footprint stays unstated.
+        QStringLiteral("|RECORD=1|LIBREFERENCE=LED|LOCATION.X=700|LOCATION.Y=200|"),
+        QStringLiteral("|RECORD=34|OWNERINDEX=13|LOCATION.X=700|LOCATION.Y=230|"
+                       "TEXT=D7|FONTID=1|COLOR=8388608|"),
+    };
+}
+
 const Layer* layerOf(const Document& doc, const Entity* e)
 {
     return doc.layer(e->layerId());
@@ -292,6 +332,37 @@ TEST_CASE("SchDoc: the Protel record framing is accepted too", "[schdoc]")
     REQUIRE(r.ok);
     REQUIRE(r.records == 8);
     REQUIRE(r.document->entityCount() == 9);
+}
+
+TEST_CASE("SchDoc: a footprint stated through the implementation list is read", "[schdoc]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path =
+        writeTemp(dir, "modellinks.SchDoc", wrapInCfb(buildStream(modelLinkRecords(), 4)));
+    REQUIRE(looksLikeSchDoc(path));
+    const SchDocImportResult r = importSchDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.components == 3);
+
+    QMap<QString, QString> fp; // designator → the footprint the sheet states
+    for (const EntityId id : r.document->drawOrder()) {
+        const Entity* e = r.document->entity(id);
+        if (!e)
+            continue;
+        const QJsonObject x = e->extra();
+        const QString d = x.value(QStringLiteral("sch.comp")).toString();
+        if (d.isEmpty())
+            continue;
+        fp[d] = x.value(QStringLiteral("sch.compfp")).toString();
+    }
+    REQUIRE(fp.size() == 3);
+    // The CURRENT PCBLIB model — neither the stale PCBLIB one nor the SI model.
+    REQUIRE(fp.value(QStringLiteral("VREG-5V")) == QStringLiteral("SOT230P700X180-4N"));
+    // No ISCURRENT anywhere: the only PCBLIB model there is is the pattern.
+    REQUIRE(fp.value(QStringLiteral("TOF_AVG")) == QStringLiteral("HDR1X6"));
+    // No implementation list at all: unstated, and never invented.
+    REQUIRE(fp.value(QStringLiteral("D7")).isEmpty());
 }
 
 TEST_CASE("SchDoc: a pin's electrical end is LOCATION + direction * PINLENGTH", "[schdoc]")

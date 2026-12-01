@@ -4,6 +4,67 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-ECO2 : l'empreinte se lit dans la liste d'implémentation — et les 28 divergences annoncées n'existaient pas ✅
+
+**Mandat.** Carte `t_15d4ce4f`, issue de PCB-J1 : `ECODIFF` refuse `comp.add:<ref>` et `fp.chg:<ref>`
+en disant que « la feuille n'énonce aucune empreinte ». La carte demandait un arbitrage avant
+d'exécuter, parce que la réponse semblait être un **lecteur de `.PcbLib`** (brique de format nouvelle).
+
+**Ce qui est livré.** `core/io/SchDocIo.cpp` : `sch.compfp` ne vient plus seulement d'un paramètre
+`RECORD=41 NAME=Footprint`. Altium écrit l'empreinte dans une **liste d'implémentation** — `RECORD=1`
+← `RECORD=44` ← `RECORD=45` (`MODELTYPE=PCBLIB`, `ISCURRENT=T`) — et le lecteur marche cette chaîne :
+le modèle PCBLIB **courant** gagne, un modèle périmé ne sert que de recours, et le paramètre
+`Footprint` garde la priorité si la feuille énonce les deux. Sur `S5M0PCBA1.SchDoc` : **44/44**
+enregistrements de composant nomment une empreinte par ce chemin, **0** par le paramètre.
+
+**Le test, rouge avant.** `SchDoc: a footprint stated through the implementation list is read` —
+une feuille reconstruite dans le test (donc pas d'octet constructeur), trois composants : un avec SI +
+PCBLIB périmé + PCBLIB courant, un sans `ISCURRENT`, un sans liste du tout. Sans le correctif,
+`fp.value("VREG-5V")` rend une chaîne vide (mesuré : `1 failed, 6 passed`).
+
+```
+xvfb-run -a env QT_QPA_PLATFORM=xcb ./build/debug/tests/vikicad-tests
+base  (le même binaire, test exclu) : 813 cas · 809 verts · 4 sautés · 21 749 assertions · 0 échec
+avec                                : 814 cas · 810 verts · 4 sautés · 21 758 assertions · 0 échec
+```
+
+**La mesure qui renverse la carte.** Le refus de `comp.add` était une **phrase fausse** ; il nomme
+maintenant l'empreinte qu'il faudrait lire (release, paire réelle) :
+
+```
+[pending] comp.add:VREG-5V  cannot: the board holds no geometry for 'VREG-5V': its pads come from
+                            the footprint 'SOT230P700X180-4N' (.PcbLib), which no document here carries
+```
+
+Et le diff **ne bouge pas** : **46 entrées, 26 applicables, 0 `fp.chg`**. Recoupement des deux tables,
+maintenant que les noms sont lus :
+
+| | compte |
+|---|---|
+| composants feuille (44 enregistrements, `C118` deux fois) | 43 |
+| composants carte | 47 |
+| appariés, **empreinte identique** | **41** |
+| appariés, **empreinte différente** | **0** |
+| feuille seule | `VREG-5V` (`SOT230P700X180-4N`), `R114` (`R_0603`) |
+| carte seule | `VREG_5V`, `R104`, `R103`, `C105`, `C106`, `U-A2-Accel` |
+
+Autrement dit : **la sonde d'hier annonçait 28 empreintes divergentes, il y en a zéro.** Les noms du
+projet (`R_0603`, `MH2.3`, `HDR1X6`) sont déjà ceux du board ; les noms IPC (`SOT230P700X180-4N`,
+`CAPC2012X145N`, `SOP65P780X200-28N`) sont ceux de la bibliothèque **des deux côtés**, parce que ces
+pièces-là ont été liées à une bibliothèque IPC. La question « renommage ou vraie divergence de
+géométrie ? » n'a pas d'objet sur cette paire, et le tableau des 28 lignes que j'avais écrit dans la
+carte est retiré : il venait d'un script jetable, pas du lecteur.
+
+**Ce qui reste ouvert, et c'est UNE empreinte.** La seule géométrie manquante est
+`SOT230P700X180-4N` pour `VREG-5V` — un régulateur, 4 pastilles. `S5M0PCBB1.PcbDoc` ne la porte pas
+(vérifié : 0 occurrence de `SOT230` dans ses 35 composants), donc la source est le `.IntLib` du vault
+(`PCBLib/0.pcblib` = 1 octet + zlib → `.PcbLib` CFB, conteneur déjà lu par `core/io/altium/Cfb`).
+Le lecteur d'empreinte (option B) débloque donc **exactement une entrée** `comp.add` : c'est ce
+qu'il faut mettre en face de ses 600–900 lignes. Carte de suite créée, en attente de l'arbitrage de
+Lex — la carte d'origine interdisant d'ouvrir une brique de format par effet de bord.
+
+---
+
 ## 2026-11-30 — PCB-FILL-CUT : la découpe parallèle (33,2 s → 22,5 s) et les trois pistes mortes, mesurées ✅
 
 **Mandat.** Carte `t_03fcb10b`, issue de PCB-FILL-ORPHAN (`t_e7062f13`, `5da5630`) : le fill de `Z1` sur
