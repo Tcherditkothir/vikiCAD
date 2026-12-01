@@ -3323,10 +3323,28 @@ scripts/pcb-export-pad-proof.sh
   6.6). `forceInterp()` re-emits `G01`/`G03` inside every contour, and a
   unit test pins it.
 
-Still open and measured, a READER subject: `PCB_Paste_Top` of the same board
-carries 4 regions where the reference `.GTS` has 184 flashes — paste pads are
-not synthesized from `Pads6`, so exporting that layer stays incomplete
-whatever the writer does.
+**The mask openings a pad carries are a PROJECTION of the pad** (PCB-IMPORT-PASTE,
+t_20b36d33), not objects of their own. A `.PcbDoc` stores no paste and no
+solder-mask object: Altium derives both as `pad size + 2 x expansion`, same shape
+and rotation. The reader resolves the expansion — from `Pads6` sub-record 5
+(`+86` paste manual, `+90` solder manual, i.e. 1/10 000 mil, and `+101`/`+102` the
+modes `0 none / 1 rule / 2 manual`) and from the board's own rules
+(`PasteMaskExpansion`, `SolderMaskExpansion` — 0 mil and 4 mil on S5M0PCBA1) — and
+writes it on the pad as `pcb.mask.paste` / `pcb.mask.solder` (mm or `none`). The
+CAM then writes the opening on `PCB_Paste_Top`/`Bottom` or
+`PCB_Solder_Top`/`Bottom`: a pad placed on a side (code 1/32) takes a paste and a
+solder opening, a pad on the multi-layer code 74 takes the solder one on **both**
+sides and **no** paste, and a manual expansion that cancels the opening draws
+nothing. Measured against the kit's own Gerbers, both reference boards:
+`S5M0PCBA1` 114 / 18 / 184 / 87 (`GTP`/`GBP`/`GTS`/`GBS`), `S5M0PCBB1`
+88 / 83 / 140 / 135. `scripts/pcb-export-mask-proof.sh` reproduces it with gerbv
+as the only judge (dhash 25 / 10 / 15 / 7 out of 1024, ink delta 0.26 / 0.10 /
+0.11 / 0.06 pt). The openings are not entities on purpose: materializing them left
+those of a `REPOSITION`ed part behind, which the write-then-re-read case caught.
+Two consequences, named rather than hidden: the **canvas does not paint** them (as
+in KiCad, where `F.Paste` holds no item and is rendered from the pads), and a pad
+**drawn by hand** (no `pcb.mask.*`) has no opening at CAM time — the behaviour
+before this card.
 
 **G3-closure guardrails** (adversarial review of the export stage — every
 behavior below is test-locked):

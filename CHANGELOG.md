@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **The paste and solder-mask openings of a `.PcbDoc` pad exist at CAM (PCB-IMPORT-PASTE).** A `.PcbDoc`
+  stores neither: Altium derives both from the pad as `pad size + 2 x expansion`, same shape and
+  rotation, and the reader produced nothing for those layers — `PCB_Paste_Top` of `S5M0PCBA1` carried its
+  4 regions and **none** of its pad openings, so a mask export was empty whatever the writer did. The
+  card's own figure was also wrong: `.GTS` is the **solder mask** (184 flashes = 115 side pads + 69
+  through pads), not paste — `.GTP` is the paste (114 flashes + 4 regions). The reader now resolves the
+  expansion from the file's own fields (`Pads6` sub-record 5: `+86` paste manual, `+90` solder manual in
+  1/10 000 mil, `+101`/`+102` the modes `0 none / 1 rule / 2 manual`) and from the board's own rules
+  (`PasteMaskExpansion` 0 mil, `SolderMaskExpansion` 4 mil on `S5M0PCBA1`, scope All/All), and carries the
+  result on the pad as `pcb.mask.paste` / `pcb.mask.solder` (mm or `none`). The CAM writes the opening as
+  a **projection of the pad**, exactly as it projects a through pad's copper — one `G36/G37` area or one
+  filled disk per opening, on the side it belongs to. Three rules the file states and the counts pin: a
+  pad placed on a side takes a paste opening, a pad on the multi-layer code 74 takes **none** (69 pads, 0
+  paste flashes), and a **manual negative** expansion cancels the opening (one pad at −3.9999996 mm, which
+  is why `.GTP` has 114 flashes for 115 side pads). Measured on both reference boards, object for object
+  against the kit's Gerbers: `S5M0PCBA1` **114 / 18 / 184 / 87** (`GTP`/`GBP`/`GTS`/`GBS`), `S5M0PCBB1`
+  **88 / 83 / 140 / 135**; whole layer through gerbv: dhash **25 / 10 / 15 / 7** out of 1024 and ink delta
+  **0.26 / 0.10 / 0.11 / 0.06 pt** (the card's criteria: dhash < 30, |Δink| ≤ 1 pt). `PCBDRC` stays **0
+  violation** — an opening carries no net, so no clearance or ratsnest measure takes it for copper — and
+  the copper layers do not move (`.GTL` dhash 22, `.GBL` 18). They are **not** entities, and that is a
+  measured decision: materializing them left the openings of a `REPOSITION`ed part behind and the
+  write-then-re-read case caught the two documents diverging. Suite: **813 cases · 804 passed · 9
+  skipped · 21 469 assertions · 0 failure**. Reproduce with `scripts/pcb-export-mask-proof.sh`.
+
 - **A fill's clearance tools are subtracted in LOTS of disjoint tools (PCB-FILL-SPEED).** `cut()`
   subtracted one tool face at a time — that is what made a fill free of residue (PCB-POURS-B) and what
   made a real pour cost minutes: `Z1`'s own contour on `S5M0PCBA1` carries **1 775 tool faces**, i.e.
