@@ -1,5 +1,8 @@
 find_package(SQLite3 REQUIRED)
 find_package(PkgConfig REQUIRED)
+# zlib: an .IntLib keeps its PCB libraries as one prefix byte + a zlib stream
+# (io/altium/PcbLibIo.cpp), so the footprint reader inflates them itself.
+find_package(ZLIB REQUIRED)
 # WebPAnimEncoder for the animation module's .webp loops (libwebp-dev).
 pkg_check_modules(WebPMux REQUIRED IMPORTED_TARGET libwebpmux libwebp)
 
@@ -142,6 +145,7 @@ add_library(vikicore STATIC
     io/PcbDocWriter.cpp
     io/altium/Cfb.cpp
     io/altium/CfbWriter.cpp
+    io/altium/PcbLibIo.cpp
     io/GerberWriter.cpp
     io/ExcellonIo.cpp
     io/ExcellonWriter.cpp
@@ -181,6 +185,7 @@ target_link_libraries(vikicore
     PRIVATE
         viki_warnings
         SQLite::SQLite3
+        ZLIB::ZLIB
         PkgConfig::WebPMux
 )
 target_include_directories(vikicore SYSTEM PUBLIC ${OpenCASCADE_INCLUDE_DIR})

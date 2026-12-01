@@ -75,6 +75,7 @@ add_executable(vikicad-tests
     test_sch_hierarchy.cpp
     test_pcbdoc.cpp
     test_pcbdoc_write.cpp
+    test_pcblib.cpp
     test_pcb_netlist.cpp
     test_pcb_netindex.cpp
     test_pcb_design.cpp

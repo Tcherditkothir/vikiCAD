@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **An Altium footprint library is read: `.PcbLib` and `.IntLib` (IO-PCBLIB).** The ECO's `comp.add`
+  refusal names a footprint the board does not carry (`SOT230P700X180-4N` for `VREG-5V`), and until
+  now nothing could answer it. `core/io/altium/PcbLibIo.{h,cpp}` reads a `.PcbLib` (the existing CFB
+  container) and an `.IntLib` (one prefix byte + a zlib stream that inflates to a `.PcbLib`, zlib is
+  now a link of `vikicore`), and states for every footprint its **name**, its **pads** (designator,
+  size, position in the footprint's own frame, hole, shape, rotation, layer), its **drawn contour**
+  (tracks, arcs, fills, regions, texts) and its **anchor** — the library origin, never an invented
+  centroid. Measured: `LDL1117S50R_.IntLib` (sha256 `7299eeea…c55`) holds `SOT230P700X180-4N` with
+  4 pads — `"1" (-3.015, 2.300) 1.98×0.93`, `"2" (-3.015, 0.000)`, `"3" (-3.015, −2.300)`, the
+  `1.98×3.23` tab `"4"` at `(3.015, 0.000)` — 14 tracks on three drawn layers, two pin-1 marker
+  circles, and a `Library/Data` that is **not** a footprint table (it is the library's layer stack;
+  the footprints are the container's root storages). The result is a READ RESULT, not a footprint
+  model: it carries what a `BlockDef` needs (name, pads, artwork, height, courtyard, copper side) and
+  the 3D model as a **reference** — `step_temp.STEP`, its GUID, and the zlib body stream beside it —
+  never as geometry. Two fields the format does not state are derived and named: the courtyard is the
+  Mechanical 15 rectangle (Altium's default template) and the copper side comes from the pads; each
+  answers "no" instead of a zero-sized/false answer. Suite: 838 cases / 834 passed / 4 skipped /
+  25 572 assertions / 0 failure (base in the same binary 833 / 829 / 4 / 25 414). Nothing is placed
+  yet: wiring this reader into `comp.add` is the next card, and no existing behaviour moved.
+
 - **A part's footprint is read from its implementation list, not only from a parameter
   (PCB-ECO2).** `SchDocIo` filled `sch.compfp` from a `RECORD=41 NAME=Footprint` parameter alone.
   `S5M0PCBA1.SchDoc` states **zero** such parameters and **44** component records that name a
