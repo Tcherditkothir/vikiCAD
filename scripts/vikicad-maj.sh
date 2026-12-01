@@ -657,8 +657,16 @@ else
     fi
     if [[ "${TC_SKIP:-0}" -gt 0 ]]; then
         REFS_ROOT="${VIKICAD_MAJ_REFS:-$HOME/computer}"
-        if [[ ! -d "$REFS_ROOT/pcbdoc-ref" || ! -d "$REFS_ROOT/sch-ref" ]]; then
-            limit "$TC_SKIP cas de test SAUTÉS — kits Altium de référence absents ($REFS_ROOT/pcbdoc-ref, $REFS_ROOT/sch-ref) : ce run ne dit rien de ces cas"
+        # Nommer les SEULS kits absents : dire « pcbdoc-ref absent » alors qu'il est là
+        # ferait douter d'une phase qui a bel et bien tourné (mesuré le 2026-11-30 sur
+        # Vivi : pcbdoc-ref présent, sch-ref absent, et le rapport nommait les deux).
+        absent_refs=()
+        for d in pcbdoc-ref sch-ref; do
+            [[ -d "$REFS_ROOT/$d" ]] || absent_refs+=("$REFS_ROOT/$d")
+        done
+        if [[ "${#absent_refs[@]}" -gt 0 ]]; then
+            named="$(printf '%s, ' "${absent_refs[@]}")"; named="${named%, }"
+            limit "$TC_SKIP cas de test SAUTÉS — kit(s) Altium de référence absent(s) ($named) : ce run ne dit rien de ces cas"
         else
             limit "$TC_SKIP cas de test SAUTÉS (voir $TMP/tests.log)"
         fi
