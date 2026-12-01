@@ -5,6 +5,7 @@
 #include <vector>
 
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QMap>
@@ -56,6 +57,48 @@ bool validMacroName(const QString& name)
     return true;
 }
 
+// PCB-EXPORT-POUR (issue #18) — a pour read from a .PcbDoc is not a hatch. The
+// reader writes each island of the fill as a CLOSED POLYLINE of width 0 tagged
+// `pcb.role = region`, and each cut-out as another one tagged `region_hole`
+// (io/PcbDocIo.cpp, Regions6). Those are AREAS, not strokes: stroked with a
+// zero-size aperture they drew nothing, so the ground plane was missing from the
+// export — measured on S5M0PCBA1 as 5.99 % ink against the reference's 80.70 %.
+// They are written as G36/G37, the same image `writeRegion(h)` gives a SOLID
+// hatch, one region per island with its holes nested (Gerber fills by contour
+// depth, so a contour inside a contour is a hole).
+bool isPourRole(const QString& role)
+{
+    return role == QLatin1String("region") || role == QLatin1String("region_hole");
+}
+
+// Even-odd containment — the rule `pcb::ringContains` gives the pour model, and
+// the only thing that says which island a cut-out belongs to (the file lists a
+// zone's islands first and its holes after, so "the one before it" is wrong).
+bool ringContains(const std::vector<Vec2d>& ring, const Vec2d& p)
+{
+    bool in = false;
+    for (size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+        const Vec2d& a = ring[i];
+        const Vec2d& b = ring[j];
+        if ((a.y > p.y) != (b.y > p.y) &&
+            p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+            in = !in;
+    }
+    return in;
+}
+
+// The ring of a pour polyline: its vertices' positions. The reader and the fill
+// writer both store straight rings (bulge 0) — a pour's boundary is drawn as the
+// file states it, and a cut-out is the same ring the DRC measures.
+std::vector<Vec2d> ringOf(const PolylineEntity& pl)
+{
+    std::vector<Vec2d> out;
+    out.reserve(pl.vertices().size());
+    for (const PolyVertex& v : pl.vertices())
+        out.push_back(v.pos);
+    return out;
+}
+
 // One camMeta aperture entry ({"shape","params","hole"?,"macro"?}), decoded.
 struct CamAperture {
     bool valid = false;
@@ -83,6 +126,9 @@ public:
             warn(QStringLiteral("layer '%1' is a drill layer — exported as Gerber "
                                 "graphics, use an Excellon export for fabrication")
                      .arg(m_layer.name));
+
+        indexPourRegions();
+        writePourRegions();
 
         for (const EntityId id : m_doc.drawOrder()) {
             const Entity* e = m_doc.entity(id);
@@ -384,6 +430,10 @@ private:
                                  : -1;
 
         if (const auto* pl = dynamic_cast<const PolylineEntity*>(&e)) {
+            // A pour polyline is an AREA, written (with its cut-outs) by
+            // writePourRegions() before the rest of the layer — never a stroke.
+            if (isPourRole(e.extra().value(QLatin1String("pcb.role")).toString()))
+                return;
             writeStroke(pl->vertices(), pl->isClosed(), pl->width(), dark, dcodeTag);
             return;
         }
@@ -671,6 +721,127 @@ private:
         ++m_res.entities;
     }
 
+    // ---- pour polyline regions (pcb.role region / region_hole) --------------
+    // One pass over the layer BEFORE anything is written: an island is a
+    // `region`, a cut-out is a `region_hole` — and it belongs to the island
+    // CONTAINING it, never to the one before it (the file lists a zone's islands
+    // first, its holes after).
+    void indexPourRegions()
+    {
+        std::vector<const PolylineEntity*> islands;
+        std::vector<const PolylineEntity*> holes;
+        for (const EntityId id : m_doc.drawOrder()) {
+            const Entity* e = m_doc.entity(id);
+            if (!e || e->layerId() != m_layer.id)
+                continue;
+            const auto* pl = dynamic_cast<const PolylineEntity*>(e);
+            if (!pl)
+                continue;
+            const QString role = e->extra().value(QLatin1String("pcb.role")).toString();
+            if (role == QLatin1String("region"))
+                islands.push_back(pl);
+            else if (role == QLatin1String("region_hole"))
+                holes.push_back(pl);
+        }
+        if (islands.empty() && holes.empty())
+            return;
+        for (const PolylineEntity* isl : islands) {
+            PourIsland p;
+            p.id = isl->id();
+            p.dark = isl->extra().value(QLatin1String("gpol")).toString() != QLatin1String("C");
+            p.rings.push_back(ringOf(*isl));
+            for (const Vec2d& v : p.rings.front())
+                p.box.expand(v);
+            m_pour.push_back(std::move(p));
+        }
+        int orphans = 0;
+        for (const PolylineEntity* h : holes) {
+            const std::vector<Vec2d> ring = ringOf(*h);
+            int owner = -1;
+            if (ring.size() >= 3) {
+                const Vec2d& probe = ring.front();
+                for (size_t i = 0; i < m_pour.size() && owner < 0; ++i) {
+                    if (!m_pour[i].box.contains(probe))
+                        continue;
+                    if (ringContains(m_pour[i].rings.front(), probe))
+                        owner = int(i);
+                }
+            }
+            if (owner < 0) {
+                ++orphans;
+                ++m_res.skipped;
+                continue;
+            }
+            m_pour[size_t(owner)].rings.push_back(ring);
+        }
+        if (orphans)
+            warn(QStringLiteral("%1 pour cut-out(s) (region_hole) lie inside no "
+                                "island of this layer — not written (a cut-out with "
+                                "nothing to cut is not copper)")
+                     .arg(orphans));
+    }
+
+    // The fill is BACKGROUND copper and is written first, exactly as the Altium
+    // Gerber this board comes from writes it: %LPD islands, then their cut-outs
+    // in %LPC, then the rest of the layer on top. Two measured reasons, not a
+    // preference:
+    //  - a cut-out must cut the POUR only. Written at the pour's own place in
+    //    the paint order (Regions6 is read after the tracks and pads), a %LPC
+    //    cut-out would erase the copper it exists to clear a way around;
+    //  - nesting the holes as inner contours of one G36/G37 block is what the
+    //    RS-274X spec allows, but gerbv fills such a block solid — measured on
+    //    S5M0PCBA1: 171 holes drawn over, the layer came out 100 % ink.
+    void writePourRegions()
+    {
+        const auto hasHoles = [](const PourIsland& isl) { return isl.rings.size() > 1; };
+        const auto island = [this](const PourIsland& isl) {
+            if (isl.rings.front().size() < 3)
+                return;
+            setDark(isl.dark);
+            m_body << QStringLiteral("G36*");
+            writeRing(isl.rings.front());
+            m_body << QStringLiteral("G37*");
+            ++m_res.entities;
+        };
+        // 1. the pours that carry cut-outs, 2. every cut-out, 3. the pours that
+        // carry none. This is the order the Altium Gerber of this board uses, and
+        // the only one that gives each hole the copper it belongs to: a %LPC
+        // cut-out clears EVERYTHING drawn before it, so a hole of the ground
+        // plane would eat the small islands of other zones if those came first
+        // (measured on S5M0PCBA1's bottom layer: 22512 px of thin fingers lost).
+        for (const PourIsland& isl : m_pour)
+            if (hasHoles(isl))
+                island(isl);
+        for (const PourIsland& isl : m_pour) {
+            for (size_t k = 1; k < isl.rings.size(); ++k) {
+                if (isl.rings[k].size() < 3)
+                    continue;
+                setDark(!isl.dark);
+                m_body << QStringLiteral("G36*");
+                writeRing(isl.rings[k]);
+                m_body << QStringLiteral("G37*");
+            }
+        }
+        for (const PourIsland& isl : m_pour)
+            if (!hasHoles(isl))
+                island(isl);
+        if (!m_pour.empty())
+            setDark(true); // leave the modal polarity where a fresh file starts
+    }
+
+    // One region contour: first point D02, the rest D01, then back to the start.
+    // Straight segments only — a pour's boundary is the ring the file states.
+    void writeRing(const std::vector<Vec2d>& ring)
+    {
+        if (ring.size() < 3)
+            return;
+        setInterp(1);
+        m_body << xy(ring[0]) + QStringLiteral("D02*");
+        for (size_t k = 1; k < ring.size(); ++k)
+            m_body << xy(ring[k]) + QStringLiteral("D01*");
+        m_body << xy(ring[0]) + QStringLiteral("D01*"); // close the contour
+    }
+
     // ---- data ---------------------------------------------------------------
     const Document& m_doc;
     const Layer& m_layer;
@@ -687,6 +858,16 @@ private:
     QSet<QString> m_macroNames;
     int m_nextDcode = 10;
     int m_outlineSeq = 0;
+
+    // Pour polylines of this layer (PCB-EXPORT-POUR): islands in draw order,
+    // each with the holes it contains.
+    struct PourIsland {
+        EntityId id = 0;
+        bool dark = true;
+        BBox2d box;
+        std::vector<std::vector<Vec2d>> rings; // island first, then its holes
+    };
+    std::vector<PourIsland> m_pour;
 
     QStringList m_body;
     int m_curAp = 0;     // no aperture selected yet

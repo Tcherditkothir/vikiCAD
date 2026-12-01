@@ -436,8 +436,107 @@ TEST_CASE("Gerber writer: a regions-only layer still defines one aperture "
 }
 
 // ---------------------------------------------------------------------------
-// Aperture regeneration
+// PCB-EXPORT-POUR (issue #18) — a pour read from a .PcbDoc is a closed polyline
+// tagged pcb.role = region / region_hole, not a HatchEntity. It must leave the
+// writer as G36/G37 copper: an island dark, its cut-out clear (%LPC), and the
+// islands that carry no cut-out LAST — a clear region erases everything drawn
+// before it, so a hole of one pour would otherwise eat another pour's copper.
 // ---------------------------------------------------------------------------
+
+namespace {
+
+EntityId addPourRing(Document& doc, int64_t lid, const QString& role,
+                     std::vector<Vec2d> ring, const QString& net = QStringLiteral("GND"))
+{
+    std::vector<PolyVertex> vs;
+    vs.reserve(ring.size());
+    for (const Vec2d& p : ring)
+        vs.push_back(PolyVertex{p, 0.0});
+    auto pl = std::make_unique<PolylineEntity>(std::move(vs), true);
+    pl->setLayerId(lid);
+    pl->setExtraValue(QStringLiteral("pcb.role"), role);
+    pl->setExtraValue(QStringLiteral("pcb.net"), net);
+    return doc.addEntity(std::move(pl));
+}
+
+} // namespace
+
+TEST_CASE("Gerber writer: a pour polyline leaves as filled G36/G37 copper",
+          "[gerber][export][pcb]")
+{
+    Document doc;
+    doc.ensureLayer(QStringLiteral("L"));
+    const int64_t lid = doc.layerByName(QStringLiteral("L"))->id;
+    const QString region = QStringLiteral("region");
+    const QString hole = QStringLiteral("region_hole");
+    {
+        TransactionScope tx(doc, QStringLiteral("T"));
+        addPourRing(doc, lid, region, {{0, 0}, {30, 0}, {30, 20}, {0, 20}});
+        addPourRing(doc, lid, hole, {{5, 5}, {10, 5}, {10, 10}, {5, 10}});
+        addPourRing(doc, lid, hole, {{15, 5}, {20, 5}, {20, 10}, {15, 10}});
+        // A second island with no cut-out of its own.
+        addPourRing(doc, lid, region, {{40, 0}, {50, 0}, {50, 20}, {40, 20}});
+        // And a plain closed stroke that must keep going out as a stroke.
+        auto pl = std::make_unique<PolylineEntity>(
+            std::vector<PolyVertex>{{{0, 30}, 0.0}, {{10, 30}, 0.0}}, false);
+        pl->setWidth(0.25);
+        pl->setLayerId(lid);
+        doc.addEntity(std::move(pl));
+        tx.commit();
+    }
+
+    GerberExportResult res;
+    const QByteArray bytes = exportLayer(doc, &res);
+    const QString text = QString::fromUtf8(bytes);
+
+    // Three entities, four areas: the two cut-outs ride inside their island.
+    CHECK(res.entities == 3); // two islands + the plain stroke
+    CHECK(text.count(QStringLiteral("G36*")) == 4);
+    CHECK(text.count(QStringLiteral("G37*")) == 4);
+    // Nothing zero-width is asked to draw any more.
+    CHECK(res.warnings.filter(QStringLiteral("zero-width")).isEmpty());
+    CHECK(text.contains(QStringLiteral("%ADD10C,0.25*%"))); // the stroke survives
+
+    // Paint order: island (LPD), cut-outs (LPC), then the island without one.
+    const int first = text.indexOf(QStringLiteral("G36*"));
+    const int lpc = text.indexOf(QStringLiteral("%LPC*%"));
+    const int lpd = text.indexOf(QStringLiteral("%LPD*%"), lpc);
+    const int lastRegion = text.lastIndexOf(QStringLiteral("G36*"));
+    REQUIRE(lpc > 0);
+    REQUIRE(lpd > lpc);
+    CHECK(first < lpc);
+    CHECK(lastRegion > lpd);
+    // Both cut-out contours are written inside the clear run.
+    const QString clearRun = text.mid(lpc, lpd - lpc);
+    CHECK(clearRun.count(QStringLiteral("G36*")) == 2);
+    // And the clear run is closed before the layer's copper is finished.
+    CHECK(text.indexOf(QStringLiteral("G37*"), lpc) < lpd);
+}
+
+TEST_CASE("Gerber writer: a pour cut-out inside no island is not copper",
+          "[gerber][export][pcb]")
+{
+    Document doc;
+    doc.ensureLayer(QStringLiteral("L"));
+    const int64_t lid = doc.layerByName(QStringLiteral("L"))->id;
+    {
+        TransactionScope tx(doc, QStringLiteral("T"));
+        addPourRing(doc, lid, QStringLiteral("region"), {{0, 0}, {10, 0}, {10, 10}, {0, 10}});
+        // Far outside every island: nothing to cut.
+        addPourRing(doc, lid, QStringLiteral("region_hole"),
+                    {{100, 100}, {110, 100}, {110, 110}, {100, 110}});
+        tx.commit();
+    }
+    GerberExportResult res;
+    const QByteArray bytes = exportLayer(doc, &res);
+    const QString text = QString::fromUtf8(bytes);
+    CHECK(res.entities == 1);        // the island only
+    CHECK(res.skipped == 1);         // the orphan is named, not drawn
+    CHECK(text.count(QStringLiteral("G36*")) == 1);
+    CHECK(res.warnings.join(QLatin1Char('\n')).contains(QStringLiteral("cut-out")));
+    CHECK(!text.contains(QStringLiteral("%LPC*%")));
+}
+
 
 TEST_CASE("Gerber writer: aperture dedup numbers from D10", "[gerber][export]")
 {
