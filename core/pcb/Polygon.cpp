@@ -1235,6 +1235,18 @@ bool writeFill(Document& doc, const QString& zone, const QString& net, int layer
     }
 
     const std::vector<ZoneEntity> have = zoneEntityList(doc, zone);
+    // A pour that came from a file STAYS imported through an edit. `pcb.zone.imported`
+    // is what tells `rebuildZones` that this pour's copper is not recomputed here; a
+    // carve that dropped the tag would let the next REBUILD replace the carved fill
+    // with one derived from the outline — the carve lost twice (PCB-POURS-EXPORT).
+    bool imported = false;
+    for (const ZoneEntity& ze : have) {
+        const Entity* e = doc.entity(ze.id);
+        if (e && e->extra().value(QStringLiteral("pcb.zone.imported")).toBool()) {
+            imported = true;
+            break;
+        }
+    }
     bool same = have.size() == want.size();
     if (same) {
         for (size_t i = 0; i < want.size(); ++i) {
@@ -1265,6 +1277,7 @@ bool writeFill(Document& doc, const QString& zone, const QString& net, int layer
         doc.removeEntity(ze.id);
 
     const LayerId layerId = ensureBoardLayer(doc, layer);
+    bool contourWritten = false;
     for (const Desired& d : want) {
         std::vector<PolyVertex> verts;
         verts.reserve(d.ring.size());
@@ -1276,8 +1289,16 @@ bool writeFill(Document& doc, const QString& zone, const QString& net, int layer
         poly->setExtraValue(kNet, net);
         poly->setExtraValue(kLayer, layer);
         poly->setExtraValue(kZone, zone);
-        if (d.carriesContour)
+        // The contour rides on the FIRST island and nowhere else — the convention
+        // the .PcbDoc reader states (test_pcbdoc: "a zone has exactly one outline
+        // whatever its number of islands"), so a carved pour reads back with the
+        // same tags it was written with.
+        if (d.carriesContour && !contourWritten) {
             poly->setExtraValue(kContour, ringToJson(contour));
+            contourWritten = true;
+        }
+        if (imported)
+            poly->setExtraValue(QStringLiteral("pcb.zone.imported"), true);
         const EntityId id = doc.addEntity(std::move(poly));
         if (firstId && *firstId == kInvalidEntityId)
             *firstId = id;

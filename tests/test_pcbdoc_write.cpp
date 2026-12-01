@@ -21,6 +21,8 @@
 #include "io/altium/CfbWriter.h"
 #include "pcb/ClearanceMatrix.h"
 #include "pcb/CrossSelect.h"
+#include "pcb/Drc.h"
+#include "pcb/Polygon.h"
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
@@ -1406,4 +1408,156 @@ TEST_CASE("pcbdoc write on S5M0PCBA1: a class's MEMBERSHIP is written, and a cla
     CHECK(w2.error.contains(QLatin1String("REFUSED")));
     CHECK(w2.error.contains(QLatin1String("16")));
     CHECK_FALSE(QFileInfo::exists(refused));
+}
+
+// --------------------------------------------------------------------------
+// PCB-POURS-EXPORT: a carve used to die at the file.
+//
+// Since PCB-POURS-C/D a track or a barrel that crosses a pour CARVES it
+// (`pcb::carvePoursAround`), and the writer carried the file's Regions6 bytes
+// unchanged while naming the gap. Consequence, measured: a GLOSS that carved a
+// pour exported and re-read gave 1394 objects against 1425 in the document (-31),
+// and the DRC cannot see the difference — it measures a pour on its BOUNDARY, so
+// copper that comes back INSIDE the fill is a short nobody reports.
+//
+// The same segment `tests/test_pcb_route.cpp` pins (155.5,20) -> (158.5,20)
+// through Z1 of S5M0PCBA1, then export, then READ IT BACK.
+TEST_CASE("pcbdoc write on S5M0PCBA1: a carved pour is written from the document and reads back",
+          "[pcb][a2][board][pour]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("carved.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    pcb::NetClassSet classes = first.classSet;
+    pcb::RuleLibrary lib = first.ruleLibrary;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    const std::vector<pcb::ZoneIsland> before = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    REQUIRE(before.size() == 3); // the file's Z1: 3 islands + 171 holes
+    int holesBefore = 0;
+    for (const pcb::ZoneIsland& isl : before)
+        holesBefore += int(isl.holes.size());
+    CHECK(holesBefore == 171);
+
+    const pcb::RouteStyle style =
+        pcb::resolveRouteStyle(doc, classes, lib, QStringLiteral("+5V_reg"), 1);
+    REQUIRE(style.widthFound);
+    pcb::SegmentPlacement sp;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
+        sp = pcb::placeSegment(doc, {155.5, 20.0}, {158.5, 20.0}, style.width,
+                               QStringLiteral("+5V_reg"), 1, false, classes, lib, matrix);
+        if (sp.accepted)
+            tx.commit();
+    }
+    INFO("carve: " << sp.detail.toStdString());
+    REQUIRE(sp.accepted);
+    REQUIRE(sp.carved);
+
+    double areaBefore = 0.0;
+    for (const pcb::ZoneIsland& isl : before)
+        areaBefore += isl.area;
+    const std::vector<pcb::ZoneIsland> after = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    REQUIRE(after.size() == before.size()); // the channel does not sever the island
+    int holesAfter = 0;
+    double areaAfter = 0.0;
+    for (const pcb::ZoneIsland& isl : after) {
+        holesAfter += int(isl.holes.size());
+        areaAfter += isl.area;
+    }
+    // Measured: the channel runs into a hole the fill already had, so the SHAPE of
+    // the fill moved without the hole COUNT moving — 0.6239 mm² less copper, the same
+    // 3 islands and 171 holes. Either way the copper is no longer the file's, which
+    // is exactly what the export has to state.
+    CHECK(areaAfter < areaBefore - 0.6);
+    CHECK(holesAfter == holesBefore);
+    const size_t pourObjects = pcb::zoneEntities(doc, QStringLiteral("Z1")).size();
+    CHECK(pourObjects == 174); // 3 islands + 171 holes
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    const QString named = w.named.join(QLatin1Char('\n'));
+    INFO(named.toStdString());
+    CHECK(named.contains(QLatin1String("REWRITTEN from the document's fill")));
+    CHECK(named.contains(QLatin1String("Z1")));
+    // ONE record changed and one hole appeared: the island the channel crosses
+    // keeps its own record (and its own property block), the others are the file's.
+    CHECK(w.recordsDeleted == 0);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+
+    // 1. THE SAME BOARD, at the file's own resolution.
+    CHECK(gridDigest(*second.document) == gridDigest(doc));
+    CHECK(second.document->entityCount() == doc.entityCount());
+    CHECK(headerCount(out, QStringLiteral("Regions6")) == quint32(second.stats.regions));
+
+    // 2. THE CARVED FILL IS WHAT CAME BACK — not the file's fill.
+    const std::vector<pcb::ZoneIsland> back = pcb::zoneFillIslands(*second.document, QStringLiteral("Z1"));
+    REQUIRE(back.size() == after.size());
+    int holesBack = 0;
+    double areaBack = 0.0;
+    for (const pcb::ZoneIsland& isl : back) {
+        holesBack += int(isl.holes.size());
+        areaBack += isl.area;
+    }
+    CHECK(holesBack == holesAfter);
+    CHECK(areaBack == Catch::Approx(areaAfter).margin(1e-6));
+    CHECK(areaBack < areaBefore - 0.6); // the CARVED fill, not the file's fill
+    CHECK(pcb::zoneEntities(*second.document, QStringLiteral("Z1")).size() == pourObjects);
+
+    // 3. AND IT IS STILL A CLEAN BOARD by its own DRC — the track at the clearance
+    //    the carve left, the pour measured as copper all around it.
+    pcb::NetClassSet classesBack = second.classSet;
+    pcb::RuleLibrary libBack = second.ruleLibrary;
+    pcb::ClearanceMatrix matrixBack;
+    pcb::pcbDesignFromJson(second.document->pcbDesign(), classesBack, libBack, matrixBack);
+    const pcb::DrcReport drc = pcb::runDrc(*second.document, classesBack, libBack, matrixBack);
+    INFO(drcToText(drc, QStringLiteral("re-read")).toStdString());
+    CHECK(drc.violations.empty());
+}
+
+// The other half of the same claim: a pour the file states and the document no
+// longer holds is REFUSED by name, with no file left behind. Carrying the source
+// bytes would resurrect the pour; writing nothing and saying nothing would be
+// worse. (Deleting a pour is not an edit this writer can state — the Polygons6
+// record would have to go with it.)
+TEST_CASE("pcbdoc write on S5M0PCBA1: a deleted pour is refused by name, nothing written",
+          "[pcb][a2][board][pour]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("deleted.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    const std::vector<EntityId> z2 = pcb::zoneEntities(doc, QStringLiteral("Z2"));
+    REQUIRE(z2.size() == 114); // 11 islands + 103 holes
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBZONEDEL"));
+        for (const EntityId id : z2)
+            doc.removeEntity(id);
+        tx.commit();
+    }
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    CHECK_FALSE(w.ok);
+    CHECK(w.error.contains(QLatin1String("no fill for it")));
+    CHECK(w.error.contains(QLatin1String("REFUSED")));
+    CHECK_FALSE(QFileInfo::exists(out));
 }
