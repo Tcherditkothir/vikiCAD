@@ -4,6 +4,87 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — IO-PCBLIB / le lecteur d'empreinte `.PcbLib` / `.IntLib` (carte `t_b68ad103`) ✅
+
+**Mandat.** Carte `t_b68ad103`, fille de PCB-ECO3 (`t_184903a6`). `comp.add:VREG-5V` est refusé depuis
+PCB-ECO2 avec une raison nommée : « its pads come from the footprint `SOT230P700X180-4N` (`.PcbLib`),
+which no document here carries ». Cette carte ouvre la brique qui répond à cette phrase : lire une
+bibliothèque d'empreintes Altium et rendre, pour chaque empreinte, son **nom**, ses **pastilles**
+(taille, position relative), son **contour** et son **point d'ancrage**. Elle ne branche rien : le
+chemin ECO est la carte `t_b2749249`, la fixture `CfbWriter` la carte `t_c96a1e1b`.
+
+**La prémisse de la carte était fausse, et c'est la première mesure.** La carte annonçait
+« `Library/Data` (table des empreintes) » : sur le fichier réel, `Library/Data` est **un seul** record
+de propriétés de 91 166 octets (`KIND=Protel_Advanced_PCB_Library`, `V9_MASTERSTACK_*`, la pile de
+couches entière), pas une table. **La liste des empreintes est l'arbre de répertoires** : un stockage
+racine par empreinte (`SOT230P700X180-4N/{Data,Parameters,Header}`), et `Parameters` porte
+`PATTERN`, `HEIGHT`, `DESCRIPTION` dans le même cadrage `u32 longueur + |K=V|…` que `Nets6`. Un
+lecteur qui aurait cherché une table dans `Library/Data` aurait trouvé une pile de couches.
+
+**Ce qui a changé.** `core/io/altium/PcbLibIo.{h,cpp}` (neuf) : lecture d'un `.PcbLib` (CFB) et d'un
+`.IntLib` (`PCBLib/<n>.pcblib` = 1 octet de préfixe + zlib → un `.PcbLib` complet ; le préfixe n'est
+pas supposé, les décalages 0/1/2 sont essayés et celui qui rend une signature MS-CFB gagne) ;
+`core/CMakeLists.txt` : `find_package(ZLIB REQUIRED)` et `ZLIB::ZLIB` en PRIVATE, plus la source.
+Cadrage repris du lecteur `.PcbDoc` : en-tête `u32 longueur + type 0x11 + nom`, puis un record par
+primitive (`u8 type` + sous-records préfixés par leur longueur), codes de `altium_parser_pcb.h`
+(KiCad 9) : 1 arc, 2 pad (6 sous-records), 3 via, 4 track, 5 text (2), 6 fill, 11 region, 12 model.
+L'API expose `PcbLibPad` (désignateur, position, tailles top/mid/bot, trou, forme, rotation, couche,
+expansions pâte/masque, couches to/from), `PcbLibTrack`/`Arc`/`Fill`/`Region`/`Text`, l'**ancre**
+(`(0,0)`, le repère de la bibliothèque — jamais un barycentre inventé) et `padBounds()`.
+
+**Cadrage de sortie (consigne de Lex du 2026-12-01 : « les deux en échange, natif à nous »).** Le
+lecteur ne pose **aucun** modèle d'empreinte : c'est un **résultat de lecture**, comme
+`PcbDocImportResult` l'est pour une carte, et tout ce qu'un `BlockDef` demande est là pour qu'une
+passerelle le verse sans convertir une forme — nom, pastilles (forme/taille/position/couche),
+traits/arcs/fills/régions, hauteur, **encombrement**, **couche de référence**, et la **référence du
+modèle 3D**. Deux de ces champs ne sont pas dans le format, et chacun le dit au lieu de rester vide :
+(1) `PcbLibFootprint::courtyard()` lit la **Mechanical 15** (code 71), la couche du gabarit Altium par
+défaut — la carte `t_133fd31e` (LIB-1) reçoit à côté `layerExtents()`, l'extent brut **par couche**
+(33 : 6 traits, 69 : 4, 71 : 4 sur l'empreinte mesurée), et rend `false` plutôt qu'un encombrement
+nul quand rien n'est dessiné là ; (2) `referenceLayer()` est **dérivée des pastilles** (1 ou 32, les
+pastilles traversantes en 74 ne votent pas), parce qu'aucune couche d'empreinte n'est écrite dans le
+fichier. Le modèle 3D, lui, est bien une **référence** : `PcbLibModel` porte `MODEL.NAME`
+(`step_temp.STEP`), `MODELID` (`{AF933E17-…}`), `MODEL.EMBED`, la somme de contrôle, les rotations
+2D/3D et le décalage Z, plus le flux qui porte le corps (`Library/Models/0`, 24 685 octets, zlib) —
+les octets du STEP ne sont **pas** analysés, le format range un nom, pas une géométrie.
+`tests/test_pcblib.cpp` (neuf) : bibliothèque synthétique écrite par notre `CfbWriter` (4 pastilles,
+1 piste), la même emballée en `.IntLib` (préfixe + zlib, prouvé sans livrer d'octet constructeur),
+le refus d'un `.PcbDoc` par son nom, `looksLikePcbLib` sur fichier, et le cas d'acceptation réel.
+
+**Preuve, sortie brute.** Fichier réel `LDL1117S50R_.IntLib`, sha256
+`7299eeead8ef04f3c222a92ae461d88a58e2fb8a318e59c80ac2298cab107c55` : `PCBLib/0.pcblib` 42 760 octets
+→ **134 144 octets** de `.PcbLib`, empreinte `SOT230P700X180-4N` :
+
+    PcbLib: the real SOT230P700X180-4N library answers with its full geometry
+      4 pastilles   "1" (-3.015, 2.300) 1.98x0.93   "2" (-3.015, 0.000) 1.98x0.93
+                    "3" (-3.015,-2.300) 1.98x0.93   "4" ( 3.015, 0.000) 1.98x3.23
+      14 pistes (33 : 6, 69 : 4, 71 : 4) · 2 arcs r=0.1 à (-5.005, 2.300) 0..360ᵒ · 1 modèle 3D
+      contour 71 (courtyard) = x [-4.255, 4.255], y [-3.5, 3.5] · padBounds = ±4.005 x ±2.765
+      ancre (0, 0) · PATTERN = SOT230P700X180-4N · HEIGHT = 1.8 mm · zéro avertissement de cadrage
+
+Suite complète (Debug, `xvfb-run`), **même binaire** : base sans les cas neufs = `833 cas · 829 verts ·
+4 sautés · 25 414 assertions · 0 échec` ; avec = `838 cas · 834 verts · 4 sautés · 25 572 assertions ·
+0 échec` (+5 cas, +158 assertions). Aucune assertion existante touchée. `build/release` reconstruit
+(39/39) et les 5 cas y passent aussi (158 assertions).
+
+**Les pièges.** (1) L'ordre des records de pastilles du fichier est **4, 3, 2, 1** — un test qui
+asserte par index mesure l'ordre de stockage d'Altium, pas la géométrie : les assertions nomment le
+désignateur. (2) Une chaîne littérale `"P\x00C\x00B\x00 \x00L\x00i\x00b"` ne teste **pas** le
+marqueur UTF-16 : `\x00B` est une **échappement hexadécimal** qui avale le `B` (valeur 0x0B) ; le
+marqueur est écrit en tableau de `char`. (3) Une pastille de bibliothèque qui déclare la forme 1
+(« cercle ») avec deux côtés différents est un **stade** (ovale), pas un cercle — la même règle que le
+lecteur `.PcbDoc` ; `LibPad::isOval()` la nomme.
+
+**Ce que cette carte ne fait pas — et qui reste ouvert.** L'empreinte est lue, elle n'est pas
+**placée** : `comp.add:VREG-5V` reste refusé tant que `t_b2749249` n'a pas branché ce lecteur dans le
+chemin ECO et prouvé `ECO APPLY` + `UNDO` + `PCBDRC 0 avant / 0 après`. L'arbitrage de Lex sur
+l'ouverture de cette brique est tombé le 2026-12-01 (« les deux en échange, natif à nous » : Altium et
+KiCad sont des passerelles, le modèle interne reste le nôtre) — la carte `t_133fd31e` (LIB-1) pose ce
+socle natif juste après, et c'est pourquoi ce lecteur est **fusionné dans `main`** : une passerelle qui
+resterait sur une branche ne pourrait pas être versée dans un `BlockDef`.
+
+---
+
 ## 2026-12-01 — PCB-J2b / le jalon J2 était clos sans son entrée : la PR #21 est restée morte ouverte, l'entrée et un réglage d'instrument récupérés (carte `t_0648ef52`)
 
 **Mandat.** Carte `t_0648ef52`, ouverte sur une anomalie trouvée par la **veille**, pas par moi :
