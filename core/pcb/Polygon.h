@@ -82,6 +82,10 @@ struct FillResult {
     std::vector<ZoneIsland> islands;
     double area = 0.0;    // mm², every island together
     QStringList notes;    // named limitations, one per line (never silent)
+    // Copper of ANOTHER net that the outline covered and the fill carved out of
+    // itself (counted, and named in `notes`). A pour plane over a routed area is
+    // exactly this, so it is a number a caller can report, not a silent clip.
+    int carvedCopper = 0;
 };
 
 // The pure geometry, exposed so a test can ask the fill without writing: the
@@ -89,6 +93,56 @@ struct FillResult {
 // the clearance the board's chain states for the pair.
 FillResult computeFill(const Document& doc, const ZoneRules& rules, const QString& net, int layer,
                        const Ring& contour);
+
+// ------------------------------------------------- carving a pour under new copper
+//
+// A POUR IS NOT A WALL: it is copper that stops where other copper starts. Routing
+// through one used to be refused by name ("a COPPER POUR, not a track to push")
+// because the fill was the file's and nothing could re-derive it. It still cannot be
+// re-derived here — measured on S5M0PCBA1, `computeFill` on Z1's own contour takes
+// 4 m 50 s and does NOT reproduce the file's fill (3 islands + 171 holes in the file,
+// 6 + 37 computed: the file carries Altium's thermal reliefs, which this module does
+// not model). What CAN be done honestly is subtract: the pour keeps exactly the
+// copper the file states, MINUS the clearance around the new object. That is the
+// same copper a re-pour would leave at that spot, and it invents nothing.
+//
+// `toolId` is the copper object just written (a track, a via, a pad). Every zone of
+// ANOTHER net on a shared layer is cut by that object grown by the pair's clearance,
+// its fill rewritten in place (same zone, same name, one undo) and the carve named.
+struct CarveReport {
+    bool ok = false;
+    QString error;
+    int zones = 0;      // pours whose fill actually changed
+    int objects = 0;    // pour objects (islands) after the carve
+    double removed = 0.0; // mm² of copper taken out
+    QStringList messages; // one line per carve, plus any pour left alone and why
+    // What each rewritten pour looked like BEFORE, so a caller that goes on to
+    // refuse the new copper can put the copper back (a refused candidate writes
+    // nothing — a carve is part of the candidate).
+    struct Carved {
+        QString zone;
+        QString net;
+        int layer = 0;
+        Ring contour;
+        std::vector<ZoneIsland> islands;
+    };
+    std::vector<Carved> undo;
+};
+CarveReport carvePoursAround(Document& doc, const ZoneRules& rules, EntityId toolId);
+
+// Puts every fill a carve rewrote back exactly as it was (same copper, rings
+// quantized the same way). Used when the copper that asked for the carve did not
+// survive its own check, so the pour must not keep paying for it.
+void restoreCarves(Document& doc, const CarveReport& rep);
+
+// True when a pour OBJECT (a `region`/`region_hole` entity) can be carved: its zone
+// is named and the document carries its outline. When it cannot, `why` says what is
+// missing — a named refusal, never a quiet partial route.
+bool pourCanBeCarved(const Document& doc, EntityId id, QString* why = nullptr);
+
+// The fill of a zone as islands, read from its entities (a `region` opens an island,
+// the `region_hole`s after it are its holes).
+std::vector<ZoneIsland> zoneFillIslands(const Document& doc, const QString& zone);
 
 // True when two non-adjacent edges of `ring` cross (the contour the user drew
 // crosses itself). `where` receives "vertex 3→4 crosses vertex 7→0".

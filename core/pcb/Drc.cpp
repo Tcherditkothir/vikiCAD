@@ -896,6 +896,8 @@ ClearanceProbe probeShapes(const Document& doc, Obj& candidate, int layer,
             out.margin = margin;
             out.netB = o.net;
             out.pair = g.pair;
+            out.roleB = o.role; // "region"/"region_hole" = a pour: copper that can be carved
+            out.labelB = o.label;
             out.distance = d;
             out.required = g.gap;
         }

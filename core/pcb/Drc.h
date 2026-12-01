@@ -206,6 +206,8 @@ struct ClearanceProbe {
     double margin = 0.0;   // mm: smallest (distance - required); negative = violation
     QString netB;        // the copper object the margin came from
     QString pair;        // "track/pad": which pair of object types
+    QString roleB;       // that object's role: "region"/"region_hole" IS a pour
+    QString labelB;      // "pour Z1" / "pad D10.1"
     double distance = 0.0; // mm, boundary to boundary
     double required = 0.0; // mm
     int layer = 0;

@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+- **A route may cross a pour: the fill is CARVED, never re-derived (PCB-POURS-C).** Since pours
+  became copper for the DRC, a new track inside an imported pour's fill was refused by name, which
+  made the router unusable on the project's only real board outside the holes the file already left.
+  Two families of fix were weighed and the measurement chose a third: `computeFill` on `Z1`'s own
+  contour takes **4 m 50 s** (release) and does **not** reproduce the file's fill — **3 islands +
+  171 holes** in the file against **6 + 37** computed, because the file carries Altium's thermal
+  reliefs, which this module does not model; and marking the pour `stale` without a re-fill that
+  agrees with the CAM would leave the document unexportable. So the pour keeps exactly the copper the
+  file states, **minus** the clearance around the new object — the copper a re-pour would leave at
+  that spot — and the carve is named: `carved 0.6239 mm² out of pour Z1 (GND, TOP) by the 0.1016 mm
+  the Clearance rule asks for`. `placeSegment` accepts a candidate whose only blocker is a pour of
+  another net, carves it in the same transaction, then **re-arms the guardrail** on the board as the
+  carve leaves it; a candidate that still does not fit is taken back together with the carve, so a
+  refusal still writes nothing. New public API: `pcb::carvePoursAround`, `pcb::restoreCarves`,
+  `pcb::pourCanBeCarved`, `pcb::zoneFillIslands`, `CarveReport`, and `FillResult::carvedCopper`.
+  THREE defects surfaced on the way, each now covered by a test: (1) `computeFill` **refused** any
+  contour that enclosed copper of another net, so a GND plane over a routed area was impossible —
+  it now carves it and names what it carved; (2) `faceFromRingAndHoles` handed `MakeFace::Add` hole
+  wires running the SAME way as the outer ring (every ring is cleaned counter-clockwise), and the
+  holes were then silently **not subtracted** (face area 4095.84 mm² for a 3021.10 mm² island, and a
+  boolean against that face changed nothing); (3) `region_hole` records were attached to the
+  *preceding* region, but a zone's records come regions-first and holes-after — they now attach to
+  the island that **contains** them. Also fixed: an island's area subtracted its holes twice. Proof
+  on `S5M0PCBA1`: a new `+5V_reg` track across `Z1` is accepted, `PCBDRC` **0 violation**, closest
+  still 0.1016 mm, one undo restores the pour and the track; `scripts/pcb-pours-carve-proof.sh`
+  shows the exported board differs from the untouched one by **203 px, 0.24 % of the layer's ink,
+  inside a 3.37 x 0.51 mm window** around the 3 mm segment. That script also MEASURES a gap of its
+  own, carded separately: the `.PcbDoc` → gerber path writes a pour's closed polyline as a
+  zero-width stroke instead of `G36/G37` copper, so the exported layer carries **5.99 % ink against
+  the reference's 80.70 %** — the ground plane is missing from the export (pre-existing). Suite:
+  808 cases · 799 passed · 9 skipped · 21 380 assertions · 0 failure.
+
 - **A poured zone IS copper for `PCBDRC` (PCB-POURS-B).** The DRC said
   `293 pour object(s) skipped: regions are read as outlines and cannot be measured`, so the fill a
   `.PcbDoc` states was invisible to the check that guards every routing card. A `region` /

@@ -244,6 +244,10 @@ struct SegmentPlacement {
     EntityId id = kInvalidEntityId;
     ClearanceProbe probe; // measured=false when there was nothing to compare with
     QString detail;       // the refusal, with its numbers
+    // The segment crossed a pour of another net and that pour's fill was CARVED to
+    // make room (the fill minus the clearance around this track). `detail` names
+    // every pour and the mm² it cost — a carve is said, never silent.
+    bool carved = false;
 };
 
 // Lays ONE straight track `a`→`b` of `width` on `layer` for `net`, after measuring
