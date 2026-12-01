@@ -21,6 +21,8 @@
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // E3 — the routing gesture (docs, card t_950e8f51).
 //
 // The claims, each built so that it can FAIL:
@@ -817,6 +819,11 @@ TEST_CASE("route on S5M0PCBA1: three segments join two pads, DRC stays at zero, 
     const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
     REQUIRE(imp.ok);
     Document& doc = *imp.document;
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now, so a new path
+    // inside it is copper inside copper and the probe refuses it by name
+    // (PcbPourFixture.h explains why this mechanism case takes the pours out, and
+    // tests/test_pcb_design.cpp owns the pour path).
+    REQUIRE(removePours(doc) > 0);
     pcb::NetClassSet classes = imp.classSet;
     pcb::RuleLibrary lib = imp.ruleLibrary;
     pcb::ClearanceMatrix matrix;

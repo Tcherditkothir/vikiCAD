@@ -16,7 +16,9 @@ namespace pcb {
 namespace {
 
 constexpr double kTol = 1e-6;    // mm
-constexpr double kDrcEps = 1e-6; // the DRC's own tolerance (pcb/Drc.cpp)
+// The DRC's own tolerance, taken FROM the DRC (pcb/Drc.h): a guardrail stricter
+// than the check it predicts refuses copper the check accepts.
+constexpr double kDrcEps = kDrcToleranceMm;
 
 // The Altium Width rule spells it PREFEREDWIDTH (one R), the American spelling
 // is accepted too: the file is the truth, the reader should not depend on which
@@ -1106,6 +1108,20 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
         if (applied.size() >= 4) {
             refusal = QStringLiteral("more than four tracks are in the way of one hop — the route "
                                      "is refused rather than cascading a shove");
+            break;
+        }
+        // A POUR IS NOT A TRACK TO SHOVE (PCB-POURS-B). Its copper is the fill the
+        // file states; displacing it is not a shove an operator could accept, and
+        // the generic "not a straight two-vertex track" would blame the geometry
+        // instead of naming what is actually in the way.
+        if (bk.role == QLatin1String("region") || bk.role == QLatin1String("region_hole")) {
+            refusal = QStringLiteral("%1 of net %2 is a COPPER POUR, not a track to push: its "
+                                     "copper is the file's fill, so the route is refused here "
+                                     "(%3 mm required by %4) — re-pour the zone or route "
+                                     "elsewhere")
+                          .arg(bk.label, bk.net)
+                          .arg(bk.required, 0, 'f', 4)
+                          .arg(bk.pair);
             break;
         }
         const TrackBox t = trackBox(doc, bk.id);

@@ -23,6 +23,8 @@
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // PCB-C1 — the conflict modes (Altium's Shift+R), and the two negotiations the
 // router now performs. The claims, each built so that it can FAIL:
 //
@@ -602,6 +604,10 @@ TEST_CASE("conflict on S5M0PCBA1: STOP refuses, PUSHSHOVE displaces a real track
     pcb::RuleLibrary lib = imp.ruleLibrary;
     pcb::ClearanceMatrix matrix;
     pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now (PcbPourFixture.h):
+    // this case proves the push-and-shove mechanism, so the pours leave the fixture first.
+    REQUIRE(removePours(doc) > 0);
 
     const pcb::DrcReport drcBefore = pcb::runDrc(doc, classes, lib, matrix);
     const QString digestBefore = queryjson::documentDigest(doc);

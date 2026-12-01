@@ -25,6 +25,8 @@
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // PCB-C2 — the gloss, LIVE, inside the running route (Altium's Ctrl+Shift+G, then
 // Tab for the scope). docs/KEYMAP.md carried the combination as a declared GAP
 // ("glossing exists as the PCBGLOSS command on committed copper, not as a live
@@ -592,6 +594,10 @@ TEST_CASE("live gloss on S5M0PCBA1: corners and length drop, DRC 0, one undo bri
     REQUIRE(imp.document);
     Document& doc = *imp.document; // the design model travels with it
     REQUIRE_FALSE(doc.pcbDesign().isEmpty());
+
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now (PcbPourFixture.h):
+    // this case proves the live gloss gesture mechanism, so the pours leave the fixture first.
+    REQUIRE(removePours(doc) > 0);
 
     SelectionSet selection;
     CommandContext ctx(doc, selection);

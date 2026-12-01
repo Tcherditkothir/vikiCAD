@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **A poured zone IS copper for `PCBDRC` (PCB-POURS-B).** The DRC said
+  `293 pour object(s) skipped: regions are read as outlines and cannot be measured`, so the fill a
+  `.PcbDoc` states was invisible to the check that guards every routing card. A `region` /
+  `region_hole` is now collected like any other copper object, labelled with its zone (`pour Z1`,
+  `pour Z1 hole`), typed as a **fill** in the clearance vocabulary (it used to fall through to
+  *pad*, which also asked the polygon fill the wrong pair), and measured **on its boundary** — the
+  exact place the copper stops. `DrcReport` gains `poursMeasured` and `pourPairs`; `poursSkipped`
+  now counts only what really cannot be measured (no net, or off the copper layers). The old
+  warning is gone, replaced by those counts plus the limitation a boundary distance has: an object
+  lying entirely **inside** a pour of another net is a short it cannot express (named in `Drc.h`,
+  in the report and in the header of the check). Measured on `S5M0PCBA1`: **822 → 1110 objects,
+  159 904 → 259 066 pairs (+99 162), 0 violation, closest 0.1016 mm**, 288 pours measured / 5 not;
+  `S5M0PCBB1`: 1350 objects / 317 155 pairs / 0 violation / 244 pours measured. Two defects the
+  measurement exposed are fixed in the same card: `computeFill` handed OCCT a **compound of
+  overlapping faces** to cut in one operation and left residue where a tool crosses the contour
+  boundary (measured 0.0500 mm from a track where the rule asks 0.1016, fill fragmented into 2–4
+  islands) — the tools are now subtracted one at a time; and `objOnLayer` rebuilt a pad's per-layer
+  outline **without closing it**, so the fourth side of a pad carrying a per-layer table was never
+  measured (test that reports 0 violations before the fix, 1 after). The routing probe and
+  `ACTIVEROUTE` also carried `kDrcEps = 1e-6` while the DRC compares at 2,54e-5: a guardrail
+  stricter than the check it predicts refused every route on a board sitting exactly on its rule —
+  all three guardrails now share `kDrcToleranceMm`. Consequence, named: a **new path inside an
+  imported pour's fill is refused by name** (the fill is the file's, this build does not re-pour
+  it) — card `t_608b1b55` is that follow-up. Suite: 806 cases · 802 passed · 4 skipped · 21 606
+  assertions · 0 failure; `gui-smoke` 547/547.
+
 - **A poured zone imported from a `.PcbDoc` has an OUTLINE and a NAME (PCB-POURS-A).**
   `S5M0PCBA1` carries 293 pour entities from `Regions6` (2 poured nets, 5 mechanical
   drawings) and no outline in the document, so `PCBPOLY LIST` said `0 zone(s) this

@@ -28,7 +28,7 @@ constexpr double kQuantum = 1e-4;
 // Below this, two segments meeting at a node are collinear — a FAKE corner.
 constexpr double kFlatDeg = 1.0;
 // One file unit: the DRC's own tolerance on a measurement (pcb/Drc.cpp).
-constexpr double kDrcEps = 2.54e-5;
+constexpr double kDrcEps = kDrcToleranceMm; // the DRC's own tolerance (pcb/Drc.h)
 constexpr int kRefusalSamples = 6;
 
 inline qint64 nodeKey(const Vec2d& p)

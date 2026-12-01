@@ -247,26 +247,35 @@ TopoDS_Shape cut(const TopoDS_Shape& base, const std::vector<TopoDS_Shape>& tool
 {
     if (base.IsNull() || tools.empty())
         return base;
-    BRep_Builder bb;
-    TopoDS_Compound comp;
-    bb.MakeCompound(comp);
+    // ONE TOOL AT A TIME (PCB-POURS-B). The tools are OVERLAPPING faces by
+    // construction — an obstacle's own face plus one capsule per edge, all grown
+    // by the clearance — and handing OCCT a compound of overlapping faces to cut
+    // in one operation leaves RESIDUE where a tool crosses the base's boundary
+    // near a corner: measured on S5M0PCBA1, a fill that keeps copper 0.0500 mm
+    // from a track where the rule asks 0.1016 mm (the DRC named it — see
+    // docs/DEVLOG.md, 2026-11-30). Subtracting the tools one by one is the same
+    // boolean asked the robust way: each cut is a single face against a single
+    // face, and the intermediate result is always a valid region.
+    TopoDS_Shape result = base;
     int n = 0;
     for (const TopoDS_Shape& t : tools) {
         if (t.IsNull())
             continue;
-        bb.Add(comp, t);
         ++n;
+        try {
+            BRepAlgoAPI_Cut op(result, t);
+            if (!op.IsDone() || op.Shape().IsNull())
+                return TopoDS_Shape(); // the caller reports it; never a silent "empty"
+            result = op.Shape();
+            if (result.IsNull())
+                return TopoDS_Shape();
+        } catch (const Standard_Failure&) {
+            return TopoDS_Shape();
+        }
     }
     if (n == 0)
         return base;
-    try {
-        BRepAlgoAPI_Cut op(base, comp);
-        if (!op.IsDone() || op.Shape().IsNull())
-            return TopoDS_Shape(); // the caller reports it; never a silent "empty"
-        return op.Shape();
-    } catch (const Standard_Failure&) {
-        return TopoDS_Shape();
-    }
+    return result;
 }
 
 double commonArea(const TopoDS_Shape& a, const TopoDS_Shape& b)

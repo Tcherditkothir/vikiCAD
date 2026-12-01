@@ -21,6 +21,8 @@
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // PCB-B6 (M8) — ACTIVEROUTE: a bundle of nets routed along a hand-drawn guide.
 //
 // Each claim is built so it can FAIL, and it is measured on the document:
@@ -1337,6 +1339,10 @@ TEST_CASE("ACTIVEROUTE on S5M0PCBA1: the LED bundle, 0 DRC before and after",
     pcb::ClearanceMatrix matrix;
     pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
 
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now (PcbPourFixture.h):
+    // this case proves the ACTIVEROUTE bundle mechanism, so the pours leave the fixture first.
+    REQUIRE(removePours(doc) > 0);
+
     // The bundle: the three LED series-resistor nets of D10 (R114, R115, R116).
     const QStringList nets{QStringLiteral("NetD10_1"), QStringLiteral("NetD10_2"),
                            QStringLiteral("NetD10_4")};
@@ -1444,6 +1450,10 @@ TEST_CASE("ACTIVEROUTE on S5M0PCBA1: a net cut in three islands is chained in on
     pcb::RuleLibrary lib = imp.ruleLibrary;
     pcb::ClearanceMatrix matrix;
     pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now (PcbPourFixture.h):
+    // this case proves the ACTIVEROUTE via crossing mechanism, so the pours leave the fixture first.
+    REQUIRE(removePours(doc) > 0);
 
     // NetPIC24F_17 carries a long bottom-layer run at y ~ 35.2. Cutting two of
     // its links there leaves SIX islands of copper and exactly two connections

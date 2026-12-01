@@ -22,6 +22,8 @@
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // PCB-B2 / M10 — THE CONNECTIVITY INDEX AND « LE VIF ».
 //
 // The card's first acceptance criterion is a comparison, not a smoke test: the
@@ -267,6 +269,10 @@ TEST_CASE("netindex: stays live across a real route, and the delta equals a rebu
     pcb::RuleLibrary lib = imp.ruleLibrary;
     pcb::ClearanceMatrix matrix;
     pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now (PcbPourFixture.h):
+    // this case proves the net index mechanism, so the pours leave the fixture first.
+    REQUIRE(removePours(doc) > 0);
 
     pcb::NetIndex index;
     index.rebuild(doc);

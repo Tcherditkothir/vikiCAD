@@ -18,6 +18,8 @@
 #include "pcb/Route.h"
 #include "render/HitTest.h"
 
+#include "PcbPourFixture.h"
+
 // PCB-A1 — the ratsnest: the connections a board still MISSES.
 //
 // Each claim is built so that it can FAIL, and each one is measured in the
@@ -366,6 +368,13 @@ TEST_CASE("ratsnest on S5M0PCBA1: routing a net takes it out, DRC stays at zero"
     pcb::ClearanceMatrix matrix;
     pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
 
+    // PCB-POURS-B — THIS CASE KEEPS THE POURS, and puts the net back along the
+    // path the file states (below). The GND fill is what makes 32 nets one island
+    // (`before.edges == 0`), so taking the pours out would break the very thing
+    // this case measures; and a NEW path would be copper inside that fill, which
+    // the routing probe now refuses by name (that refusal has its own case in
+    // tests/test_pcb_design.cpp).
+
     // The board as Altium routed it: every net is one island.
     const pcb::RatsnestReport before = pcb::computeRatsnest(doc);
     CHECK(before.incompleteNets == 0);
@@ -395,6 +404,56 @@ TEST_CASE("ratsnest on S5M0PCBA1: routing a net takes it out, DRC stays at zero"
     REQUIRE(haveA);
     REQUIRE(haveB);
 
+    // THE NET'S OWN PATH, READ BEFORE IT IS TAKEN AWAY — the track entities of
+    // NetD10_1, walked from the D10.1 pad to the R114.1 pad. Putting THAT path
+    // back is the edit an undo or a re-route performs, and it stays inside the
+    // hole the GND fill left for it (PCB-POURS-B).
+    std::vector<Vec2d> ownPath;
+    {
+        struct Leg {
+            Vec2d a, b;
+            bool used = false;
+        };
+        std::vector<Leg> legs;
+        for (const EntityId id : doc.drawOrder()) {
+            const Entity* e = doc.entity(id);
+            if (!e)
+                continue;
+            const QJsonObject& x = e->extra();
+            if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("track")
+                || x.value(QStringLiteral("pcb.net")).toString() != QLatin1String("NetD10_1"))
+                continue;
+            const auto* p = dynamic_cast<const PolylineEntity*>(e);
+            if (!p || p->vertices().size() != 2)
+                continue;
+            legs.push_back({p->vertices()[0].pos, p->vertices()[1].pos});
+        }
+        REQUIRE(legs.size() == 2);
+        Vec2d at = padA;
+        ownPath.push_back(at);
+        for (size_t step = 0; step < legs.size(); ++step) {
+            bool advanced = false;
+            for (Leg& leg : legs) {
+                if (leg.used)
+                    continue;
+                if (leg.a.distanceTo(at) < 1e-6) {
+                    at = leg.b;
+                } else if (leg.b.distanceTo(at) < 1e-6) {
+                    at = leg.a;
+                } else {
+                    continue;
+                }
+                leg.used = true;
+                advanced = true;
+                break;
+            }
+            REQUIRE(advanced);
+            ownPath.push_back(at);
+        }
+        // The walk ends on the other pad of the net, not somewhere in the middle.
+        CHECK(ownPath.back().distanceTo(padB) < 0.6);
+    }
+
     // BEFORE ROUTING: take the net's copper away — the two pads are all that is
     // left, so the net enters the ratsnest with exactly one edge.
     pcb::DeleteReport del;
@@ -418,20 +477,21 @@ TEST_CASE("ratsnest on S5M0PCBA1: routing a net takes it out, DRC stays at zero"
     CHECK(edge.a.pos.distanceTo(edge.b.pos) == Approx(edge.length).margin(1e-9));
     CHECK((edge.a.pos.distanceTo(padA) < 1e-9 || edge.a.pos.distanceTo(padB) < 1e-9));
 
-    // ROUTE IT BACK with the routing gesture: three segments, as E3 already does.
+    // ROUTE IT BACK with the routing gesture, along the vertices the file states
+    // (the case's subject: the ratsnest must come back down when the copper does).
     pcb::RouteReport rep;
     {
         TransactionScope tx(doc, QStringLiteral("PCBROUTE"));
         pcb::RouteRequest req;
         req.net = QStringLiteral("NetD10_1");
         req.layer = 1;
-        const Vec2d mid{padA.x, padB.y + 1.85};
-        req.points = {{padA, 0}, {mid, 0}, {padB, 0}};
+        for (const Vec2d& v : ownPath)
+            req.points.push_back({v, 0});
         rep = pcb::traceRoute(doc, req, classes, lib, matrix);
         REQUIRE(rep.ok);
         tx.commit();
     }
-    CHECK(rep.segments == 3);
+    CHECK(rep.segments == int(ownPath.size()) - 1);
     CHECK(rep.startsOnPad);
     CHECK(rep.endsOnPad);
 

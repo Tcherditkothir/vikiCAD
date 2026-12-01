@@ -23,7 +23,8 @@ namespace {
 // own DRC passes them. One unit is therefore the resolution at which a
 // measurement can disagree with the rule at all; a real breach is orders of
 // magnitude larger (the smallest one this model can express is one unit).
-constexpr double kEps = 2.54e-5;
+// Exported (Drc.h) so the guardrails that predict this check use THIS number.
+constexpr double kEps = kDrcToleranceMm;
 
 double pointSegment(const Vec2d& p, const Vec2d& a, const Vec2d& b)
 {
@@ -113,6 +114,23 @@ double objDistance(const Obj& a, const Obj& b)
 
 bool copper(int layer) { return layer >= 1 && layer <= 32; }
 
+// PCB-POURS-B — a POUR is the copper a zone holds: `region` is one island of the
+// fill, `region_hole` one cut-out in it. Both are polylines of width 0 whose ring
+// is the exact place the copper stops, which is all a boundary distance needs.
+bool isPourRole(const QString& role)
+{
+    return role == QLatin1String("region") || role == QLatin1String("region_hole");
+}
+
+// The roles the clearance check measures. Named once so the object table and the
+// pair loop cannot disagree about what counts as copper.
+bool isMeasuredCopperRole(const QString& role)
+{
+    return role == QLatin1String("track") || role == QLatin1String("arc")
+           || role == QLatin1String("via") || role == QLatin1String("pad")
+           || role == QLatin1String("fill") || isPourRole(role);
+}
+
 // Pad layers: a pad sits on one copper layer, or on EVERY copper layer when the
 // file writes the multi-layer code 74.
 std::vector<int> layerSetFor(int layer, const std::vector<int>& boardLayers)
@@ -141,6 +159,12 @@ ClearanceObject typeOfRole(const QString& role)
         return ClearanceObject::Via;
     if (role == QLatin1String("track") || role == QLatin1String("arc"))
         return ClearanceObject::Track;
+    // A POUR IS A FILL in the matrix's vocabulary (pcb/ClearanceMatrix.h), not a
+    // pad: before PCB-POURS-B a `region` fell through to Pad, which is also why
+    // the polygon fill asked the chain about "pad/track" when it computed the
+    // inset of a pour (pcb/Polygon.cpp passes role "region").
+    if (isPourRole(role))
+        return ClearanceObject::Fill;
     if (role == QLatin1String("fill"))
         return ClearanceObject::Fill;
     return ClearanceObject::Pad;
@@ -165,6 +189,7 @@ struct Collected {
     std::vector<int> boardLayers;      // copper layers the board actually uses
     std::vector<std::vector<int>> layersOf; // per object, multi-layer pads expanded
     int multiPads = 0;
+    int poursMeasured = 0;
     int poursSkipped = 0;
     int padsWithStack = 0;   // pads carrying a per-layer table
     int planePads = 0;       // pads declaring an antipad / thermal (plane connect)
@@ -198,10 +223,21 @@ const Obj& objOnLayer(Collected& c, size_t index, int layer)
     v.circle = g.circle;
     v.radius = g.radius;
     v.points.clear();
-    if (g.circle)
+    if (g.circle) {
         v.points.push_back(g.centre);
-    else
+    } else {
         v.points = g.outline;
+        // PCB-POURS-B — CLOSE THE RING. `padGeometry` returns the boundary with
+        // NO repeated first point (`PadStack.h`), and `Obj::build` only creates
+        // the segments i→i+1, so the side from the last vertex back to the first
+        // was MISSING for every pad whose copper on this layer comes from its
+        // table. A missing side is not a rounding detail: a track could sit on
+        // that side and the layer would read clean. The drawn pad needs no
+        // closing here — collectObjects already repeats the first vertex of a
+        // closed polyline.
+        if (v.points.size() >= 3)
+            v.points.push_back(v.points.front());
+    }
     v.build();
     return c.layerObjs.emplace(key, std::move(v)).first->second;
 }
@@ -219,14 +255,17 @@ void collectObjects(const Document& doc, Collected& c)
         const QString net = x.value(QStringLiteral("pcb.net")).toString();
         const int layer = x.value(QStringLiteral("pcb.layer")).toInt(0);
 
-        if (role == QLatin1String("region") || role == QLatin1String("region_hole")) {
-            c.poursSkipped += 1;
-            continue;
-        }
         if (role == QLatin1String("designator"))
             continue;
-        if (net.isEmpty())
+        // A pour drawn WITHOUT a net (the Regions6 records on the mechanical
+        // layers) is not copper for any check here — PCBDRC measures nets — so it
+        // is counted as not measured and named in the report, never dropped in
+        // silence.
+        if (net.isEmpty()) {
+            if (isPourRole(role))
+                c.poursSkipped += 1;
             continue;
+        }
 
         Obj o;
         o.id = id;
@@ -268,6 +307,16 @@ void collectObjects(const Document& doc, Collected& c)
             o.label = padLabel(*e);
             if (o.label == QLatin1String("pad") && role != QLatin1String("pad"))
                 o.label = role;
+            // A pour's label names the ZONE it belongs to when it has one ("pour
+            // Z1", "pour Z1 hole"): a violation that says "pour" and nothing else
+            // sends the reader hunting, which is exactly what the ids are for.
+            if (isPourRole(role)) {
+                const QString zone = x.value(QStringLiteral("pcb.zone")).toString();
+                const QString what = role == QLatin1String("region_hole")
+                                         ? QStringLiteral("pour hole")
+                                         : QStringLiteral("pour");
+                o.label = zone.isEmpty() ? what : QStringLiteral("%1 %2").arg(what, zone);
+            }
         } else {
             continue;
         }
@@ -349,6 +398,20 @@ void collectObjects(const Document& doc, Collected& c)
     }
     for (auto& ls : c.layersOf)
         std::sort(ls.begin(), ls.end());
+
+    // PCB-POURS-B — WHICH POURS ARE ACTUALLY MEASURED, now that the layers each
+    // object sits on are known: a pour with a net that lands on no copper layer
+    // (a Regions6 record on the mechanical layers that the file did give a net)
+    // is not a clearance subject either, and saying "measured" about it would be
+    // the same lie in the other direction.
+    for (size_t i = 0; i < c.objects.size(); ++i) {
+        if (!isPourRole(c.objects[i].role))
+            continue;
+        if (c.layersOf[i].empty())
+            c.poursSkipped += 1;
+        else
+            c.poursMeasured += 1;
+    }
 }
 
 // The rule a resolution names, found in the set that resolved it. A library
@@ -376,13 +439,20 @@ GapAnswer requiredGap(const Obj& oa, const Obj& ob, int layer, const NetClassSet
                       const RuleLibrary& rules, const ClearanceMatrix& matrix)
 {
     GapAnswer ans;
+    const auto fillOf = [](const Obj& o) {
+        return o.role == QLatin1String("fill") || isPourRole(o.role);
+    };
     ScopeSubject sa;
     sa.net = oa.net;
     sa.netClass = classes.resolveNet(oa.net).className;
     sa.isPad = oa.role == QLatin1String("pad");
     sa.isVia = oa.role == QLatin1String("via");
     sa.isTrack = oa.role == QLatin1String("track") || oa.role == QLatin1String("arc");
-    sa.isFill = oa.role == QLatin1String("fill");
+    sa.isFill = fillOf(oa);
+    // A pour is ALSO a region: the two flags say what the object is, so a rule
+    // scoped `IsRegion` and a rule scoped `IsFill` both reach it instead of the
+    // resolution silently depending on which flag the caller happened to set.
+    sa.isRegion = isPourRole(oa.role);
     sa.layer = layer;
     ScopeSubject sb = sa;
     sb.net = ob.net;
@@ -390,7 +460,8 @@ GapAnswer requiredGap(const Obj& oa, const Obj& ob, int layer, const NetClassSet
     sb.isPad = ob.role == QLatin1String("pad");
     sb.isVia = ob.role == QLatin1String("via");
     sb.isTrack = ob.role == QLatin1String("track") || ob.role == QLatin1String("arc");
-    sb.isFill = ob.role == QLatin1String("fill");
+    sb.isFill = fillOf(ob);
+    sb.isRegion = isPourRole(ob.role);
 
     ans.pair = pairName(typeOfRole(oa.role), typeOfRole(ob.role));
     ans.res = rules.resolve(QStringLiteral("Clearance"), sa, sb);
@@ -489,6 +560,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
     // ---------------------------------------------------------------- collect
     Collected col;
     collectObjects(doc, col);
+    rep.poursMeasured = col.poursMeasured;
     rep.poursSkipped = col.poursSkipped;
     const std::vector<Obj>& objects = col.objects;
     const std::vector<std::vector<int>>& layersOf = col.layersOf;
@@ -607,9 +679,7 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
     QHash<int, std::vector<int>> perLayer;
     for (size_t i = 0; i < objects.size(); ++i) {
         const Obj& o = objects[i];
-        if (o.role != QLatin1String("track") && o.role != QLatin1String("arc")
-            && o.role != QLatin1String("via") && o.role != QLatin1String("pad")
-            && o.role != QLatin1String("fill"))
+        if (!isMeasuredCopperRole(o.role))
             continue;
         for (int l : layersOf[i]) {
             perLayer[l].push_back(int(i));
@@ -627,6 +697,11 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                 if (oa.net == ob.net)
                     continue;
                 rep.clearancePairs += 1;
+                // PCB-POURS-B — a pair one of whose sides is a pour. Counted so
+                // that "pours measured" cannot be a number with nothing behind
+                // it: a board with pours and 0 here is a dead path.
+                if (isPourRole(oa.role) || isPourRole(ob.role))
+                    rep.pourPairs += 1;
 
                 // M9: measure each object AS IT IS ON THIS LAYER. For a pad with
                 // a per-layer table that is a different outline from the drawn
@@ -725,9 +800,21 @@ DrcReport runDrc(const Document& doc, const NetClassSet& classes, const RuleLibr
                            "plane's own copper is a pour, read as an outline, so that connection is "
                            "stored and reported but NOT measured")
                 .arg(rep.planePads));
+    // PCB-POURS-B — the pour counters, said out loud. The old warning ("regions
+    // are read as outlines and cannot be measured") told the truth about a gap in
+    // the check; it is replaced by a MEASURED count, and the limitation that
+    // remains is named with it: a boundary distance cannot see an object lying
+    // entirely inside a pour of another net.
+    if (rep.poursMeasured > 0)
+        rep.warnings.append(
+            QStringLiteral("%1 pour object(s) measured as copper on their BOUNDARY (%2 pair(s) "
+                           "involving a pour); an object lying entirely INSIDE a pour of another "
+                           "net is not seen — that is a boundary distance's blind spot, not a pass")
+                .arg(rep.poursMeasured)
+                .arg(rep.pourPairs));
     if (rep.poursSkipped > 0)
-        rep.warnings.append(QStringLiteral("%1 pour object(s) skipped: regions are read as outlines "
-                                           "and cannot be measured")
+        rep.warnings.append(QStringLiteral("%1 pour object(s) NOT measured: they carry no net, or "
+                                           "they sit on no copper layer (Regions6 artwork)")
                                 .arg(rep.poursSkipped));
     if (rep.excludedRules > 0)
         rep.warnings.append(
@@ -958,6 +1045,15 @@ QString drcToText(const DrcReport& r, const QString& source)
                               "with the layer's own copper")
                    .arg(r.padsWithStack)
                    .arg(r.clearancePerLayer);
+    // PCB-POURS-B — the pours, as a MEASURED count. Printed only when the board
+    // has any, so a board without pours keeps exactly the report it printed
+    // before this card.
+    if (r.poursMeasured > 0 || r.poursSkipped > 0)
+        out << QStringLiteral("  pours      %1 object(s) measured as copper, %2 pair(s) with a "
+                              "pour; %3 object(s) not measured")
+                   .arg(r.poursMeasured)
+                   .arg(r.pourPairs)
+                   .arg(r.poursSkipped);
     for (const DrcViolation& v : r.violations) {
         if (v.check == QLatin1String("width")) {
             // The bound is attributed to where it came from: a board rule named

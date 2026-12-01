@@ -18,6 +18,8 @@
 #include "pcb/NetClass.h"
 #include "pcb/RuleSets.h"
 
+#include "PcbPourFixture.h"
+
 // M7 — gloss / retracing of a route selection (R1, item M7 of
 // docs/manques-altium-vs-kicad9-2026-11-29.md).
 //
@@ -574,6 +576,10 @@ TEST_CASE("gloss on S5M0PCBA1: fewer segments, shorter route, DRC unchanged, top
     const pcb::NetClassSet& classes = imp.classSet;
     const pcb::RuleLibrary& lib = imp.ruleLibrary;
     const pcb::ClearanceMatrix matrix;
+
+    // PCB-POURS-B — the file's GND fill IS copper for PCBDRC now (PcbPourFixture.h):
+    // this case proves the gloss mechanism, so the pours leave the fixture first.
+    REQUIRE(removePours(doc) > 0);
 
     const pcb::DrcReport drcBefore = pcb::runDrc(doc, classes, lib, matrix);
     const QString digestBefore = queryjson::documentDigest(doc);

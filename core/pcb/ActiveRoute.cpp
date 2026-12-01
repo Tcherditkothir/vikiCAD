@@ -21,7 +21,7 @@ namespace {
 
 constexpr double kTol = 1e-6; // mm
 // The DRC's own tolerance on a probe margin (pcb/Route.cpp carries the same).
-constexpr double kDrcEps = 1e-6;
+constexpr double kDrcEps = kDrcToleranceMm; // the DRC's own tolerance (pcb/Drc.h)
 // The sharpest guide turn an offset accepts at a vertex. Below this cosine the
 // mitre is longer than 5x the offset asked — the lane would spike past the
 // neighbouring lane, and refusing by name is more honest than drawing it.

@@ -12,11 +12,16 @@
 #include <algorithm>
 
 #include "doc/Document.h"
+#include "doc/Entities.h"
+#include "doc/EntitiesEx.h"
 #include "io/NativeStore.h"
 #include "io/PcbDocIo.h"
 #include "pcb/DesignRules.h"
 #include "pcb/Drc.h"
+#include "pcb/LayerTable.h"
 #include "pcb/NetClass.h"
+#include "pcb/PadStack.h"
+#include "pcb/Polygon.h"
 
 // S6 — net classes and design rules as first-class objects.
 //
@@ -496,9 +501,12 @@ TEST_CASE("PCB DRC: the two boards are clean against the rules they declare", "[
         const char* board;
         int widthObjects;
         int pairsAbove;
+        // PCB-POURS-B — the pours the file states, counted as MEASURED copper.
+        int poursMeasured;
+        int pourPairsAbove;
     };
-    for (const Expected& e : {Expected{"S5M0PCBA1", 400, 130000},
-                              Expected{"S5M0PCBB1", 361, 150000}}) {
+    for (const Expected& e : {Expected{"S5M0PCBA1", 400, 250000, 288, 99000},
+                              Expected{"S5M0PCBB1", 361, 300000, 244, 70000}}) {
         if (!haveBoard(e.board)) {
             SKIP(std::string("reference board not linked: ") + e.board);
         }
@@ -525,12 +533,33 @@ TEST_CASE("PCB DRC: the two boards are clean against the rules they declare", "[
         CHECK_FALSE(rep.minClearanceNets.isEmpty());
         CHECK(rep.violations.empty());
 
-        // What the check does NOT cover is named, not hidden.
-        bool poursNamed = false;
-        for (const QString& w : rep.warnings)
-            poursNamed = poursNamed || w.contains(QLatin1String("pour"));
-        CHECK(poursNamed);
+        // PCB-POURS-B — THE POURS ARE COPPER, and the counters say so. Before this
+        // card every one of them was skipped ("regions are read as outlines and
+        // cannot be measured") and the board was never measured against them; now
+        // the same fill is measured on its boundary, the pair count grows by tens
+        // of thousands, and the verdict does not move.
+        CHECK(rep.poursMeasured == e.poursMeasured);
+        CHECK(rep.pourPairs > e.pourPairsAbove);
+        CHECK(rep.pourPairs < rep.clearancePairs);
+        // The few pour records that carry no net (or sit on no copper layer) are
+        // COUNTED as not measured — never dropped in silence.
         CHECK(rep.poursSkipped > 0);
+        CHECK(rep.poursMeasured + rep.poursSkipped > e.poursMeasured);
+
+        // What the check does NOT cover is named, not hidden: the pours are
+        // measured, the blind spot of a boundary distance is written down, and the
+        // old "cannot be measured" sentence is gone.
+        bool poursMeasuredNamed = false;
+        bool blindSpotNamed = false;
+        bool oldLieGone = true;
+        for (const QString& w : rep.warnings) {
+            poursMeasuredNamed = poursMeasuredNamed || w.contains(QLatin1String("measured as copper"));
+            blindSpotNamed = blindSpotNamed || w.contains(QLatin1String("INSIDE a pour"));
+            oldLieGone = oldLieGone && !w.contains(QLatin1String("cannot be measured"));
+        }
+        CHECK(poursMeasuredNamed);
+        CHECK(blindSpotNamed);
+        CHECK(oldLieGone);
     }
 }
 
@@ -599,4 +628,288 @@ TEST_CASE("PCB design model: a saved .vkd gives back the rules of the board", "[
     // A document that is not a board stays without a design model.
     Document plain;
     CHECK_FALSE(plain.hasPcbDesign());
+}
+
+// ------------------------------------------------------- pours are copper (B)
+//
+// PCB-POURS-B (t_a1f0727d). Before this card `PCBDRC` said "293 pour object(s)
+// skipped: regions are read as outlines and cannot be measured", i.e. the fill a
+// .PcbDoc states was not copper for the check that guards every routing card.
+// These three cases are the contract that replaces that sentence:
+//
+//   * a pour written where the FILE puts it is measured, and a pour whose copper
+//     really is 0.05 mm from another net is NAMED with both ids (without this a
+//     DRC that never finds anything is indistinguishable from a DRC that
+//     measures nothing);
+//   * a fill computed by `computeFill` lands EXACTLY on the rule and passes its
+//     own DRC — that is the tolerance question the card left open, answered by
+//     measurement: no pour-specific tolerance is needed, the comparison stays
+//     `d < gap - kDrcToleranceMm`;
+//   * on the reference board, a computed fill is measured at scale and the
+//     verdict does not move;
+//   * a pad whose copper on a layer comes from its per-layer TABLE has all four
+//     of its sides measured (the neighbour defect the card named: `objOnLayer`
+//     rebuilt the outline without closing it).
+
+namespace {
+
+// A board whose only rule is a Clearance gap. The gap is the test's, so every
+// assertion below can be stated in millimetres.
+void setClearanceGap(Document& doc, double gapMm)
+{
+    pcb::NetClassSet classes;
+    pcb::DesignRuleSet rules;
+    pcb::DesignRule cl = makeRule(QStringLiteral("Clearance"), QStringLiteral("Clearance"), 1,
+                                  QStringLiteral("All"), QStringLiteral("All"));
+    cl.netScope = QStringLiteral("DifferentNets");
+    cl.params.push_back(pcb::makeRuleParam(QStringLiteral("GAP"),
+                                           QStringLiteral("%1mm").arg(gapMm, 0, 'f', 4)));
+    rules.rules.push_back(cl);
+    doc.setPcbDesign(pcb::pcbDesignToJson(classes, rules));
+}
+
+// A closed copper ring, written exactly the way the .PcbDoc importer and PCBPOLY
+// write a pour: role + net + layer on a CLOSED polyline of width 0. It does NOT
+// go through `computeFill` on purpose — this is the copper the FILE states, and
+// the DRC has to measure it as it is.
+EntityId writeRing(Document& doc, const std::vector<std::pair<double, double>>& pts,
+                   const QString& role, const QString& net, int layer, double width = 0.0)
+{
+    std::vector<PolyVertex> verts;
+    for (const auto& p : pts)
+        verts.push_back(PolyVertex{Vec2d{p.first, p.second}, 0.0});
+    auto poly = std::make_unique<PolylineEntity>(std::move(verts), true);
+    if (width > 0.0)
+        poly->setWidth(width);
+    poly->setExtraValue(QStringLiteral("pcb.role"), role);
+    poly->setExtraValue(QStringLiteral("pcb.net"), net);
+    poly->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    return doc.addEntity(std::move(poly));
+}
+
+EntityId writeRectPad(Document& doc, const Vec2d& centre, double w, double h, const QString& net,
+                      int layer = 1)
+{
+    const double x0 = centre.x - w / 2.0, x1 = centre.x + w / 2.0;
+    const double y0 = centre.y - h / 2.0, y1 = centre.y + h / 2.0;
+    return writeRing(doc, {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}}, QStringLiteral("pad"), net,
+                     layer);
+}
+
+} // namespace
+
+TEST_CASE("PCB DRC: a pour's copper is measured, and one 0.05 mm off is NAMED",
+          "[pcb][pour]")
+{
+    Document doc;
+    setClearanceGap(doc, 0.2);
+    EntityId pad = kInvalidEntityId;
+    EntityId pour = kInvalidEntityId;
+    doc.beginTransaction(QStringLiteral("board"));
+    pcb::ensureBoardLayer(doc, 1);
+    // The pad is 0.05 mm BELOW the pour's bottom edge, and the pour's ring is
+    // written so that THIS edge is the closing one (last vertex → first): a ring
+    // the model forgot to close would report nothing here, so the case also pins
+    // that the closing side exists.
+    pad = writeRectPad(doc, {5.0, 9.65}, 1.0, 0.6, QStringLiteral("VCC"));
+    pour = writeRing(doc, {{0.0, 10.0}, {10.0, 10.0}, {10.0, 20.0}, {0.0, 20.0}},
+                     QStringLiteral("region"), QStringLiteral("GND"), 1);
+    doc.commitTransaction();
+
+    pcb::NetClassSet classes;
+    pcb::DesignRuleSet rules;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, rules);
+    const pcb::DrcReport rep = pcb::runDrc(doc, classes, rules);
+
+    // The pour is a measured object, not a skip.
+    CHECK(rep.poursMeasured == 1);
+    CHECK(rep.poursSkipped == 0);
+    CHECK(rep.pourPairs == 1);
+    CHECK(rep.clearancePairs == 1);
+
+    // And the copper 0.05 mm away is a violation, attributed to BOTH objects.
+    REQUIRE(rep.clearanceViolations == 1);
+    REQUIRE(rep.violations.size() == 1);
+    const pcb::DrcViolation& v = rep.violations.front();
+    CHECK(v.check == QLatin1String("clearance"));
+    CHECK(v.idA == pad);
+    CHECK(v.idB == pour);
+    CHECK(v.netA == QLatin1String("VCC"));
+    CHECK(v.netB == QLatin1String("GND"));
+    CHECK(v.measured == Catch::Approx(0.05).margin(1e-6));
+    CHECK(v.required == Catch::Approx(0.2).margin(1e-9));
+    // A pour is a FILL in the clearance vocabulary, not a pad: the pair says so.
+    CHECK(v.pair == QLatin1String("pad/fill"));
+    CHECK(v.layer == 1);
+    // The violation names the copper it is about ("pour"), not just a distance.
+    CHECK(v.detail.contains(QLatin1String("pour")));
+
+    // The report does NOT say a pour cannot be measured any more.
+    for (const QString& w : rep.warnings)
+        CHECK_FALSE(w.contains(QLatin1String("cannot be measured")));
+
+    // AND THE ROUTER'S GUARDRAIL SEES IT TOO. `blockingCopper` is what the routing
+    // probe, the gloss and CROSS plan against; it reads the same object table, so a
+    // pour is an obstacle there as well — named as a POUR, with the clearance it
+    // asks. (Without this the DRC would measure a pour the router happily routed
+    // through, which is the false clean this card exists to end.)
+    pcb::NetClassSet probeClasses;
+    pcb::RuleLibrary probeLib;
+    pcb::ClearanceMatrix noMatrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), probeClasses, probeLib, noMatrix);
+    const std::vector<pcb::BlockingCopper> blocked = pcb::blockingCopper(
+        doc, {0.5, 9.85}, {9.5, 9.85}, 0.2, QStringLiteral("VCC"), 1, probeClasses, probeLib,
+        noMatrix);
+    REQUIRE_FALSE(blocked.empty());
+    CHECK(blocked.front().role == QLatin1String("region"));
+    CHECK(blocked.front().net == QLatin1String("GND"));
+    CHECK(blocked.front().label == QLatin1String("pour"));
+    CHECK(blocked.front().required == Catch::Approx(0.2).margin(1e-9));
+    CHECK(blocked.front().distance == Catch::Approx(0.05).margin(1e-6));
+}
+
+TEST_CASE("PCB DRC: a fill computed here lands exactly on the rule and passes its own check",
+          "[pcb][pour]")
+{
+    // THE TOLERANCE QUESTION THE CARD LEFT OPEN, answered by measurement. The
+    // board's 4 mil rule sits exactly where the file's own fill sits (0.1015978
+    // mm for a 0.1016 mm rule), so a fill this editor computes has to land ON the
+    // rule without tipping into it. Measured here: `computeFill` insets the copper
+    // by the clearance EXACTLY, and `runDrc` passes it with the comparison it has
+    // always had (`d < gap - kDrcToleranceMm`) — no pour-specific tolerance, no
+    // half-clearance discount.
+    Document doc;
+    setClearanceGap(doc, 0.2);
+    doc.beginTransaction(QStringLiteral("board"));
+    pcb::ensureBoardLayer(doc, 1);
+    // A pad just outside the contour, 0.05 mm from its right edge: the fill is
+    // the contour minus that pad grown by 0.2, so its boundary lands exactly
+    // 0.2 mm from the pad's copper. The zone's own net needs a piece of copper of
+    // its own (createZone refuses a net the document does not carry), so a GND
+    // pad sits well outside the contour.
+    writeRectPad(doc, {10.55, 5.0}, 1.0, 1.0, QStringLiteral("VCC"));
+    writeRectPad(doc, {5.0, -5.0}, 1.0, 1.0, QStringLiteral("GND"));
+    doc.commitTransaction();
+
+    pcb::ZoneRules zr = pcb::zoneRulesFrom(doc);
+    doc.beginTransaction(QStringLiteral("PCBPOLY"));
+    const pcb::ZoneReport zone = pcb::createZone(
+        doc, zr, QStringLiteral("GND"), 1, {{0.0, 0.0}, {10.0, 0.0}, {10.0, 10.0}, {0.0, 10.0}});
+    REQUIRE(zone.ok);
+    doc.commitTransaction();
+    // The fill really was inset (a fill that is the contour would prove nothing).
+    CHECK(zone.fillArea < 99.9);
+    CHECK(zone.fillArea > 99.0);
+
+    pcb::NetClassSet classes;
+    pcb::DesignRuleSet rules;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, rules);
+    const pcb::DrcReport rep = pcb::runDrc(doc, classes, rules);
+    CHECK(rep.poursMeasured == zone.islands + zone.holes);
+    CHECK(rep.pourPairs >= 1);
+    CHECK(rep.clearanceViolations == 0);
+    CHECK(rep.violations.empty());
+    // The closest pair is the fill against that pad, ON the rule.
+    CHECK(rep.minClearance == Catch::Approx(0.2).margin(2.6e-5));
+    CHECK(rep.minClearancePair == QLatin1String("pad/fill"));
+}
+
+TEST_CASE("PCB DRC: on S5M0PCBA1 a computed fill is measured and the verdict holds",
+          "[pcb][pour][board]")
+{
+    if (!haveBoard("S5M0PCBA1"))
+        SKIP("reference board not linked: S5M0PCBA1");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+    pcb::ZoneRules zr = pcb::zoneRulesFrom(doc);
+
+    const pcb::DrcReport before = pcb::runDrc(doc, imp.classSet, imp.ruleSet);
+    REQUIRE(before.clearanceViolations == 0);
+    REQUIRE(before.poursMeasured == 288);
+
+    // A 6 x 6 mm zone over the top-left power area, in a dense neighbourhood: the
+    // contour comes within 0.05 mm of foreign copper, so the fill is bitten by
+    // several clearances at once — the case that had the fill engine leaving
+    // residue (measured 0.0500 mm where the rule asks 0.1016, fixed in the same
+    // card: the tools are now subtracted one at a time, pcb/Polygon.cpp).
+    doc.beginTransaction(QStringLiteral("PCBPOLY"));
+    const pcb::ZoneReport zone = pcb::createZone(
+        doc, zr, QStringLiteral("GND"), 1,
+        {{134.5, 29.7}, {140.5, 29.7}, {140.5, 35.7}, {134.5, 35.7}});
+    REQUIRE(zone.ok);
+    doc.commitTransaction();
+    REQUIRE(zone.islands == 1);
+    CHECK(zone.fillArea < 36.0); // it really was bitten into
+
+    const pcb::DrcReport after = pcb::runDrc(doc, imp.classSet, imp.ruleSet);
+    CHECK(after.poursMeasured == before.poursMeasured + zone.islands + zone.holes);
+    CHECK(after.pourPairs > before.pourPairs);
+    CHECK(after.clearanceViolations == 0);
+    CHECK(after.violations.empty());
+    // The board's own verdict is untouched: still ON its 4 mil rule.
+    CHECK(after.minClearance == Catch::Approx(0.1016).margin(2.6e-5));
+}
+
+TEST_CASE("PCB DRC: a pad's per-layer copper has FOUR sides, not three", "[pcb][pour]")
+{
+    // THE NEIGHBOUR DEFECT THE CARD NAMED. `objOnLayer` rebuilds a pad's outline
+    // from its per-layer table with `padGeometry`, which returns the boundary
+    // WITHOUT repeating the first point, and `Obj::build` only makes the segments
+    // i→i+1: the side from the last vertex back to the first was never measured.
+    // The track below is 0.05 mm from exactly that side (the LEFT one, which the
+    // ring closes), so a model with three sides reports nothing and this case
+    // fails before the fix.
+    Document doc;
+    setClearanceGap(doc, 0.2);
+    EntityId pad = kInvalidEntityId;
+    EntityId track = kInvalidEntityId;
+    doc.beginTransaction(QStringLiteral("board"));
+    pcb::ensureBoardLayer(doc, 1);
+    pcb::ensureBoardLayer(doc, 2);
+
+    // The pad as drawn: 1 x 1 mm, on TOP. Its table says 2 x 1.6 mm on MID1, so
+    // the layer-2 copper is the table's outline, built by `objOnLayer`.
+    {
+        const Vec2d c{5.0, 5.0};
+        const double x0 = c.x - 0.5, x1 = c.x + 0.5, y0 = c.y - 0.5, y1 = c.y + 0.5;
+        std::vector<PolyVertex> verts{PolyVertex{Vec2d{x0, y0}, 0.0}, PolyVertex{Vec2d{x1, y0}, 0.0},
+                                      PolyVertex{Vec2d{x1, y1}, 0.0}, PolyVertex{Vec2d{x0, y1}, 0.0}};
+        auto poly = std::make_unique<PolylineEntity>(std::move(verts), true);
+        poly->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("pad"));
+        poly->setExtraValue(QStringLiteral("pcb.net"), QStringLiteral("VCC"));
+        poly->setExtraValue(QStringLiteral("pcb.layer"), 1);
+        poly->setExtraValue(QStringLiteral("pcb.comp"), QStringLiteral("U1"));
+        poly->setExtraValue(QStringLiteral("pcb.pad"), QStringLiteral("1"));
+        pcb::PadStack stack;
+        pcb::PadLayerEntry mid;
+        mid.hasSize = true;
+        mid.size = pcb::PadSize{2.0, 1.6};
+        stack.setEntry(2, mid);
+        pcb::setPadStack(*poly, stack);
+        pad = doc.addEntity(std::move(poly));
+    }
+    // GND on MID1, SHORT and centred on the middle of the pad's LEFT side: the
+    // pad is 2 mm wide there, so its left copper is x = 4.0 and the track's edge
+    // is x = 3.95. It is short on purpose — a track running past the side's
+    // CORNERS would be caught by the point-to-corner distance even with the side
+    // missing, which is exactly the hole this case has to see.
+    track = writeRing(doc, {{3.85, 4.8}, {3.85, 5.2}}, QStringLiteral("track"), QStringLiteral("GND"), 2,
+                      0.2);
+    doc.commitTransaction();
+
+    pcb::NetClassSet classes;
+    pcb::DesignRuleSet rules;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, rules);
+    const pcb::DrcReport rep = pcb::runDrc(doc, classes, rules);
+    // The pair was measured with the layer's own copper, not the drawn size.
+    CHECK(rep.padsWithStack == 1);
+    CHECK(rep.clearancePerLayer >= 1);
+    CHECK(rep.clearanceViolations == 1);
+    REQUIRE(rep.violations.size() == 1);
+    CHECK(rep.violations.front().idA == pad);
+    CHECK(rep.violations.front().idB == track);
+    CHECK(rep.violations.front().layer == 2);
+    CHECK(rep.violations.front().measured == Catch::Approx(0.05).margin(1e-6));
 }
