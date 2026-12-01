@@ -95,24 +95,37 @@ faite — et qui ferme la question de la projection de couche :
 - Cuivre bottom = 18 + 69 = **87** + 113 = **200** = exactement les **200 flashes** du `.GBL`.
 
 Les deux comptes tombent au chiffre près : la règle de projection (`layerSetFor` du DRC) appliquée à
-l'export n'est pas un réglage de seuil, c'est la bonne règle. À noter : l'issue annonce **63** pastilles
-traversantes là où ce clone en lit **69** — sans effet sur le critère, mais que personne ne s'appuie sur
-le 63 sans revérifier.
+l'export n'est pas un réglage de seuil, c'est la bonne règle. Corroboration indépendante : l'entrée
+PCB-IMPORT-PASTE de l'autre programmeur (ci-dessous) mesure de son côté 115 + **69** = 184 flashes au
+`.GTS` et 18 + 69 = 87 au `.GBS` — l'issue annonçait **63** traversantes, c'est le 63 qui était faux.
 
 **Une seule ligne de dépôt changée (`c6b2c3c`), et elle est de rapport.** La `LIMITE` de la phase des
 tests nommait **les deux** kits Altium comme absents dès que **l'un** manquait : sur Vivi `pcbdoc-ref` est
 présent, servait à la preuve métier du même run, et le rapport le disait absent. Elle ne nomme plus que
 les kits réellement absents (`sch-ref` ici). Banc `tests-vikicad-maj.sh` : **10 PASS, 0 FAIL**.
 
-**Verdict.** Aucun correctif à écrire : #19 est réglée, et elle est maintenant prouvée sur une deuxième
-machine, avec les références qui expliquent chaque objet. Ce qui reste sur `PCB_Paste_Top` (4 `region`
-contre 184 flashes au `.GTS`) est le **lecteur**, carte `t_20b36d33`, branche `bigb/pcb-import-paste`
-déjà ouverte chez l'autre programmeur — hors périmètre.
+**Deuxième correction (`153b561`), trouvée parce que `main` a bougé pendant la passe.** L'autre programmeur
+a fusionné `bigb/pcb-import-paste` (masque de soudure + pâte au CAM, `a26dcd0`) puis `bigb/pcb-fill-orphan`
+: mon commit de journal a été rebasé deux fois, et **les deux preuves métier rejouées après chaque
+fusion, mêmes chiffres au bit près** (personne ne doit lire « vérifié » sur du code qui a changé depuis).
+La fusion a rendu la suite **rouge** sur un point vrai : la phase « PCB canvas » exigeait `11 layer rows`
+sur `S5M0PCBB1.PcbDoc` et en recevait **15**. Mesuré, pas supposé : les **11 lignes qui portent des objets
+sont exactement les 11 d'avant**, et les 4 nouvelles (`PCB_Paste_Top/Bottom`, `PCB_Solder_Top/Bottom`) sont
+**vides par dessein** — une ouverture vit sur sa pastille en `pcb.mask.*` et le CAM la dérive à l'export.
+Un compte nu ne distingue plus « voulu » de « inventé » : l'assertion épingle désormais **les noms** de la
+table, plus la présence des quatre lignes CAM et le garde-fou « aucune couche nommée `0` ». Le garde-fou
+est plus strict qu'avant, pas plus permissif, et aucune fonctionnalité n'a été retirée.
 
-**Artefacts** (vault) : `livrables/20261130-2230-issue-19/` — `rapport.md`, logs bruts des trois preuves,
+**Verdict.** Aucun correctif de produit à écrire : #19 est réglée, et elle est maintenant prouvée sur une
+deuxième machine, avec les références qui expliquent chaque objet. Ce qui restait sur `PCB_Paste_Top`
+(4 `region` contre 184 flashes au `.GTS`) était le **lecteur**, carte `t_20b36d33` : livré entre-temps par
+l'autre programmeur (`a26dcd0`), hors périmètre de #19 et non revendiqué ici.
+
+**Artefacts** (vault) : `livrables/20261130-2230-issue-19/` — `rapport.md`, logs bruts des preuves,
 `.GTL`/`.GBL` exportés, aperçus côte à côte (0,42 % et 0,22 % de pixels différents), `board-importe.vkd`,
-patch, copies des scripts. Suite : **812 cas · 803 verts · 9 sautés · 20 881 assertions** ; gui-smoke
-**510 PASS · 0 FAIL · 1 SKIP**.
+les deux patches, copies des scripts. **Au sha `153b561`** : suite **813 cas · 804 verts · 9 sautés ·
+20 924 assertions** ; gui-smoke **512 PASS · 0 FAIL · 1 SKIP** (513 vérifications) ; `vikicad-maj.sh`
+**rc=0**.
 
 ---
 
