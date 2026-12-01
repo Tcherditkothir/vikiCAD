@@ -45,6 +45,8 @@ jamais de cuivre dans un fill que rien n'a découpé. Compteurs neufs : `carvedP
 
 **Les chiffres, sortie brute.** Suite complète, arbre isolé sur `main` = `a70187a` :
 `832 cas · 828 verts · 4 sautés · 25 399 assertions · 0 échec` (base : 829 / 825 / 4 / 25 353).
+Et sur la base **fusionnée** (`main` = `d3f9b40`, le travail de `t_7dc7febb` inclus, tout reconstruit et
+rejoué là) : `833 cas · 829 verts · 4 sautés · 25 414 assertions · 0 échec`, sonde **84 PASS / 0 FAIL**.
 Le cas neuf qui porte la carte, sur la carte réelle :
 
     pcbdoc write on S5M0PCBA1: a carved pour is written from the document and reads back
