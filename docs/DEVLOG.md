@@ -4,6 +4,55 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — IO-PCBLIB-fixture / la fixture `.PcbLib` générée et le test qui juge la géométrie (carte `t_c96a1e1b`) ✅
+
+**Mandat.** Carte `t_c96a1e1b`, fille de PCB-ECO3 (`t_184903a6`) : une fixture `.PcbLib` **écrite par
+notre `CfbWriter`** (empreinte simple à quatre pastilles, tailles et positions connues) et un test
+unitaire qui compare la **géométrie lue** — noms, nombre de pastilles, tailles, **positions
+relatives**, ancrage — aux valeurs de la fixture, « pas seulement les noms », **sans livrer aucun
+octet constructeur**. Acceptation : vert en CI/build release, reproductible sans fichier propriétaire.
+
+**Ce qui existait déjà, et ce que cette carte ajoute.** Le lecteur (`t_b68ad103`, `cc35bbf`) avait
+livré une bibliothèque synthétique `SOT-TEST` — quatre pastilles qui recopiaient les valeurs mesurées
+du fichier réel — plus son emballage `.IntLib`, et le cas d'acceptation réel (lu sur le vault,
+`SKIP` ailleurs). Trois choses manquaient au contrat de cette carte, et ce sont elles qui sont
+livrées dans `tests/test_pcblib.cpp` :
+
+| ajout | ce qu'il empêche |
+|---|---|
+| fixture `QUAD-TEST`, valeurs **inventées** (multiples de 25 mil : 2.54 × 1.27, 1.905 × 0.635, 1.27 × 2.54, 3.81 × 2.54) | qu'on puisse dire que la « géométrie attendue » est une copie de celle du constructeur — il n'y a plus rien de SOT-23 dans la fixture |
+| motif **asymétrique et hors centre** (centroïde (5.08, 3.81), pas l'origine) | qu'un lecteur qui « devine » l'ancre au barycentre des pastilles, ou qui recentre sur la boîte englobante, passe le test par symétrie |
+| assertions de **positions relatives** (pas de colonne 5.08, pas de ligne 5.08, mêmes colonnes/lignes), de **forme** (rect 2 / ovale 1), de la pile top/mid/bot, et de la **reproductibilité** de la fixture (deux écritures du même helper → octets identiques) | qu'un lecteur qui rend quatre pastilles plausibles dans le mauvais repère, ou qui échange deux offsets de sous-record, passe |
+
+La fixture n'est **jamais stockée** : `syntheticQuadLib()` l'écrit à l'exécution à chaque run, donc
+aucun octet — constructeur ou non — n'entre dans le dépôt, et la CI, qui n'a pas le vault, la rejoue
+à l'identique. Les assertions nomment la pastille par son **désignateur**, jamais par son index
+(l'ordre des records d'une bibliothèque n'est pas un contrat — mesuré 4,3,2,1 sur le fichier réel).
+
+**Preuve, sortie brute.** Aucun fichier propriétaire n'est requis : la CI
+(`.github/workflows/ci.yml`, Release + `ctest`) n'a pas le vault, et le cas `[ref]` y est `SKIP`.
+
+    debug  (xvfb-run, QT_QPA_PLATFORM=xcb) : 853 cas · 849 verts · 4 sautés · 25 887 assertions · 0 échec
+           base sur main, même binaire          852 cas · 848 verts · 4 sautés · 25 809 assertions   (+1 cas, +78 assertions)
+    release (même suite)                     : 853 cas · 849 verts · 4 sautés · 25 887 assertions · 0 échec
+    release, tag [pcblib]                    : 6 cas · 236 assertions (158 avant ce cas)
+    release, chemin de la CI                 : ctest -> 100% tests passed, 0 tests failed out of 853 (81.94 s)
+
+**Les pièges.** (1) **Mutation de contrôle** : inverser deux offsets de taille dans le lecteur
+(`topSize` lu en 25/21 au lieu de 21/25, patch local non commité) fait tomber **3 cas sur 6** et
+**32 assertions**, dont le cas neuf — le test mord, il n'est pas décoratif ; le lecteur a ensuite été
+remis à l'identique (`git diff` ne porte que le test). (2) Dans **Catch2**, un nom de cas qui contient
+une **virgule** est découpé en deux filtres (« No test cases matched ») : filtrer par tag, ou échapper
+la virgule — mesuré ici. (3) Le compteur du flux `Header` doit égaler pastilles + traits + arcs +
+fills + régions + textes + modèles + records sautés, sinon le lecteur émet un avertissement : la
+fixture écrit **4**, et le cas asserte `lib.warnings.isEmpty()` (cadrage exact, `PATTERN` concordant).
+
+**Ce que cette carte ne fait pas.** Elle ne branche rien dans l'ECO : `comp.add:VREG-5V` reste la
+carte `t_b2749249`. Elle n'ajoute aucune lecture de format ni aucun modèle d'empreinte : c'est un
+test, et la fixture est un moyen de le construire.
+
+---
+
 ## 2026-12-01 — LIB-1 / le socle natif des empreintes : `share/footprints`, l'index du trio, `FOOTPRINT` et `FOOTLIB` (carte `t_133fd31e`) ✅
 
 **Mandat.** Carte `t_133fd31e`, avec la décision de Lex du 2026-12-01 en tête : « **les deux en
