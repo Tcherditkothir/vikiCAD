@@ -1,7 +1,10 @@
 #include "Polygon.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <limits>
 #include <utility>
 
 #include <QCryptographicHash>
@@ -450,6 +453,213 @@ bool touches(const TopoDS_Shape& a, const TopoDS_Shape& b, double tol)
     }
 }
 
+// A pour's own copper: every shape of the net that is not a zone fill, each with
+// its own bounding box. THE BOX IS A MAJORANT OF ITS SHAPE, so a shape whose box
+// stays farther than the tolerance from an island cannot touch it — dropping it
+// cannot change the verdict, only the work. That distinction is the whole point:
+// a single distance against one compound of the whole net is quadratic in the
+// scene's edges (measured on Z1 of S5M0PCBA1: 121 s of 154 s for six islands,
+// PCB-FILL-ORPHAN), while the six answers themselves are trivial.
+struct OwnCopper {
+    std::vector<TopoDS_Shape> shapes;
+    std::vector<BBox2d> boxes; // parallel to `shapes`
+    bool empty() const { return shapes.empty(); }
+};
+
+// The 2D extent of a planar shape. An invalid box means "unknown", and every
+// reader of a box treats that as "cannot rule this shape out".
+BBox2d shapeBox(const TopoDS_Shape& s)
+{
+    BBox2d out;
+    if (s.IsNull())
+        return out;
+    try {
+        Bnd_Box b;
+        BRepBndLib::Add(s, b, Standard_False);
+        if (b.IsVoid())
+            return out;
+        double x0 = 0, y0 = 0, z0 = 0, x1 = 0, y1 = 0, z1 = 0;
+        b.Get(x0, y0, z0, x1, y1, z1);
+        out.expand(Vec2d{x0, y0});
+        out.expand(Vec2d{x1, y1});
+    } catch (const Standard_Failure&) {
+        return BBox2d();
+    }
+    return out;
+}
+
+// An island "touches copper of its own net" at this tolerance; it is the number
+// PCB-POURS-B measured orphans with, and it does not move here.
+constexpr double kTouchTol = 1e-6;
+
+// Measurement hook (VIKICAD_FILL_TIMINGS=1), kept because the fill is measured in
+// phases: "the fill got faster" is a claim a proof has to READ, and the phase that
+// costs is never the one you assume (PCB-FILL-SPEED found 78 % of what was left in
+// one distance this way).
+bool fillTimings()
+{
+    // Read every time, never cached in a `static`: a proof toggles these hooks
+    // BETWEEN two calls in the same process, and a cached value silently makes the
+    // "old engine" run the new one (measured: the whole-net orphan test reported
+    // 39 ms instead of 122 s, and the verdict comparison passed on a tautology).
+    return qEnvironmentVariableIsSet("VIKICAD_FILL_TIMINGS");
+}
+
+long long msSince(std::chrono::steady_clock::time_point t0)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now() - t0)
+        .count();
+}
+
+// The PCB-POURS-B engine for the orphan test, kept reachable so the two can be
+// measured on the SAME board, in the SAME binary, in the SAME run: one distance
+// against every shape of the net at once.
+bool orphanWholeCompound()
+{
+    // Same rule as fillTimings(): no `static` cache, or the proof compares an
+    // engine against itself.
+    return qEnvironmentVariableIsSet("VIKICAD_FILL_ORPHAN_SLOW");
+}
+
+// Boxes that cannot rule a shape out: an unknown box keeps its shape.
+bool boxOverlaps(const BBox2d& a, const BBox2d& b);
+
+// Ray casting, the same predicate the rest of `pcb/` already uses for "is this
+// point inside that copper" (Ratsnest, Route, Gloss each carry their own copy).
+bool pointInsideRing(const Ring& r, const Vec2d& p)
+{
+    if (r.size() < 3)
+        return false;
+    bool in = false;
+    for (size_t i = 0, j = r.size() - 1; i < r.size(); j = i++) {
+        const Vec2d& a = r[i];
+        const Vec2d& b = r[j];
+        if ((a.y > p.y) != (b.y > p.y)
+            && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x)
+            in = !in;
+    }
+    return in;
+}
+
+// Distance from a point to a closed ring's boundary.
+double distanceToRing(const Ring& r, const Vec2d& p)
+{
+    double best = std::numeric_limits<double>::max();
+    for (size_t i = 0, j = r.size() - 1; i < r.size(); j = i++) {
+        const Vec2d a = r[j];
+        const Vec2d b = r[i];
+        const Vec2d ab = b - a;
+        const double len2 = ab.dot(ab);
+        double t = 0.0;
+        if (len2 > 0.0)
+            t = std::clamp((p - a).dot(ab) / len2, 0.0, 1.0);
+        best = std::min(best, (p - (a + ab * t)).length());
+    }
+    return best;
+}
+
+// How far inside the island a vertex has to sit before it certifies a null
+// distance. Above `ringFromWire`'s 0.005 mm sampling deflection and far above
+// `kQuantum`, so the certificate never rests on "the inputs are polygons" being
+// true: a curved island boundary is re-sampled at 5 µm, which is larger than
+// kTouchTol, and a vertex could otherwise be certified from inside a ring the real
+// face does not reach. A vertex closer than this simply falls through to the
+// distance, which is the exact judge.
+constexpr double kCertMargin = 0.01;
+
+// A vertex of `s` inside the island's own region proves the distance is exactly
+// ZERO — that point belongs to both shapes — so it is a certificate that can only
+// turn a "connected" into a "connected", never the other way. It is what makes the
+// big island cheap: a pour plane covers its own net's pads and tracks, so the first
+// vertex read is usually already inside, and no distance has to be computed at all.
+bool vertexInsideIsland(const TopoDS_Shape& s, const ZoneIsland& isl)
+{
+    try {
+        for (TopExp_Explorer ex(s, TopAbs_VERTEX); ex.More(); ex.Next()) {
+            const gp_Pnt p = BRep_Tool::Pnt(TopoDS::Vertex(ex.Current()));
+            const Vec2d v{p.X(), p.Y()};
+            if (!pointInsideRing(isl.outer, v))
+                continue;
+            bool inHole = false;
+            for (const Ring& h : isl.holes) {
+                if (pointInsideRing(h, v)) {
+                    inHole = true;
+                    break;
+                }
+            }
+            if (inHole)
+                continue;
+            double fromEdge = distanceToRing(isl.outer, v);
+            for (const Ring& h : isl.holes)
+                fromEdge = std::min(fromEdge, distanceToRing(h, v));
+            if (fromEdge > kCertMargin)
+                return true;
+        }
+    } catch (const Standard_Failure&) {
+    }
+    return false;
+}
+
+// Does the island come within kTouchTol of copper of its own net? Three steps, in
+// increasing cost, and the answer is the same as one distance against everything:
+//   1. the boxes rule shapes out (a box is a MAJORANT of its shape);
+//   2. a vertex inside the island's own region certifies a zero distance;
+//   3. only what survives both is measured, by BRepExtrema, once, as one compound.
+// Measured on Z1 of S5M0PCBA1 (PCB-FILL-ORPHAN): the box alone rules out nothing
+// for the big island (its box IS the board), and one distance against 92 shapes
+// cost 122 s; the certificate answers it in microseconds.
+bool touchesOwn(const TopoDS_Shape& face, const ZoneIsland& isl, const OwnCopper& own,
+                size_t* candidates = nullptr, size_t* certified = nullptr)
+{
+    if (candidates)
+        *candidates = 0;
+    if (certified)
+        *certified = 0;
+    if (face.IsNull() || own.empty())
+        return false;
+
+    // The PCB-POURS-B engine, kept reachable for measurement: one distance against
+    // every shape of the net at once, no box, no certificate.
+    if (orphanWholeCompound()) {
+        BRep_Builder builder;
+        TopoDS_Compound all;
+        builder.MakeCompound(all);
+        for (const TopoDS_Shape& s : own.shapes)
+            builder.Add(all, s);
+        if (candidates)
+            *candidates = own.shapes.size();
+        return touches(face, all, kTouchTol);
+    }
+
+    const BBox2d probe = shapeBox(face).inflated(kTouchTol);
+    std::vector<size_t> kept;
+    kept.reserve(own.shapes.size());
+    for (size_t i = 0; i < own.shapes.size(); ++i) {
+        if (boxOverlaps(own.boxes[i], probe))
+            kept.push_back(i);
+    }
+    if (candidates)
+        *candidates = kept.size();
+    if (kept.empty())
+        return false;
+
+    for (const size_t i : kept) {
+        if (!vertexInsideIsland(own.shapes[i], isl))
+            continue;
+        if (certified)
+            *certified = 1;
+        return true;
+    }
+
+    BRep_Builder builder;
+    TopoDS_Compound near;
+    builder.MakeCompound(near);
+    for (const size_t i : kept)
+        builder.Add(near, own.shapes[i]);
+    return touches(face, near, kTouchTol);
+}
+
 // One wire of a result face, walked in order and turned back into a ring. Every
 // edge here is a straight segment (all the inputs of this module are polygons), so
 // the exact vertices are used; a curve would be sampled rather than silently
@@ -495,8 +705,7 @@ Ring ringFromWire(const TopoDS_Wire& w)
 // and kept, never deleted). ONE reader for both halves of this module: a fill
 // computed from a contour and a fill carved under new copper are read the same way
 // or the two would disagree about the same faces.
-std::vector<ZoneIsland> islandsFromShape(const TopoDS_Shape& shape, const TopoDS_Compound& own,
-                                         bool hasOwn)
+std::vector<ZoneIsland> islandsFromShape(const TopoDS_Shape& shape, const OwnCopper& own)
 {
     std::vector<ZoneIsland> out;
     if (shape.IsNull())
@@ -528,7 +737,23 @@ std::vector<ZoneIsland> islandsFromShape(const TopoDS_Shape& shape, const TopoDS
             // it counted them twice — invisible until a fill could have a hole at all:
             // measured 0.9168 mm² for an island that is 2.4606 mm² (PCB-POURS-C).
             isl.area = std::max(0.0, std::fabs(signedArea(isl.outer)) - holesArea);
-            isl.connected = hasOwn && touches(face, own, 1e-6);
+            // No own copper at all means every island is an orphan — it reaches
+            // nothing. That is the same answer the old `hasOwn && touches(...)` gave,
+            // and it is NOT the default `connected = true`.
+            const auto tTouch = std::chrono::steady_clock::now();
+            size_t candidates = 0;
+            size_t certified = 0;
+            isl.connected = !own.empty() && touchesOwn(face, isl, own, &candidates, &certified);
+            if (fillTimings()) {
+                const BBox2d b = shapeBox(face);
+                std::fprintf(stdout,
+                             "fill-island area=%.4f box=(%.3f,%.3f)-(%.3f,%.3f) holes=%zu "
+                             "own=%zu candidates=%zu certified=%zu connected=%d touch_ms=%lld\n",
+                             isl.area, b.min.x, b.min.y, b.max.x, b.max.y, isl.holes.size(),
+                             own.shapes.size(), candidates, certified, int(isl.connected),
+                             msSince(tTouch));
+                std::fflush(stdout);
+            }
             out.push_back(std::move(isl));
         }
     } catch (const Standard_Failure&) {
@@ -790,6 +1015,25 @@ BBox2d itemBox(const Item& it)
     if (box.isValid() && it.segmentRadius > 0.0)
         box = box.inflated(it.segmentRadius);
     return box;
+}
+
+// The net's own copper, as the orphan test wants it: every shape of the net that
+// is not a zone fill, each boxed ONCE so the six islands of a fill can rule shapes
+// out instead of measuring them. Boxing here rather than per island is what keeps
+// the prefilter free: `BRepBndLib::Add` on a face is linear in its edges, while the
+// distance it feeds is not.
+OwnCopper ownCopperOf(const std::vector<Item>& items, const QString& net)
+{
+    OwnCopper out;
+    for (const Item& it : items) {
+        if (it.net != net || !it.zone.isEmpty())
+            continue; // the zone's own fill, or a sibling zone of the same pour
+        for (const TopoDS_Shape& s : itemShapes(it, 0.0)) {
+            out.shapes.push_back(s);
+            out.boxes.push_back(shapeBox(s));
+        }
+    }
+    return out;
 }
 
 // The entity tags a zone is made of.
@@ -1122,6 +1366,12 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
 
     const std::vector<Item> items = collectCopper(doc);
     const BBox2d baseBox = ringBox(contour);
+    auto tPhase = std::chrono::steady_clock::now();
+    const int objects = int(items.size());
+    if (fillTimings())
+        std::fprintf(stdout, "fill-phase collectCopper: objects=%d ms=%lld\n", objects,
+                     msSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
 
     std::vector<TopoDS_Shape> tools;
     std::vector<Item> own;
@@ -1193,30 +1443,38 @@ FillResult computeFill(const Document& doc, const ZoneRules& rules, const QStrin
         res.notes << QStringLiteral("%1 copper object(s) carry no net: not measured, as PCBDRC does")
                          .arg(noNet);
 
+    if (fillTimings())
+        std::fprintf(stdout,
+                     "fill-phase foreign-scan: tools=%zu own=%zu carved=%d unanswered=%d ms=%lld\n",
+                     tools.size(), own.size(), carvedCount, int(unanswered.size()),
+                     msSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
+
     const TopoDS_Shape cut1 = cut(base, tools, &res.booleanOps);
     res.obstacles = int(tools.size());
     if (cut1.IsNull()) {
         res.error = QStringLiteral("the clearance subtraction failed (OCCT returned no result)");
         return res;
     }
+    if (fillTimings())
+        std::fprintf(stdout, "fill-phase cut: ops=%d ms=%lld\n", res.booleanOps, msSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
 
     // Own copper, for the orphan test: everything of the net except this zone's
     // own fill (an island is a connection only if it reaches copper that already
     // belongs to the net).
-    std::vector<TopoDS_Shape> ownShapes;
-    for (const Item& it : own) {
-        if (!it.zone.isEmpty())
-            continue; // the zone's own fill, or a sibling zone of the same pour
-        for (const TopoDS_Shape& s : itemShapes(it, 0.0))
-            ownShapes.push_back(s);
-    }
-    BRep_Builder ownBuilder;
-    TopoDS_Compound ownComp;
-    ownBuilder.MakeCompound(ownComp);
-    for (const TopoDS_Shape& s : ownShapes)
-        ownBuilder.Add(ownComp, s);
+    const OwnCopper ownCopper = ownCopperOf(own, net);
 
-    res.islands = islandsFromShape(cut1, ownComp, !ownShapes.empty());
+    if (fillTimings())
+        std::fprintf(stdout, "fill-phase own-copper: shapes=%zu ms=%lld\n",
+                     ownCopper.shapes.size(), msSince(tPhase));
+    tPhase = std::chrono::steady_clock::now();
+
+    res.islands = islandsFromShape(cut1, ownCopper);
+
+    if (fillTimings())
+        std::fprintf(stdout, "fill-phase islands: islands=%zu ms=%lld\n", res.islands.size(),
+                     msSince(tPhase));
     for (const ZoneIsland& isl : res.islands)
         res.area += isl.area;
 
@@ -1662,18 +1920,7 @@ CarveReport carvePoursAround(Document& doc, const ZoneRules& rules, EntityId too
 
         // The pour's own copper, for the orphan test: everything of the net except
         // the fills of any zone (an island only connects if it reaches real copper).
-        BRep_Builder ownBuilder;
-        TopoDS_Compound ownComp;
-        ownBuilder.MakeCompound(ownComp);
-        bool hasOwn = false;
-        for (const Item& it : items) {
-            if (it.net != znet || !it.zone.isEmpty())
-                continue;
-            for (const TopoDS_Shape& s : itemShapes(it, 0.0)) {
-                ownBuilder.Add(ownComp, s);
-                hasOwn = true;
-            }
-        }
+        const OwnCopper ownCopper = ownCopperOf(items, znet);
 
         std::vector<ZoneIsland> after;
         double beforeArea = 0.0;
@@ -1686,7 +1933,7 @@ CarveReport carvePoursAround(Document& doc, const ZoneRules& rules, EntityId too
                 after.push_back(isl);
                 continue;
             }
-            std::vector<ZoneIsland> pieces = islandsFromShape(cut(face, tools), ownComp, hasOwn);
+            std::vector<ZoneIsland> pieces = islandsFromShape(cut(face, tools), ownCopper);
             // No piece means the tool ate this island whole — that is a carve too.
             for (ZoneIsland& p : pieces)
                 after.push_back(std::move(p));

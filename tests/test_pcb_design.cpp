@@ -972,6 +972,24 @@ QString fillDigest(const pcb::FillResult& f)
                                    .left(16));
 }
 
+// Which islands are orphans, island by island, in the canonical order. `fillDigest`
+// covers the geometry only, so a change in the ORPHAN VERDICT needs its own
+// comparison — that is the whole subject of PCB-FILL-ORPHAN: the verdict must not
+// move while the work does.
+QString orphanVerdict(const pcb::FillResult& f)
+{
+    QStringList v;
+    for (const pcb::ZoneIsland& isl : f.islands)
+        v << QStringLiteral("%1:%2").arg(isl.area, 0, 'f', 6).arg(int(isl.connected));
+    return v.join(QLatin1Char(','));
+}
+
+int orphansOf(const pcb::FillResult& f)
+{
+    return int(std::count_if(f.islands.begin(), f.islands.end(),
+                             [](const pcb::ZoneIsland& i) { return !i.connected; }));
+}
+
 struct DenseZone {
     const char* name;
     double x0, y0, x1, y1;
@@ -1057,10 +1075,18 @@ TEST_CASE("fill speed proof: grouping tools into lots leaves the fill unchanged"
         REQUIRE(fill.ok);
         std::fprintf(stdout,
                      "fill-speed Z1: vertices=%zu tools=%d ops=%d islands=%zu holes=%zu "
-                     "area=%.4f digest=%s ms=%lld\n",
+                     "orphans=%d area=%.4f digest=%s ms=%lld\n",
                      contour.size(), fill.obstacles, fill.booleanOps, fill.islands.size(),
-                     holeCount(fill), fill.area, fillDigest(fill).toLatin1().constData(), ms);
+                     holeCount(fill), orphansOf(fill), fill.area,
+                     fillDigest(fill).toLatin1().constData(), ms);
         std::fflush(stdout);
+        // Z1's own answer, island by island: one connected plane and five slivers
+        // between foreign pads that reach no copper of their own net. Pinned because
+        // PCB-FILL-ORPHAN rewrote HOW the question is asked (boxes + a zero-distance
+        // certificate instead of one distance against the whole net) and the answer
+        // is the thing that must not move.
+        CHECK(fill.islands.size() == 6);
+        CHECK(orphansOf(fill) == 5);
         // The same fill through the PCB-POURS-B path (one `Cut` per tool face), on the
         // same binary. It costs the ~6 minutes this card is about, so it is asked for:
         // VIKICAD_FILL_SLOW_PROOF=1.
@@ -1079,6 +1105,26 @@ TEST_CASE("fill speed proof: grouping tools into lots leaves the fill unchanged"
             std::fflush(stdout);
             CHECK(fillDigest(slow) == fillDigest(fill));
             CHECK(slow.area == Catch::Approx(fill.area).margin(1e-6));
+
+            // And the OTHER half of the old engine — PCB-POURS-B's orphan test, one
+            // distance against the whole net at once. Same verdicts, island by island,
+            // measured in the same run instead of trusted (VIKICAD_FILL_ORPHAN_SLOW).
+            qputenv("VIKICAD_FILL_ORPHAN_SLOW", "1");
+            const auto t2 = std::chrono::steady_clock::now();
+            const pcb::FillResult slowOrphan = pcb::computeFill(doc, zr, net, layer, contour);
+            const long long slowOrphanMs = msSince(t2);
+            qunsetenv("VIKICAD_FILL_ORPHAN_SLOW");
+            REQUIRE(slowOrphan.ok);
+            std::fprintf(stdout,
+                         "fill-speed Z1 whole-net orphan test: islands=%zu orphans=%d "
+                         "area=%.4f digest=%s verdict=%s ms=%lld\n",
+                         slowOrphan.islands.size(), orphansOf(slowOrphan), slowOrphan.area,
+                         fillDigest(slowOrphan).toLatin1().constData(),
+                         orphanVerdict(slowOrphan).toLatin1().constData(), slowOrphanMs);
+            std::fflush(stdout);
+            CHECK(fillDigest(slowOrphan) == fillDigest(fill));
+            CHECK(slowOrphan.area == Catch::Approx(fill.area).margin(1e-6));
+            CHECK(orphanVerdict(slowOrphan) == orphanVerdict(fill));
         }
     }
 
@@ -1098,6 +1144,12 @@ TEST_CASE("fill speed proof: grouping tools into lots leaves the fill unchanged"
         qputenv("VIKICAD_FILL_SEQUENTIAL", "1");
         const pcb::FillResult seq = pcb::computeFill(doc, zr, net, 1, contour);
         qunsetenv("VIKICAD_FILL_SEQUENTIAL");
+        // The same contour through the OLD orphan test as well: on these four zones it
+        // measures in milliseconds (a 6×6 mm island against 92 shapes), so the whole
+        // card's orphan verdicts are compared old against new, not just Z1's.
+        qputenv("VIKICAD_FILL_ORPHAN_SLOW", "1");
+        const pcb::FillResult seqOrphan = pcb::computeFill(doc, zr, net, 1, contour);
+        qunsetenv("VIKICAD_FILL_ORPHAN_SLOW");
         const auto t0 = std::chrono::steady_clock::now();
         const pcb::FillResult fill = pcb::computeFill(doc, zr, net, 1, contour);
         const long long computeMs = msSince(t0);
@@ -1128,6 +1180,10 @@ TEST_CASE("fill speed proof: grouping tools into lots leaves the fill unchanged"
         // And the board's own guard reads the fill as one properly inset island.
         CHECK(drc.clearanceViolations == 0);
         CHECK(zone.islands == 1);
+        // One island, and it reaches copper of its own net — the same answer the old
+        // whole-net distance gave, on every one of the four.
+        CHECK(orphansOf(fill) == 0);
+        CHECK(orphanVerdict(seqOrphan) == orphanVerdict(fill));
     }
     SUCCEED();
 }

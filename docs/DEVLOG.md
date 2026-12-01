@@ -4,6 +4,79 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-FILL-ORPHAN : 78 % du fill restant était une distance contre tout le net — 127 s → 39 ms ✅
+
+**Mandat.** Carte `t_e7062f13`, issue de PCB-FILL-SPEED (`t_6158cf3b`, `daf8ad3`) : là-bas, grouper les
+outils disjoints avait divisé les booléens par 161 mais la durée seulement par 1,8 — **121 s des 154 s**
+de `computeFill` sur le contour réel de `Z1` de `S5M0PCBA1` étaient dans `islandsFromShape`, et plus
+précisément dans `touches(face, own, 1e-6)` : **une** `BRepExtrema_DistShapeShape` par îlot contre **un
+compound de tout le cuivre du net** sur la couche (pistes, pastilles, et les 293 `region`/`region_hole`
+du fill importé). Six îlots, six distances, 121 s.
+
+**Ce qui est livré.** `touches()` n'est plus appelé qu'en dernier recours (`core/pcb/Polygon.cpp`). Le
+cuivre du net est désormais porté par une structure `OwnCopper` — les formes **et la boîte de chacune**,
+calculée **une fois** (`ownCopperOf`, `BRepBndLib::Add`) — et `touchesOwn()` répond en trois étapes de
+coût croissant, dont le résultat est **le même** que la distance unique :
+
+1. **la boîte** écarte les formes qui ne peuvent pas atteindre l'île (une boîte est un majorant de sa
+   forme). Mesure : sur les 5 petites îles de `Z1` elle ne laisse **0 candidat sur 92** (aucune distance
+   du tout) ; sur la **grande** île elle ne laisse… **92 sur 92**, parce que sa boîte est
+   `(85,10)-(175,60)`, c'est-à-dire **la carte entière**. Le préfiltre que la carte proposait ne
+   payait donc rien là où le coût était.
+2. **un certificat de distance nulle** : si **un sommet** d'une forme du net tombe dans la région de
+   l'île (anneau extérieur moins trous, ray casting sur `isl.outer`/`isl.holes`), la distance est
+   **exactement 0** — ce point appartient aux deux formes. Le certificat ne peut donc que transformer
+   un « connecté » en « connecté » : c'est un majorant exact, pas un échantillonnage. Sur `Z1` il
+   répond au **premier** candidat testé (`certified=1`, **2 ms**).
+3. **la distance** de `BRepExtrema`, une seule, sur les seuls candidats qui ont survécu — la seule
+   branche qui décide encore géométriquement.
+
+La justesse du certificat tient à une **marge**, pas à une inégalité fragile : raisonner sur les anneaux
+du document (`isl.outer`/`isl.holes`) au lieu de la face OCCT n'est permis que si le sommet est à plus de
+`kCertMargin` = **0,01 mm** de toute arête. Il le faut parce que `ringFromWire` ré-échantillonne une
+frontière **courbe** à **0,005 mm** de déflection — 5 000 fois la tolérance du test — et parce que
+`quant()` déplace un point de ≤ 5e-7. Un sommet plus proche que la marge ne certifie rien et retombe sur
+`BRepExtrema` : on perd des certificats, jamais une réponse. L'ancien moteur reste atteignable
+(`VIKICAD_FILL_ORPHAN_SLOW=1`) exactement comme le chemin séquentiel de PCB-POURS-B, pour comparer les
+deux **dans le même binaire et le même run** ; et les hooks de mesure (`VIKICAD_FILL_TIMINGS=1`) sont lus
+**à chaque appel, jamais mis en cache dans un `static`** — la première version les cachait, et la preuve
+comparaît un moteur avec lui-même (« 39 ms » pour un test qui en coûte 127 s).
+
+**Preuve (un seul binaire, une seule exécution, release, `Z1` + les 4 zones denses).** Le cas caché
+`fill speed proof: grouping tools into lots leaves the fill unchanged` (`[.proof]`) remplit `Z1` **trois
+fois** : par le moteur livré, par le chemin séquentiel de PCB-POURS-B, et par l'ancien test d'orphelin
+(une distance contre tout le net), puis compare **digest, aire, îlots, trous ET le verdict d'orphelin
+îlot par îlot** (`orphanVerdict`, que `fillDigest` ne couvre pas). Sortie brute
+(`/tmp/fill-orphan-proof-final.log`, 65 assertions, `All tests passed`) :
+
+```
+fill-speed Z1: vertices=12 tools=1775 ops=11 islands=6 holes=37 orphans=5 area=3328.6890 digest=179442702f8c0d9f ms=33016
+fill-speed Z1 sequential: tools=1775 ops=1775 islands=6 holes=37 area=3328.6890 digest=179442702f8c0d9f ms=148906
+fill-speed Z1 whole-net orphan test: islands=6 orphans=5 area=3328.6890 digest=179442702f8c0d9f \
+  verdict=3327.765661:1,0.320599:0,0.241192:0,0.216432:0,0.143916:0,0.001160:0 ms=146021
+  (phases de ce run : cut 31 865 ms · islandsFromShape 112 642 ms)
+  (phases du run livré  : cut 31 525 ms · islandsFromShape      39 ms)
+fill-speed power:  ops=8/47   islands=1 digest=e612bc8ff64ed500 = seq  violations=0 closest=0.1016 pourPairs=99555
+fill-speed pic:    ops=6/43   islands=1 digest=b286aa7ddb54fbd9 = seq  violations=0 closest=0.1016
+fill-speed centre: ops=9/49   islands=1 digest=954c9823a252b51b = seq  violations=0 closest=0.1016
+fill-speed dense:  ops=11/142 islands=1 digest=e45dff56a2313b07 = seq  violations=0 closest=0.1016
+```
+
+**Le chiffre.** `islandsFromShape` : **112 642 ms → 39 ms** (2 888×) sur le même contour, dans le même
+run. Le `computeFill` entier : **146 021 ms → 33 016 ms** (4,42×). Le digest (`179442702f8c0d9f`),
+l'aire (3 328,6890 mm²), les **6 îlots**, les **37 trous** et le verdict (**1 île porteuse + 5
+slivers orphelins**) sont identiques dans les trois moteurs. L'ancien moteur varie de 112 à 127 s selon
+la charge de la machine (mesure isolée avant tout changement, même instrumentation : 154 s au total,
+121 s dans `touches`) — c'est pourquoi le couple avant/après retenu est celui du **même run**.
+
+**Ce qui reste, et ce qui n'est pas à prendre.** Les 33 s qui restent sont à **95 % la découpe en lots**
+(31,9 s, carte parente `t_6158cf3b`) ; le balayage du cuivre étranger coûte **1,36 s** pour **393
+objets** nommés un par un, très loin des 33 s que la carte supposait — le préfiltre par boîte y est donc
+mesuré inutile, et la liste nommée de `FillResult::notes` reste exacte, objet par objet. `collectCopper`
+coûte 0 ms (1 147 objets) : le premier poste annoncé par la carte n'existait pas sur cet arbre.
+
+---
+
 ## 2026-11-30 — PCB-FILL-SPEED : les outils disjoints partent en lots — 1 775 booléens → 11, et la découpe n'est plus le coût ✅
 
 **Mandat.** Carte `t_6158cf3b`, issue de PCB-POURS-C (`t_608b1b55`, `9d05239`) : là-bas, `computeFill` sur

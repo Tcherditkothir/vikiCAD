@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **The orphan test asks its question in three steps instead of one distance against the whole net
+  (PCB-FILL-ORPHAN).** `islandsFromShape` asked, per island, for a `BRepExtrema_DistShapeShape`
+  against a compound of **every** piece of the net's copper on the layer — tracks, pads and the
+  imported fill's 293 `region`/`region_hole` records. Six islands of `Z1` on `S5M0PCBA1` cost
+  **121 s of the fill's 154 s**; the answers themselves were trivial. The net's copper now carries its
+  **boxes, computed once**, and the test runs in increasing cost: (1) a box rules a shape out — a box
+  is a majorant, it can only skip work; (2) **a vertex of a net shape inside the island's own region
+  proves a null distance** (that point belongs to both), which is exact in the same direction and is
+  what actually resolves the big island — `certified` on the very first candidate, a few ms. The proof
+  is taken with a **0.01 mm margin** from every ring edge, because the rings are not the face (a curved
+  boundary is re-sampled at 5 µm, five thousand times the tolerance): a vertex closer than that certifies
+  nothing and falls through to (3) `BRepExtrema` once, on the few shapes that survived both.
+  Measured in one run of one binary against
+  the PCB-POURS-B engine (`VIKICAD_FILL_ORPHAN_SLOW=1`), release: `islandsFromShape`
+  **112 642 ms → 39 ms**, the whole `computeFill` **146 021 ms → 33 016 ms (4.42×)**, with the **same
+  digest `179442702f8c0d9f`, area 3 328.6890 mm², 6 islands, 37 holes** and the **same orphan verdict,
+  island by island** (one connected plane + five slivers — `orphanVerdict`, which `fillDigest` does not
+  cover). Four dense zones keep the sequential engine's digests, **0 DRC violation**, one island and
+  `closest 0.1016`. The box prefilter alone pays nothing on the island that cost — its box is the whole
+  board, 92 candidates out of 92 survive — and the card's second item (naming the foreign copper the
+  outline covers) measures **1.36 s for 393 objects**, so it is left alone and its named list stays
+  exact. Measurement hooks read the environment **on every call**: a `static` cache made the first
+  proof compare an engine against itself.
+
 - **A fill's clearance tools are subtracted in LOTS of disjoint tools (PCB-FILL-SPEED).** `cut()`
   subtracted one tool face at a time — that is what made a fill free of residue (PCB-POURS-B) and what
   made a real pour cost minutes: `Z1`'s own contour on `S5M0PCBA1` carries **1 775 tool faces**, i.e.

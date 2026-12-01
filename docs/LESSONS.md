@@ -4,6 +4,38 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un préfiltre par boîte ne filtre rien quand la boîte EST la carte (PCB-FILL-ORPHAN)
+
+Trois leçons, trouvées en mesurant `touches()` sur `Z1` de `S5M0PCBA1` (`t_e7062f13`). La carte
+proposait un préfiltre par boîte englobante ; la mesure a dit non, et c'est la troisième piste qui a
+payé.
+
+- **Un majorant ne vaut que si l'objet est petit.** La grande île de `Z1` a pour boîte
+  `(85,10)-(175,60)` : **toute la carte**. Le préfiltre a donc gardé **92 candidats sur 92** et les
+  122 s sont restées intactes — un préfiltre mesuré sur une population de slivers (les 5 petites
+  îles, elles, tombaient à 0 candidat) ne dit rien de l'île qui coûte. Instrumenter par île, avec
+  `own`, `candidates`, `certified` et `touch_ms`, a coûté une exécution et évité d'écrire un
+  « optimisé » qui n'optimisait que les cas déjà gratuits.
+
+- **Un certificat exact bat un préfiltre approché quand la réponse est « oui ».** `touches()` demande
+  « distance ≤ 1e-6 ? » ; pour une île qui **contient** des pastilles de son propre net, la réponse est
+  oui avec une distance **exactement nulle**, et il suffit qu'**un sommet** d'une forme du net tombe
+  dans la région (anneau extérieur moins trous) pour le prouver sans géométrie 3D. Le certificat ne
+  peut que transformer un « connecté » en « connecté » — il est exact dans le même sens que la
+  distance, contrairement à un échantillonnage. Mesuré : **122 651 ms → 2 ms**, `certified=1` au
+  premier candidat testé.
+
+- **Un certificat « le point est dedans » a besoin d'une marge, parce que les anneaux ne sont pas la
+  face.** Raisonner sur `isl.outer`/`isl.holes` (les anneaux du document) est légitime **à condition
+  d'exiger que le sommet soit à plus de `kCertMargin` = 0,01 mm de toute arête** : `quant()` déplace
+  un point de ≤ `kQuantum/2` = 5e-7 et `ringFromWire` ré-échantillonne une frontière **courbe** à
+  **0,005 mm** de déflection — 5 000 fois la tolérance du test. Sans marge, un sommet à 2 µm « dedans »
+  pouvait certifier une distance nulle alors que la vraie face ne le contient pas. Avec marge, la
+  branche qui certifie est inattaquable et tout ce qui est plus près retombe sur `BRepExtrema`, le juge
+  exact : on perd des certificats, jamais une réponse.
+
+---
+
 ## 2026-11-30 — diviser les booléens par 161 n'a divisé la durée que par 1,8 (PCB-FILL-SPEED)
 
 Deux leçons, trouvées en instrumentant `computeFill` sur `Z1` de `S5M0PCBA1` (`t_6158cf3b`).
