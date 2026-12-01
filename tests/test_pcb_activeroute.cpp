@@ -1809,14 +1809,16 @@ TEST_CASE("ACTIVEROUTE on S5M0PCBA1: the LED bundle crosses the GND pour and car
     for (const pcb::ZoneIsland& isl : pcb::zoneFillIslands(doc, QStringLiteral("Z1")))
         fillAfter += isl.area;
     CHECK(fillAfter < fillBefore);
-    // The fill lost exactly what the write pass counted for its carves: the GLOSS does
-    // not carve (a chord that enters the fill is still refused — the .PcbDoc writer
-    // carries `Regions6` unchanged, so a carved chord would come back as copper inside
-    // the pour; see PCB-POURS-EXPORT). One straightening of the three is therefore
-    // refused by name, which is why this case does not assert Altium's 6 tracks.
+    // The fill lost what the write pass counted PLUS what the gloss counted: since
+    // PCB-POURS-EXPORT the gloss carves a chord that enters a pour instead of refusing
+    // it (the writer states the carved `Regions6`, so the carve reaches the file), and
+    // all THREE corners straighten — Altium's six segments, 12.2026 mm. Measured:
+    // 3.0619 mm² gone, the router's 2.8177 mm² and the chord's 0.2442 mm².
     const double lost = fillBefore - fillAfter;
-    CHECK(lost == Approx(rep.carvedArea).margin(0.03));
-    CHECK(rep.gloss.refusedPour >= 1);
+    CHECK(lost == Approx(rep.carvedArea + rep.gloss.carvedArea).margin(0.03));
+    CHECK(rep.gloss.carvedPour == 1);
+    CHECK(rep.gloss.refusedPour == 0);
+    CHECK(rep.gloss.straightenings == 3);
     const pcb::DrcReport drcAfter = pcb::runDrc(doc, classes, lib, matrix);
     INFO(drcToText(drcAfter, QStringLiteral("S5M0PCBA1")).toStdString());
     CHECK(drcAfter.violations.empty());

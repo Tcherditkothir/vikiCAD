@@ -124,16 +124,15 @@ has  "route: the six pour-blocked hops are CARVED, not refused (0.1016 mm asked)
      "pour        6 hop(s) of this bundle cross a pour that can be carved"
 has  "route: the carve is COUNTED — 4 hops cut 2.8177 mm² out of the fill" "$tmp/2.json" \
      "carve       4 hop(s) cut the fill: 2.8177 mm² of copper taken out, 0 carve(s) refused"
-# The GLOSS does not carve: its chord guardrail refuses one of the three corners
-# because the chord would enter the fill, and that is on purpose — the .PcbDoc writer
-# carries `Regions6` unchanged, so a chord carved into the pour would come back as
-# copper INSIDE the pour the next time the board is opened (named gap, PCB-POURS-EXPORT).
-# The bundle is therefore 7 segments with the same 3 corners, 0.16 mm longer than a
-# gloss that could carve — and the report says which corner, and why.
-has  "route: the gloss straightened TWO lanes and refused the chord that enters the fill" \
-     "$tmp/2.json" "gloss       0 merge(s), 2 straightening(s), 0.1582 mm saved, 2 refusal(s) (clearance 0, pour 2"
-has  "route: 7 track(s), 3 corner(s) after — one corner the gloss may not cut" "$tmp/2.json" \
-     "after       7 track(s), 3 corner(s)"
+# PCB-POURS-EXPORT — the GLOSS carves now. Its chord that enters the fill is cut
+# through the plane exactly as a routed hop is, and the carve survives the .PcbDoc
+# (the writer states the carved `Regions6`), so all THREE corners straighten: the
+# bundle is Altium's SIX segments, 12.2026 mm, and the fill lost 3.0619 mm² — the
+# router's 2.8177 mm² plus the 0.2442 mm² the one chord took.
+has  "route: the gloss straightened ALL THREE lanes — no chord is refused any more" \
+     "$tmp/2.json" "gloss       0 merge(s), 3 straightening(s), 0.3810 mm saved, 0 refusal(s) (clearance 0, pour 0"
+has  "route: 6 track(s), 3 corner(s) after — Altium's own segment count" "$tmp/2.json" \
+     "after       6 track(s), 3 corner(s)"
 python3 -c 'import json,sys,re
 d=json.load(open(sys.argv[1]));t="\n".join(d["result"]["messages"])
 m=re.search(r"after       \d+ track\(s\), \d+ corner\(s\), ([0-9.]+) mm",t)

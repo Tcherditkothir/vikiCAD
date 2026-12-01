@@ -52,9 +52,14 @@
 // WHAT IS REFUSED, BY NAME. Silence is the only failure this format does not
 // allow:
 //   * an object kind this writer cannot rebuild from the reader's model — an
-//     edited arc / fill / region, or a new one in a stream with nothing to
-//     clone: the export REFUSES and names the record, because writing the model
-//     back would change the board's shape;
+//     edited arc / fill, or a new one in a stream with nothing to clone: the
+//     export REFUSES and names the record, because writing the model back would
+//     change the board's shape;
+//   * a POUR the file states and the document no longer holds, and a zone the
+//     file has no Polygons6 outline for (a pour this document CREATED): the
+//     export REFUSES by name rather than resurrect — or invent — a plane. A pour
+//     whose fill the document CHANGED (a track or a barrel carved it) IS written,
+//     see REGIONS6 below;
 //   * a pad or a text added or deleted (a footprint is not a route): REFUSED by
 //     name — only copper records (track / via / arc / fill) are created or
 //     deleted;
@@ -88,12 +93,25 @@
 // donor's; the new UNIQUEID is derived (sha256 of the source and the net name)
 // and the export says so.
 //
+// REGIONS6 — THE FILL IS WRITTEN WHEN THE DOCUMENT CHANGED IT. A pour's copper is
+// one record per island (`hole count at +14`, the Polygons6 index at +5, the ASCII
+// property block, then the rings in 1/10 000 mil). Since PCB-POURS-C/D a track or a
+// barrel carves a pour it crosses, and a carve that stayed in the document and not
+// in the file came back as copper INSIDE the pour (measured: 1394 objects re-read
+// against 1425) — a short the DRC cannot see, because it measures a pour on its
+// BOUNDARY. So: a pour whose fill still matches its records is carried BYTE FOR
+// BYTE; a pour whose fill changed is rebuilt from the document's islands, each
+// record keeping its own property block and a piece the carve ADDED cloning the
+// pour's first record; the storage `Header` states the new count. The pour is
+// matched to the document's zone by its OUTLINE and its LAYER (a board can pour one
+// shape on both sides), never by the zone name, which is this reader's numbering.
+//
 // NOT CARRIED YET, and said out loud in every export: the Polygons6 pour
 // DEFINITIONS. They ride along byte-identical, and that is not a shortcut: the
 // document holds no polygon definition (an imported pour's outline lives only in
-// that record), so there is nothing to write from. Their NET indices stay true
-// under a rename and under an appended net, because the file refers to nets by
-// index.
+// that record), so there is nothing to write from — and a CARVE does not move an
+// outline, only the fill inside it. Their NET indices stay true under a rename and
+// under an appended net, because the file refers to nets by index.
 //
 // SAFETY. The source path is opened READ-ONLY and is never written: an export
 // onto the source itself is refused (`the source is never written`). No `.bak`

@@ -371,6 +371,187 @@ bool objectKey(Rec kind, const Entity& e, QByteArray& key)
     return false;
 }
 
+// ------------------------------------------------------- Regions6, the fill
+//
+// A POUR'S FILL IS A RECORD PER ISLAND, and this card is where that stops being
+// a gap and becomes something the writer can state.
+//
+// The record (read field for field by PcbDocIo.cpp `regions()`): a 22-byte head
+// (layer, net — 0xFFFF for a pour, whose net comes from Polygons6 through the
+// index below —, the Polygons6 INDEX at +5, the hole count at +14, the property
+// length at +18), then that many bytes of ASCII properties, then `1 + holes`
+// rings, each a u32 count followed by that many f64 pairs in 1/10 000 mil.
+//
+// Three things this writer now knows by measurement (2026-12-01, S5M0PCBA1):
+//   * the property block is ASCII key=value, not opaque bytes — it carries
+//     SUBPOLYINDEX / UNIONINDEX / ARCRESOLUTION / ISSHAPEBASED / CAVITYHEIGHT,
+//     none of which this writer models, so it is CLONED from a record of the
+//     same pour, never synthesised (a created record therefore needs a donor,
+//     the stream's own rule);
+//   * the pour a record belongs to is the u16 at +5, the SAME index the reader
+//     uses — the file's 19 records of S5M0PCBA1 file against Polygons6 index 0
+//     (top, 3 islands: 0/0/171 holes) and 1 (bottom, 11 islands: 103 holes);
+//   * a hole belongs to the island that CONTAINS it (measured: all 171 of the
+//     top pour's holes sit inside the third island's outer ring).
+// Same units comparison the rest of this writer pairs records with: an int per
+// coordinate, so units -> mm -> units lands back on the same integer.
+bool sameRingUnits(const std::vector<Vec2d>& a, const std::vector<Vec2d>& b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (units(a[i].x) != units(b[i].x) || units(a[i].y) != units(b[i].y))
+            return false;
+    return true;
+}
+
+// The rings of a source region record, outer first then its holes.
+bool regionRings(const QByteArray& sub, QVector<std::vector<Vec2d>>& rings)
+{
+    rings.clear();
+    if (sub.size() < 22)
+        return false;
+    const int holes = int(rd16(sub, 14));
+    const int propsLen = int(rd32(sub, 18));
+    int o = 22 + propsLen;
+    if (propsLen < 0 || o > sub.size())
+        return false;
+    for (int k = 0; k <= holes; ++k) {
+        if (o + 4 > sub.size())
+            return false;
+        const int n = int(rd32(sub, o));
+        o += 4;
+        if (n < 0 || o + n * 16 > sub.size())
+            return false;
+        std::vector<Vec2d> pts;
+        pts.reserve(size_t(n));
+        for (int i = 0; i < n; ++i) {
+            pts.push_back(Vec2d{getF64(sub, o) * kUnitMm, getF64(sub, o + 8) * kUnitMm});
+            o += 16;
+        }
+        rings.push_back(std::move(pts));
+    }
+    return true;
+}
+
+// The record for one island: the donor's head and property block, the hole count
+// restated, the rings from the document. Nothing the reader cannot invert is
+// invented — the head keeps the donor's bytes at every offset this writer does
+// not model, and the property block is the donor's, whole.
+QByteArray regionRecord(const QByteArray& donor, const QVector<std::vector<Vec2d>>& rings)
+{
+    if (donor.size() < 22 || rings.empty())
+        return QByteArray();
+    const int propsLen = int(rd32(donor, 18));
+    if (propsLen < 0 || 22 + propsLen > donor.size())
+        return QByteArray();
+    QByteArray sub = donor.left(22 + propsLen);
+    putU16(sub, 14, quint16(rings.size() - 1));
+    for (const std::vector<Vec2d>& r : rings) {
+        if (r.size() < 3)
+            return QByteArray();
+        int at = sub.size();
+        sub.resize(at + 4);
+        putU32(sub, at, quint32(r.size()));
+        for (const Vec2d& p : r) {
+            at = sub.size();
+            sub.resize(at + 16);
+            putF64(sub, at, double(units(p.x)));
+            putF64(sub, at + 8, double(units(p.y)));
+        }
+    }
+    return sub;
+}
+
+double polygonMm(QString s)
+{
+    s = s.trimmed();
+    if (s.endsWith(QLatin1String("mil"), Qt::CaseInsensitive)) {
+        s.chop(3);
+        return s.trimmed().toDouble() * kMilMm;
+    }
+    if (s.endsWith(QLatin1String("in"), Qt::CaseInsensitive)) {
+        s.chop(2);
+        return s.trimmed().toDouble() * 25.4;
+    }
+    if (s.endsWith(QLatin1String("mm"), Qt::CaseInsensitive))
+        s.chop(2);
+    return s.trimmed().toDouble();
+}
+
+QHash<QString, QString> asciiProps(const QByteArray& body)
+{
+    QHash<QString, QString> kv;
+    QByteArray b = body;
+    const int nul = b.indexOf('\0');
+    if (nul >= 0)
+        b = b.left(nul);
+    for (const QByteArray& p : b.split('|')) {
+        const int eq = p.indexOf('=');
+        if (eq <= 0)
+            continue;
+        kv.insert(QString::fromLatin1(p.left(eq)).trimmed(),
+                  QString::fromLatin1(p.mid(eq + 1)).trimmed());
+    }
+    return kv;
+}
+
+// A pour's OUTLINE out of Polygons6, in the same terms the reader takes it: a
+// ring of straight segments (KINDn = 0), the file's closing vertex dropped. An
+// empty ring means "this record states no outline this writer can match a fill
+// against" — said by the caller, never drawn as a chord.
+std::vector<Vec2d> polygonContour(const QByteArray& body)
+{
+    const QHash<QString, QString> kv = asciiProps(body);
+    std::vector<Vec2d> ring;
+    for (int i = 0;; ++i) {
+        const QString kx = QStringLiteral("VX%1").arg(i);
+        if (!kv.contains(kx))
+            break;
+        const QString ky = QStringLiteral("VY%1").arg(i);
+        if (!kv.contains(ky))
+            return {};
+        if (kv.value(QStringLiteral("KIND%1").arg(i)).toInt() != 0)
+            return {}; // an arc: not a ring of points
+        ring.push_back(Vec2d{polygonMm(kv.value(kx)), polygonMm(kv.value(ky))});
+    }
+    if (ring.size() >= 2 && std::abs(ring.front().x - ring.back().x) <= 1e-6
+        && std::abs(ring.front().y - ring.back().y) <= 1e-6)
+        ring.pop_back();
+    return ring.size() >= 3 ? ring : std::vector<Vec2d>();
+}
+
+// The layer a Polygons6 record states, in the reader's numbering (PcbDocIo.cpp:
+// TOP = 1, BOTTOM = 32). A board can carry the SAME outline on both sides —
+// measured on S5M0PCBA1, whose two GND pours are one shape poured twice — so the
+// OUTLINE alone does not name a pour: the layer does.
+int polygonLayer(const QByteArray& body)
+{
+    const QString ly = asciiProps(body).value(QStringLiteral("LAYER")).toUpper();
+    if (ly == QLatin1String("TOP"))
+        return 1;
+    if (ly == QLatin1String("BOTTOM"))
+        return 32;
+    if (ly.startsWith(QLatin1String("MID")))
+        return ly.mid(3).toInt() + 1;
+    return 0;
+}
+
+bool ringContainsPoint(const std::vector<Vec2d>& ring, const Vec2d& p)
+{
+    bool inside = false;
+    for (size_t i = 0, j = ring.size() - 1; i < ring.size(); j = i++) {
+        const Vec2d& a = ring.at(i);
+        const Vec2d& b = ring.at(j);
+        if ((a.y > p.y) == (b.y > p.y))
+            continue;
+        const double x = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+        if (p.x < x)
+            inside = !inside;
+    }
+    return inside;
+}
+
 // One output slot of a stream: the source record it reuses (-1 = a record the
 // document created) and the object that patches it (null = carried as it is).
 struct RecordSlot {
@@ -1652,8 +1833,9 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
             if (net.isEmpty() || ctx.netIndex.contains(net))
                 continue;
             ctx.fail(QStringLiteral("Regions6/Data: the document's region names net '%1', which "
-                                    "Nets6 does not have, and Regions6 is carried unchanged — the "
-                                    "pour would come back on the wrong net; REFUSED")
+                                    "Nets6 does not have, and a region that is not part of a pour "
+                                    "(a DRAWING) is carried as the file states it — the copper would "
+                                    "come back on the wrong net; REFUSED")
                          .arg(net));
             break;
         }
@@ -1873,6 +2055,343 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     fills6.updated = fillUpdated;
     deletedRecords = trackPlan.deleted + viaPlan.deleted + arcPlan.deleted + fillPlan.deleted;
 
+    // ------------------------------------------------- the Regions6 fill
+    //
+    // A pour's copper is written from the DOCUMENT whenever the document's fill is
+    // no longer the file's — which since PCB-POURS-C/D is every pour a track or a
+    // barrel carved. Until this block existed the export carried the file's
+    // Regions6 bytes and said so, and a carve came back as copper INSIDE the pour
+    // (measured: 1394 objects re-read against 1425 in the document) — a short the
+    // DRC cannot see, because it measures a pour on its BOUNDARY.
+    //
+    // The rules, in the order they are applied:
+    //   * a record whose +5 index names no Polygons6 record is a DRAWING, not a
+    //     pour: carried, as before;
+    //   * a pour is matched to the document's zone by its OUTLINE (the Polygons6
+    //     ring against the zone's `pcb.zone.contour`), never by the zone's NAME,
+    //     which is this reader's own numbering;
+    //   * a pour whose fill still matches its records, in units, is CARRIED BYTE
+    //     FOR BYTE — the round trip of an untouched board is unchanged by this;
+    //   * a pour whose fill changed is rebuilt: each island is one record, the
+    //     record it already had when it has one (so its property block stays its
+    //     own), a CLONE of the pour's first record when the carve split an island
+    //     into more pieces than the file had;
+    //   * a pour the file states and the document no longer holds, and a zone the
+    //     file has no outline for, are REFUSED by name — resurrecting a pour (or
+    //     inventing one) is not an export.
+    int regionCreated = 0;
+    int regionDeleted = 0;
+    int poursRewritten = 0;
+    int poursCarried = 0;
+    int poursRefused = 0;
+    QStringList pourNotes;
+    if (regions6.framed && !regions6.source.isEmpty()) {
+        struct Piece {
+            std::vector<Vec2d> outer;
+            std::vector<std::vector<Vec2d>> holes;
+        };
+        struct ZoneFill {
+            std::vector<Piece> pieces;
+            std::vector<std::vector<Vec2d>> loose; // holes with no island: refused
+            std::vector<Vec2d> contour;
+            QString net;
+            int layer = 0;
+            bool bad = false; // an entity this writer cannot read as a ring
+        };
+        QHash<QString, ZoneFill> zones;
+        QStringList zoneOrder;
+        const auto zoneRing = [](const Entity* e) {
+            const auto* pl = dynamic_cast<const PolylineEntity*>(e);
+            std::vector<Vec2d> ring;
+            if (pl)
+                for (const PolyVertex& v : pl->vertices())
+                    ring.push_back(v.pos);
+            return ring;
+        };
+        for (const EntityId id : doc.drawOrder()) {
+            const Entity* e = doc.entity(id);
+            if (!e)
+                continue;
+            const QString zone = extraString(*e, "pcb.zone");
+            if (zone.isEmpty())
+                continue;
+            const QString role = extraString(*e, "pcb.role");
+            if (role != QLatin1String("region") && role != QLatin1String("region_hole")) {
+                zones[zone].bad = true;
+                continue;
+            }
+            if (!zoneOrder.contains(zone))
+                zoneOrder.append(zone);
+            ZoneFill& zf = zones[zone];
+            std::vector<Vec2d> ring = zoneRing(e);
+            if (ring.size() < 3) {
+                zf.bad = true;
+                continue;
+            }
+            if (zf.net.isEmpty())
+                zf.net = extraString(*e, "pcb.net");
+            if (zf.layer == 0)
+                zf.layer = e->extra().value(QStringLiteral("pcb.layer")).toInt(0);
+            if (role == QLatin1String("region")) {
+                if (zf.contour.empty()) {
+                    const QJsonValue cv =
+                        e->extra().value(QStringLiteral("pcb.zone.contour"));
+                    if (cv.isArray())
+                        for (const QJsonValue& p : cv.toArray())
+                            zf.contour.push_back(Vec2d{p.toArray().at(0).toDouble(),
+                                                      p.toArray().at(1).toDouble()});
+                }
+                Piece piece;
+                piece.outer = std::move(ring);
+                zf.pieces.push_back(std::move(piece));
+            } else {
+                zf.loose.push_back(std::move(ring));
+            }
+        }
+        // A hole belongs to the island that CONTAINS it (never to the one before it
+        // in file order) — the same rule zoneFillIslands states for the editor.
+        for (const QString& zone : zoneOrder) {
+            ZoneFill& zf = zones[zone];
+            std::vector<std::vector<Vec2d>> pending = std::move(zf.loose);
+            zf.loose.clear();
+            for (const std::vector<Vec2d>& h : pending) {
+                bool placed = false;
+                for (Piece& p : zf.pieces)
+                    if (ringContainsPoint(p.outer, h.front())) {
+                        p.holes.push_back(h);
+                        placed = true;
+                        break;
+                    }
+                if (!placed)
+                    zf.loose.push_back(h);
+            }
+        }
+
+        QVector<std::vector<Vec2d>> polyContours;
+        QVector<int> polyLayers;
+        if (polygons6.framed)
+            for (const QByteArray& body : polygons6.bodies) {
+                polyContours.push_back(polygonContour(body));
+                polyLayers.push_back(polygonLayer(body));
+            }
+        QHash<int, QString> zoneOfPoly;
+        for (const QString& zone : zoneOrder) {
+            const ZoneFill& zf = zones.value(zone);
+            if (zf.bad || zf.pieces.empty() || !zf.loose.empty()) {
+                ctx.fail(QStringLiteral("Regions6/Data: pour %1 holds an entity this writer cannot read as "
+                                        "a ring, or a hole no island contains — its fill would be written "
+                                        "as copper somewhere else; REFUSED")
+                             .arg(zone));
+                poursRefused += 1;
+                continue;
+            }
+            int found = -1;
+            for (int p = 0; p < polyContours.size(); ++p) {
+                if (polyContours.at(p).empty() || polyLayers.at(p) != zf.layer
+                    || !sameRingUnits(polyContours.at(p), zf.contour))
+                    continue;
+                if (found >= 0) {
+                    found = -2; // ambiguous outline: two pours on one ring
+                    break;
+                }
+                found = p;
+            }
+            if (found < 0) {
+                ctx.fail(QStringLiteral("Regions6/Data: pour %1 (%2, %3) has no Polygons6 record to write "
+                                        "its fill into%4 — this writer rewrites the fill of a pour the file "
+                                        "states, it does not create one; REFUSED")
+                             .arg(zone, zf.net.isEmpty() ? QStringLiteral("no net") : zf.net)
+                             .arg(zf.layer == 32 ? QStringLiteral("bottom") : QStringLiteral("top"),
+                                  found == -2 ? QStringLiteral(" (two records state that outline)")
+                                              : QString()));
+                poursRefused += 1;
+                continue;
+            }
+            zoneOfPoly.insert(found, zone);
+        }
+
+        // Records per pour, from the file's own index.
+        QHash<int, QVector<int>> recsOfPoly;
+        for (int i = 0; i < regions6.subs.size(); ++i) {
+            const QByteArray& sub = regions6.subs.at(i).at(0);
+            if (sub.size() < 22)
+                continue; // a record the file states and this writer cannot read: carried
+            const int p = int(rd16(sub, 5));
+            if (p == 0xFFFF || p >= polyContours.size())
+                continue; // a drawing region / region_hole, not a pour
+            recsOfPoly[p].append(i);
+        }
+        if (!ctx.failed())
+            for (auto it = recsOfPoly.constBegin(); it != recsOfPoly.constEnd(); ++it) {
+                if (polyContours.at(it.key()).empty() || zoneOfPoly.contains(it.key()))
+                    continue;
+                ctx.fail(QStringLiteral("Regions6/Data: the file states %1 region record(s) for the pour of "
+                                        "Polygons6 index %2 and the document has no fill for it — a DELETED "
+                                        "pour would come back as copper; REFUSED")
+                             .arg(it.value().size())
+                             .arg(it.key()));
+                poursRefused += 1;
+                break;
+            }
+
+        QHash<int, QVector<QByteArray>> madeAt;
+        QHash<int, QVector<quint8>> madeTypeAt;
+        QVector<bool> skipRecord(regions6.subs.size(), false);
+        if (!ctx.failed()) {
+            for (int p = 0; p < polyContours.size(); ++p) {
+                const QVector<int> recs = recsOfPoly.value(p);
+                if (recs.isEmpty())
+                    continue;
+                const QString zone = zoneOfPoly.value(p);
+                if (zone.isEmpty())
+                    continue;
+                const ZoneFill& zf = zones.value(zone);
+                QVector<QVector<std::vector<Vec2d>>> fileRings(recs.size());
+                for (int k = 0; k < recs.size(); ++k)
+                    if (!regionRings(regions6.subs.at(recs.at(k)).at(0), fileRings[k])) {
+                        ctx.fail(QStringLiteral("Regions6/Data: pour %1 states a region record this writer "
+                                                "cannot read (its rings overrun it); REFUSED")
+                                     .arg(zone));
+                        break;
+                    }
+                if (ctx.failed())
+                    break;
+
+                // Pair each record with the island it draws: same outer ring first,
+                // then — for an island the carve MOVED — the leftovers in order.
+                QVector<int> pieceOf(recs.size(), -1);
+                QVector<bool> pieceUsed(zf.pieces.size(), false);
+                for (int k = 0; k < recs.size(); ++k)
+                    for (int q = 0; q < int(zf.pieces.size()); ++q) {
+                        if (pieceUsed.at(q) || fileRings.at(k).isEmpty())
+                            continue;
+                        if (!sameRingUnits(fileRings.at(k).front(), zf.pieces.at(size_t(q)).outer))
+                            continue;
+                        pieceOf[k] = q;
+                        pieceUsed[q] = true;
+                        break;
+                    }
+                int next = 0;
+                for (int k = 0; k < recs.size(); ++k) {
+                    if (pieceOf.at(k) >= 0)
+                        continue;
+                    while (next < int(zf.pieces.size()) && pieceUsed.at(next))
+                        ++next;
+                    if (next >= int(zf.pieces.size()))
+                        break;
+                    pieceOf[k] = next;
+                    pieceUsed[next] = true;
+                    ++next;
+                }
+
+                const auto ringsOf = [&zf](int q) {
+                    QVector<std::vector<Vec2d>> want;
+                    want.push_back(zf.pieces.at(size_t(q)).outer);
+                    for (const std::vector<Vec2d>& h : zf.pieces.at(size_t(q)).holes)
+                        want.push_back(h);
+                    return want;
+                };
+                bool changed = false;
+                for (int k = 0; k < recs.size(); ++k) {
+                    if (pieceOf.at(k) < 0) {
+                        changed = true; // this record's island is gone
+                        continue;
+                    }
+                    const QVector<std::vector<Vec2d>> want = ringsOf(pieceOf.at(k));
+                    if (want.size() != fileRings.at(k).size()) {
+                        changed = true;
+                        continue;
+                    }
+                    for (int r = 0; r < want.size(); ++r)
+                        if (!sameRingUnits(want.at(r), fileRings.at(k).at(r))) {
+                            changed = true;
+                            break;
+                        }
+                }
+                for (int q = 0; q < int(zf.pieces.size()); ++q)
+                    if (!pieceUsed.at(q))
+                        changed = true; // an island the file has no record for
+                if (!changed) {
+                    poursCarried += 1;
+                    continue;
+                }
+
+                QVector<QByteArray> made;
+                QVector<quint8> madeTypes;
+                int createdHere = 0;
+                for (int k = 0; k < recs.size(); ++k) {
+                    if (pieceOf.at(k) < 0)
+                        continue; // the island is gone: its record goes with it
+                    const QByteArray rec =
+                        regionRecord(regions6.subs.at(recs.at(k)).at(0), ringsOf(pieceOf.at(k)));
+                    if (rec.isEmpty()) {
+                        ctx.fail(QStringLiteral("Regions6/Data: pour %1 — an island has fewer than 3 "
+                                                "vertices, so no record can state it; REFUSED")
+                                     .arg(zone));
+                        break;
+                    }
+                    made.append(rec);
+                    madeTypes.append(regions6.types.value(recs.at(k), 11));
+                }
+                if (ctx.failed())
+                    break;
+                for (int q = 0; q < int(zf.pieces.size()); ++q) {
+                    if (pieceUsed.at(q))
+                        continue;
+                    const QByteArray rec =
+                        regionRecord(regions6.subs.at(recs.first()).at(0), ringsOf(q));
+                    if (rec.isEmpty()) {
+                        ctx.fail(QStringLiteral("Regions6/Data: pour %1 — an island the carve created has "
+                                                "fewer than 3 vertices; REFUSED")
+                                     .arg(zone));
+                        break;
+                    }
+                    made.append(rec);
+                    madeTypes.append(regions6.types.value(recs.first(), 11));
+                    createdHere += 1;
+                }
+                if (ctx.failed())
+                    break;
+
+                regionDeleted += recs.size() - (made.size() - createdHere);
+                regionCreated += createdHere;
+                poursRewritten += 1;
+                pourNotes << QStringLiteral("%1 (%2, %3): %4 island(s), %5 record(s) → %6")
+                                 .arg(zone, zf.net.isEmpty() ? QStringLiteral("no net") : zf.net)
+                                 .arg(zf.layer == 32 ? QStringLiteral("bottom")
+                                                     : QStringLiteral("top"))
+                                 .arg(zf.pieces.size())
+                                 .arg(recs.size())
+                                 .arg(made.size());
+                for (int k = 1; k < recs.size(); ++k)
+                    skipRecord[recs.at(k)] = true;
+                madeAt.insert(recs.first(), made);
+                madeTypeAt.insert(recs.first(), madeTypes);
+            }
+        }
+
+        if (!ctx.failed() && (regionCreated + regionDeleted + poursRewritten) > 0) {
+            QVector<QVector<QByteArray>> newSubs;
+            QVector<quint8> newTypes;
+            for (int i = 0; i < regions6.subs.size(); ++i) {
+                if (madeAt.contains(i)) {
+                    const QVector<QByteArray>& made = madeAt.value(i);
+                    for (int k = 0; k < made.size(); ++k) {
+                        newSubs.append(QVector<QByteArray>{made.at(k)});
+                        newTypes.append(madeTypeAt.value(i).value(k, 11));
+                    }
+                    continue;
+                }
+                if (skipRecord.at(i))
+                    continue;
+                newSubs.append(regions6.subs.at(i));
+                newTypes.append(regions6.types.value(i));
+            }
+            regions6.subs = newSubs;
+            regions6.types = newTypes;
+        }
+    }
+
     // ------------------------------------------------------- pads and texts
     if (pads6.framed)
         for (int i = 0; i < padObjs.size(); ++i)
@@ -1932,6 +2451,26 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
     fixHeader(vias6, viaPlan);
     fixHeader(arcs6, arcPlan);
     fixHeader(fills6, fillPlan);
+    // Regions6 has no Plan — its records are rebuilt pour by pour (the block
+    // above), so its count is stated here when a carve created or took one away.
+    if (!ctx.failed() && regions6.framed && (regionCreated > 0 || regionDeleted > 0)) {
+        const int newCount = regions6.count();
+        const int oldCount = newCount - regionCreated + regionDeleted;
+        if (newCount != oldCount) {
+            const QString header = QStringLiteral("Regions6/Header");
+            if (!cfb.contains(header)) {
+                ctx.fail(QStringLiteral("Regions6/Data: the container carries no %1 to state the new record "
+                                        "count (%2) — REFUSED rather than writing a stream whose count "
+                                        "nothing declares")
+                             .arg(header)
+                             .arg(newCount));
+            } else {
+                QByteArray data(4, '\0');
+                putU32(data, 0, quint32(newCount));
+                overrides.insert(header, data);
+            }
+        }
+    }
     // Nets6 has no Plan: its records are appended, never paired, so its count is
     // stated directly.
     if (netsCreated > 0) {
@@ -1981,11 +2520,25 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
                                 "only when the document CREATES one, by cloning one of these "
                                 "records; an edited fill is refused")
                      .arg(fills6.count()));
-    if (!regions6.source.isEmpty())
-        ctx.name(QStringLiteral("Regions6/Data: %1 record(s) carried unchanged — a region / pour "
-                                "outline edit is not carried (named gap; the round trip is "
-                                "exact)")
-                     .arg(regions6.framed ? regions6.count() : 0));
+    if (!regions6.source.isEmpty()) {
+        if (poursRewritten > 0)
+            ctx.name(QStringLiteral("Regions6/Data: %1 pour(s) REWRITTEN from the document's fill (%2), %3 "
+                                    "record(s) created, %4 deleted — each record keeps its own property block, "
+                                    "and a piece the carve ADDED clones the pour's first record (SUBPOLYINDEX / "
+                                    "UNIONINDEX / ARCRESOLUTION / ISSHAPEBASED / CAVITYHEIGHT are the file's, not "
+                                    "this writer's); %5 pour(s) carried unchanged")
+                         .arg(poursRewritten)
+                         .arg(pourNotes.join(QLatin1String("; ")))
+                         .arg(regionCreated)
+                         .arg(regionDeleted)
+                         .arg(poursCarried));
+        else
+            ctx.name(QStringLiteral("Regions6/Data: %1 record(s) carried unchanged — the fill of %2 pour(s) is "
+                                    "still the file's, byte for byte (a pour the document CARVES is written "
+                                    "from the document instead)")
+                         .arg(regions6.framed ? regions6.count() : 0)
+                         .arg(poursCarried));
+    }
     if (createdRecords > 0)
         ctx.name(QStringLiteral("%1 record(s) CREATED by cloning a record of the same stream: the "
                                 "bytes this writer does not model come from the board, not from "

@@ -2,6 +2,7 @@
 #include <catch2/catch_approx.hpp>
 
 #include <QFileInfo>
+#include <QJsonArray>
 
 #include <algorithm>
 #include <vector>
@@ -15,6 +16,7 @@
 #include "pcb/Connectivity.h"
 #include "pcb/Drc.h"
 #include "pcb/Gloss.h"
+#include "pcb/Polygon.h"
 #include "pcb/NetClass.h"
 #include "pcb/RuleSets.h"
 
@@ -97,7 +99,8 @@ EntityId addRectPad(Document& doc, const Vec2d& c, double size, int layer, const
     return doc.addEntity(std::move(p));
 }
 
-EntityId addPour(Document& doc, const std::vector<Vec2d>& poly, int layer, const QString& net)
+EntityId addPour(Document& doc, const std::vector<Vec2d>& poly, int layer, const QString& net,
+                 const QString& zone = QString())
 {
     std::vector<PolyVertex> verts;
     for (const Vec2d& p : poly)
@@ -106,6 +109,15 @@ EntityId addPour(Document& doc, const std::vector<Vec2d>& poly, int layer, const
     e->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("region"));
     e->setExtraValue(QStringLiteral("pcb.net"), net);
     e->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    // A pour the document can CARVE needs both: a name to address it by, and the
+    // outline it was poured from (pcb::pourCanBeCarved).
+    if (!zone.isEmpty()) {
+        e->setExtraValue(QStringLiteral("pcb.zone"), zone);
+        QJsonArray ring;
+        for (const Vec2d& p : poly)
+            ring.append(QJsonArray{p.x, p.y});
+        e->setExtraValue(QStringLiteral("pcb.zone.contour"), ring);
+    }
     return doc.addEntity(std::move(e));
 }
 
@@ -382,11 +394,13 @@ TEST_CASE("gloss: a chord that would close a gap is refused before anything is w
     CHECK(named);
 }
 
-TEST_CASE("gloss: a chord that would cut across a pour of another net is refused and named",
-          "[pcb][m7]")
+TEST_CASE("gloss: a chord into a pour nothing can carve is refused and named", "[pcb][m7]")
 {
-    // The DRC draws pours as outlines and never measures them, so the gloss has
-    // to refuse this itself: otherwise a "gloss" would quietly cut the plane.
+    // PCB-POURS-EXPORT — the gloss now CARVES a pour a chord enters (the next case),
+    // and this one is the pour it must still refuse: a region with no zone name and
+    // no outline in the document has nothing to carve around, so the chord would lay
+    // copper inside the fill and no carve could pay for it. The refusal names the
+    // pour and says why, and nothing is written.
     Document doc;
     {
         OpenTx tx(doc);
@@ -416,12 +430,72 @@ TEST_CASE("gloss: a chord that would cut across a pour of another net is refused
 
     CHECK(rep.straightenings == 0);
     CHECK(rep.refusedPour == 1);
-    CHECK(rep.refusedClearance == 0); // the DRC would have let it through
+    CHECK(rep.refusedClearance == 0); // it is the POUR that is in the way, not a distance
+    CHECK(rep.carvedPour == 0);
     CHECK(queryjson::documentDigest(doc) == digestBefore);
     bool named = false;
     for (const QString& r : rep.refusals)
-        named = named || r.contains(QLatin1String("pour"));
+        named = named || (r.contains(QLatin1String("pour")) && r.contains(QLatin1String("carved")));
     CHECK(named);
+}
+
+// The other half, and what PCB-POURS-D had to refuse: a NAMED pour with an outline
+// in the document is CARVED, exactly as the router carves one — the fill stops at the
+// clearance the board's own rules ask for, and the export carries it
+// (test_pcbdoc_write: "a carved pour is written from the document and reads back").
+TEST_CASE("gloss: a chord into a named pour CARVES the fill and the board stays clean",
+          "[pcb][m7]")
+{
+    Document doc;
+    {
+        OpenTx tx(doc);
+        addTrack(doc, Vec2d{0.0, 0.0}, Vec2d{10.0, 0.0}, 0.2, 1, QStringLiteral("SIG"));
+        addTrack(doc, Vec2d{10.0, 0.0}, Vec2d{10.0, 10.0}, 0.2, 1, QStringLiteral("SIG"));
+        // A GND pour (named, with its outline) the chord (0,0)→(10,10) crosses.
+        addPour(doc, {Vec2d{2.0, 6.0}, Vec2d{8.0, 6.0}, Vec2d{8.0, 5.0}, Vec2d{2.0, 5.0}}, 1,
+                QStringLiteral("GND"), QStringLiteral("Z1"));
+    }
+    const pcb::NetClassSet classes = allNetsClassSet();
+    const pcb::RuleLibrary lib = libraryWithClearance(0.2);
+    const pcb::ClearanceMatrix matrix;
+    const std::vector<pcb::ZoneIsland> before = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    REQUIRE(before.size() == 1); // the pour IS its outline, 6 mm² of copper
+    double areaBefore = 0.0;
+    for (const pcb::ZoneIsland& isl : before)
+        areaBefore += isl.area;
+    CHECK(areaBefore == Catch::Approx(6.0).margin(1e-6));
+
+    pcb::GlossOptions options;
+    options.maxDeviation = 0.0;
+    pcb::GlossReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBGLOSS"));
+        rep = pcb::glossBoard(doc, allTracks(doc), classes, lib, matrix, options);
+        if (rep.merges + rep.straightenings > 0)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::glossToText(rep, QStringLiteral("toy")).toStdString());
+    CHECK(rep.straightenings == 1);
+    CHECK(rep.carvedPour == 1);
+    CHECK(rep.refusedPour == 0);
+    CHECK(rep.refusedClearance == 0);
+    const std::vector<pcb::ZoneIsland> after = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    double areaAfter = 0.0;
+    for (const pcb::ZoneIsland& isl : after)
+        areaAfter += isl.area;
+    // The channel went through the strip: copper left, same island count or more,
+    // and the missing copper is the chord plus the clearance the rules asked for.
+    CHECK(areaAfter < areaBefore - 0.2);
+    CHECK_FALSE(rep.carveNotes.isEmpty());
+    CHECK(rep.carveNotes.join(QLatin1Char(' ')).contains(QLatin1String("carved")));
+
+    // The board is CLEAN by its own DRC: the chord sits at the 0.2000 mm the rules
+    // ask, and the fill it cut is measured as copper like any other.
+    const pcb::DrcReport drc = pcb::runDrc(doc, classes, lib, matrix);
+    INFO(drcToText(drc, QStringLiteral("toy")).toStdString());
+    CHECK(drc.violations.empty());
 }
 
 TEST_CASE("gloss: a declared differential pair is left intact and named", "[pcb][m7]")

@@ -42,12 +42,16 @@
 //     and leaves diagonally would stop touching the pad). These nodes are the
 //     TOPOLOGY, they are counted before and after, and the two sets must be
 //     equal — that is the "topology preserved" proof, not a claim.
-//   * POURS. The existing DRC draws regions/polygons as OUTLINES and does not
-//     measure them (pcb/Drc.h), so "no new DRC violation" is blind to a chord
-//     that would cut across a plane. The gloss therefore refuses a chord that
-//     CROSSES the outline of a pour whose net is not the track's: the guardrail
-//     is stronger than the DRC here on purpose, and the counter says how often it
-//     had to speak.
+//   * POURS. A chord that enters a pour of another net is CARVED, exactly as the
+//     router does (pcb::carvePoursAround): the fill stops at the clearance the
+//     board's own rules ask for, so the chord is copper of its net sitting in its
+//     own channel. This used to be a refusal, because a carve did not survive the
+//     .PcbDoc export — the writer carried `Regions6` byte for byte (PCB-POURS-EXPORT
+//     made it write the carved fill, measured: exported board re-read with the same
+//     grid digest, the same pour object counts and DRC 0). A chord whose pour CANNOT
+//     be carved (no outline, an unreadable fill, a pour it would empty) is still
+//     refused BY NAME, and the leg is put back first: the document is never left
+//     with copper inside a fill the file would then state as solid.
 //   * CLEARANCE. Every candidate chord is measured by `pcb::probeSegment`
 //     (pcb/Drc.h), i.e. by the same rule chain and the same distance the DRC
 //     uses. A margin below the requirement rejects the candidate. The candidate
@@ -109,7 +113,10 @@ struct GlossReport {
     int merges = 0;         // collinear joints merged into one segment
     int straightenings = 0; // bending nodes replaced by their chord
     int refusedClearance = 0;
-    int refusedPour = 0;
+    int refusedPour = 0;    // a chord a pour could not be carved for (named)
+    int carvedPour = 0;     // chords the fill WAS carved for (PCB-POURS-EXPORT)
+    double carvedArea = 0.0; // mm² of pour copper taken out by those chords
+    QStringList carveNotes;  // what carvePoursAround stated, one line each
     int refusedContact = 0;
     int refusedDeviation = 0;
     double maxDeviation = 0.0; // the cap in force, mm (0 = none)

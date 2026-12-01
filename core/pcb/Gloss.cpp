@@ -590,44 +590,89 @@ int Glosser::applyPass(GlossReport& rep)
                                  .arg(where));
             continue;
         }
-        // PCB-POURS-D — A CHORD THAT ENTERS A POUR IS STILL REFUSED, and this card
-        // did not change that. It could be carved (the fill stops where other copper
-        // starts, PCB-POURS-C), and measured on S5M0PCBA1 it costs the ACTIVEROUTE
-        // bundle one straightening (2 instead of 3). What stops it is the EXPORT: the
-        // .PcbDoc writer carries `Regions6` unchanged ("a region / pour outline edit is
-        // not carried", core/io/PcbDocWriter.cpp), so a chord carved into the fill
-        // would come back as copper INSIDE the pour the next time the board is opened —
-        // an invisible short, since the DRC measures a pour on its BOUNDARY. A carve the
-        // file cannot carry is named (PCB-POURS-EXPORT) rather than made by the gloss.
-        if (const Shape* pour = crossedPour(far1, far2, s1.net, s1.layer)) {
-            rep.refusedPour += 1;
-            noteRefusal(rep, QStringLiteral("corner at %1: chord crosses the %2 pour on layer %3")
-                                 .arg(where, pour->net.isEmpty() ? QStringLiteral("net-less")
-                                                                 : pour->net)
-                                 .arg(s1.layer));
-            continue;
-        }
-        const ClearanceProbe probe = probeSegment(m_doc, far1, far2, s1.width, s1.net, s1.layer,
-                                                  m_classes, m_rules, m_matrix);
-        if (probe.measured && probe.margin < -kDrcEps) {
+        // PCB-POURS-EXPORT — A CHORD THAT ENTERS A POUR IS CARVED, not refused.
+        // The fill is the plane's copper: the chord cuts its own channel through it
+        // at the clearance the board's rules ask for, and the carve survives the
+        // export (io/PcbDocWriter.cpp writes the carved Regions6). So the clearance
+        // guardrail is asked OBJECT BY OBJECT (pcb::blockingCopper, the same chain
+        // the router uses): a pour that can be carved is not an obstacle, anything
+        // else — a track, a pad, a pour this document cannot carve — is, and the
+        // refusal names it exactly as before. Nothing is written before that answer.
+        const Shape* pour = crossedPour(far1, far2, s1.net, s1.layer);
+        QString carveWhy;
+        bool mayCarve = pour != nullptr;
+        bool blockedByOther = false;
+        for (const BlockingCopper& bc :
+             blockingCopper(m_doc, far1, far2, s1.width, s1.net, s1.layer, m_classes, m_rules,
+                            m_matrix)) {
+            if (bc.margin >= -kDrcEps)
+                break; // worst first: past the first one that fits, nothing blocks
+            const bool isPour =
+                bc.role == QLatin1String("region") || bc.role == QLatin1String("region_hole");
+            if (isPour) {
+                if (pourCanBeCarved(m_doc, bc.id, &carveWhy)) {
+                    mayCarve = true;
+                    continue;
+                }
+                rep.refusedPour += 1;
+                noteRefusal(rep, QStringLiteral("corner at %1: %2 is a pour that cannot be "
+                                                "carved — %3")
+                                     .arg(where, bc.label.isEmpty() ? bc.net : bc.label, carveWhy));
+                blockedByOther = true;
+                break;
+            }
             rep.refusedClearance += 1;
             noteRefusal(rep,
                         QStringLiteral("corner at %1: chord leaves %2 mm to net %3 (%4 < %5 mm)")
                             .arg(where)
-                            .arg(probe.distance, 0, 'f', 4)
-                            .arg(probe.netB)
-                            .arg(probe.pair)
-                            .arg(probe.required, 0, 'f', 4));
-            continue;
+                            .arg(bc.distance, 0, 'f', 4)
+                            .arg(bc.net.isEmpty() ? QStringLiteral("no net") : bc.net)
+                            .arg(bc.pair)
+                            .arg(bc.required, 0, 'f', 4));
+            blockedByOther = true;
+            break;
         }
+        if (blockedByOther)
+            continue;
 
         auto* poly = dynamic_cast<PolylineEntity*>(m_doc.beginModify(s1.id));
         if (!poly) {
             m_doc.endModify(s1.id);
             continue;
         }
+        const Vec2d legA = s1.a;
+        const Vec2d legB = s1.b;
         poly->setVertices({PolyVertex{far1, 0.0}, PolyVertex{far2, 0.0}});
         m_doc.endModify(s1.id);
+
+        // The chord is written; if it enters a pour, the fill is cut around it now.
+        // `s2` is still there while the carve runs, so a pour that cannot be carved
+        // is undone by putting THIS leg's two ends back — no entity id is churned and
+        // the document never carries copper inside a fill nothing cut.
+        if (mayCarve) {
+            const ZoneRules zr{m_classes, m_rules, m_matrix};
+            const CarveReport carved = carvePoursAround(m_doc, zr, s1.id);
+            if (carved.zones == 0 && !carved.messages.isEmpty()) {
+                if (auto* back = dynamic_cast<PolylineEntity*>(m_doc.beginModify(s1.id))) {
+                    back->setVertices({PolyVertex{legA, 0.0}, PolyVertex{legB, 0.0}});
+                }
+                m_doc.endModify(s1.id);
+                rep.refusedPour += 1;
+                noteRefusal(rep, QStringLiteral("corner at %1: the pour on layer %2 cannot be "
+                                                "carved — %3")
+                                     .arg(where)
+                                     .arg(s1.layer)
+                                     .arg(carved.messages.join(QLatin1String(", "))));
+                continue;
+            }
+            if (carved.zones > 0) {
+                rep.carvedPour += 1;
+                rep.carvedArea += carved.removed;
+                for (const QString& m : carved.messages)
+                    rep.carveNotes << m;
+            }
+        }
+
         m_doc.removeEntity(s2.id);
 
         s1.a = far1;
@@ -811,6 +856,13 @@ QString glossToText(const GlossReport& r, const QString& source)
                .arg(r.anchorsAfter)
                .arg(r.anchorsPreserved ? QStringLiteral("preserved")
                                        : QStringLiteral("NOT PRESERVED"));
+    if (r.carvedPour > 0)
+        out << QStringLiteral("  carved      %1 chord(s) cut the fill: %2 mm² of pour copper "
+                              "taken out")
+                   .arg(r.carvedPour)
+                   .arg(r.carvedArea, 0, 'f', 4);
+    for (const QString& s : r.carveNotes)
+        out << QStringLiteral("  carve: %1").arg(s);
     if (r.differentialPairs.isEmpty())
         out << QStringLiteral("  diff pairs  none declared by the design model");
     else
