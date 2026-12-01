@@ -78,6 +78,18 @@
 //   IGNORE      the candidate is written in spite of the probe and PCBDRC is
 //               expected to name the violation (this is `force` as a mode).
 //
+// A POUR IS NOT A WALL, IN ANY MODE (PCB-POURS-D). Measured on S5M0PCBA1: since
+// PCB-POURS-B a pour is copper for the probe, so the GND fill of the LED corridor
+// answered "0.0000 mm to net GND (track/fill)" on every hop, and PUSHSHOVE refused
+// it by contract ("a pour is copper, not a track to push") — a route that a single
+// track could make (`placeSegment` → carve, PCB-POURS-C) was refused as soon as it
+// was part of a bundle. A fill is copper that stops where other copper starts: it is
+// CARVED, never displaced, and the same path a single track takes is taken here for
+// every mode. A hop whose obstacles are ONLY carveable pours goes straight to that
+// path; a hop that also meets a track or a pad keeps its negotiation (and is refused
+// by name where a pour is among its obstacles) — carving and pushing in one move is
+// not something this router does.
+//
 // CROSS — franchir, décidé par la mesure (PCB-RT1)
 // The other three modes all fail on the same gesture: a hop that must CROSS
 // something. WALKAROUND draws ONE dogleg, at the offset the blocking set implies,
@@ -268,6 +280,11 @@ struct ViaPlacement {
     EntityId id = kInvalidEntityId;
     double diameter = 0.0;
     double hole = 0.0;
+    // PCB-POURS-D — the barrel landed in a pour of another net and the fill was
+    // CARVED around it on every layer the barrel joins. `carvedArea` is the copper
+    // that cost, mm².
+    bool carved = false;
+    double carvedArea = 0.0;
     QString detail; // why it was refused
 };
 
@@ -298,6 +315,10 @@ struct SegmentPlacement {
     // make room (the fill minus the clearance around this track). `detail` names
     // every pour and the mm² it cost — a carve is said, never silent.
     bool carved = false;
+    // PCB-POURS-D — the copper the carve actually took out, mm² (summed over the
+    // pours it cut). A report can then say what the gesture cost the board instead
+    // of only that it "carved".
+    double carvedArea = 0.0;
 };
 
 // Lays ONE straight track `a`→`b` of `width` on `layer` for `net`, after measuring
@@ -339,6 +360,10 @@ struct LaidSegment {
     int crossLayer = 0;          // the layer the crossing run was laid on
     std::vector<EntityId> viaIds;
     double length = 0.0;         // mm of copper written (the detour included)
+    // PCB-POURS-D — the hop crossed a pour and the fill was carved under it;
+    // `carvedArea` is the copper that cost, mm².
+    bool carved = false;
+    double carvedArea = 0.0;
     // The measurement of the copper that was actually written (the detour's
     // pieces, or the displacement's result). `probe` is what the caller asked
     // for; this is what the board now holds.

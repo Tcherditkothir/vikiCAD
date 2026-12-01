@@ -4,6 +4,88 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-POURS-D / ACTIVEROUTE traverse de nouveau un pour : la voie DÉCOUPE le fill, dans tous les modes (carte `t_9cd05c8d`)
+
+**Mandat.** Carte `t_9cd05c8d`, fille de la vérification de jalon `t_ff124dc5`. Le jalon avait trouvé
+un rouge produit mesuré avec **les deux binaires** : `scripts/pcb-activeroute-proof.sh` rendait
+**40 PASS / 40 FAIL, rc=40** sur `main` = `d728657`. Deux cartes vertes séparément — M8 (`t_463b3213`,
+le paquet de voies) et POURS-B/C (`c7788ac`, `9d05239`, le pour est du cuivre et une piste le découpe) —
+étaient rouges ensemble.
+
+**La mesure, avant.** Le corridor de la sonde traverse le pour `Z1` (GND, TOP). Depuis POURS-B, la
+sonde y lit `0.0000 mm to net GND (track/fill)` sur **6 hops des 9** du paquet ; `PUSHSHOVE` refuse un
+fill **par contrat** (« a pour is copper, not a track to push »), et la découpe n'existait que dans le
+chemin d'un routage simple (`pcb::placeSegment` → `pcb::carvePoursAround`). Résultat : `nets 3
+requested · 0 routed`, `document 946751d204d9fdc9 → 946751d204d9fdc9 (unchanged)`, `journal 3 → 3`.
+
+**La décision, tranchée par la mesure et non par l'intuition.** (1) *Découpe*, pas contournement : le
+fill couvre tout le corridor et le guide EST le couloir demandé — un détour ne passerait qu'en quittant
+le guide, c'est-à-dire en refusant le geste ; la découpe, elle, laisse exactement « ce qu'un
+re-remplissage laisserait à cet endroit ». (2) **Dans tous les modes** : un pour n'est pas un mur, ni
+pour une piste, ni pour un barillet. (3) Le paquet reste **mesuré avant écriture** : le pass MEASURE
+compte les hops « à découper » (`pourHops`) sans les refuser, et un hop dont l'obstacle mêle un pour et
+une piste reste un refus nommé (découper *et* pousser dans le même mouvement n'existe pas ici).
+
+**Ce qui a changé (5 fichiers de produit, 2 de tests, 1 harnais).**
+`core/pcb/Route.cpp` : `placeSegmentInMode` envoie un hop dont les seuls obstacles sont des pours
+carveables droit sur `placeSegment` (qui découpe, re-mesure, et **restaure** via `restoreCarves` si le
+cuivre ne survit pas) ; `placeVia` découpe aussi — un barillet est du cuivre sur **toutes** les couches
+qu'il joint. `core/pcb/Polygon.cpp` : `carvePoursAround` ne regardait que `tool->layer`, donc un via
+1-32 ne découpait que le fill de dessus et laissait son anneau de fond dans `Z2` — mesuré : **une**
+violation, `via@NetD10_2 vs pour hole Z2 on layer 32` à 0,0000 mm ; il lit maintenant `pcb.via_layers`
+(la même règle que le DRC et le projecteur Gerber). `core/pcb/Drc.{h,cpp}` : `blockingDisk`, jumeau de
+`blockingCopper` pour un disque (le corps de la boucle est partagé, ils ne peuvent pas diverger).
+`core/pcb/ActiveRoute.{h,cpp}` : compteurs `pourHops` / `pourVias` (mesure) et `carveHops` / `carveVias`
+/ `carvedArea` (écriture), deux lignes de rapport qui n'apparaissent que s'il y a quelque chose à
+découper.
+
+**Les chiffres, sortie brute** (`S5M0PCBA1`, état 2 de la sonde, les deux binaires) :
+
+    nets        3 requested · 3 routed · 0 skipped (already complete) · 0 refused
+    corridor    3.3000 mm of guide · bundle 4.0100 mm wide · 9 hop(s) measured, 0 refused
+    pour        6 hop(s) of this bundle cross a pour that can be carved — the fill stops at the
+                clearance the rules ask, exactly as it does under one track
+    carve       4 hop(s) cut the fill: 2.8177 mm² of copper taken out, 0 carve(s) refused
+    after       7 track(s), 3 corner(s), 12.4254 mm on those nets
+    DRC         0 violation(s) before → 0 after (width 0/0, clearance 0/0; closest 0.1016 mm)
+    journal     3 → 4 step(s)
+
+**Le coût de la découpe, comparé à une seule piste.** 2,8177 mm² pour les **6 hops mesurés** du paquet
+(12,2 mm de piste à 0,2000 mm), soit **0,2309 mm² par millimètre de cuivre** ; la référence d'une
+piste seule (`tests/test_pcb_route.cpp:1302`) est de **0,6239 mm²** pour son segment de 3 mm qui
+traverse le **bord** de `Z1`, soit 0,2080 mm²/mm. Même ordre, l'écart venant des recouvrements de coin.
+Quatre hops découpent et non six : la découpe d'un hop **voisin de la même voie** couvre déjà une
+partie de la bande de l'autre — vérifié sur un paquet de deux voies (4 mesurés / 3 découpés).
+
+**Ce que la carte a refusé de faire, et pourquoi (limite nommée).** Le GLOSS, lui, ne découpe pas : sa
+corde qui couperait un coin à l'intérieur du fill reste **refusée par nom** (`crossedPour`,
+`core/pcb/Gloss.cpp`). Ce n'est pas de la timidité : le writer `.PcbDoc` porte `Regions6` **tel quel**
+(« a region / pour outline edit is not carried », `core/io/PcbDocWriter.cpp:1985`), donc un coin découpé
+reviendrait **en cuivre à l'intérieur du pour** à la relecture suivante — un court-circuit que le DRC
+ne voit pas, puisqu'il mesure un pour sur sa **frontière**. Mesuré : après un gloss qui découpait,
+l'export relu rendait **1394 objets contre 1425** et `tests/test_pcb_doc_write` virait au rouge sur cette
+seule différence. Conséquence assumée sur le paquet : **7 segments au lieu de 6** (la forme d'Altium à
+0,16 mm près, `12.4254 ≤ 12.5731`), une corde refusée sur trois, dite dans le rapport (`gloss 0 merge(s),
+2 straightening(s), 0.1582 mm saved, 2 refusal(s) (…, pour 2, …)`). Carte fille `t_2eb75b4c`
+(PCB-POURS-EXPORT) : une découpe doit survivre à un `.PcbDoc`.
+
+**Preuve.** `scripts/pcb-activeroute-proof.sh` **84 PASS / 0 FAIL, rc=0** avec le binaire **debug**
+(90 s) *et* avec le binaire **release** (`e0cca5be…`), sur une sonde de 84 vérifications — les 80
+d'origine, plus 4 mesures de découpe ajoutées ici (paquet + barillet). Quatre attendus de journal de la
+sonde ont été **ré-épinglés** (4→5 devient 3→4, 2→2 devient 1→1, etc.) : ils étaient déjà faux sur
+`main` avant cette carte — mesuré trois fois par `PCBTRACKDEL` puis `nothing to undo` au quatrième
+`UNDO` ; `PCBRATSNEST` ne journalise pas (aucune `TransactionScope` dans son `.cpp`, un seul commit
+d'origine). L'invariant épinglé (« ACTIVEROUTE ajoute exactement UN pas ») est intact, seul le compte
+absolu était périmé. Suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` : **829 cas · 825 verts ·
+4 sautés · 25 353 assertions · 0 échec**, rc=0 — dont les **3 cas neufs** de cette carte et **69
+assertions** (826 cas / 25 284 assertions sans elle, par soustraction) : le paquet dans un pour, le refus
+d'un hop pour+piste qui ne découpe **rien**, et la découpe du barillet sur les deux couches. `scripts/gui-smoke.sh` : **ALL GREEN, 552/552**, rc=0 (la base en porte 552 depuis PCB-UX2).
+
+**Base de livraison.** `main` avait avancé pendant la carte (`34dcdc2`, PCB-UX2/gui-smoke) : la branche
+est repartie de là, tout a été rebâti et re-mesuré sur cette base. Aucune assertion existante affaiblie :
+les deux seules dont l'attendu changeait (le nombre de segments du paquet et le compte de journal) sont
+ré-écrites au contrat mesuré, et la sonde gagne quatre vérifications de découpe.
+
 ## 2026-12-01 — PCB-20 : l'extrémité sous la pastille, arbitrée par la mesure (issue #20) ✅
 
 **Mandat.** Issue #20, ouverte après PCB-UX2 : sur `S5M0PCBA1`, une presse sur une

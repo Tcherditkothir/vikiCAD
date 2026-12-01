@@ -17,6 +17,7 @@
 #include "io/QueryJson.h"
 #include "pcb/ActiveRoute.h"
 #include "pcb/Drc.h"
+#include "pcb/Polygon.h"
 #include "pcb/Ratsnest.h"
 #include "pcb/Route.h"
 #include "pcb/RuleSets.h"
@@ -1525,4 +1526,307 @@ TEST_CASE("ACTIVEROUTE on S5M0PCBA1: a net cut in three islands is chained in on
     // The chain puts back what was cut, measured by the same instrument: the
     // bottom-layer copper is back to its original length.
     CHECK(trackLength(doc, net, 32) == Approx(before32).margin(1e-6));
+}
+
+// PCB-POURS-D — A POUR IS NOT A WALL FOR A BUNDLE EITHER.
+//
+// The corridor of the toy bundle (three nets, guide x = 0 from y = 10 to y = 0) is
+// covered by a GND pour. Since PCB-POURS-B a pour IS copper for the probe, so every
+// hop of every lane measured "0.0000 mm to net GND (track/fill)" and the bundle was
+// refused in STOP and REFUSED HOP BY HOP in PUSHSHOVE ("a COPPER POUR, not a track to
+// push"). The fill is still the file's, but it stops where other copper starts: each
+// hop is now CARVED, exactly as `pcb::placeSegment` already did for a single track
+// (PCB-POURS-C), and the bundle is measured before anything is written.
+//
+// Both modes are pinned here because the card's question was WHICH semantics a packet
+// of lanes gets: the answer is the CARVE, in every mode, and a refusal costs no copper.
+TEST_CASE("ACTIVEROUTE carves the pour its corridor crosses instead of refusing it",
+          "[pcb][activeroute][polygon]")
+{
+    Document doc;
+    {
+        OpenTx tx(doc);
+        const double xs[3] = {-0.5, 0.0, 0.5};
+        for (int i = 0; i < 3; ++i) {
+            const QString net = QStringLiteral("N%1").arg(i + 1);
+            addRectPad(doc, Vec2d{xs[i], 10.0}, 0.3, 1, net, QStringLiteral("J1"),
+                       QString::number(i + 1));
+            addRectPad(doc, Vec2d{xs[i], 0.0}, 0.3, 1, net, QStringLiteral("J2"),
+                       QString::number(i + 1));
+        }
+        // The pour's net has to EXIST for `Z1` to name it: one GND pad, far away.
+        addRectPad(doc, Vec2d{6.0, 5.0}, 0.3, 1, QStringLiteral("GND"), QStringLiteral("J9"),
+                   QStringLiteral("1"));
+    }
+    pcb::NetClassSet classes = allNetsClassSet();
+    pcb::RuleLibrary lib = libraryWith(0.2, 0.2);
+    pcb::ClearanceMatrix matrix;
+    doc.setPcbDesign(pcb::pcbDesignToJson(classes, lib));
+    pcb::ZoneRules zr;
+    zr.classes = classes;
+    zr.rules = lib;
+    zr.matrix = matrix;
+
+    // A 6 x 2 mm BAND of GND copper ACROSS the corridor (y = 4..6): every lane
+    // crosses it, so the probe measures the fill's own edge at 0.0000 mm — the state
+    // the card was opened on. (A lane buried WHOLE inside a pour is the boundary
+    // distance's blind spot, named in pcb/Drc.h; a crossing is what a router meets.)
+    pcb::ZoneReport pour;
+    {
+        OpenTx tx(doc);
+        const pcb::Ring band{{-3.0, 4.0}, {3.0, 4.0}, {3.0, 6.0}, {-3.0, 6.0}};
+        pour = pcb::createZone(doc, zr, QStringLiteral("GND"), 1, band);
+    }
+    REQUIRE(pour.ok);
+    REQUIRE(pour.islands == 1);
+    const double fillBefore = pour.fillArea;
+    CHECK(fillBefore == Approx(12.0).margin(0.5)); // 6 x 2, minus the pads' holes
+
+    // The corridor really is blocked by the FILL, before anything is written.
+    {
+        const pcb::ClearanceProbe p =
+            pcb::probeSegment(doc, {0.0, 7.0}, {0.0, 3.0}, 0.2, QStringLiteral("N2"), 1, classes,
+                              lib, matrix);
+        REQUIRE(p.measured);
+        CHECK(p.margin < 0.0);
+        CHECK(p.netB == QLatin1String("GND"));
+        CHECK(std::fabs(p.distance) < 1e-9); // right ON the fill's edge
+    }
+
+    // STOP: a pour is not a wall, so the bundle goes through — and nothing is
+    // refused, because the only obstacle is copper that can be carved.
+    const QString digestBefore = queryjson::documentDigest(doc);
+    pcb::ActiveRouteOptions stopMode = toyBundle();
+    stopMode.mode = pcb::ConflictMode::Stop;
+    pcb::ActiveRouteReport stopped;
+    {
+        TransactionScope tx(doc, QStringLiteral("ACTIVEROUTE"));
+        stopped = pcb::activeRoute(doc, stopMode, classes, lib, matrix);
+        if (stopped.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(stopped, QStringLiteral("toy pour")).toStdString());
+    REQUIRE(stopped.ok);
+    CHECK(stopped.netsRouted == 3);
+    CHECK(stopped.refusedHops == 0);  // measured, and none of them is a refusal
+    CHECK(stopped.pourHops > 0);      // … they cross a pour that WILL be carved
+    CHECK(stopped.carveHops > 0);     // … and the write pass did carve it
+    CHECK(stopped.carvedArea > 0.0);
+    CHECK(stopped.pourHops >= stopped.carveHops); // a neighbouring hop's cut can cover one
+    for (const pcb::ActiveRouteNet& lane : stopped.laneDetail)
+        CHECK(lane.connected);
+
+    // The fill PAID: it lost copper exactly where the lanes run, and the board it
+    // left behind is clean by its own DRC (the guardrail is re-armed after each carve).
+    std::vector<pcb::ZoneIsland> after = pcb::zoneFillIslands(doc, QStringLiteral("Z1"));
+    double kept = 0.0;
+    for (const pcb::ZoneIsland& isl : after)
+        kept += isl.area;
+    CHECK(kept < fillBefore);
+    const pcb::DrcReport drc = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drc.totalViolations() == 0);
+
+    // ONE undo puts the copper AND the fill back: a carve is part of the gesture.
+    CHECK_FALSE(doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(doc) == digestBefore);
+    CHECK(pcb::zoneFillIslands(doc, QStringLiteral("Z1")).size() == 1);
+
+    // PUSHSHOVE — the default mode of the command — routes the same bundle, and its
+    // report accounts for the carve the same way: the negotiation never sees the fill.
+    pcb::ActiveRouteOptions shoveMode = toyBundle();
+    shoveMode.mode = pcb::ConflictMode::PushShove;
+    pcb::ActiveRouteReport shoved;
+    {
+        TransactionScope tx(doc, QStringLiteral("ACTIVEROUTE"));
+        shoved = pcb::activeRoute(doc, shoveMode, classes, lib, matrix);
+        if (shoved.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(shoved, QStringLiteral("toy pour")).toStdString());
+    REQUIRE(shoved.ok);
+    CHECK(shoved.netsRouted == 3);
+    CHECK(shoved.carveHops > 0);
+    CHECK(shoved.writeRefusals == 0);
+    const pcb::DrcReport drcPush = pcb::runDrc(doc, classes, lib, matrix);
+    CHECK(drcPush.totalViolations() == 0);
+}
+
+// PCB-POURS-D — A REFUSAL STILL WRITES NOTHING, CARVES INCLUDED.
+//
+// The carve is part of the candidate, so a hop that meets a pour AND a track is not
+// "half done": the pour is one of its obstacles, the router refuses the hop BY NAME
+// (the track is not a pour, so the carve would pay for copper that cannot be laid),
+// and the fill is left exactly as it was found. In STOP the refusal happens in the
+// MEASURE pass, before the first entity is written.
+TEST_CASE("ACTIVEROUTE refuses a hop that meets a pour AND a track, and carves nothing",
+          "[pcb][activeroute][polygon]")
+{
+    Document doc;
+    {
+        OpenTx tx(doc);
+        const double xs[3] = {-0.5, 0.0, 0.5};
+        for (int i = 0; i < 3; ++i) {
+            const QString net = QStringLiteral("N%1").arg(i + 1);
+            addRectPad(doc, Vec2d{xs[i], 10.0}, 0.3, 1, net, QStringLiteral("J1"),
+                       QString::number(i + 1));
+            addRectPad(doc, Vec2d{xs[i], 0.0}, 0.3, 1, net, QStringLiteral("J2"),
+                       QString::number(i + 1));
+        }
+        addRectPad(doc, Vec2d{6.0, 5.0}, 0.3, 1, QStringLiteral("GND"), QStringLiteral("J9"),
+                   QStringLiteral("1"));
+        // A WALL of another net ACROSS the corridor, inside the pour's band: the hop
+        // meets both, and a wall is what push-and-shove cannot displace.
+        addTrack(doc, Vec2d{-3.0, 5.0}, Vec2d{3.0, 5.0}, 0.2, 1, QStringLiteral("WALL"));
+    }
+    pcb::NetClassSet classes = allNetsClassSet();
+    pcb::RuleLibrary lib = libraryWith(0.2, 0.2);
+    pcb::ClearanceMatrix matrix;
+    doc.setPcbDesign(pcb::pcbDesignToJson(classes, lib));
+    pcb::ZoneRules zr;
+    zr.classes = classes;
+    zr.rules = lib;
+    zr.matrix = matrix;
+    pcb::ZoneReport pour;
+    {
+        OpenTx tx(doc);
+        const pcb::Ring band{{-3.0, 4.0}, {3.0, 4.0}, {3.0, 6.0}, {-3.0, 6.0}};
+        pour = pcb::createZone(doc, zr, QStringLiteral("GND"), 1, band);
+    }
+    REQUIRE(pour.ok);
+    const double fillBefore = pour.fillArea;
+    const QString digestBefore = queryjson::documentDigest(doc);
+
+    pcb::ActiveRouteOptions options = toyBundle();
+    options.mode = pcb::ConflictMode::Stop;
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(doc, options, classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("toy pour+wall")).toStdString());
+    REQUIRE_FALSE(rep.ok);
+    CHECK_FALSE(rep.written);
+    CHECK(rep.created.empty());
+    CHECK(rep.refusedHops > 0);   // the WALL, named
+    CHECK(rep.carveHops == 0);    // and not one carve paid for it
+    CHECK(rep.error.contains(QStringLiteral("track")));
+    // Nothing was written AND nothing was carved: the digest and the fill are the
+    // same numbers as before the gesture.
+    CHECK(queryjson::documentDigest(doc) == digestBefore);
+    double fillAfter = 0.0;
+    for (const pcb::ZoneIsland& isl : pcb::zoneFillIslands(doc, QStringLiteral("Z1")))
+        fillAfter += isl.area;
+    CHECK(fillAfter == Approx(fillBefore).margin(1e-9));
+}
+
+// PCB-POURS-D, on the only real board of the project: the SAME LED bundle as the case
+// above, but the file's own GND pour stays in the document. `scripts/pcb-activeroute-
+// proof.sh` measured 40 PASS / 40 FAIL on this state before the card: every hop of
+// every lane answered "0.0000 mm to net GND (track/fill)" and PUSHSHOVE refused the
+// fill by contract, so a green milestone and a green pour card were red together.
+// What has to hold here: the bundle is laid, EVERY hop that crosses the fill is
+// carved (the fill stops at the 0.1016 mm the board's own Clearance rule asks), the
+// board's DRC finds nothing, and ONE undo puts the copper AND the fill back.
+TEST_CASE("ACTIVEROUTE on S5M0PCBA1: the LED bundle crosses the GND pour and carves it",
+          "[pcb][activeroute][polygon][board]")
+{
+    if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+
+    const PcbDocImportResult imp = importPcbDoc(pcbRef("S5M0PCBA1"));
+    REQUIRE(imp.ok);
+    Document& doc = *imp.document;
+    pcb::NetClassSet classes = imp.classSet;
+    pcb::RuleLibrary lib = imp.ruleLibrary;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(doc.pcbDesign(), classes, lib, matrix);
+    REQUIRE(pcb::zoneFillIslands(doc, QStringLiteral("Z1")).size() == 3); // the file's fill
+
+    const pcb::DrcReport drcBefore = pcb::runDrc(doc, classes, lib, matrix);
+    REQUIRE(drcBefore.violations.empty());
+
+    const QStringList nets{QStringLiteral("NetD10_1"), QStringLiteral("NetD10_2"),
+                           QStringLiteral("NetD10_4")};
+    pcb::ActiveRouteOptions options;
+    for (const QString& n : nets)
+        options.nets.push_back(n);
+    options.guide = {Vec2d{139.0, 55.8}, Vec2d{139.0, 52.5}};
+    options.layer = 1;
+    options.mode = pcb::ConflictMode::PushShove; // the command's own default
+
+    // Take the bundle's copper out: the fill's channel around it is what the file
+    // states, and the lanes below run along the corridor the guide names.
+    {
+        TransactionScope tx(doc, QStringLiteral("PCBTRACKDEL"));
+        for (const QString& n : nets)
+            pcb::deleteCopper(doc, {}, n, /*wholeNet=*/true);
+        tx.commit();
+    }
+    double fillBefore = 0.0;
+    for (const pcb::ZoneIsland& isl : pcb::zoneFillIslands(doc, QStringLiteral("Z1")))
+        fillBefore += isl.area;
+    const QString digestBefore = queryjson::documentDigest(doc);
+
+    pcb::ActiveRouteReport rep;
+    {
+        TransactionScope tx(doc, QStringLiteral("ACTIVEROUTE"));
+        rep = pcb::activeRoute(doc, options, classes, lib, matrix);
+        if (rep.ok)
+            tx.commit();
+        else
+            tx.rollback();
+    }
+    INFO(pcb::activeRouteToText(rep, QStringLiteral("S5M0PCBA1")).toStdString());
+    REQUIRE(rep.ok);
+    CHECK(rep.netsRouted == 3);
+    CHECK(rep.refusedHops == 0);   // the fill is not a wall any more
+    CHECK(rep.pourHops > 0);       // six hops cross `Z1`…
+    CHECK(rep.carveHops > 0);      // … and the write pass cut the fill under them
+    CHECK(rep.carveHops <= rep.pourHops); // a neighbouring hop's cut can cover one
+    CHECK(rep.carvedArea > 0.0);
+    CHECK(rep.writeRefusals == 0);
+    for (const pcb::ActiveRouteNet& lane : rep.laneDetail) {
+        CHECK(lane.connected);
+        CHECK(lane.width == Approx(0.2));
+    }
+    for (const QString& n : nets) {
+        const pcb::RatsnestReport rn = pcb::computeRatsnest(doc, n);
+        REQUIRE(rn.netsDetail.size() == 1);
+        CHECK(rn.netsDetail.front().edges == 0);
+    }
+
+    // The fill PAID, and the board it left is clean by its own DRC — the very DRC
+    // that measures the 288 pours of this board as copper.
+    double fillAfter = 0.0;
+    for (const pcb::ZoneIsland& isl : pcb::zoneFillIslands(doc, QStringLiteral("Z1")))
+        fillAfter += isl.area;
+    CHECK(fillAfter < fillBefore);
+    // The fill lost exactly what the write pass counted for its carves: the GLOSS does
+    // not carve (a chord that enters the fill is still refused — the .PcbDoc writer
+    // carries `Regions6` unchanged, so a carved chord would come back as copper inside
+    // the pour; see PCB-POURS-EXPORT). One straightening of the three is therefore
+    // refused by name, which is why this case does not assert Altium's 6 tracks.
+    const double lost = fillBefore - fillAfter;
+    CHECK(lost == Approx(rep.carvedArea).margin(0.03));
+    CHECK(rep.gloss.refusedPour >= 1);
+    const pcb::DrcReport drcAfter = pcb::runDrc(doc, classes, lib, matrix);
+    INFO(drcToText(drcAfter, QStringLiteral("S5M0PCBA1")).toStdString());
+    CHECK(drcAfter.violations.empty());
+    CHECK(drcAfter.minClearance >= 0.1015);
+
+    // ONE undo: the copper and the fill are one step for the operator.
+    CHECK_FALSE(doc.undo().isEmpty());
+    CHECK(queryjson::documentDigest(doc) == digestBefore);
+    double fillUndone = 0.0;
+    for (const pcb::ZoneIsland& isl : pcb::zoneFillIslands(doc, QStringLiteral("Z1")))
+        fillUndone += isl.area;
+    CHECK(fillUndone == Approx(fillBefore).margin(1e-9));
 }

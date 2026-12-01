@@ -10,6 +10,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "pcb/Drc.h"
+#include "pcb/Polygon.h"
 #include "pcb/Ratsnest.h"
 
 // PCB-B6 (M8) — see pcb/ActiveRoute.h for the contract. This file is the
@@ -336,6 +337,31 @@ bool offsetGuide(const std::vector<Vec2d>& guide, double d, std::vector<Vec2d>& 
 }
 
 // --------------------------------------------------------------- the bundle
+
+namespace {
+
+// PCB-POURS-D — is this blocking set NOTHING BUT pours that can be carved? The
+// MEASURE pass asks it before the write pass is allowed to touch the board, so a
+// hop (or a barrel) that crosses the fill is counted as a CARVE and not as a
+// refusal — and a set that mixes a pour with a track or a pad stays a refusal,
+// named exactly as before. `why` carries the first object that is not one.
+bool allCarveablePours(const Document& doc, const std::vector<BlockingCopper>& blockers,
+                       QString& why)
+{
+    bool any = false;
+    for (const BlockingCopper& bc : blockers) {
+        if (bc.margin >= -kDrcEps)
+            break; // sorted by margin: past the first one that fits, nothing blocks
+        any = true;
+        const bool pour =
+            bc.role == QLatin1String("region") || bc.role == QLatin1String("region_hole");
+        if (!pour || !pourCanBeCarved(doc, bc.id, &why))
+            return false;
+    }
+    return any;
+}
+
+} // namespace
 
 ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                               const NetClassSet& classes, const RuleLibrary& rules,
@@ -924,20 +950,33 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                              hopLayer, classes, rules, matrix);
             ++rep.measuredHops;
             if (p.measured && p.margin < -kDrcEps) {
-                ++rep.refusedHops;
-                if (refusals.size() < 12) {
-                    refusals << QStringLiteral("NET %1, connection %2 of %3 (lane %4) hop %5: %6 mm "
-                                               "to net %7 (%8) on layer %9, %10 mm required by the "
-                                               "rules")
-                                    .arg(lane.info.name)
-                                    .arg(lane.info.connection)
-                                    .arg(lane.info.connections)
-                                    .arg(lane.info.lane)
-                                    .arg(k + 1)
-                                    .arg(p.distance, 0, 'f', 4)
-                                    .arg(p.netB, p.pair)
-                                    .arg(hopLayer)
-                                    .arg(p.required, 0, 'f', 4);
+                // PCB-POURS-D — A POUR IS NOT A WALL: a hop whose only obstacles are
+                // carveable pours is not a refusal, it is a hop the write pass carves
+                // exactly as `placeSegment` does for a single track. It is still
+                // measured HERE, before anything is written, so the bundle's own
+                // promise ("the whole corridor is measured first") covers the carve.
+                QString poursWhy;
+                if (allCarveablePours(doc, blockingCopper(doc, lane.pts[k], lane.pts[k + 1],
+                                                          lane.info.width, lane.info.name,
+                                                          hopLayer, classes, rules, matrix),
+                                      poursWhy)) {
+                    ++rep.pourHops;
+                } else {
+                    ++rep.refusedHops;
+                    if (refusals.size() < 12) {
+                        refusals << QStringLiteral("NET %1, connection %2 of %3 (lane %4) hop %5: "
+                                                   "%6 mm to net %7 (%8) on layer %9, %10 mm "
+                                                   "required by the rules")
+                                        .arg(lane.info.name)
+                                        .arg(lane.info.connection)
+                                        .arg(lane.info.connections)
+                                        .arg(lane.info.lane)
+                                        .arg(k + 1)
+                                        .arg(p.distance, 0, 'f', 4)
+                                        .arg(p.netB, p.pair)
+                                        .arg(hopLayer)
+                                        .arg(p.required, 0, 'f', 4);
+                    }
                 }
             }
         }
@@ -948,30 +987,47 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
         if (!lane.changesLayer())
             continue;
         ++rep.measuredVias;
-        bool fits = true;
+        bool blocked = false;
+        // PCB-POURS-D — a barrel whose obstacles are only carveable pours is not a
+        // refusal either: the fill it lands in is cut at the clearance the rules ask.
+        bool poursOnly = true;
+        QStringList viaRefusals;
         for (const int layer : {std::min(options.layer, lane.toLayer),
                                 std::max(options.layer, lane.toLayer)}) {
             const ClearanceProbe p = probeVia(doc, lane.viaPoint, lane.info.viaDiameter,
                                               lane.info.name, layer, classes, rules, matrix);
             if (!(p.measured && p.margin < -kDrcEps))
                 continue;
-            fits = false;
-            if (refusals.size() < 12) {
-                refusals << QStringLiteral("NET %1, connection %2 of %3: the via of the lane does "
-                                           "not fit at guide point %4 — %5 mm to net %6 (%7) on "
-                                           "layer %8, %9 mm required by the rules")
-                                .arg(lane.info.name)
-                                .arg(lane.info.connection)
-                                .arg(lane.info.connections)
-                                .arg(lane.changeAt + 1)
-                                .arg(p.distance, 0, 'f', 4)
-                                .arg(p.netB, p.pair)
-                                .arg(layer)
-                                .arg(p.required, 0, 'f', 4);
-            }
+            blocked = true;
+            QString why;
+            if (poursOnly
+                && !allCarveablePours(doc, blockingDisk(doc, lane.viaPoint, lane.info.viaDiameter,
+                                                        lane.info.name, layer, classes, rules,
+                                                        matrix),
+                                      why))
+                poursOnly = false;
+            viaRefusals << QStringLiteral("NET %1, connection %2 of %3: the via of the lane does "
+                                          "not fit at guide point %4 — %5 mm to net %6 (%7) on "
+                                          "layer %8, %9 mm required by the rules")
+                               .arg(lane.info.name)
+                               .arg(lane.info.connection)
+                               .arg(lane.info.connections)
+                               .arg(lane.changeAt + 1)
+                               .arg(p.distance, 0, 'f', 4)
+                               .arg(p.netB, p.pair)
+                               .arg(layer)
+                               .arg(p.required, 0, 'f', 4);
         }
-        if (!fits)
-            ++rep.refusedVias;
+        if (!blocked)
+            continue;
+        if (poursOnly) {
+            ++rep.pourVias;
+            continue;
+        }
+        ++rep.refusedVias;
+        for (const QString& line : viaRefusals)
+            if (refusals.size() < 12)
+                refusals << line;
     }
     if ((rep.refusedHops > 0 || rep.refusedVias > 0) && options.mode == ConflictMode::Stop) {
         const QString barrels =
@@ -1030,6 +1086,10 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                 lane.info.ids.push_back(id);
                 rep.created.push_back(id);
             }
+            if (ls.carved) {
+                ++rep.carveHops;
+                rep.carvedArea += ls.carvedArea;
+            }
             lane.info.segments += int(ls.ids.size());
             lane.info.length += ls.length;
             ++rep.segments;
@@ -1056,6 +1116,10 @@ ActiveRouteReport activeRoute(Document& doc, const ActiveRouteOptions& options,
                 lane.info.viaIds.push_back(vp.id);
                 rep.vias += 1;
                 rep.viasCreated.push_back(vp.id);
+                if (vp.carved) {
+                    ++rep.carveVias;
+                    rep.carvedArea += vp.carvedArea;
+                }
             }
         }
         if (!complete) {
@@ -1179,6 +1243,33 @@ QString activeRouteToText(const ActiveRouteReport& r, const QString& source)
                .arg(r.bundleWidth, 0, 'f', 4)
                .arg(r.measuredHops)
                .arg(r.refusedHops);
+    // PCB-POURS-D — what the corridor will CARVE. Printed only when there is
+    // something to carve, so a corridor that meets no pour keeps exactly the report
+    // it printed before this card.
+    if (r.pourHops > 0 || r.pourVias > 0) {
+        QStringList what;
+        if (r.pourHops > 0)
+            what << QStringLiteral("%1 hop(s)").arg(r.pourHops);
+        if (r.pourVias > 0)
+            what << QStringLiteral("%1 barrel(s)").arg(r.pourVias);
+        out << QStringLiteral("  pour        %1 of this bundle cross a pour that can be carved — "
+                              "the fill stops at the clearance the rules ask, exactly as it does "
+                              "under one track")
+                   .arg(what.join(QStringLiteral(" and ")));
+    }
+    // What the WRITE pass actually took out of the board. Printed only when something
+    // was carved, so a corridor that meets no pour keeps the report it printed before.
+    if (r.carveHops > 0 || r.carveVias > 0) {
+        QStringList what;
+        if (r.carveHops > 0)
+            what << QStringLiteral("%1 hop(s)").arg(r.carveHops);
+        if (r.carveVias > 0)
+            what << QStringLiteral("%1 barrel(s)").arg(r.carveVias);
+        out << QStringLiteral("  carve       %1 cut the fill: %2 mm² of copper taken out, "
+                              "0 carve(s) refused")
+                   .arg(what.join(QStringLiteral(" and ")))
+                   .arg(r.carvedArea, 0, 'f', 4);
+    }
     // PCB-M8v — the barrels, printed only when the bundle asked for a layer change
     // so a one-layer bundle keeps exactly the report it printed before.
     if (r.measuredVias > 0 || r.vias > 0)

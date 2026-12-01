@@ -285,12 +285,30 @@ struct ActiveRouteReport {
     double guideLength = 0.0;   // mm
     int measuredHops = 0;       // probe calls of the MEASURE pass
     int refusedHops = 0;        // of those, the ones that answered "too close"
+    // PCB-POURS-D — of the hops that answered "too close", the ones whose obstacle is
+    // only a POUR: those are not refusals, they are hops the write pass CARVES (the
+    // fill stops at the clearance the rules ask, exactly as it does under one track).
+    // Counted in the MEASURE pass so the report can say how much of the corridor is
+    // a carve before anything is written.
+    int pourHops = 0;
     // The barrels: how many were measured BEFORE anything was written, how many
     // of those did not fit (a named refusal, nothing written), and how many were
     // actually placed. `vias` == the number of lanes that asked for a change.
     int measuredVias = 0;
     int refusedVias = 0;
     int vias = 0;
+    // PCB-POURS-D — the barrels (and the carveable hops above) will be CARVED, not
+    // refused: a pour is copper that stops where other copper starts, so a barrel
+    // landing in one cuts the fill at the clearance the rules ask.
+    int pourVias = 0;
+
+    // PCB-POURS-D — what the WRITE pass actually carved: how many hops and barrels
+    // cut a fill, and how much copper that took off the board (mm²). A carve that is
+    // not counted is a carve nobody can audit, and the card that asked for it asked
+    // for the COST of that copper, not just for the route to go through.
+    int carveHops = 0;
+    int carveVias = 0;
+    double carvedArea = 0.0;
     int glossSkipped = 0; // lanes left unglossed because a barrel is nailed to a node
 
     // The MEASURE pass and the WRITE pass disagreeing is a bug; it is counted.

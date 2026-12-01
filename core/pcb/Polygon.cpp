@@ -1982,12 +1982,39 @@ CarveReport carvePoursAround(Document& doc, const ZoneRules& rules, EntityId too
                                    "document");
         return rep;
     }
+    // A BARREL IS COPPER ON EVERY LAYER IT JOINS (PCB-POURS-D). A via is drawn once,
+    // on the layer it starts from, but its annulus exists on both layers it joins
+    // (`pcb.via_layers`, the same field the DRC and the Gerber projector read). Carving
+    // it out of the top fill alone left its bottom annulus sitting inside the pour it
+    // lands in — measured: ONE violation `via@NetD10_2 vs pour hole Z2 on layer 32` at
+    // 0.0000 mm, on the dive state of `scripts/pcb-activeroute-proof.sh`.
+    std::vector<int> toolLayers{tool->layer};
+    if (tool->role == QLatin1String("via")) {
+        const Entity* te = doc.entity(tool->id);
+        const QStringList lr =
+            te ? te->extra().value(QStringLiteral("pcb.via_layers")).toString().split(
+                     QLatin1Char('-'))
+               : QStringList();
+        if (lr.size() == 2) {
+            const int a = lr.at(0).toInt();
+            const int b = lr.at(1).toInt();
+            if (isCopperLayer(a) && isCopperLayer(b) && a != b) {
+                toolLayers.clear();
+                for (int layer = std::min(a, b); layer <= std::max(a, b); ++layer)
+                    if (isCopperLayer(layer))
+                        toolLayers.push_back(layer);
+            }
+        }
+    }
     for (const QString& zone : zoneNames(doc)) {
         const QString znet = zoneNet(doc, zone);
         const int zlayer = zoneLayer(doc, zone);
         if (znet.isEmpty() || znet == tool->net)
             continue; // same-net copper is a connection, not a clearance question
-        const bool shared = tool->layer == zlayer || tool->layer == 74 || zlayer == 74;
+        bool shared = zlayer == 74;
+        for (const int layer : toolLayers)
+            if (layer == zlayer || layer == 74)
+                shared = true;
         if (!shared)
             continue;
         const Ring contour = zoneContour(doc, zone);

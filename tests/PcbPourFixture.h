@@ -11,10 +11,12 @@
 //
 // The reference boards' GND pours are the FILE'S FILL (the Regions6 copper a
 // .PcbDoc states). Since PCBDRC measures a pour as copper, on its boundary
-// (core/pcb/Drc.h), any new copper laid inside that fill is copper inside
-// copper: the routing probe and the gloss refuse it BY NAME, and PCBDRC reports
-// it — which is the card's whole subject, measured in tests/test_pcb_design.cpp
-// ("a pour 0.05 mm from foreign copper produces a named violation").
+// (core/pcb/Drc.h), a new object laid inside that fill is copper inside copper:
+// the probe of a case that is not about pours reads a pour as the closest object
+// and the case stops measuring the mechanism it was written for. (Since
+// PCB-POURS-D a route and a gloss CARVE a pour they cross — a hop whose obstacles
+// are only pours is laid and the fill is cut, `pcb/Polygon.h` — but a case that
+// proves a mechanism is still clearer on a board with no fill at all.)
 //
 // A case that proves a MECHANISM (routing, gloss, the ratsnest, the net index,
 // CROSS, push-and-shove, ACTIVEROUTE) is about copper on a board, not about the

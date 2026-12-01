@@ -113,11 +113,27 @@ has  "route: PCBDRC 0 violation before AND after" "$tmp/2.json" \
      "DRC         0 violation(s) before → 0 after"
 has  "route: ONE transaction, a single UNDO for the whole bundle" "$tmp/2.json" \
      "one transaction 'ACTIVEROUTE': a single UNDO restores the whole bundle"
-has  "route: the journal gained exactly one step" "$tmp/2.json" "journal     4 → 5 step(s)"
-has  "route: 6 track(s), 3 corner(s) after — the same shape as Altium's" "$tmp/2.json" \
-     "after       6 track(s), 3 corner(s)"
-has  "route: the gloss straightened the lanes and refused nothing" "$tmp/2.json" \
-     "gloss       0 merge(s), 3 straightening(s)"
+has  "route: the journal gained exactly one step" "$tmp/2.json" "journal     3 → 4 step(s)"
+# PCB-POURS-D — the corridor crosses the GND pour `Z1`, and every hop of it is now
+# CARVED instead of refused: the fill stops at the 0.1016 mm the Clearance rule asks,
+# which is the copper a re-pour would leave at that spot. The cost is measured, not
+# claimed: 2.8177 mm² of copper for the whole bundle (12.2 mm of 0.2000 mm track, i.e.
+# 0.2309 mm² per millimetre of copper — the same order as the ONE-track reference of
+# tests/test_pcb_route.cpp:1302, 0.6239 mm² for its 3 mm segment crossing Z1's edge).
+has  "route: the six pour-blocked hops are CARVED, not refused (0.1016 mm asked)" "$tmp/2.json" \
+     "pour        6 hop(s) of this bundle cross a pour that can be carved"
+has  "route: the carve is COUNTED — 4 hops cut 2.8177 mm² out of the fill" "$tmp/2.json" \
+     "carve       4 hop(s) cut the fill: 2.8177 mm² of copper taken out, 0 carve(s) refused"
+# The GLOSS does not carve: its chord guardrail refuses one of the three corners
+# because the chord would enter the fill, and that is on purpose — the .PcbDoc writer
+# carries `Regions6` unchanged, so a chord carved into the pour would come back as
+# copper INSIDE the pour the next time the board is opened (named gap, PCB-POURS-EXPORT).
+# The bundle is therefore 7 segments with the same 3 corners, 0.16 mm longer than a
+# gloss that could carve — and the report says which corner, and why.
+has  "route: the gloss straightened TWO lanes and refused the chord that enters the fill" \
+     "$tmp/2.json" "gloss       0 merge(s), 2 straightening(s), 0.1582 mm saved, 2 refusal(s) (clearance 0, pour 2"
+has  "route: 7 track(s), 3 corner(s) after — one corner the gloss may not cut" "$tmp/2.json" \
+     "after       7 track(s), 3 corner(s)"
 python3 -c 'import json,sys,re
 d=json.load(open(sys.argv[1]));t="\n".join(d["result"]["messages"])
 m=re.search(r"after       \d+ track\(s\), \d+ corner\(s\), ([0-9.]+) mm",t)
@@ -139,7 +155,7 @@ has  "islands: the gesture PLANS both connections (it used to refuse the net by 
 has  "islands: the refusal is NAMED — net, connection, obstacle and both distances" \
      "$tmp/3.json" "NET NetD10_3, connection 1 of 2 (lane 0) hop 3: 0.0000 mm to net NetD10_4"
 has  "islands: STOP wrote nothing and journaled nothing — the board is intact" \
-     "$tmp/3.json" "journal     2 → 2 step(s)"
+     "$tmp/3.json" "journal     1 → 1 step(s)"
 has  "islands: the document digest did not move" "$tmp/3.json" \
      "unchanged — nothing was journaled"
 
@@ -191,7 +207,7 @@ count_is "chain: the second link is numbered 2/2" "$tmp/4.json" "NetPIC24F_17   
 count_is "chain: both lanes are connected (ratsnest edge = 0)" "$tmp/4.json" "· connected" 4
 has  "chain: PCBDRC 0 violation before AND after" "$tmp/4.json" \
      "DRC         0 violation(s) before → 0 after"
-has  "chain: the journal gained exactly one step" "$tmp/4.json" "journal     2 → 3 step(s)"
+has  "chain: the journal gained exactly one step" "$tmp/4.json" "journal     1 → 2 step(s)"
 has  "chain: the net leaves the ratsnest empty after the gesture" "$tmp/4.json" \
      "edges=0  (complete)"
 python3 - "$tmp/4.json" <<'PY'
@@ -242,6 +258,12 @@ count_is "dive: the ratsnest leaves nothing missing on the three nets" "$tmp/5.j
      "edges=0  (complete)" 3
 has  "dive: DRC 0 before AND after, with the barrels measured on both layers" "$tmp/5.json" \
      "DRC         0 violation(s) before → 0 after"
+# PCB-POURS-D — a barrel is copper on BOTH layers it joins, so the fill it lands in is
+# cut on both: 2 hops and 1 barrel, 0.9946 mm². Before that, the carve only saw the
+# layer the barrel STARTS from and left its bottom annulus inside `Z2` — measured:
+# exactly one violation, `via@NetD10_2 vs pour hole Z2 on layer 32` at 0.0000 mm.
+has  "dive: the barrel and the hops around it carve BOTH pours, 0.9946 mm²" "$tmp/5.json" \
+     "carve       2 hop(s) and 1 barrel(s) cut the fill: 0.9946 mm² of copper taken out"
 has  "dive: the pitch at the change is the BARREL's, not the track's" "$tmp/5.json" \
      "the pitch is the BARREL's, not the track's — 0.5516 mm apart at guide point 2"
 has  "dive: a lane carrying a barrel is NOT glossed, and the report says so" "$tmp/5.json" \
@@ -305,7 +327,7 @@ has  "round trip: the written board still passes the DRC, barrels on both layers
     --exec "ACTIVEROUTE $BUNDLE GUIDE $DIVE_GUIDE LAYER 1 CHANGE NetD10_2 32 AT 3" >"$tmp/5c.json" 2>&1
 has  "refusal: a change at the lane's own end is named, not drawn" "$tmp/5c.json" \
      "outside the stretch this lane runs"
-has  "refusal: nothing was journaled" "$tmp/5c.json" "journal     4 → 4 step(s)"
+has  "refusal: nothing was journaled" "$tmp/5c.json" "journal     3 → 3 step(s)"
 
 # ------------------------------------- 6. THE BOARD'S OWN VIA SIZES (issue #16)
 # The board carries 113 barrels in THREE sizes (0.4064 mm x49, 0.5000 x36, 0.6000
@@ -332,7 +354,7 @@ for size in 0.4064 0.5000 0.6000; do
     has  "size $size: the DRC stays at 0, barrels measured on both layers" "$tmp/6-$size.json" \
          "DRC         0 violation(s) before → 0 after"
     has  "size $size: one transaction, one journal step" "$tmp/6-$size.json" \
-         "journal     4 → 5 step(s)"
+         "journal     3 → 4 step(s)"
 done
 # The barrel's size is what the PITCH is computed from — three sizes, three pitches,
 # each the number the rules imply (size/2 + 0.1016 clearance + 0.1000 half-track).
@@ -357,7 +379,7 @@ for bad in 0.2000 8.0; do
     has  "refusal $bad: nothing was journaled" "$tmp/6-no-$bad.json" \
          "unchanged — nothing was journaled"
     has  "refusal $bad: the journal does not move" "$tmp/6-no-$bad.json" \
-         "journal     4 → 4 step(s)"
+         "journal     3 → 3 step(s)"
 done
 has "refusal 0.2000: the drill is what refuses it — a barrel with no wall" \
     "$tmp/6-no-0.2000.json" "does not exceed the RoutingVias rule's HOLEWIDTH (0.3000 mm)"

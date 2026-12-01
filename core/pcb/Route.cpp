@@ -574,19 +574,40 @@ ViaPlacement placeVia(Document& doc, const Vec2d& p, const QString& net, int fro
     }
     // The barrel's copper exists on BOTH layers it joins, so both are measured —
     // with the same probe the DRC and the next route will apply.
+    //
+    // A POUR IS NOT A WALL FOR A BARREL EITHER (PCB-POURS-D). A barrel is copper
+    // on every layer it crosses, so the fill it lands in stops at the clearance the
+    // rules ask — exactly as it does under a new track (PCB-POURS-C). Every other
+    // obstacle refuses the barrel by name, and nothing is written. The whole check
+    // runs before the copper is placed, so a refusal still writes nothing.
+    bool carve = false;
     for (const int layer : {lo, hi}) {
         const ClearanceProbe probe = probeVia(doc, p, style.diameter, net, layer, classes, rules,
                                               matrix);
-        if (probe.measured && probe.margin < -kDrcEps && !force) {
-            out.detail = QStringLiteral("refused: the barrel would leave %1 mm to net %2 (%3), "
-                                        "%4 mm required on layer %5")
-                             .arg(probe.distance, 0, 'f', 4)
-                             .arg(probe.netB)
-                             .arg(probe.pair)
-                             .arg(probe.required, 0, 'f', 4)
-                             .arg(layer);
-            return out;
+        if (force || !(probe.measured && probe.margin < -kDrcEps))
+            continue;
+        for (const BlockingCopper& bc : blockingDisk(doc, p, style.diameter, net, layer, classes,
+                                                     rules, matrix)) {
+            if (bc.margin >= -kDrcEps)
+                break; // sorted by margin: past the first one that fits, nothing blocks
+            const bool pour =
+                bc.role == QLatin1String("region") || bc.role == QLatin1String("region_hole");
+            QString why;
+            if (!pour || !pcb::pourCanBeCarved(doc, bc.id, &why)) {
+                out.detail = QStringLiteral("refused: the barrel would leave %1 mm to net %2 (%3), "
+                                            "%4 mm required on layer %5 — %6 is not a carveable "
+                                            "pour, so the barrel cannot pass it%7")
+                                 .arg(bc.distance, 0, 'f', 4)
+                                 .arg(bc.net)
+                                 .arg(bc.pair)
+                                 .arg(bc.required, 0, 'f', 4)
+                                 .arg(layer)
+                                 .arg(bc.label)
+                                 .arg(pour ? QStringLiteral(" (%1)").arg(why) : QString());
+                return out;
+            }
         }
+        carve = true;
     }
     auto circle = std::make_unique<CircleEntity>(p, style.diameter / 2.0);
     circle->setLayerId(ensureBoardLayer(doc, lo));
@@ -606,6 +627,54 @@ ViaPlacement placeVia(Document& doc, const Vec2d& p, const QString& net, int fro
                      .arg(hi)
                      .arg(p.x, 0, 'f', 3)
                      .arg(p.y, 0, 'f', 3);
+    if (!carve)
+        return out;
+    // The carve, then the guardrail ARMED AGAIN on the board it leaves: the fill no
+    // longer hides a violation on either layer, and nothing else may be violated.
+    pcb::ZoneRules zr;
+    zr.classes = classes;
+    zr.rules = rules;
+    zr.matrix = matrix;
+    const pcb::CarveReport carved = pcb::carvePoursAround(doc, zr, out.id);
+    QString why = carved.error;
+    if (carved.ok) {
+        bool stillBlocked = false;
+        for (const int layer : {lo, hi}) {
+            const ClearanceProbe after = probeVia(doc, p, style.diameter, net, layer, classes,
+                                                  rules, matrix);
+            if (after.measured && after.margin < -kDrcEps) {
+                stillBlocked = true;
+                why = QStringLiteral("refused: after the carve the barrel would still leave %1 mm "
+                                     "to net %2 (%3), %4 mm required on layer %5 — %6 is still in "
+                                     "the way")
+                          .arg(after.distance, 0, 'f', 4)
+                          .arg(after.netB)
+                          .arg(after.pair)
+                          .arg(after.required, 0, 'f', 4)
+                          .arg(layer)
+                          .arg(after.labelB);
+                break;
+            }
+        }
+        if (!stillBlocked) {
+            if (!carved.messages.isEmpty())
+                out.detail += QStringLiteral(" · %1").arg(carved.messages.join(QStringLiteral(" · ")));
+            out.carved = true;
+            out.carvedArea = carved.removed;
+            return out;
+        }
+        if (!carved.messages.isEmpty())
+            why += QStringLiteral(" (%1)").arg(carved.messages.join(QStringLiteral(" · ")));
+    }
+    // The barrel does not survive: take it back AND put the pour back exactly as it
+    // was. A refused barrel writes NOTHING, carves included.
+    doc.removeEntity(out.id);
+    pcb::restoreCarves(doc, carved);
+    out.id = kInvalidEntityId;
+    out.accepted = false;
+    out.diameter = 0.0;
+    out.hole = 0.0;
+    out.detail = why;
     return out;
 }
 
@@ -690,6 +759,7 @@ SegmentPlacement placeSegment(Document& doc, const Vec2d& a, const Vec2d& b, dou
                                                       rules, matrix);
             if (!(after.measured && after.margin < -kDrcEps)) {
                 out.carved = true;
+                out.carvedArea = carved.removed;
                 out.detail = carved.messages.join(QStringLiteral(" · "));
                 return out;
             }
@@ -844,6 +914,10 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
             out.ids.push_back(sp.id);
             out.length = (b - a).length();
             out.ignored = forced && blockedBy(sp.probe);
+            // PCB-POURS-D — the carve a pour cost is carried back, so the gesture
+            // can say what it took out of the board instead of only that it passed.
+            out.carved = sp.carved;
+            out.carvedArea = sp.carvedArea;
         }
         return out;
     };
@@ -874,6 +948,27 @@ LaidSegment placeSegmentInMode(Document& doc, const Vec2d& a, const Vec2d& b, do
                          .arg(out.probe.required, 0, 'f', 4);
         return out;
     }
+
+    // A POUR IS NOT A TRACK TO PUSH (PCB-POURS-D). The fill is copper that stops
+    // where other copper starts: it is not displaced, it is CARVED — `placeSegment`
+    // already does exactly that, re-measures the candidate on the board the carve
+    // leaves, and puts the fill back if the copper does not survive. So a hop whose
+    // only obstacles are carveable pours goes straight to that path in EVERY mode,
+    // and the negotiation below never sees a pour it would have to refuse by
+    // contract. A hop that also meets a track or a pad keeps the negotiating path
+    // unchanged (and is still refused by name where a pour is among its obstacles).
+    bool poursOnly = true;
+    for (const BlockingCopper& bk : inTheWay) {
+        const bool pour =
+            bk.role == QLatin1String("region") || bk.role == QLatin1String("region_hole");
+        QString why;
+        if (!pour || !pcb::pourCanBeCarved(doc, bk.id, &why)) {
+            poursOnly = false;
+            break;
+        }
+    }
+    if (poursOnly)
+        return writePlain(false);
 
     if (mode == ConflictMode::Walkaround) {
         // ---- WALKAROUND: a lateral dogleg around the whole blocking set, on the
