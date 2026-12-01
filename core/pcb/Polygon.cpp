@@ -348,7 +348,7 @@ struct Item {
     QString net;
     QString role;
     QString label; // "pad C101.1 of net +3V3"
-    QString zone;  // pcb.zone tag; empty for an imported pour
+    QString zone;  // pcb.zone tag; empty for a pour filed under no name
     int layer = 0;
 
     struct Piece {
@@ -616,6 +616,21 @@ std::vector<ZoneEntity> zoneEntityList(const Document& doc, const QString& zone)
         out.push_back(ZoneEntity{id, e->extra().value(kRole).toString(), entityRing(*e)});
     }
     return out;
+}
+
+// The refusal an imported pour answers when someone tries to drag its outline:
+// the outline is ours to read and to name, but its copper is the file's — moving
+// a vertex without recomputing the fill would leave the two disagreeing, and
+// recomputing it would replace copper the CAM reference already agrees with.
+QString importedRefusal(const QString& zone)
+{
+    return QStringLiteral("zone %1 is a pour imported from the file: its outline is read from the "
+                          ".PcbDoc's Polygons6 record, but its FILL is the Regions6 copper the "
+                          "file states and is not recomputed here. Moving a vertex would leave "
+                          "outline and fill disagreeing (and recomputing the fill would move "
+                          "copper the CAM reference already agrees with) — this pour is named and "
+                          "measured, not edited")
+        .arg(zone);
 }
 
 // The fill, written as the entities a pour already is. `changed` says whether
@@ -1052,9 +1067,14 @@ ZoneReport moveVertex(Document& doc, const ZoneRules& rules, const QString& zone
                         .arg(zone)
                         .arg(zoneEntityList(doc, zone).empty()
                                  ? QStringLiteral(" (no such zone)")
-                                 : QStringLiteral(" (an imported pour keeps its outline in the "
-                                                  ".PcbDoc's Polygons6 record, which this document "
-                                                  "does not carry)"));
+                                 : QStringLiteral(" (its .PcbDoc record stated no ring of straight "
+                                                  "lines this document can carry, so the fill is "
+                                                  "kept as the file states it)"));
+        rep.digestAfter = netGeometryDigest(doc, net);
+        return rep;
+    }
+    if (zoneIsImported(doc, zone)) {
+        rep.error = importedRefusal(zone);
         rep.digestAfter = netGeometryDigest(doc, net);
         return rep;
     }
@@ -1085,6 +1105,11 @@ ZoneReport insertVertex(Document& doc, const ZoneRules& rules, const QString& zo
         rep.digestAfter = netGeometryDigest(doc, net);
         return rep;
     }
+    if (zoneIsImported(doc, zone)) {
+        rep.error = importedRefusal(zone);
+        rep.digestAfter = netGeometryDigest(doc, net);
+        return rep;
+    }
     if (after < -1 || after >= int(contour.size())) {
         rep.error = QStringLiteral("zone %1: INSERT wants the vertex to insert after (-1 = at the "
                                    "end), got %2")
@@ -1108,6 +1133,11 @@ ZoneReport removeVertex(Document& doc, const ZoneRules& rules, const QString& zo
     const int layer = zoneLayer(doc, zone);
     if (contour.empty()) {
         rep.error = QStringLiteral("zone %1 has no contour to edit").arg(zone);
+        rep.digestAfter = netGeometryDigest(doc, net);
+        return rep;
+    }
+    if (zoneIsImported(doc, zone)) {
+        rep.error = importedRefusal(zone);
         rep.digestAfter = netGeometryDigest(doc, net);
         return rep;
     }
@@ -1138,6 +1168,22 @@ ZoneReport rebuildZone(Document& doc, const ZoneRules& rules, const QString& zon
     const Ring contour = zoneContour(doc, zone);
     const QString net = zoneNet(doc, zone);
     const int layer = zoneLayer(doc, zone);
+    if (zoneIsImported(doc, zone)) {
+        // Nothing is wrong here: the pour is named and its outline is known, but
+        // its copper is the file's. Saying "kept" is the answer REBUILD gives.
+        rep.ok = true;
+        rep.changed = false;
+        rep.net = net;
+        rep.layer = layer;
+        rep.contourVertices = int(contour.size());
+        rep.contourArea = std::fabs(signedArea(contour));
+        rep.digestBefore = netGeometryDigest(doc, net);
+        rep.digestAfter = rep.digestBefore;
+        rep.messages << QStringLiteral("fill kept as the file states it (Regions6): replayed from "
+                                       "the outline it would move copper the CAM reference already "
+                                       "agrees with");
+        return rep;
+    }
     if (contour.empty()) {
         rep.error = QStringLiteral("zone %1 has no contour — its fill is the file's own and is kept "
                                    "as it stands")
@@ -1153,10 +1199,19 @@ RebuildReport rebuildZones(Document& doc, const ZoneRules& rules, const QString&
     RebuildReport out;
     const QStringList names = zoneNames(doc);
     QSet<QString> netsSeen;
+    QStringList importedNamedZones;
     for (const QString& zone : names) {
         const QString zoneNetName = zoneNet(doc, zone);
         if (!net.isEmpty() && zoneNetName != net)
             continue;
+        if (zoneIsImported(doc, zone)) {
+            // Named, outlined, measured — and NOT recomputed: its copper is the
+            // file's, and a replayed fill would move a board the CAM reference
+            // already agrees with.
+            ++out.importedNamed;
+            importedNamedZones << zone;
+            continue;
+        }
         netsSeen.insert(zoneNetName);
         const ZoneReport rep = rebuildZone(doc, rules, zone);
         ++out.zones;
@@ -1175,12 +1230,22 @@ RebuildReport rebuildZones(Document& doc, const ZoneRules& rules, const QString&
         for (const QString& m : rep.messages)
             out.messages << QStringLiteral("%1: %2").arg(zone, m);
     }
+    if (out.importedNamed > 0) {
+        out.messages << QStringLiteral("%1 imported pour zone(s) (%2) keep the fill their file "
+                                       "states (Regions6). Their outline IS read now — from the "
+                                       ".PcbDoc's Polygons6 record — so they can be named, listed "
+                                       "and measured; REBUILD still does not replay the fill, "
+                                       "because a recomputed fill would move copper the CAM "
+                                       "reference already agrees with")
+                            .arg(out.importedNamed)
+                            .arg(importedNamedZones.join(QLatin1Char(' ')));
+    }
     out.importedKept = importedPourCount(doc, net);
     if (out.importedKept > 0) {
         out.messages << QStringLiteral("%1 imported pour(s) keep the fill their file states "
-                                       "(Regions6): their outline lives in Polygons6, which this "
-                                       "document does not carry, so replaying the fill would be a "
-                                       "guess — REBUILD does not touch them")
+                                       "(Regions6) and carry no outline in this document — their "
+                                       "Polygons6 record stated no ring of straight lines this "
+                                       "reader can carry, so REBUILD does not touch them")
                             .arg(out.importedKept);
     }
 
@@ -1264,6 +1329,17 @@ QString zoneNet(const Document& doc, const QString& zone)
         return e->extra().value(kNet).toString();
     }
     return QString();
+}
+
+bool zoneIsImported(const Document& doc, const QString& zone)
+{
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e || e->extra().value(kZone).toString() != zone)
+            continue;
+        return e->extra().value(QStringLiteral("pcb.zone.imported")).toBool();
+    }
+    return false;
 }
 
 int importedPourCount(const Document& doc, const QString& net)

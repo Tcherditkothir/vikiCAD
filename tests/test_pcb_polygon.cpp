@@ -638,7 +638,8 @@ TEST_CASE("PCBPOLY MOVE without a point arms the gesture and paints the edited c
 
 // ------------------------------------------------------- imported pours stay put
 
-TEST_CASE("pcb polygon: an imported pour keeps the fill its file states", "[pcb][polygon][ref]")
+TEST_CASE("pcb polygon: an imported pour is named and outlined, its fill is the file's",
+          "[pcb][polygon][ref]")
 {
     if (!QFileInfo::exists(pcbRef("S5M0PCBA1")))
         SKIP("S5M0PCBA1.PcbDoc absent (the reference kits live outside the repository)");
@@ -647,15 +648,21 @@ TEST_CASE("pcb polygon: an imported pour keeps the fill its file states", "[pcb]
     REQUIRE(imp.ok);
     Document doc = std::move(*imp.document);
 
-    // The board's pours are all imported: nothing here has a contour, so nothing
-    // here claims to be editable.
+    // Since A4 the two poured zones are READ (outline from Polygons6) and NAMED.
+    // That is a name, not an ownership claim: their copper is still the file's,
+    // which is exactly what `zoneIsImported` answers — and what `importedPourCount`
+    // no longer counts (they have a name now). The five net-less Regions6
+    // drawings of the mechanical layers stay unnamed, with no outline at all.
+    CHECK(pcb::zoneNames(doc) == QStringList{QStringLiteral("Z1"), QStringLiteral("Z2")});
+    CHECK(pcb::zoneIsImported(doc, QStringLiteral("Z1")));
+    CHECK(pcb::zoneIsImported(doc, QStringLiteral("Z2")));
+    CHECK(pcb::zoneContour(doc, QStringLiteral("Z1")).size() == 12);
     const int imported = pcb::importedPourCount(doc);
-    CHECK(imported > 0);
-    CHECK(pcb::zoneNames(doc).isEmpty());
-    CHECK(pcb::importedPourCount(doc, QStringLiteral("GND")) > 0);
+    CHECK(imported == 5); // the mechanical drawings; the GND pours are named now
+    CHECK(pcb::importedPourCount(doc, QStringLiteral("GND")) == 0);
 
-    // REBUILD on the whole board: no zone to rewrite, every pour named as kept, and
-    // not a byte of geometry moves.
+    // REBUILD on the whole board: no zone this module owns, both imported pours
+    // named as kept WITH their outline read, and not a byte of geometry moves.
     const QString docDigest = queryjson::documentDigest(doc);
     QHash<QString, QString> before;
     for (const QString& net : pcb::netNames(doc))
@@ -667,16 +674,33 @@ TEST_CASE("pcb polygon: an imported pour keeps the fill its file states", "[pcb]
     doc.beginTransaction(QStringLiteral("REBUILD"));
     const pcb::RebuildReport rep = pcb::rebuildZones(doc, rules);
     doc.rollbackTransaction(); // nothing moved, by design
-    CHECK(rep.zones == 0);
+    CHECK(rep.zones == 0);       // nothing this module owns
     CHECK(rep.rebuilt == 0);
+    CHECK(rep.importedNamed == 2);
     CHECK(rep.importedKept == imported);
-    CHECK(rep.messages.join(QLatin1Char(' ')).contains(QStringLiteral("keep the fill their file states")));
+    const QString join = rep.messages.join(QLatin1Char(' '));
+    CHECK(join.contains(QStringLiteral("keep the fill their file states")));
+    // The old message said the outline lived in Polygons6 "which this document
+    // does not carry". It does carry it now, and the report has to say so.
+    CHECK(join.contains(QStringLiteral("Their outline IS read now")));
+    CHECK_FALSE(join.contains(QStringLiteral("which this document does not carry")));
     CHECK(queryjson::documentDigest(doc) == docDigest);
     for (auto it = before.begin(); it != before.end(); ++it)
         CHECK(pcb::netGeometryDigest(doc, it.key()) == it.value());
 
-    // Editing an imported pour is refused by name, not attempted.
-    const pcb::ZoneReport edited = pcb::moveVertex(doc, rules, QStringLiteral("Z1"), 0, {0.0, 0.0});
-    CHECK_FALSE(edited.ok);
+    // Editing an imported pour is refused by name, not attempted — and the
+    // refusal says WHY (the fill is the file's, and the two must not diverge).
+    for (int verb = 0; verb < 3; ++verb) {
+        pcb::ZoneReport edited;
+        if (verb == 0)
+            edited = pcb::moveVertex(doc, rules, QStringLiteral("Z1"), 0, {0.0, 0.0});
+        else if (verb == 1)
+            edited = pcb::insertVertex(doc, rules, QStringLiteral("Z1"), 0, {0.0, 0.0});
+        else
+            edited = pcb::removeVertex(doc, rules, QStringLiteral("Z1"), 0);
+        CHECK_FALSE(edited.ok);
+        CHECK(edited.error.contains(QStringLiteral("pour imported from the file")));
+        CHECK(edited.error.contains(QStringLiteral("not recomputed here")));
+    }
     CHECK(queryjson::documentDigest(doc) == docDigest);
 }

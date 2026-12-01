@@ -4,6 +4,39 @@ Log continu des erreurs commises, impasses, et leçons techniques. Ajouter au fi
 
 ---
 
+## 2026-11-30 — un message qui dit « ce document ne porte pas X » est une affirmation datée
+
+- **Leçon (le mensonge qui survit à son motif)** : trois messages justifiaient
+  une limite par « their outline lives in Polygons6, which this document does
+  not carry » — un fait vrai *avant* A4, faux dès que le lecteur l'a lu. Un
+  message de refus est un **contrat daté** : quand la capacité arrive, il faut
+  le chercher partout (`rebuildZones`, le verbe `PCBPOLY`, la note `Polygons6`
+  du writer). Le troisième n'a été trouvé qu'en **lisant la sortie réelle** de
+  l'export après le correctif — pas en relisant le diff. Corollaire : une carte
+  qui dit « corrige le message de X et Y » a presque toujours un Z ; le chercher
+  par la **phrase**, pas par le fichier.
+- **Leçon (le sommet qui ferme un ring de fichier n'est pas un sommet)** : un
+  record Altium écrit le dernier point égal au premier (13 valeurs → 12
+  sommets). Un `Ring` de vikiCAD ne répète pas son premier point, donc le
+  lecteur doit **jeter** ce doublon (tolérance 1 nm) : le garder donne une arête
+  dégénérée et un test qui compte 13 là où la géométrie en a 12. La preuve est
+  une assertion sur la TAILLE plus « aucun autre sommet n'égale le premier ».
+- **Leçon (`netGeometryDigest` hache l'entité entière, tags compris)** : son
+  commentaire disait « ids, draw order and tags left out » — faux, le code hache
+  `e->toJson()`, et les extras y sont (`Entity::toJson` les copie d'abord). Un
+  digest épinglé dans un test (`test_pcb_padstack.cpp`) a donc bougé pour trois
+  tags ajoutés (`6d380550…` → `2b0e26e6…`) sans qu'une seule coordonnée change.
+  Quand une épingle bouge sans géométrie, mesurer **ce qui a bougé** (nombre
+  d'entités, compteurs DRC, export octet pour octet) et l'écrire dans le test,
+  plutôt que de re-épingler en silence.
+- **Leçon (le « avant » se mesure, il ne se cite pas)** : pour prouver un
+  changement de comportement, un `git worktree add /tmp/base origin/main` +
+  `cmake --build … --target vikicad-cli` donne en ~2 min la **sortie brute
+  d'avant** sur le même fichier. Citer la carte ne vaut pas la sortie du
+  binaire.
+
+---
+
 ## 2026-11-30 — un refus qui n'admet qu'une voie décrit l'ÉTAT, pas le besoin (issue #15)
 
 - **Leçon (le refus qui ne nomme qu'un chemin)** : `REPOSITION` refusait une

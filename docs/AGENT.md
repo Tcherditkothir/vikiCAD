@@ -2219,12 +2219,25 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   `the contour covers pad C118.1 of net +5V_reg — refused`, digest unchanged) — a pour
   is never quietly corrected. An island that touches no copper of its own net is named
   as an orphan and **kept**. `REBUILD` is idempotent: a zone already exactly right
-  writes nothing at all (no entity ids churn, no undo step). **Imported
-  pours are not rebuilt**, and that is said: their outline lives in the file's
-  `Polygons6` record, which this document does not carry, so replaying a fill from an
-  outline we do not have would be a guess AND would move a board the CAM reference
-  already agrees with — `REBUILD` on S5M0PCBA1 reports **293 imported pour(s) kept** and
-  every one of the 32 nets' digests unchanged.
+  writes nothing at all (no entity ids churn, no undo step). **Imported pours are
+  named, outlined and NOT rebuilt** : depuis A4 le lecteur lit leur contour dans le
+  record `Polygons6` du fichier (`VX0…VXn` / `VY0…VYn` en mil, `KINDn = 0` = segment
+  droit), jette le 13ᵉ sommet qui ne fait que **refermer** le 12ᵉ (un `Ring` ne
+  répète pas son premier point) et l'attache au **premier** `region` du pourage
+  (`pcb.zone.contour`), le tout sous un nom (`pcb.zone = Z1`, `Z2`, … partagé par
+  tous les îlots et trous) plus `pcb.zone.imported = true`. Un record dont un
+  `KINDn` est un arc est **refusé par son nom** dans les avertissements de l'import
+  (un `Ring` est une suite de points, pas une courbe) : ce pourage reste sans nom et
+  sans contour, et son fill reste celui du fichier. `REBUILD` sur S5M0PCBA1 dit
+  désormais **2 named imported pour zone(s) kept** (`Z1` TOP, `Z2` BOTTOM, toutes
+  deux GND) **et 5 unnamed imported pour(s) kept** (les dessins `Regions6` des
+  couches mécaniques, qui n'ont pas de polygone), et les digests des 32 nets sont
+  inchangés : rejouer le fill depuis le contour déplacerait du cuivre que la
+  référence CAM (gerber-ref-diff) tient déjà pour juste. Conséquence assumée: éditer
+  le contour d'un pourage importé (`MOVE`/`INSERT`/`REMOVE`) est **refusé par nom** —
+  le sommet bougerait et pas le fill, et un pourage dont le contour et le cuivre se
+  contredisent est pire qu'un pourage qu'on ne peut pas étirer. Le contour sert à
+  **lire, nommer et mesurer** (`PCBPOLY LIST` / `SHOW`), pas à régénérer.
 
 - **Keyboard: one declarative keymap, aligned on Altium 18, and no combination in a
   widget (step E6).** `core/cmd/Keymap.{h,cpp}` is the ONLY place a chord is written.

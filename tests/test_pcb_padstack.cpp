@@ -26,6 +26,7 @@
 #include "pcb/LayerTable.h"
 #include "pcb/NetClass.h"
 #include "pcb/PadStack.h"
+#include "pcb/Polygon.h"
 #include "pcb/RuleSets.h"
 
 // M9 (PCB-B5) — DIMENSIONS DE PAD PAR COUCHE.
@@ -650,9 +651,23 @@ TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[pads
 
     // The digest the board had before this card: the geometry refactor
     // (padGeometry) is bit-for-bit the reader it replaced.
+    //
+    // PCB-A4 moved this pin ONCE, and by TAGS ONLY: `pcb.zone` /
+    // `pcb.zone.imported` on the 288 entities of the two poured zones plus the
+    // `pcb.zone.contour` of their first `region`. No geometry changed — the
+    // entity count above and every DRC counter below are the ones this card did
+    // not touch, and the two exports of this board (before and after a REBUILD)
+    // are the same 107/107 streams, byte for byte. Measured on 2026-11-30:
+    // 6d380550… → 2b0e26e6…, entityCount 1519 → 1519. (This digest hashes the
+    // entity JSON, tags included — see pcb/Polygon.h `netGeometryDigest`, whose
+    // comment said "tags left out" and was wrong until A4 read the code.)
     CHECK(imp.document->entityCount() == 1519);
     CHECK(queryjson::documentDigest(*imp.document)
-          == QLatin1String("6d3805503dca1e58a47c96d52379e01e0fad7065a5d3529e8d37ca52e640b8c3"));
+          == QLatin1String("2b0e26e62c4983ab40bc93bd71816101d0e8a49a4d52e1254b797f43b9c6a83f"));
+    // The pour tags are exactly the delta this pin absorbed: two named zones,
+    // both imported, each with one contour.
+    CHECK(pcb::zoneNames(*imp.document) == QStringList{QStringLiteral("Z1"), QStringLiteral("Z2")});
+    CHECK(pcb::zoneContour(*imp.document, QStringLiteral("Z1")).size() == 12);
 
     pcb::NetClassSet classes;
     pcb::RuleLibrary lib;

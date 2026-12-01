@@ -75,6 +75,15 @@ QString zoneDescription(const Document& doc, const QString& zone)
             ++holes;
     }
     (void) fill;
+    // A pour imported from the file is filed and outlined here, but its copper is
+    // the file's: LIST has to say which of those two things a name is.
+    const QString origin =
+        pcb::zoneIsImported(doc, zone)
+            ? QStringLiteral(" · imported pour: outline read from Polygons6, fill kept as the file "
+                             "states it (not recomputed, not editable)")
+            : (contour.empty() ? QStringLiteral(" · no contour in this document: fill kept as it "
+                                                "stands")
+                               : QString());
     return QStringLiteral("%1 · net %2 · %3 · %4 contour vertex/vertices · %5 filled "
                           "object(s)%6%7")
         .arg(zone)
@@ -83,9 +92,7 @@ QString zoneDescription(const Document& doc, const QString& zone)
         .arg(contour.size())
         .arg(ids.size() - holes)
         .arg(holes > 0 ? QStringLiteral(" + %1 hole(s)").arg(holes) : QString())
-        .arg(contour.empty() ? QStringLiteral(" · imported pour (no contour: fill kept as the "
-                                              "file states it)")
-                             : QString());
+        .arg(origin);
 }
 
 class PcbpolyCommand : public Command {
@@ -187,14 +194,25 @@ private:
                                     "<x,y>… creates one)"));
             return;
         }
-        for (const QString& z : zones)
+        int withContour = 0;
+        int importedNamed = 0;
+        for (const QString& z : zones) {
             ctx.info(zoneDescription(ctx.doc(), z));
+            if (!pcb::zoneContour(ctx.doc(), z).empty())
+                ++withContour;
+            if (pcb::zoneIsImported(ctx.doc(), z))
+                ++importedNamed;
+        }
         if (imported > 0)
-            ctx.info(QStringLiteral("  %1 imported pour(s) (Regions6): fill kept as the file states "
-                                    "it, no contour in this document — REBUILD does not touch them")
+            ctx.info(QStringLiteral("  %1 imported pour(s) (Regions6) carry no outline in this "
+                                    "document: fill kept as the file states it, REBUILD does not "
+                                    "touch them")
                          .arg(imported));
-        ctx.info(QStringLiteral("PCBPOLY: %1 zone(s) this editor owns, %2 imported pour(s)")
-                     .arg(zones.size())
+        ctx.info(QStringLiteral("PCBPOLY: %1 zone(s) carry a contour (%2 imported from the "
+                                "file, %3 this editor owns), %4 imported pour(s) without one")
+                     .arg(withContour)
+                     .arg(importedNamed)
+                     .arg(zones.size() - importedNamed)
                      .arg(imported));
     }
 
@@ -261,9 +279,9 @@ private:
                          .arg(verb, zone)
                          .arg(pcb::zoneEntities(ctx.doc(), zone).empty()
                                   ? QStringLiteral(" (no such zone)")
-                                  : QStringLiteral(" (an imported pour keeps its outline in the "
-                                                   ".PcbDoc's Polygons6 record, which this document "
-                                                   "does not carry)")));
+                                  : QStringLiteral(" (its .PcbDoc record stated no ring of "
+                                                   "straight lines this document can carry, so its "
+                                                   "fill is kept as the file states it)")));
             return Step::cancelled();
         }
         if (verb == QLatin1String("REMOVE")) {
@@ -355,13 +373,15 @@ private:
             ctx.info(QStringLiteral("  this document carries no design model: the fill applies 0 mm "
                                     "of clearance (said, not assumed)"));
         ctx.info(QStringLiteral("PCBPOLY REBUILD%1: %2 zone(s) — %3 rewritten, %4 already exact, "
-                                "%5 refused, %6 imported pour(s) kept · %7 island(s), %8 orphan(s) "
-                                "· %9 mm² of fill")
+                                "%5 refused, %6 named imported pour zone(s) kept, %7 unnamed "
+                                "imported pour(s) kept · %8 island(s), %9 orphan(s) · %10 mm² of "
+                                "fill")
                      .arg(net.isEmpty() ? QString() : QStringLiteral(" %1").arg(net))
                      .arg(rep.zones)
                      .arg(rep.rebuilt)
                      .arg(rep.unchanged)
                      .arg(rep.refusals)
+                     .arg(rep.importedNamed)
                      .arg(rep.importedKept)
                      .arg(rep.islands)
                      .arg(rep.orphans)

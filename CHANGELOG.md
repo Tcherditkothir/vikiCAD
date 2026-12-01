@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **A poured zone imported from a `.PcbDoc` has an OUTLINE and a NAME (PCB-POURS-A).**
+  `S5M0PCBA1` carries 293 pour entities from `Regions6` (2 poured nets, 5 mechanical
+  drawings) and no outline in the document, so `PCBPOLY LIST` said `0 zone(s) this
+  editor owns, 293 imported pour(s)` and `REBUILD` justified itself with « their
+  outline lives in Polygons6, which this document does not carry » — a lie: the
+  record states it in clear (`VX0…VX12` / `VY0…VY12` in mil, `KINDn = 0` = straight
+  segment, the 13th vertex closing the 12th) and the reader threw it away. The
+  reader now parses that ring, **drops the closing vertex** (a `Ring` does not
+  repeat its first point), attaches it as `pcb.zone.contour` to the **first**
+  `region` of the pour, names every entity of it (`pcb.zone = Z1`, `Z2`, … shared by
+  islands and holes), and marks it `pcb.zone.imported`. `PCBPOLY LIST` on a copy of
+  `S5M0PCBA1.PcbDoc` now names `Z1` (TOP, 12 vertices, 3 islands + 171 holes) and
+  `Z2` (BOTTOM, 12 vertices, 11 islands + 103 holes), both GND, and still counts the
+  **5 pours without an outline**. An outline that states an ARC is refused by name
+  in the import warnings (a `Ring` is points, not a curve). The fill is NOT
+  replayed: `REBUILD` keeps the file's `Regions6` copper for those two zones
+  (`2 named imported pour zone(s) kept`, every one of the 32 nets' digests
+  unchanged), and `MOVE`/`INSERT`/`REMOVE` on an imported pour are refused by name —
+  a vertex that moves while the fill stays would leave the two disagreeing, and
+  recomputing the fill would move copper the CAM reference already agrees with.
+  Proof: on a copy of the board, `PCBPOLY REBUILD` then `EXPORTPCBDOC` yields a file
+  **byte-identical** to the export made before it (`sha256 27f4719…`, 107/107
+  streams unchanged), and the same holds after a `.vkd` round trip; `gerber-ref-diff`
+  32/32 green. Suite: 802 cases, 0 failed.
+
 - **`ACTIVEROUTE … CHANGE <net|*> <layer> VIA <mm> AT <point>`: a lane's barrel
   size, so an existing board can be REPRODUCED (issue #16).** `S5M0PCBA1` carries
   113 vias in three diameters (0.4064 ×49, 0.5000 ×36, 0.6000 ×28) while its own

@@ -34,12 +34,17 @@
 // contour — cannot print one as copper. A zone is the SET of entities tagged
 // `pcb.zone = <name>`: every island and every hole of it.
 //
-// PURS IMPORTED FROM A .PcbDoc ARE NOT EDITABLE, AND THAT IS A FACT OF THE FILE:
-// the importer keeps the pour's fill (Regions6) but the outline lives in the
-// Polygons6 record, which this model does not carry. `rebuildZones` therefore
-// leaves an imported pour's fill exactly as the file states it and says how many
-// it kept — replaying a fill from an outline we do not have would be a guess, and
-// would move a board that the CAM reference already agrees with (gerber-ref-diff).
+// PURS IMPORTED FROM A .PcbDoc ARE FILED AND NAMED BUT THEIR FILL IS THE FILE'S:
+// the importer reads the pour's outline out of the Polygons6 record (A4) and
+// tags it `pcb.zone.contour`, the same tag a zone created here carries, so an
+// imported pour can be listed, measured, shown and given a name ("Z1", "Z2", …).
+// What it does NOT get is a fill this module recomputes: its copper is the
+// Regions6 bytes the file states, and `rebuildZones` keeps them exactly
+// (`pcb.zone.imported = true` marks the difference). Replaying a fill from the
+// outline would be a guess, and would move a board the CAM reference already
+// agrees with (gerber-ref-diff). Editing an imported pour's outline is therefore
+// refused BY NAME: the vertex would move and its fill would not, and a pour
+// whose copper and outline disagree is worse than one that cannot be dragged.
 //
 // CLEARANCES ARE THE BOARD'S OWN. Every gap comes from the same chain PCBDRC
 // resolves (Drc.h `requiredClearance`: Clearance rule → set priority → clearance
@@ -141,7 +146,13 @@ struct RebuildReport {
     int rebuilt = 0;       // zones whose fill actually moved
     int unchanged = 0;     // zones already exactly right
     int refusals = 0;      // zones refused (named in `messages`)
-    int importedKept = 0;  // imported pours whose file-stated fill was kept
+    // Imported pours whose fill came with the file. `importedNamed` are those
+    // filed under a zone name (their outline was read from Polygons6 — named,
+    // measurable, but NOT recomputed); `importedKept` are those still without
+    // any name, i.e. Regions6 records whose Polygons6 outline the reader could
+    // not carry (none on the reference boards).
+    int importedNamed = 0;
+    int importedKept = 0;
     int islands = 0;
     int orphans = 0;
     double area = 0.0; // mm² of fill, every rebuilt zone
@@ -155,25 +166,33 @@ RebuildReport rebuildZones(Document& doc, const ZoneRules& rules, const QString&
 
 // ------------------------------------------------------------------ addressing
 
-// Zone names this module owns, sorted by their numeric part ("Z2" after "Z10"?
-// no: numerically — 1, 2, 10).
+// Zone names in this document, sorted by their numeric part ("Z2" after "Z10"?
+// no: numerically — 1, 2, 10). Includes the pours imported from a .PcbDoc and
+// filed under a name since A4: a name is a name, and LIST says which is which.
 QStringList zoneNames(const Document& doc);
 std::vector<EntityId> zoneEntities(const Document& doc, const QString& zone);
-// The contour of a zone, empty when it has none (an imported pour, or a document
-// written before this tag existed).
+// The contour of a zone, empty when it has none (a document written before this
+// tag existed, or a pour whose file record stated an arc).
 Ring zoneContour(const Document& doc, const QString& zone);
+// True when the zone's fill is the .PcbDoc's own (Regions6): its outline is
+// read and carried, its copper is not recomputed and not editable.
+bool zoneIsImported(const Document& doc, const QString& zone);
 int zoneLayer(const Document& doc, const QString& zone);
 QString zoneNet(const Document& doc, const QString& zone);
 // Every entity of the document that the importer wrote as a pour (role region /
-// region_hole) but that carries no `pcb.zone` tag: the fills this module does
-// not own and will not rewrite.
+// region_hole) but that carries no `pcb.zone` tag: pours whose file record gave
+// no ring this reader can carry, so they have no name, no contour and no fill
+// this module will ever rewrite. (Pours that DO get a name since A4 are counted
+// by `zoneNames`, not here.)
 int importedPourCount(const Document& doc, const QString& net = QString());
 
-// A digest of one net's GEOMETRY: every entity carrying `pcb.net == net`, as
-// role/layer/width/vertices, sorted and hashed — ids, draw order and tags left
-// out, so two documents that hold the same copper of that net answer the same
-// digest. This is what "REBUILD changed nothing" and "moving a vertex moved this
-// net and no other" are measured on.
+// A digest of one net's GEOMETRY: every entity carrying `pcb.net == net`, as its
+// own entity JSON (geometry AND tags), one line per entity, sorted and hashed —
+// ids and draw order left out, so two documents that hold the same copper of that
+// net answer the same digest. Tags ride along: a tag this card added (A4's
+// `pcb.zone*`) moves it, which is why "REBUILD changed nothing" is still read
+// before/after inside ONE document. This is what "moving a vertex moved this net
+// and no other" is measured on.
 QString netGeometryDigest(const Document& doc, const QString& net);
 
 } // namespace pcb

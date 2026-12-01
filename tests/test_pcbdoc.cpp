@@ -17,6 +17,7 @@
 #include "doc/GerberRole.h"
 #include "io/PcbDocIo.h"
 #include "pcb/ObjectTypes.h"
+#include "pcb/Polygon.h"
 #include "io/altium/Cfb.h"
 
 // S5 — the Altium .PcbDoc container and record framing, on BYTES BUILT HERE.
@@ -686,4 +687,129 @@ TEST_CASE("PcbDoc: S5M0PCBB1 opens as a two-sided stack, every layer distinct",
         colours.insert(l.rgb);
     REQUIRE(int(colours.size()) == int(doc.layers().size()));
     REQUIRE(doc.layers().size() == 11); // 2 copper + 2 silk + Multi + KeepOut + 5 Mech
+}
+
+// ------------------------------------------------- PCB-A4 — a pour's outline
+//
+// The 293 pour entities of S5M0PCBA1 come from Regions6, and for two years the
+// reader took the pour's NAME, NET and LAYER from Polygons6 and threw the
+// OUTLINE away. It was in the record all along: VX0..VX12 / VY0..VY12 in mil,
+// KINDn = 0 (a straight segment n→n+1), the 13th vertex closing the 12th. This
+// case reads that back and says what a Ring is: the file's 13th vertex is NOT
+// kept (pcb/Polygon.h — a Ring does not repeat its first point), so the ring has
+// 12 vertices and the assertion below fails loudly if the closure comes back.
+TEST_CASE("PcbDoc: a poured zone's outline is read from Polygons6 and named", "[pcbdoc][pcb][ref]")
+{
+    const QString path = QStringLiteral("/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc");
+    if (!QFileInfo::exists(path))
+        SKIP("reference board absent: " << path.toStdString());
+
+    const PcbDocImportResult r = importPcbDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.document != nullptr);
+    const Document& doc = *r.document;
+
+    // Two records, two outlines, two names — and nothing refused.
+    CHECK(r.stats.polygons == 2);
+    CHECK(r.stats.polygonContours == 2);
+    CHECK(r.stats.polygonArcs == 0);
+    CHECK(r.stats.polygonsFiled == 2);
+    CHECK(pcb::zoneNames(doc) == QStringList{QStringLiteral("Z1"), QStringLiteral("Z2")});
+
+    const pcb::Ring top = pcb::zoneContour(doc, QStringLiteral("Z1"));
+    const pcb::Ring bottom = pcb::zoneContour(doc, QStringLiteral("Z2"));
+    REQUIRE_FALSE(top.empty());
+    REQUIRE_FALSE(bottom.empty());
+
+    // THIRTEEN vertices are in the record, TWELVE in the ring: the file closes
+    // the loop by repeating its first point, and keeping that duplicate would
+    // give a zone a degenerate edge the user cannot see.
+    REQUIRE(top.size() == 12);
+    REQUIRE(bottom.size() == 12);
+    for (size_t i = 1; i < top.size(); ++i)
+        CHECK_FALSE(nearEqual(top[i], top.front(), 1e-9));
+
+    // The layers the two records state, and the net they both pour.
+    CHECK(pcb::zoneLayer(doc, QStringLiteral("Z1")) == 1);   // LAYER=TOP
+    CHECK(pcb::zoneLayer(doc, QStringLiteral("Z2")) == 32);  // LAYER=BOTTOM
+    CHECK(pcb::zoneNet(doc, QStringLiteral("Z1")) == QLatin1String("GND"));
+    CHECK(pcb::zoneNet(doc, QStringLiteral("Z2")) == QLatin1String("GND"));
+
+    // The geometry the record states, in mm: 90 x 50 mm, signed area -3756 mm²
+    // (the ring winds clockwise, which is why the sign is negative).
+    CHECK(top.front().x == Catch::Approx(175.00000306).margin(1e-6));
+    CHECK(top.front().y == Catch::Approx(36.00000166).margin(1e-6));
+    double minX = top.front().x, maxX = top.front().x, minY = top.front().y, maxY = top.front().y;
+    for (const Vec2d& p : top) {
+        minX = std::min(minX, p.x);
+        maxX = std::max(maxX, p.x);
+        minY = std::min(minY, p.y);
+        maxY = std::max(maxY, p.y);
+    }
+    CHECK(maxX - minX == Catch::Approx(90.0).margin(1e-4));
+    CHECK(maxY - minY == Catch::Approx(50.0).margin(1e-4));
+    CHECK(pcb::ringArea(top) == Catch::Approx(-3756.0).margin(0.01));
+
+    // A name is not a claim of ownership: both zones say whose copper they are.
+    CHECK(pcb::zoneIsImported(doc, QStringLiteral("Z1")));
+    CHECK(pcb::zoneIsImported(doc, QStringLiteral("Z2")));
+    CHECK(pcb::zoneEntities(doc, QStringLiteral("Z1")).size() == 174);  // 3 islands + 171 holes
+    CHECK(pcb::zoneEntities(doc, QStringLiteral("Z2")).size() == 114);  // 11 islands + 103 holes
+
+    // The contour rides on the FIRST `region` of each pour and nowhere else, so a
+    // zone has exactly one outline whatever its number of islands.
+    int topContours = 0;
+    int bottomContours = 0;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        REQUIRE(e != nullptr);
+        const QJsonObject& x = e->extra();
+        if (!x.contains(QStringLiteral("pcb.zone.contour")))
+            continue;
+        const QString zone = x.value(QStringLiteral("pcb.zone")).toString();
+        CHECK(x.value(QStringLiteral("pcb.role")).toString() == QLatin1String("region"));
+        if (zone == QLatin1String("Z1"))
+            ++topContours;
+        else if (zone == QLatin1String("Z2"))
+            ++bottomContours;
+    }
+    CHECK(topContours == 1);
+    CHECK(bottomContours == 1);
+
+    // The five net-less Regions6 drawings are not pours of any polygon: they stay
+    // unnamed, without an outline, and the reader says so by counting them.
+    CHECK(pcb::importedPourCount(doc) == 5);
+    CHECK(pcb::importedPourCount(doc, QStringLiteral("GND")) == 0);
+}
+
+// A record whose outline states an ARC (KINDn != 0) cannot become a Ring: the
+// reader refuses that outline BY NAME — the pour keeps the fill the file states
+// and gains no zone — instead of drawing a chord through the curve.
+TEST_CASE("PcbDoc: a poured zone outlined with an arc is refused by name", "[pcbdoc][pcb]")
+{
+    QVector<StreamSpec> s;
+    s.append({QString(), QStringLiteral("FileHeaderSix"), pcbHeader()});
+    s.append({QStringLiteral("Nets6"), QStringLiteral("Data"), asciiRecord("|NAME=GND|")});
+    s.append({QStringLiteral("Polygons6"), QStringLiteral("Data"),
+              asciiRecord("|NAME=71,78,68|NET=0|LAYER=TOP|KIND0=0|VX0=0mil|VY0=0mil|"
+                          "KIND1=1|VX1=100mil|VY1=0mil|KIND2=0|VX2=100mil|VY2=100mil|"
+                          "KIND3=0|VX3=0mil|VY3=100mil|KIND4=0|VX4=0mil|VY4=0mil|")});
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = writeTemp(dir, "arcpour.PcbDoc", buildCfb(s));
+    const PcbDocImportResult r = importPcbDoc(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.document != nullptr);
+
+    CHECK(r.stats.polygons == 1);
+    CHECK(r.stats.polygonContours == 0);
+    CHECK(r.stats.polygonArcs == 1);
+    CHECK(pcb::zoneNames(*r.document).isEmpty());
+    bool named = false;
+    for (const QString& w : r.warnings)
+        if (w.contains(QStringLiteral("states 1 arc segment(s) — its outline is not a ring of "
+                                      "straight lines")))
+            named = true;
+    CHECK(named);
 }

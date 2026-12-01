@@ -19,6 +19,7 @@
 #include "io/altium/Cfb.h"
 #include "pcb/LayerTable.h"
 #include "pcb/PadStack.h"
+#include "pcb/Polygon.h"
 
 // Format reference (read, not guessed — no code copied): KiCad 9.0's GPLv3+
 // Altium importer, which is also this reader's independent judge.
@@ -42,6 +43,10 @@ constexpr double kMilMm = 0.0254;
 constexpr double kUnitMm = kMilMm * 1e-4;
 constexpr int kNoNet = 0xFFFF; // net code written for "not on a net"
 constexpr int kNoIndex = 0xFFFF;
+// Two points closer than this are the same point: 1 nm, the resolution
+// pcb/Polygon.h quantises a zone contour on (kQuantum). It is only used to
+// recognise the vertex the file repeats to CLOSE a ring.
+constexpr double kSamePointMm = 1e-6;
 
 // ------------------------------------------------------------------ layers
 //
@@ -235,8 +240,17 @@ private:
         QString name;
         int net = kNoNet;
         int layer = 1;
+        // A4 — the outline the record states, as a Ring: the closing vertex the
+        // file repeats is dropped (pcb/Polygon.h `Ring`), arcs are refused by
+        // name rather than approximated.
+        pcb::Ring contour;
+        int vertices = 0;  // VXn/VYn pairs the record carries
+        int arcs = 0;      // segments the record states as an arc (KINDn != 0)
+        QString zone;      // "Z1": the name its Regions6 fill is filed under
+        bool contourAttached = false; // the first `region` of it took the tag
     };
     QVector<Polygon> m_polygons;
+    int m_zoneSeq = 0; // A4 — names imported pours Z1, Z2, … in record order
     pcb::NetClassSet m_classes;
     pcb::DesignRuleSet m_rules;
 
@@ -530,6 +544,7 @@ void Reader::polygons(const QByteArray& data)
                             "polygon pours are not attributed to a net"));
         return;
     }
+    PcbDocStats& st = m_res->stats;
     for (const QByteArray& r : recs) {
         const QHash<QString, QString> kv = recordProps(r);
         Polygon p;
@@ -537,9 +552,61 @@ void Reader::polygons(const QByteArray& data)
         p.net = kv.value(QStringLiteral("NET")).toInt();
         const QString ly = kv.value(QStringLiteral("LAYER")).toUpper();
         p.layer = ly == QLatin1String("BOTTOM") ? 32 : 1;
-        m_polygons.append(p);
+
+        // THE OUTLINE IS IN THE RECORD, in clear: VX0|VY0|KIND0|VX1|… in mil
+        // (Altium writes the suffix on every geometry field) and KINDn = 0 for a
+        // straight segment n→n+1. It was thrown away here until A4, which is why
+        // the editor could say "their outline lives in Polygons6, which this
+        // document does not carry" — it did carry it, nobody read it.
+        for (int i = 0;; ++i) {
+            const QString kx = QStringLiteral("VX%1").arg(i);
+            if (!kv.contains(kx))
+                break;
+            const QString ky = QStringLiteral("VY%1").arg(i);
+            if (!kv.contains(ky)) {
+                warn(QStringLiteral("Polygons6: '%1' states VX%2 without VY%2 — its outline stops "
+                                    "at %3 vertex/vertices")
+                         .arg(p.name)
+                         .arg(i)
+                         .arg(p.contour.size()));
+                break;
+            }
+            if (kv.value(QStringLiteral("KIND%1").arg(i)).toInt() != 0)
+                ++p.arcs;
+            p.contour.push_back(Vec2d{lengthMm(kv.value(kx)), lengthMm(kv.value(ky))});
+        }
+        p.vertices = int(p.contour.size());
+        // The file CLOSES the ring by repeating its first vertex (VX12 == VX0 on
+        // S5M0PCBA1); a `Ring` does not (pcb/Polygon.h:51). Dropping it here is
+        // what makes the ring the same object whichever side wrote it.
+        if (p.contour.size() >= 2 && std::abs(p.contour.front().x - p.contour.back().x) <= kSamePointMm
+            && std::abs(p.contour.front().y - p.contour.back().y) <= kSamePointMm)
+            p.contour.pop_back();
+
+        // An arc cannot be carried: `Ring` is points. Refuse the whole outline by
+        // name rather than draw a chord through the curve — the fill stays the
+        // file's, which is the honest outcome.
+        if (p.arcs > 0) {
+            warn(QStringLiteral("Polygons6: '%1' states %2 arc segment(s) — its outline is not a "
+                                "ring of straight lines, so no contour is attached (the fill of "
+                                "that pour is kept as the file states it)")
+                     .arg(p.name)
+                     .arg(p.arcs));
+            st.polygonArcs += 1;
+            p.contour.clear();
+        } else if (!p.contour.empty() && p.contour.size() < 3) {
+            warn(QStringLiteral("Polygons6: '%1' outlines %2 vertex/vertices after the closing one "
+                                "(3 needed) — no contour is attached")
+                     .arg(p.name)
+                     .arg(p.contour.size()));
+            p.contour.clear();
+        } else if (!p.contour.empty()) {
+            p.zone = QStringLiteral("Z%1").arg(++m_zoneSeq);
+            st.polygonContours += 1;
+        }
+        m_polygons.append(std::move(p));
     }
-    m_res->stats.polygons = m_polygons.size();
+    st.polygons = m_polygons.size();
 }
 
 // Classes6: the same frame as Nets6 — u32 length, then the ASCII record.
@@ -976,9 +1043,38 @@ void Reader::regions(const QByteArray& data)
         // the outline is a "region" for counting purposes — a pour with 171
         // holes is ONE copper object, not 172, and the copper counters have to
         // line up with the file's record counts.
-        for (int i = 0; i < rings.size(); ++i)
-            addStroke(rings.at(i), true, 0.0, layer, i == 0 ? "region" : "region_hole", net);
+        //
+        // A record whose SUBPOLYINDEX names a Polygons6 record IS that pour's
+        // fill: every entity of it is filed under the pour's zone name, and the
+        // FIRST `region` carries the contour read from Polygons6 (A4). The fill
+        // itself is untouched — these are tags, not geometry, which is why the
+        // export still writes the source's Regions6 bytes unchanged.
+        const bool fromPour = subPoly != kNoIndex && subPoly < m_polygons.size();
+        for (int i = 0; i < rings.size(); ++i) {
+            const EntityId id =
+                addStroke(rings.at(i), true, 0.0, layer, i == 0 ? "region" : "region_hole", net);
+            if (!fromPour || id == kInvalidEntityId)
+                continue;
+            Polygon& p = m_polygons[subPoly];
+            if (p.zone.isEmpty())
+                continue; // its record stated no ring this reader can carry
+            Entity* e = m_doc->entity(id);
+            if (!e)
+                continue;
+            e->setExtraValue(QStringLiteral("pcb.zone"), p.zone);
+            e->setExtraValue(QStringLiteral("pcb.zone.imported"), true);
+            if (i == 0 && !p.contourAttached) {
+                QJsonArray ring;
+                for (const Vec2d& v : p.contour)
+                    ring.append(QJsonArray{v.x, v.y});
+                e->setExtraValue(QStringLiteral("pcb.zone.contour"), ring);
+                p.contourAttached = true;
+            }
+        }
     }
+    for (const Polygon& p : m_polygons)
+        if (p.contourAttached)
+            m_res->stats.polygonsFiled += 1;
 }
 
 // ------------------------------------------------------------------ entry points
