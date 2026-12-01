@@ -3,6 +3,8 @@
 #include <memory>
 #include <vector>
 
+#include <QJsonObject>
+
 #include "Entity.h"
 
 namespace viki {
@@ -61,6 +63,14 @@ struct BlockDef {
     int64_t id = 0;
     QString name;
     Vec2d basePoint;
+    // The definition's own TAG BAG: data ABOUT the block, never geometry. A
+    // footprint library block states there its canonical name, its height, its
+    // courtyard, its reference layer, its prefix and the symbol and 3D model it
+    // belongs with (pcb/FootprintLib.h) — no second file, no side table. A block
+    // that carries none saves exactly as it did before (empty object, empty
+    // column), and the `meta` column is ADDed by ALTER on save, so a `.vkd`
+    // written before it existed still opens.
+    QJsonObject meta;
     std::vector<std::unique_ptr<Entity>> entities;
 };
 

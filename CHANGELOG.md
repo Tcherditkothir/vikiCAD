@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+- **A native footprint library: `share/footprints`, the trio link, `FOOTPRINT` and `FOOTLIB` (LIB-1).**
+  The board half of the library — the twin of `share/symbols` — now exists. A footprint **is a
+  `BlockDef`** in a `.vkd` of `share/footprints`, whose pads are exactly the entities the `.PcbDoc`
+  reader already writes (`pcb.role="pad"`, `pcb.pad`, `pcb.layer`) built through `pcb::padGeometry`,
+  the function the importer and the DRC already share: there is **no second geometry model**. Its
+  metadata lives in the block's own tag bag — `BlockDef::meta` (a `QJsonObject`, persisted in a new
+  `meta` column added by `ALTER TABLE`, read back with a two-tier `SELECT` so a `.vkd` written before
+  the column still opens) — stating name, height in mm, courtyard, reference layer, prefix, tags, and
+  the **trio**: the symbol and the 3D model it belongs with. `share/footprints/index.json` is
+  **derived**, not hand-edited: `tools/footprints-gen.cpp` (`footprintc`) writes each `.vkd`, then
+  **reads it back** and builds the index entry from the document, so an index that contradicts the
+  files cannot be produced. Two footprints ship — `R_0603` (two 0.80 × 0.95 mm pads on a 1.65 mm
+  pitch, height 0.5 mm, courtyard 3.10 × 1.60) and `SOT23` (three 0.60 × 0.70 mm pads, 0.95 mm lead
+  pitch, height 1.10 mm, courtyard 2.80 × 2.60) — and the trio names resolve in `share/symbols`
+  (`R`, `REG3`). `FOOTPRINT <name> <x>,<y> [rot] [mirror] [designator]` pours a part onto a board as
+  a **set of flat entities tagged `pcb.comp`** (the M3 definition: what Connectivity, NetIndex, DRC
+  and the Gerber writer actually read) in ONE transaction — one `UNDO` takes back pads, silkscreen and
+  the designator text. Measured: `FOOTPRINT R_0603 100,50` puts the pads at x = 99.175 and 100.825
+  (1.650 mm apart), `FOOTPRINT SOT23 120,50 90 X Q3` writes three pads, 17 entities, and creates
+  `PCB_Cu_Top`/`PCB_Overlay_Top` on demand. `FOOTLIB [name]` / `FOOTLIB JSON [name]` mirror
+  `SYMBLIB` exactly, trio links included. Suite: 852 cases / 848 passed / 4 skipped / 25 809
+  assertions / 0 failure (base in the same binary 838 / 834 / 4 / 25 572); `build/release` rebuilt.
+  No third-party format is read or written here: pouring a `PcbLibFootprint` into the same `BlockDef`
+  is the next card.
+
 - **An Altium footprint library is read: `.PcbLib` and `.IntLib` (IO-PCBLIB).** The ECO's `comp.add`
   refusal names a footprint the board does not carry (`SOT230P700X180-4N` for `VREG-5V`), and until
   now nothing could answer it. `core/io/altium/PcbLibIo.{h,cpp}` reads a `.PcbLib` (the existing CFB

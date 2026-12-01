@@ -1,0 +1,129 @@
+{
+    "footprints": [
+        {
+            "courtyard": {
+                "h": 1.6,
+                "w": 3.1
+            },
+            "description": "Resistor 0603, two pads on a 1.65 mm pitch",
+            "file": "R_0603.vkd",
+            "height_mm": 0.5,
+            "model3d": "R_0603_3D",
+            "name": "R_0603",
+            "pads": [
+                {
+                    "centre": [
+                        -0.825,
+                        0
+                    ],
+                    "designator": "1",
+                    "layer": 1,
+                    "shape": "rect",
+                    "size": [
+                        0.8,
+                        0.95
+                    ]
+                },
+                {
+                    "centre": [
+                        0.825,
+                        0
+                    ],
+                    "designator": "2",
+                    "layer": 1,
+                    "shape": "rect",
+                    "size": [
+                        0.8,
+                        0.95
+                    ]
+                }
+            ],
+            "prefix": "R",
+            "reference_layer": 1,
+            "symbol": "R",
+            "tags": [
+                "resistor",
+                "smd",
+                "0603"
+            ]
+        },
+        {
+            "courtyard": {
+                "h": 2.6,
+                "w": 2.8
+            },
+            "description": "SOT-23, three leads on a 0.95 mm pitch (two on one side, one on the other)",
+            "file": "SOT23.vkd",
+            "height_mm": 1.1,
+            "model3d": "SOT23_3D",
+            "name": "SOT23",
+            "pads": [
+                {
+                    "centre": [
+                        -1.1,
+                        0.95
+                    ],
+                    "designator": "1",
+                    "layer": 1,
+                    "shape": "rect",
+                    "size": [
+                        0.6,
+                        0.7
+                    ]
+                },
+                {
+                    "centre": [
+                        -1.1,
+                        -0.95
+                    ],
+                    "designator": "2",
+                    "layer": 1,
+                    "shape": "rect",
+                    "size": [
+                        0.6,
+                        0.7
+                    ]
+                },
+                {
+                    "centre": [
+                        1.1,
+                        0
+                    ],
+                    "designator": "3",
+                    "layer": 1,
+                    "shape": "rect",
+                    "size": [
+                        0.6,
+                        0.7
+                    ]
+                }
+            ],
+            "prefix": "Q",
+            "reference_layer": 1,
+            "symbol": "REG3",
+            "tags": [
+                "transistor",
+                "smd",
+                "sot23"
+            ]
+        }
+    ],
+    "generator": "tools/footprints-gen.cpp (footprintc) — do not edit by hand",
+    "note": "Each entry is read back from its own .vkd: the document is the source of truth, this file is derived from it.",
+    "trio": [
+        {
+            "component": "R_0603",
+            "footprint": "R_0603",
+            "model3d": "R_0603_3D",
+            "symbol": "R"
+        },
+        {
+            "component": "SOT23",
+            "footprint": "SOT23",
+            "model3d": "SOT23_3D",
+            "symbol": "REG3"
+        }
+    ],
+    "units": "mm",
+    "version": 1
+}

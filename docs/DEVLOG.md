@@ -4,6 +4,111 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-1 / le socle natif des empreintes : `share/footprints`, l'index du trio, `FOOTPRINT` et `FOOTLIB` (carte `t_133fd31e`) ✅
+
+**Mandat.** Carte `t_133fd31e`, avec la décision de Lex du 2026-12-01 en tête : « **les deux en
+échange, natif à nous** ». Autrement dit le modèle d'empreinte reste le NÔTRE (l'arbitrage A intact),
+Altium et KiCad seront des passerelles lues puis écrites — mais le socle natif n'existait pas. La
+moitié « symbole » du problème était déjà résolue (`share/symbols`, `symbolc`, `SYMBOL`/`SYMBLIB`,
+`sch/SymbolLib.cpp`) et servait de gabarit à copier ; cette carte livre son pendant « carte ».
+
+**Ce qui a changé.**
+
+| fichier | rôle |
+|---|---|
+| `core/pcb/FootprintLib.{h,cpp}` (neuf) | la bibliothèque native : racines, `index.json` + repli sur chaque `*.vkd`, pads lus par `pcb::padFrame`, définition d'empreinte, insertion à plat, vues texte |
+| `tools/footprints-gen.cpp` (neuf, binaire `footprintc`) | génère `share/footprints/*.vkd` et `index.json` sur le modèle de `symbolc` |
+| `core/cmd/CommandsFootprint.cpp` (neuf) | `FOOTPRINT` et `FOOTLIB`, enregistrées par `registerPcbCommands` |
+| `core/doc/Block.h` + `core/io/NativeStore.cpp` | `BlockDef::meta` : le **sac de tags du bloc**, colonne `meta` de la table `blocks` (ALTER + lecture dégradée en deux paliers) |
+| `share/footprints/` (neuf) | `R_0603.vkd`, `SOT23.vkd`, `index.json` |
+| `tests/test_footprint.cpp` (neuf) | 14 cas, 233 assertions |
+| `docs/AGENT.md`, `CHANGELOG.md` | la grammaire et l'entrée de journal |
+
+**Les décisions, et ce qui les a mesurées.**
+
+1. **Aucun second modèle de géométrie.** Une empreinte est un `BlockDef` ; ses pastilles sont les
+   entités que le lecteur `.PcbDoc` écrit déjà (`pcb.role="pad"`, `pcb.pad`, `pcb.layer`), construites
+   par `pcb::padGeometry` — la fonction que l'importeur ET le DRC appellent. Le générateur ne dessine
+   donc aucune forme à la main : il passe par le même constructeur, et une pastille de bibliothèque ne
+   peut pas être une forme différente de la même pastille sur une carte.
+2. **Les métadonnées vivent dans le `.vkd`, pas dans l'index.** La carte demandait « les tags du
+   bloc » ; `BlockDef` n'en avait pas. Ajout d'un `QJsonObject meta`, persisté dans une colonne `meta`
+   ajoutée par `ALTER TABLE` (même mécanisme que les colonnes de pile de couches) et relue par une
+   SELECT à deux paliers, donc **un `.vkd` écrit avant cette colonne s'ouvre encore** — et un bloc
+   sans métadonnées s'écrit exactement comme avant (colonne vide).
+3. **L'index est DÉRIVÉ, et la dérivation est exécutée.** `footprintc` n'écrit pas l'index depuis ses
+   specs : après avoir sauvé chaque `.vkd`, il le **relit** (`NativeStore::load` + `footprintMeta` +
+   `readBlockPads`) et bâtit l'entrée depuis le document. Un index qui contredirait les fichiers est
+   impossible à produire, et le test `the index agrees with the .vkd files it describes` vérifie
+   l'accord nom par nom, pastille par pastille.
+4. **Le lien du trio, qui n'existait nulle part.** Chaque entrée porte `symbol` et `model3d` par **nom
+   canonique**, et l'index publie la table `trio` complète. Le test ne se contente pas de comparer des
+   chaînes : il **résout** le nom dans `share/symbols` (`sch::findSymbol`) — un nom qui ne résout
+   nulle part serait un commentaire, pas un lien.
+5. **Une pièce posée est un ENSEMBLE d'entités plates** taguées `pcb.comp`, pas un `InsertEntity` :
+   c'est la définition de M3 (`pcb/CrossSelect.h`), et c'est ce que lisent `Connectivity`, `NetIndex`,
+   le DRC et le writer Gerber. Un `InsertEntity` aurait posé une référence que **personne** de la
+   chaîne cuivre ne voit. Une seule transaction couvre tout le versement (pastilles + sérigraphie +
+   refdes), donc **un seul `UNDO`**.
+
+**Preuve, sorties brutes.**
+
+```
+$ vikicad-cli new --exec "FOOTPRINT R_0603 100,50" --exec "FOOTPRINT SOT23 120,50 90 X Q3" --save-as /tmp/fp-demo.vkd
+FOOTPRINT R_0603 at (100.000,50.000) rot=0.0 mirror=none designator=R1 pads=2 entities=8
+  pad 1 at (99.175,50.000) size=0.800x0.950 shape=rect layer=TOP
+  pad 2 at (100.825,50.000) size=0.800x0.950 shape=rect layer=TOP
+FOOTPRINT SOT23 at (120.000,50.000) rot=90.0 mirror=X designator=Q3 pads=3 entities=9
+  pad 1 at (120.950,48.900) size=0.600x0.700 shape=rect layer=TOP
+  pad 2 at (119.050,48.900) size=0.600x0.700 shape=rect layer=TOP
+  pad 3 at (120.000,51.100) size=0.600x0.700 shape=rect layer=TOP
+
+$ vikicad-cli open /tmp/fp-demo.vkd --exec "DESCRIBE"
+document: units=mm entities=17 layers=3
+layer 'PCB_Cu_Top': 2d=5 polyline=5
+layer 'PCB_Overlay_Top': 2d=12 polyline=10 text=2
+```
+
+L'écart pastille-pastille de `R_0603` posé à `(100,50)` est **1.650 mm** (`99.175` ↔ `100.825`),
+mesuré sur la carte après versement, pas lu dans un commentaire. `FOOTLIB JSON` rend les deux
+empreintes avec leurs pastilles, leur hauteur, leur courtyard et le trio :
+`trio R_0603: symbol=R footprint=R_0603 model3d=R_0603_3D`.
+
+Suite complète (Debug, `xvfb-run -a env QT_QPA_PLATFORM=xcb`), **même binaire** : base `main` =
+`838 cas · 834 verts · 4 sautés · 25 572 assertions · 0 échec` ; avec = **`852 cas · 848 verts ·
+4 sautés · 25 809 assertions · 0 échec`** (+14 cas, +237 assertions). Aucune assertion existante
+touchée. `build/release` reconstruit, et les 14 cas y passent aussi.
+
+**Déterminisme, mesuré et non supposé.** Deux exécutions consécutives de `footprintc` sur
+`share/footprints` : `sha256sum -c` **OK sur les trois fichiers** (`R_0603.vkd`
+`64aa8cbb…6884`, `SOT23.vkd` `5f47726a…421e`, `index.json` `acf5ad83…4250`), et les binaires Debug
+et Release produisent les mêmes octets. Ça n'a pas été vrai du premier coup, et c'est le piège :
+SQLite **réécrit ses pages en place**, donc sauver par-dessus un fichier existant donne le même
+*contenu* avec des octets différents — `git status` se salissait à chaque régénération. L'outil
+supprime désormais le `.vkd` (et ses `-wal`/`-shm`) avant de le sauver ; « généré » veut dire
+reproductible, sinon la bibliothèque livrée n'est pas la bibliothèque produite.
+
+**Les pièges.** (1) `pcb::padFrame` **reconstruit** la taille depuis les sommets : un côté de 0,80 mm
+revient à `0.8000000000000003`. Le modèle garde le double ; seul l'index dérivé arrondit au micromètre
+(`round6`), sinon le fichier « à lire et à differ » imprimait du bruit de flottant à chaque exécution.
+(2) Une colonne ajoutée à `blocks` casse la lecture des `.vkd` existants si on ne dégrade pas : la
+SELECT essaie les deux formes, comme le fait déjà la lecture des couches. (3) Un test qui aurait
+cherché la bibliothèque par `QCoreApplication::applicationDirPath()` ne l'aurait pas trouvée (les
+tests n'ont pas d'instance d'application) : `VIKICAD_FOOTPRINT_DIR` est compilé dans `vikicore`, sur
+la règle exacte de `VIKICAD_SYMBOL_DIR`. (4) `TextEntity` n'est pas dans `doc/Entities.h` mais dans
+`doc/Annotations.h` — l'erreur de compilation est un « template argument 1 is invalid », pas un
+« unknown type ».
+
+**Ce que cette carte ne fait pas — et qui reste ouvert.** Aucun format tiers n'est lu ni écrit ici
+(consigne de la carte) : verser un `PcbLibFootprint` dans le même `BlockDef` est le sujet de
+`t_184903a6`/`t_b2749249`, et la connexion du lien du trio à l'ECO (`comp.add`) suivra. Le miroir est
+**géométrique** et ne bascule pas la pièce côté bas (`pcb.layer` reste celle du bloc) ; l'insertion ne
+crée pas de table `Components6` sur un document qui n'en porte pas, et le dit dans ses `notes`. La
+bibliothèque ne contient que les deux empreintes d'exemple de la carte : elle est faite pour grossir
+par `footprintc`, pas par un éditeur de pastilles (qui n'existe pas encore).
+
+---
+
 ## 2026-12-01 — IO-PCBLIB / le lecteur d'empreinte `.PcbLib` / `.IntLib` (carte `t_b68ad103`) ✅
 
 **Mandat.** Carte `t_b68ad103`, fille de PCB-ECO3 (`t_184903a6`). `comp.add:VREG-5V` est refusé depuis
