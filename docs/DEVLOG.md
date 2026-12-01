@@ -4,6 +4,67 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-POURS-EXPORT / une découpe de pour survit au `.PcbDoc`, et le GLOSS découpe à son tour (carte `t_2eb75b4c`) ✅
+
+**Mandat.** Carte `t_2eb75b4c`, fille de POURS-D. Le writer `.PcbDoc` portait `Regions6` **tel quel**
+et le disait ; une piste ou un barillet qui traversait un pour le découpait dans le document, mais
+l'export rendait le fill **du fichier**. Mesuré en POURS-D : un `PCBGLOSS` qui découpait un pour, puis
+`EXPORTPCBDOC` et relecture, donnaient **1394 objets relus contre 1425** dans le document (−31). Le DRC
+ne voit pas cette différence — il mesure un pour sur sa **frontière**, donc le cuivre qui revient
+*à l'intérieur* du fill est un court-circuit qu'aucun contrôle ne nomme.
+
+**La question tranchée par la mesure : le format peut-il porter un fill recalculé ?** Oui, et les trois
+faits qui le décident ont été lus sur `S5M0PCBA1` : (1) le record d'une région est un en-tête de 22
+octets (couche, net, **index Polygons6 en +5**, nombre de trous en +14, longueur du bloc propriétés en
++18), un bloc ASCII `clé=valeur` (`SUBPOLYINDEX`, `UNIONINDEX`, `ARCRESOLUTION`, `ISSHAPEBASED`,
+`CAVITYHEIGHT`) puis `1 + trous` anneaux de `f64` par 10 000ᵉ de mil ; (2) l'index en +5 range les 19
+records du fichier en **3 îlots pour `Z1`** (0/0/171 trous) et **11 pour `Z2`** (103 trous) ; (3) un
+trou appartient à l'îlot qui le **contient** (mesuré : les 171 trous de `Z1` sont tous dans l'anneau
+extérieur du troisième îlot). Le bloc de propriétés, lui, n'est pas modélisé : il est **cloné** depuis
+un record du même pour, jamais reconstruit — la règle du writer pour tout octet qu'il ne comprend pas.
+
+**Ce qui a changé.** `core/io/PcbDocWriter.cpp` : un pour dont le fill a changé est **réécrit depuis le
+document** — un record par îlot, chacun gardant **son propre** bloc de propriétés ; un morceau que la
+découpe a **créé** clone le premier record du pour, et l'export dit lesquels de ses octets sont ceux du
+fichier. Le pour est apparié à la zone du document par son **contour ET sa couche** (les deux pours GND
+de `S5M0PCBA1` sont la même forme coulée deux fois : le contour seul ne nomme pas un pour), jamais par
+son nom, qui est la numérotation de ce lecteur. Un pour dont le fill n'a pas changé est porté **octet
+pour octet** (le round trip d'une carte intacte ne bouge pas : 107/107 flux identiques). L'en-tête de
+stockage `Regions6/Header` suit le compte. Deux refus **nommés** et sans fichier écrit : un pour que le
+fichier porte et que le document n'a plus (« a DELETED pour would come back as copper »), une zone dont
+le fichier n'a pas d'`Polygons6` (« it does not create one »).
+`core/pcb/Polygon.cpp` : `writeFill` garde `pcb.zone.imported` (sans lui, un `REBUILD` recalculerait le
+fill depuis le contour et **effacerait la découpe**) et ne pose `pcb.zone.contour` que sur le **premier**
+îlot — la convention du lecteur, sans quoi la carte découpée ne relit pas avec les mêmes étiquettes.
+`core/pcb/Gloss.{h,cpp}` : la garde `crossedPour` tombe. Une corde qui entre dans un pour **découpe**,
+comme une piste routée : la garde de clearance est demandée **objet par objet** (`pcb::blockingCopper`,
+la même chaîne que le routeur) et un pour `pourCanBeCarved` n'est plus un obstacle. Si la découpe
+échoue, la **jambe est remise** (les deux extrémités d'avant) avant tout refus — le document ne porte
+jamais de cuivre dans un fill que rien n'a découpé. Compteurs neufs : `carvedPour`, `carvedArea`,
+`carveNotes`, imprimés par `glossToText`.
+
+**Les chiffres, sortie brute.** Suite complète, arbre isolé sur `main` = `a70187a` :
+`832 cas · 828 verts · 4 sautés · 25 399 assertions · 0 échec` (base : 829 / 825 / 4 / 25 353).
+Le cas neuf qui porte la carte, sur la carte réelle :
+
+    pcbdoc write on S5M0PCBA1: a carved pour is written from the document and reads back
+    ... gridDigest relu == gridDigest du document · entityCount égal · 174 objets de pour
+    ... Regions6/Header == stats.regions · DRC 0 sur la carte relue
+
+    carve: carved 0.6239 mm² out of pour Z1 (GND, TOP) ... 3 island(s), 171 hole(s)
+    Regions6/Data: pour Z1 (GND, top): 3 island(s), 3 record(s) → 3  (REWRITTEN)
+
+Et la conséquence sur `scripts/pcb-activeroute-proof.sh`, **84 PASS / 0 FAIL rc=0** : le paquet LED
+passe de **7 segments, 12.4254 mm, 2 refus du gloss** à **6 segments, 12.2026 mm, 0 refus** — les trois
+virages se redressent. Le fill perd **3.0619 mm²** au lieu de 2.8177 : les 0.2442 mm² de la corde que
+le gloss refusait. `scripts/pcbdoc-write-proof.sh` : **42 PASS**, `gerber-ref-diff` 32/32 couches.
+
+**Le piège.** Le DRC tolère `kEps = 2,54e-5 mm` et la carte est posée **exactement** sur sa règle
+(0,1015978 mm pour 0,1016 demandé) : la réécriture arrondit chaque sommet à l'unité du fichier
+(2,54 nm, donc ≤ 1,27 nm d'erreur), très en dessous de cette tolérance — c'est ce qui fait que la
+carte relue passe encore son propre DRC. Un writer qui écrirait des millimètres ronds au lieu d'unités
+ferait échouer ce test pour un nanomètre.
+
 ## 2026-12-01 — PCB-POURS-D / ACTIVEROUTE traverse de nouveau un pour : la voie DÉCOUPE le fill, dans tous les modes (carte `t_9cd05c8d`)
 
 **Mandat.** Carte `t_9cd05c8d`, fille de la vérification de jalon `t_ff124dc5`. Le jalon avait trouvé
