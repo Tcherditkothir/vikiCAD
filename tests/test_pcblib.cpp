@@ -22,6 +22,10 @@
 //     four pads at stated positions and sizes, one track — so the case runs
 //     everywhere and pins the container, the record framing, the Parameters
 //     stream and the anchor;
+//   * a SECOND generated fixture (`QUAD-TEST`, card `t_c96a1e1b`) whose numbers
+//     are invented, pairwise distinct and deliberately off-centre: it is what
+//     the reader is judged on for GEOMETRY — sizes, relative positions, shape,
+//     anchor — rather than on a name;
 //   * the same synthetic .PcbLib wrapped as an .IntLib (one prefix byte + zlib),
 //     which is the .IntLib path proven without shipping anyone's bytes;
 //   * the REAL LDL1117S50R_.IntLib of the card, SKIPPED when the vault mount is
@@ -181,6 +185,61 @@ QByteArray syntheticLib()
     return out;
 }
 
+// The card's own fixture (t_c96a1e1b): a .PcbLib WRITTEN BY OUR CfbWriter, with
+// four pads of KNOWN sizes and positions, so the reader is judged on GEOMETRY
+// and not on a name. Every number below is invented for this test and every one
+// is a multiple of 25 mil (0.635 mm), which the file's 1/10 000 mil integers
+// hold exactly — nothing here is copied from a vendor library, and no vendor
+// byte is committed: the fixture is GENERATED at run time, never stored.
+//
+// The pattern is deliberately ASYMMETRIC and OFF-CENTRE: its centroid is
+// (5.08, 3.81), not the origin, so a reader that "found" the anchor as the
+// centre of the pads, or that re-based the positions on the bounding box, would
+// answer something other than what the file states.
+struct PadExpect {
+    const char* designator;
+    double x, y, sx, sy;
+    int shape; // 1 = circle (an oval when the two sides differ), 2 = rect
+};
+
+const PadExpect kQuadPads[4] = {
+    {"1", 2.540, 6.350, 2.540, 1.270, 2},
+    {"2", 7.620, 6.350, 1.905, 0.635, 1},
+    {"3", 7.620, 1.270, 1.270, 2.540, 2},
+    {"4", 2.540, 1.270, 3.810, 2.540, 1},
+};
+
+QByteArray syntheticQuadLib()
+{
+    const QString fp = QStringLiteral("QUAD-TEST");
+    QByteArray data;
+    QByteArray nameRec;
+    nameRec.append(char(0x11));
+    nameRec.append(fp.toLatin1());
+    put32(data, nameRec.size());
+    data += nameRec;
+    for (const PadExpect& e : kQuadPads)
+        data += padRecord(e.designator, Vec2d{e.x, e.y}, Vec2d{e.sx, e.sy}, 1, e.shape);
+
+    QByteArray header;
+    put32(header, 4); // the record count, the name record excluded
+
+    std::vector<altium::CfbStreamBytes> streams;
+    streams.push_back({QStringLiteral("FileHeader"),
+                       QByteArray("PCB 6.0 Binary Library File")});
+    streams.push_back({QStringLiteral("Library/Header"), QByteArray(4, '\0')});
+    streams.push_back({QStringLiteral("Library/Data"),
+                       propRecord("|KIND=Protel_Advanced_PCB_Library|VERSION=3.00|")});
+    streams.push_back({fp + QStringLiteral("/Header"), header});
+    streams.push_back({fp + QStringLiteral("/Data"), data});
+    streams.push_back({fp + QStringLiteral("/Parameters"),
+                       propRecord("|PATTERN=QUAD-TEST|HEIGHT=0.635mm|DESCRIPTION=fixture|")});
+    QByteArray out;
+    QString error;
+    REQUIRE(altium::writeCfb(streams, out, error));
+    return out;
+}
+
 QByteArray deflateBytes(const QByteArray& in)
 {
     uLongf cap = compressBound(uLong(in.size()));
@@ -279,6 +338,113 @@ TEST_CASE("PcbLib: a synthetic library reads back as the footprint it states", "
     CHECK_FALSE(fp->courtyard(cLo, cHi));
     CHECK(fp->models.empty());
     CHECK(fp->referenceLayer() == 1);
+}
+
+// THE FIXTURE CARD'S CASE (t_c96a1e1b). The library above is built by our own
+// CfbWriter at run time and never stored, so the case is reproducible on any
+// machine with no proprietary file at hand — and it asserts the READ GEOMETRY
+// pad by pad against the values the fixture was written with: designators,
+// sizes, RELATIVE positions and the anchor. A name-only test would pass on a
+// reader that answered four empty pads.
+TEST_CASE("PcbLib: the generated fixture reads back pad for pad, relative positions included",
+          "[pcblib]")
+{
+    const QByteArray bytes = syntheticQuadLib();
+    // REPRODUCIBLE: two runs of the writer hand back the same bytes, so nothing
+    // in this case depends on a checked-in binary.
+    CHECK(bytes == syntheticQuadLib());
+    const char cfbMagic[4] = {char(0xD0), char(0xCF), char(0x11), char(0xE0)};
+    CHECK(bytes.startsWith(QByteArray(cfbMagic, 4)));
+
+    const PcbLibLibrary lib = readPcbLibBytes(bytes, QStringLiteral("fixture.PcbLib"));
+    INFO(lib.error.toStdString());
+    REQUIRE(lib.ok);
+    REQUIRE(lib.stats.footprints == 1);
+    CHECK(lib.names() == QStringList{QStringLiteral("QUAD-TEST")});
+    // Looked up case-insensitively, the way Altium and the ECO pair a pattern.
+    const PcbLibFootprint* fp = lib.find(QStringLiteral("Quad-Test"));
+    REQUIRE(fp != nullptr);
+    CHECK(fp->statedPattern == QStringLiteral("QUAD-TEST"));
+    CHECK(fp->heightMm == Catch::Approx(0.635).margin(1e-9));
+    CHECK(fp->tracks.empty());
+    CHECK(fp->arcs.empty());
+    CHECK(fp->models.empty());
+    REQUIRE(fp->padCount() == 4);
+
+    const double tol = 2.6e-6; // one Altium unit of 1/10 000 mil
+    const auto padBy = [fp](const char* name) -> const PcbLibPad* {
+        for (const PcbLibPad& p : fp->pads)
+            if (p.designator == QString::fromLatin1(name))
+                return &p;
+        return nullptr;
+    };
+
+    // Pad by pad: designator, size, position, shape, layer — named by designator,
+    // never by index (a library's record order is not a contract).
+    for (const PadExpect& e : kQuadPads) {
+        INFO("pad " << e.designator);
+        const PcbLibPad* p = padBy(e.designator);
+        REQUIRE(p != nullptr);
+        CHECK(p->position.x == Catch::Approx(e.x).margin(tol));
+        CHECK(p->position.y == Catch::Approx(e.y).margin(tol));
+        CHECK(p->topSize.x == Catch::Approx(e.sx).margin(tol));
+        CHECK(p->topSize.y == Catch::Approx(e.sy).margin(tol));
+        // The three drawn stacks agree in this fixture: a reader that mixed up
+        // the top/mid/bottom offsets would disagree here.
+        CHECK(p->midSize.x == Catch::Approx(e.sx).margin(tol));
+        CHECK(p->botSize.y == Catch::Approx(e.sy).margin(tol));
+        CHECK(p->shape == e.shape);
+        CHECK(p->isOval() == (e.shape == 1 && std::abs(e.sx - e.sy) > 1e-9));
+        CHECK(p->layer == 1);
+        CHECK(p->holeSize == 0.0); // surface mount
+    }
+
+    // RELATIVE POSITIONS — the form the ECO compares, and the one a wrong frame
+    // breaks even when every absolute value happens to look plausible.
+    const PcbLibPad* p1 = padBy("1");
+    const PcbLibPad* p2 = padBy("2");
+    const PcbLibPad* p3 = padBy("3");
+    const PcbLibPad* p4 = padBy("4");
+    REQUIRE(p1 != nullptr);
+    REQUIRE(p2 != nullptr);
+    REQUIRE(p3 != nullptr);
+    REQUIRE(p4 != nullptr);
+    CHECK(p2->position.x - p1->position.x == Catch::Approx(5.08).margin(tol)); // column pitch
+    CHECK(p3->position.y - p4->position.y == Catch::Approx(0.0).margin(tol));  // same row
+    CHECK(p1->position.y - p4->position.y == Catch::Approx(5.08).margin(tol)); // row pitch
+    CHECK(p3->position.x == Catch::Approx(p2->position.x).margin(tol));        // same column
+    // Sizes are pairwise distinct in this fixture, so a size read from the wrong
+    // record cannot pass by coincidence; the tab (pad 4) is the widest.
+    CHECK(p1->topSize.x - p2->topSize.x == Catch::Approx(0.635).margin(tol));
+    CHECK(p4->topSize.x - p1->topSize.x == Catch::Approx(1.27).margin(tol));
+
+    // ANCHORING. The anchor is the library origin — the frame every primitive is
+    // stated in — and this fixture puts the pads' centre at (5.08, 3.81), not at
+    // the origin, so an anchor "found" as a centroid or a bounding-box centre is
+    // caught here instead of being silently right on a symmetric pattern.
+    CHECK(fp->anchor.x == 0.0);
+    CHECK(fp->anchor.y == 0.0);
+    double cx = 0.0, cy = 0.0;
+    for (const PcbLibPad& p : fp->pads) {
+        cx += p.position.x;
+        cy += p.position.y;
+    }
+    cx /= double(fp->pads.size());
+    cy /= double(fp->pads.size());
+    CHECK(cx == Catch::Approx(5.08).margin(tol));
+    CHECK(cy == Catch::Approx(3.81).margin(tol));
+
+    // The pad extent the placement check reads, in the same anchor frame.
+    Vec2d lo, hi;
+    REQUIRE(fp->padBounds(lo, hi));
+    CHECK(lo.x == Catch::Approx(0.635).margin(tol));
+    CHECK(lo.y == Catch::Approx(0.0).margin(tol));
+    CHECK(hi.x == Catch::Approx(8.5725).margin(tol));
+    CHECK(hi.y == Catch::Approx(6.985).margin(tol));
+
+    // A stream walked to its exact end and a Header that agrees with the walk:
+    // no framing warning may be raised on a fixture this test wrote itself.
+    CHECK(lib.warnings.isEmpty());
 }
 
 TEST_CASE("PcbLib: an .IntLib is one prefix byte plus zlib in front of the same library",

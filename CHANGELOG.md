@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **The `.PcbLib` reader is judged on geometry by a fixture we generate (IO-PCBLIB-fixture).** The
+  Altium library test no longer leans on the vendor sample for the numbers it asserts:
+  `tests/test_pcblib.cpp` builds a second `.PcbLib` with our own `CfbWriter` — footprint `QUAD-TEST`,
+  four pads with **invented, pairwise-distinct** sizes (2.54 × 1.27, 1.905 × 0.635, 1.27 × 2.54,
+  3.81 × 2.54 mm) on a 5.08 mm square placed **off-centre**, so the pad centroid is (5.08, 3.81) and
+  not the origin — and asserts what the reader returns: designators (never indexes), sizes on all
+  three stacks, shapes, **relative positions**, the anchor at (0,0) and `padBounds`. No byte is
+  committed: the fixture is written at run time, twice, and both runs must agree. CI needs no
+  proprietary file — `ctest` is 853/853 in Release, the real-vault case skipping there. Mutation-checked:
+  swapping two pad sub-record offsets in the reader fails 3 of the 6 `[pcblib]` cases.
+
 - **A native footprint library: `share/footprints`, the trio link, `FOOTPRINT` and `FOOTLIB` (LIB-1).**
   The board half of the library — the twin of `share/symbols` — now exists. A footprint **is a
   `BlockDef`** in a `.vkd` of `share/footprints`, whose pads are exactly the entities the `.PcbDoc`
