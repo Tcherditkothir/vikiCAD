@@ -4,6 +4,90 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-ECO3 clos / le lecteur d'empreinte `.PcbLib`/`.IntLib` branché dans l'ECO : `comp.add:VREG-5V` appliqué, DRC 0/0, UNDO propre (carte `t_184903a6`) ✅
+
+**Mandat, et la question qui l'a ouvert.** Carte `t_184903a6`, issue de PCB-ECO2 : `comp.add` était le
+seul type d'entrée ECO jamais applicable, et la mesure disait exactement ce qu'il coûtait — **une**
+entrée (`comp.add:VREG-5V`, empreinte `SOT230P700X180-4N`, 4 pastilles) en face d'un lecteur de format
+estimé à 600–900 lignes. La carte a donc été créée **bloquée** (`needs_input`) plutôt que d'ouvrir une
+brique de format par effet de bord. L'arbitrage est tombé le 2026-12-01 : **« les deux en échange, natif
+à nous »** (décision de Lex, consignée par `t_b68ad103` et `t_133fd31e`) — le modèle reste le nôtre,
+Altium et KiCad sont des passerelles qu'on **lit** et qu'on **écrit**.
+
+**Livré, en quatre cartes dont celle-ci est la clôture.**
+
+- `t_b68ad103` (`7ad1e4a`, fusion `cc35bbf`) — **le lecteur** : `core/io/altium/PcbLibIo.{h,cpp}` lit le
+  conteneur `Cfb` existant, inflate les flux `PCBLib/*.pcblib` d'un `.IntLib` (octet de préfixe + zlib)
+  et rend, par empreinte, les pastilles (taille, position, couche, forme, trou), les traits, arcs,
+  fills, régions et textes, la hauteur, le courtyard et la couche de référence **dérivés et nommés**,
+  le modèle 3D comme référence. Deux prémisses de la carte corrigées par la mesure : `Library/Data`
+  n'est pas la table des empreintes, et l'ordre des records de pastilles n'est pas un contrat (4,3,2,1).
+- `t_133fd31e` (`a9bdd03`, fusion `583d0cd`) — **le socle natif** : `share/footprints/*.vkd` +
+  `index.json` (index DÉRIVÉ, relu après écriture), `BlockDef::meta`, commandes `FOOTPRINT`/`FOOTLIB`.
+- `t_c96a1e1b` (`88d12d6`, fusion `af7b643`) — **la fixture** : un `.PcbLib` écrit **à l'exécution** par
+  notre `CfbWriter` (`QUAD-TEST`, 4 pastilles inventées, tailles distinctes, motif hors-centre), donc
+  aucun octet constructeur livré, et un test qui juge la géométrie (désignateurs, tailles des trois
+  piles, formes, écarts relatifs, ancre (0,0), `padBounds`).
+- `t_b2749249` (`6f69658`, fusion `9df4fbe`) — **l'application** : `ECODIFF <sch> LIB
+  <f.PcbLib|.IntLib> [AT x,y [ROT deg]]`, `comp.add` versé par le **même** `pourBlock()` qu'une
+  empreinte native (`PcbLibBlock` → `BlockDef`), noms de pastilles comparés aux broches **avant** tout
+  versement, une transaction, un UNDO.
+
+**Preuve sur `main`, refaite aujourd'hui sur une copie `/tmp` des deux fichiers** — le `.PcbDoc` du
+vault n'est jamais réécrit. Bibliothèque : `LDL1117S50R_.IntLib`, sha256
+`7299eeead8ef04f3c222a92ae461d88a58e2fb8a318e59c80ac2298cab107c55`, qui porte **une** empreinte
+(`SOT230P700X180-4N`). Binaire release `build/release/cli/vikicad-cli` (sha256 `0723543e…3a7f`) ; le
+binaire debug rend les mêmes chiffres.
+
+    ECODIFF S5M0PCBA1.SchDoc          : 26 applicables · 46 en attente (inchangé, sans LIB/AT)
+    ECODIFF … LIB <intlib> AT 88,78   : 27 applicables · 46 en attente
+    PCBDRC (avant)                    : width 400 objets 0 violation · clearance 1110 objets /
+                                        259 066 paires 0 violation
+    ECO APPLY comp.add:VREG-5V        : 1 appliquée · 0 refusée · 45 en attente
+      'VREG-5V' poured from 'SOT230P700X180-4N' … at (88.000,78.000) rot 0.0
+      : 4 pad(s), 21 entities, ONE transaction
+    PCBINSPECT COMPONENT VREG-5V      : footprint SOT230P700X180-4N · pads 1 2 3 4 ·
+                                        layer PCB_Cu_Top · x=88 y=78 rotation=0 · 21 ids
+    PCBDRC (après)                    : 400 objets / 1110 objets / 259 066 paires, 0 violation
+    UNDO                              : undid ECO comp.add VREG-5V
+    ECODIFF (recalcul) + ré-apply     : 27 applicables de nouveau, la même entrée s'applique
+                                        encore → la pièce avait bien disparu
+
+Les quatre pastilles tombent sur l'ancre **plus** les offsets de la bibliothèque, mesurés sur les
+`bounds` des objets versés : pad 1 `(84.985, 80.300)`, pad 2 `(84.985, 78.000)`, pad 3
+`(84.985, 75.700)`, pad 4 `(91.015, 78.000)` — 1.98 × 0.93 mm pour 1–3, 1.98 × 3.23 mm pour le tab,
+soit `(88,78) + (-3.015, +2.3 / 0 / -2.3)` et `(88,78) + (3.015, 0)`. La rotation est prouvée à part
+par le cas `[compadd]` : 90° envoie les pastilles en `(100.000, 47.460)`, `(100.000, 52.540)`,
+`(97.460, 53.810)` pour une pose en `(100,50)`.
+
+**Ce que la clôture ne prétend pas.** (1) Le lecteur ne débloque **qu'une** entrée : la bibliothèque
+citée ne porte qu'`SOT230P700X180-4N`, et depuis ce chantier les autres `comp.add` refusent en
+**nommant** l'empreinte manquante et la liste de ce que la bibliothèque porte — un refus plus utile,
+pas une application. (2) `fp.chg` reste refusé : renommer un motif sur une pièce existante est un autre
+geste. (3) Le DRC **ne mesure pas** une pastille sans net (`Drc.cpp` : `pcb.net` vide ⇒ `continue`),
+donc le 0/0 dit que le versement n'a rien cassé d'autre, pas que le placement est propre : celui-ci a
+été jugé séparément, nets attachés, dans un processus jetable — **1122 objets / 266 147 paires /
+0 violation** (contre 1110 / 259 066 avant : les 12 objets neufs sont bien mesurés).
+
+**Compteurs.** debug : **856 cas · 852 verts · 4 sautés · 25 983 assertions · 0 échec** ; le cas
+`[compadd][ref]` (la vraie paire et la vraie bibliothèque) **joue** sur BigB — 1 cas, 29 assertions —,
+et `[pcblib]` reste à 6 cas / 236 assertions. Release reconstruit (151 cibles), chemin de la CI :
+**100% tests passed, 0 tests failed out of 856 (78,06 s)**.
+
+**Le coût réel, en face de l'estimation.** Le lecteur seul fait **1 314 lignes** (`PcbLibIo.h` 281 +
+`PcbLibIo.cpp` 1 033) contre 600–900 estimées pour l'ensemble ; le pont `PcbLibBlock` 247 lignes, la
+fixture et son cas 166, la charpente `AltiumLibFixture.h` 146 — et **quatre** cartes au lieu de 2–3,
+parce que le socle natif et la fixture ont été découpés pour rester prouvables séparément. L'estimation
+était basse d'un facteur ~2 sur le lecteur ; le découpage, lui, a tenu.
+
+**Reste, nommé et déjà porté par une carte.** `t_fef5ce0b` (LIB-3) : l'écrivain `.PcbLib`, le sens
+inverse, sans lequel on importe sans jamais rien produire. Hors périmètre et non ouvert : que le DRC
+mesure le cuivre sans net, et `fp.chg` par comparaison de géométries.
+
+**Livraison.** Branche `bigb/eco3-close` (la branche `bigb/pcblib-reader` de la carte est déjà fusionnée
+en `cc35bbf` : repartir d'elle aurait réécrit une branche poussée) ; le sha du commit et celui de la
+fusion sont consignés dans le résultat de la carte `t_184903a6`.
+
 ## 2026-12-01 — PCB-ECO3-applique / `comp.add:VREG-5V` versé depuis le `.PcbLib`, DRC 0/0 et UNDO propre (carte `t_b2749249`) ✅
 
 **Mandat.** Carte `t_b2749249`, troisième fille de PCB-ECO3 (`t_184903a6`) : brancher le lecteur
