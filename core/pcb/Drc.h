@@ -39,14 +39,33 @@
 //     outlines, and a distance to a shape that is not modelled would be invented;
 //   * pad holes are not modelled, so hole-to-copper clearance is not checked;
 //   * arcs are 16-segment polylines (the importer's own approximation);
-//   * copper pours (regions / polygons) are drawn as OUTLINES only, so they are
-//     NOT part of the clearance check — the report says how many were skipped;
+//   * POURS ARE COPPER (PCB-POURS-B, t_a1f0727d). A `region` / `region_hole` is
+//     the fill the file states — its ring is the exact place the copper stops —
+//     so it is measured like any other copper object, on its BOUNDARY. The
+//     counters say how many were measured and how many pairs they took part in
+//     (a board with pours and a zero on the second is a dead path, not a clean
+//     board), and a pour that carries no net or sits off the copper layers is
+//     counted as NOT measured rather than dropped in silence;
 //   * distances are measured between object BOUNDARIES, so a track running
 //     fully inside a pad of another net reads as its distance to the boundary
 //     rather than as a short (a short of that shape does not exist on either
-//     reference board, and is reported as a limitation, not as a pass).
+//     reference board, and is reported as a limitation, not as a pass). The
+//     same limitation is what a pour inherits: measuring a pour's boundary does
+//     NOT see an object lying entirely INSIDE that pour of another net — that
+//     object is a short, and a boundary distance cannot express it.
 namespace viki {
 namespace pcb {
+
+// THE DRC'S OWN MEASUREMENT TOLERANCE, in millimetres. It is ONE FILE UNIT
+// (1/10 000 mil): every coordinate the file holds is a multiple of it, so a
+// route the file's own grid can express cannot land closer to a rule than this
+// without being a real breach. The check compares `d < gap - kDrcToleranceMm`,
+// and every guardrail that PREDICTS this check (the routing probe, the gloss,
+// the active route) must compare with the SAME constant: a stricter guardrail
+// refuses copper the check would accept, and on a board poured exactly on its
+// rule that means refusing every route — measured 2026-11-30 (PCB-POURS-B),
+// where two guardrails carried 1e-6 while the check carried 2.54e-5.
+constexpr double kDrcToleranceMm = 2.54e-5;
 
 struct DrcViolation {
     QString check; // "width" | "clearance"
@@ -96,7 +115,17 @@ struct DrcReport {
     int minClearanceLayer = 0;
     QString clearanceRule;
     QString clearanceRuleSet;
-    int poursSkipped = 0; // regions/polygons: outline only, not measured
+    // POURS ARE COPPER (PCB-POURS-B). `poursMeasured` counts the `region` /
+    // `region_hole` objects that entered the clearance check (a pour with a net,
+    // on a copper layer), `pourPairs` the pairs at least one pour took part in —
+    // the second is what separates "measured and clean" from "measured nothing".
+    // `poursSkipped` counts the pours that could NOT be measured: no net, or off
+    // the copper layers (Regions6 records on the mechanical layers). Before this
+    // card every pour landed there; the report said so, but the board was never
+    // measured.
+    int poursMeasured = 0;
+    int pourPairs = 0;
+    int poursSkipped = 0;
     // The clearance matrix (pcb/ClearanceMatrix.h) is the LAST link of the
     // resolution chain: these counters say how often it had to speak, so a
     // matrix that never applies is visible as a zero and not as a silent pass.
@@ -204,8 +233,8 @@ ClearanceProbe probeDisk(const Document& doc, const Vec2d& p, double diameter, c
 struct BlockingCopper {
     EntityId id = kInvalidEntityId;
     QString net;
-    QString role;   // pad | via | track | arc | fill
-    QString label;  // "pad D10.1" / "track" / "via"
+    QString role;   // pad | via | track | arc | fill | region | region_hole
+    QString label;  // "pad D10.1" / "track" / "pour Z1" / "pour hole Z1"
     QString pair;   // "track/pad"
     double distance = 0.0; // mm, boundary to boundary
     double required = 0.0; // mm the rules ask for
