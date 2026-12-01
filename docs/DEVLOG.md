@@ -107,6 +107,11 @@ release reconstruit : **856 / 852 / 4 / 25 983 / 0** sous `xvfb-run`, et le **ch
 Contrôle de mutation sur le pont : décaler les pastilles de 1 mm (`p.position.x + 1.0`) fait tomber
 **2 cas sur 3** (65/67 assertions), puis le fichier est restauré octet pour octet.
 
+**Livraison.** Branche `bigb/eco-compadd` (la branche `bigb/pcblib-reader` de la carte est déjà
+fusionnée dans `main` en `cc35bbf` : repartir d'elle aurait obligé à la réécrire, ce qui est interdit
+sur une branche poussée) — commit `6f69658`, fusion `6e0d324` sur `main`. `[pcblib]` rejoué après
+extraction : identique, la charpente de fixture n'a rien changé au lecteur ni à ses assertions.
+
 ## 2026-12-01 — IO-PCBLIB-fixture / la fixture `.PcbLib` générée et le test qui juge la géométrie (carte `t_c96a1e1b`) ✅
 
 **Mandat.** Carte `t_c96a1e1b`, fille de PCB-ECO3 (`t_184903a6`) : une fixture `.PcbLib` **écrite par
