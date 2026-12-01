@@ -19,6 +19,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "io/NativeStore.h"
+#include "io/altium/PcbLibBlock.h"
 #include "pcb/LayerTable.h"
 
 namespace viki {
@@ -390,6 +391,13 @@ QString nextDesignator(const Document& doc, const QString& prefix)
 
 } // namespace
 
+namespace {
+// Defined after insertFootprint; declared here because the library path and the
+// .PcbLib path pour through the same code.
+FootprintInsertResult pourBlock(Document& doc, const BlockDef& block, const FootprintEntry& entry,
+                                const FootprintPlacement& pl);
+}
+
 FootprintInsertResult insertFootprint(Document& doc, const FootprintPlacement& pl)
 {
     FootprintInsertResult res;
@@ -414,25 +422,42 @@ FootprintInsertResult insertFootprint(Document& doc, const FootprintPlacement& p
         return res;
     }
     const BlockDef* block = def.document->blockByName(entry->name);
-    if (!block || block->entities.empty()) {
+    if (!block) {
         res.error = QStringLiteral("footprint '%1' holds no entity to pour").arg(entry->name);
         return res;
     }
+    return pourBlock(doc, *block, *entry, pl);
+}
 
-    const QString ref = pl.designator.isEmpty() ? nextDesignator(doc, entry->prefix)
+namespace {
+
+// THE POUR, once for both sources of a footprint: a library `.vkd` block
+// (insertFootprint) and a block built in memory from an Altium library
+// (insertPcbLibFootprint). One block in, one set of entities out — the same
+// tags, the same transaction rule, so "a part placed from the library" and "a
+// part placed from a .PcbLib" cannot mean two different things on the board.
+FootprintInsertResult pourBlock(Document& doc, const BlockDef& block, const FootprintEntry& entry,
+                                const FootprintPlacement& pl)
+{
+    FootprintInsertResult res;
+    if (block.entities.empty()) {
+        res.error = QStringLiteral("footprint '%1' holds no entity to pour").arg(entry.name);
+        return res;
+    }
+    const QString ref = pl.designator.isEmpty() ? nextDesignator(doc, entry.prefix)
                                                 : upper(pl.designator);
     if (ref.isEmpty()) {
         res.error = QStringLiteral("footprint '%1' states no 'prefix' — name a designator "
-                                   "explicitly").arg(entry->name);
+                                   "explicitly").arg(entry.name);
         return res;
     }
 
-    const Xform2d xf = footprintPlacementXform(pl, def.basePoint);
+    const Xform2d xf = footprintPlacementXform(pl, block.basePoint);
     const bool ownedTx = !doc.inTransaction();
     if (ownedTx)
         doc.beginTransaction(QStringLiteral("FOOTPRINT"));
 
-    for (const auto& src : block->entities) {
+    for (const auto& src : block.entities) {
         std::unique_ptr<Entity> e = src->clone();
         const QString role = extraString(*e, "pcb.role");
         const int altiumLayer = e->extra().value(QStringLiteral("pcb.layer")).toInt(0);
@@ -492,15 +517,15 @@ FootprintInsertResult insertFootprint(Document& doc, const FootprintPlacement& p
         QJsonArray rows = table.value(QStringLiteral("components")).toArray();
         QJsonObject row{
             {QStringLiteral("designator"), ref},
-            {QStringLiteral("pattern"), entry->name},
+            {QStringLiteral("pattern"), entry.name},
             {QStringLiteral("altiumLayer"),
-             entry->referenceLayer > 0 ? entry->referenceLayer : 1},
+             entry.referenceLayer > 0 ? entry.referenceLayer : 1},
             {QStringLiteral("x"), pl.position.x},
             {QStringLiteral("y"), pl.position.y},
             {QStringLiteral("rotation"), pl.rotationDeg},
         };
         if (const Layer* l = doc.layer(ensureBoardLayer(
-                doc, entry->referenceLayer > 0 ? entry->referenceLayer : 1)))
+                doc, entry.referenceLayer > 0 ? entry.referenceLayer : 1)))
             row[QStringLiteral("layer")] = l->name;
         rows.append(row);
         table[QStringLiteral("components")] = rows;
@@ -514,8 +539,43 @@ FootprintInsertResult insertFootprint(Document& doc, const FootprintPlacement& p
         doc.commitTransaction();
 
     res.ok = true;
-    res.blockName = entry->name;
+    res.blockName = entry.name;
     res.designator = ref;
+    return res;
+}
+
+} // namespace
+
+// ------------------------------------------------------------------ .PcbLib
+
+FootprintInsertResult insertPcbLibFootprint(Document& doc, const PcbLibFootprint& fp,
+                                            const FootprintPlacement& pl)
+{
+    FootprintInsertResult res;
+    BlockDef block;
+    const PcbLibBlockResult built = buildPcbLibBlock(fp, block);
+    if (!built.ok) {
+        res.error = QStringLiteral("footprint '%1' (from the Altium library) cannot be poured: %2")
+                        .arg(fp.name, built.error);
+        return res;
+    }
+    // What the library states ABOUT the footprint, in the shape the pour reads
+    // (name, height, courtyard, the copper side). Read back from the metadata bag
+    // the bridge just wrote — not restated here, so the two cannot disagree.
+    FootprintEntry entry;
+    QString metaError;
+    footprintMeta(block.meta, entry, &metaError);
+    if (entry.name.isEmpty()) {
+        res.error = QStringLiteral("footprint '%1': the block built from the library states no "
+                                   "name (%2)").arg(fp.name, metaError);
+        return res;
+    }
+    if (entry.description.isEmpty())
+        entry.description = fp.description;
+
+    const FootprintInsertResult poured = pourBlock(doc, block, entry, pl);
+    res = poured;
+    res.notes = built.notes + res.notes;
     return res;
 }
 

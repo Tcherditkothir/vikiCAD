@@ -13,6 +13,7 @@
 #include "pcb/Constraints.h"
 #include "pcb/CrossSelect.h"
 #include "pcb/DesignRules.h"
+#include "pcb/FootprintLib.h"
 #include "pcb/RuleEdit.h"
 #include "pcb/RuleSets.h"
 
@@ -421,8 +422,25 @@ const char* const kEcoSetName = "eco";
 
 // ============================================================== the diff itself
 
+EcoGeometry loadEcoGeometry(const QString& path)
+{
+    EcoGeometry g;
+    g.path = path;
+    if (path.isEmpty()) {
+        g.error = QStringLiteral("no library path was given");
+        return g;
+    }
+    g.library = readPcbLib(path);
+    g.loaded = g.library.ok;
+    if (!g.loaded)
+        g.error = g.library.error.isEmpty() ? QStringLiteral("the reader refused the file")
+                                            : g.library.error;
+    return g;
+}
+
 EcoDiff buildEcoDiff(const Document& sheet, const QString& sheetLabel,
-                     const Document& board, const QString& boardLabel)
+                     const Document& board, const QString& boardLabel,
+                     const EcoGeometry* geometry, const EcoPlacement& placement)
 {
     EcoDiff d;
     d.sheetLabel = sheetLabel;
@@ -818,6 +836,9 @@ EcoDiff buildEcoDiff(const Document& sheet, const QString& sheetLabel,
         e.subject = s.ref;
         e.designator = s.ref;
         e.pads = s.pads;
+        e.footprint = s.footprint;
+        e.position = placement.position;
+        e.rotationDeg = placement.rotationDeg;
         e.evidence << QStringLiteral("the board draws no part '%1'").arg(s.ref)
                    << QStringLiteral("%1 pin(s) on the sheet: %2")
                           .arg(s.pads.size())
@@ -826,16 +847,70 @@ EcoDiff buildEcoDiff(const Document& sheet, const QString& sheetLabel,
             e.evidence << QStringLiteral("value '%1', footprint '%2'")
                               .arg(s.value, s.footprint.isEmpty() ? QStringLiteral("(none stated)")
                                                                   : s.footprint);
-        e.applicable = false;
-        e.reason = s.footprint.isEmpty()
-                       ? QStringLiteral("the sheet states no footprint for '%1' and the board holds "
-                                        "no geometry for it: a part is placed from a footprint "
-                                        "(.PcbLib), which no document here carries")
-                             .arg(s.ref)
-                       : QStringLiteral("the board holds no geometry for '%1': its pads come from "
-                                        "the footprint '%2' (.PcbLib), which no document here "
-                                        "carries")
-                             .arg(s.ref, s.footprint);
+        // Applicability is decided here, in order, and the FIRST missing piece is
+        // the reason — never a discovery halfway through the apply.
+        const PcbLibFootprint* fp = nullptr;
+        if (s.footprint.isEmpty()) {
+            e.reason = QStringLiteral("the sheet states no footprint for '%1' and the board holds "
+                                      "no geometry for it: a part is placed from a footprint "
+                                      "(.PcbLib), which no document here carries").arg(s.ref);
+        } else if (!geometry) {
+            e.reason = QStringLiteral("the board holds no geometry for '%1': its pads come from the "
+                                      "footprint '%2' (.PcbLib) — name the library that carries it "
+                                      "(`ECODIFF <sch> LIB <file.PcbLib|.IntLib>`)")
+                           .arg(s.ref, s.footprint);
+        } else if (!geometry->loaded) {
+            e.reason = QStringLiteral("the footprint library '%1' could not be read (%2): the pads "
+                                      "of '%3' are still unknown").arg(geometry->path,
+                                                                       geometry->error, s.ref);
+        } else if (!(fp = geometry->find(s.footprint))) {
+            QStringList names = firstN(geometry->names(), 12);
+            e.reason = QStringLiteral("the library '%1' carries no footprint '%2' (it carries: %3)")
+                           .arg(geometry->path, s.footprint,
+                                names.isEmpty() ? QStringLiteral("nothing") : names.join(QLatin1Char(' ')));
+        } else {
+            // The pattern is read: its pad NAMES are compared to the sheet's pins
+            // before anything is poured. A pattern whose pads are not the sheet's
+            // pins would place a part that cannot be connected — that is a
+            // divergence to name, not a placement to make.
+            QStringList libPads;
+            for (const PcbLibPad& p : fp->pads)
+                libPads << normPad(p.designator);
+            QStringList sheetKeys, libKeys;
+            for (const QString& p : s.pads)
+                sheetKeys << p.toUpper();
+            for (const QString& p : libPads)
+                libKeys << p.toUpper();
+            sheetKeys.sort();
+            libKeys.sort();
+            e.evidence << QStringLiteral("the library '%1' states '%2': %3 pad(s) %4, %5 drawn "
+                                         "primitive(s), layer %6")
+                              .arg(geometry->path, fp->name)
+                              .arg(fp->padCount())
+                              .arg(firstN(libPads, 10).join(QLatin1Char(' ')))
+                              .arg(int(fp->tracks.size() + fp->arcs.size() + fp->fills.size()
+                                       + fp->regions.size()))
+                              .arg(fp->referenceLayer());
+            if (sheetKeys != libKeys) {
+                e.reason = QStringLiteral("the pattern '%1' states pad(s) %2 but the sheet's pins "
+                                          "are %3: pouring it would place a part that cannot be "
+                                          "connected")
+                               .arg(s.footprint, firstN(libPads, 10).join(QLatin1Char(' ')),
+                                    firstN(s.pads, 10).join(QLatin1Char(' ')));
+            } else if (!placement.stated) {
+                e.reason = QStringLiteral("the geometry of '%1' is found in '%2' (%3 pad(s)), but a "
+                                          "new part has no position on a board: state one "
+                                          "(`ECODIFF <sch> LIB <file> AT x,y [ROT deg]`)")
+                               .arg(s.footprint, geometry->path)
+                               .arg(fp->padCount());
+            } else {
+                e.applicable = true;
+                e.action = QStringLiteral("pour '%1' from '%2' at %3: %4 pad(s) + contour, tagged "
+                                          "like a placed part, in ONE transaction")
+                               .arg(s.footprint, geometry->path, placement.text())
+                               .arg(fp->padCount());
+            }
+        }
         push(e);
     }
 
@@ -1564,9 +1639,64 @@ bool applyConstraint(Document& board, EcoEntry& e, bool change, QString* error)
     return false;
 }
 
+// comp.add: the part is POURED onto the board from the pattern the sheet names,
+// read anew out of the library (the diff's snapshot is not trusted, the board is
+// not assumed). The pour is pcb/FootprintLib.cpp's — the same one `FOOTPRINT`
+// runs — so the pads, the contour, the designator text and the Components6 row
+// are exactly what a placed part has, and ONE transaction holds the lot: UNDO
+// takes the whole part back.
+bool applyComponentAdded(Document& board, EcoEntry& e, const EcoGeometry* geometry, QString* error)
+{
+    if (!geometry || !geometry->loaded) {
+        *error = QStringLiteral("no footprint library is loaded in this session: name one "
+                                "(`ECODIFF <sch> LIB <file.PcbLib|.IntLib>`) — its pads travel "
+                                "with it, no board document carries them");
+        return false;
+    }
+    const PcbLibFootprint* fp = geometry->find(e.footprint);
+    if (!fp) {
+        *error = QStringLiteral("the library '%1' no longer resolves '%2' — re-run ECODIFF")
+                     .arg(geometry->path, e.footprint);
+        return false;
+    }
+    if (!entitiesOf(board, e.designator).empty()) {
+        *error = QStringLiteral("the board already draws a part '%1' — re-run ECODIFF")
+                     .arg(e.designator);
+        return false;
+    }
+
+    FootprintPlacement pl;
+    pl.name = fp->name;
+    pl.position = e.position;
+    pl.rotationDeg = e.rotationDeg;
+    pl.designator = e.designator;
+
+    TransactionScope tx(board, QStringLiteral("ECO comp.add %1").arg(e.designator));
+    const FootprintInsertResult r = insertPcbLibFootprint(board, *fp, pl);
+    if (!r.ok) {
+        *error = r.error;
+        return false;
+    }
+    tx.commit();
+
+    const QString where = QStringLiteral("(%1,%2) rot %3")
+                              .arg(e.position.x, 0, 'f', 3)
+                              .arg(e.position.y, 0, 'f', 3)
+                              .arg(e.rotationDeg, 0, 'f', 1);
+    e.outcome = QStringLiteral("'%1' poured from '%2' of '%3' at %4: %5 pad(s), %6 entities on "
+                              "the board, ONE transaction (UNDO takes it back). Its pads carry no "
+                              "net: re-run ECODIFF for the net.add entries that connect it")
+                    .arg(r.designator, fp->name, geometry->path, where)
+                    .arg(int(r.pads.size()))
+                    .arg(r.entities);
+    for (const QString& n : r.notes)
+        e.evidence << n;
+    return true;
+}
+
 } // namespace
 
-bool applyEcoEntry(Document& board, EcoEntry& entry, QString* error)
+bool applyEcoEntry(Document& board, EcoEntry& entry, QString* error, const EcoGeometry* geometry)
 {
     QString local;
     QString* err = error ? error : &local;
@@ -1607,6 +1737,8 @@ bool applyEcoEntry(Document& board, EcoEntry& entry, QString* error)
         ok = applyComponentRemoved(board, entry, err);
         break;
     case EcoKind::ComponentAdded:
+        ok = applyComponentAdded(board, entry, geometry, err);
+        break;
     case EcoKind::FootprintChanged:
         *err = entry.reason.isEmpty()
                    ? QStringLiteral("this change has no board-side gesture: it would need a "

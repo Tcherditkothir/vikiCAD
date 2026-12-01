@@ -17,6 +17,13 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "io/FileOpen.h"
+#include "io/QueryJson.h"
+#include "io/altium/CfbWriter.h"
+#include "io/altium/PcbLibIo.h"
+#include "pcb/FootprintLib.h"
+#include "pcb/PadStack.h"
+
+#include "AltiumLibFixture.h"
 #include "io/NativeStore.h"
 #include "pcb/DesignRules.h"
 #include "pcb/Connectivity.h"
@@ -675,4 +682,407 @@ TEST_CASE("ECO: the S5M0 reference pair gives a named, stable diff", "[eco][ref]
     // Nothing is applied on the reference: it is a read-only measure.
     for (const pcb::EcoEntry& e : diff.entries)
         CHECK(e.state == pcb::EcoState::Pending);
+}
+
+// ===================================================== comp.add — the pour
+//
+// PCB-ECO3 / t_b2749249. The entry that could not be applied is now applicable,
+// and this is what pins it: a footprint read out of an Altium library becomes a
+// BLOCK (io/altium/PcbLibBlock.h), the block is POURED by the same code that
+// pours a native library footprint (pcb/FootprintLib.h), and the ECO is the
+// caller. The fixture is GENERATED here with our own CfbWriter — no vendor byte
+// is committed and the numbers are invented and OFF-CENTRE, so a reader that
+// "found" the anchor at the centroid of the pads would land the part somewhere
+// else than the file says.
+
+namespace {
+
+// Three pads and one silkscreen segment. Sizes and positions are multiples of
+// 0.127 mm (the 1/10 000 mil unit holds them exactly) and no part is on the
+// origin: pad 1 at (-2.54, 0), pad 2 at (2.54, 0), pad 3 at (3.81, 2.54).
+struct PadSpec {
+    const char* designator;
+    double x, y, sx, sy;
+    int shape; // 1 circle (oval when the sides differ), 2 rect
+};
+
+const PadSpec kBridgePads[3] = {
+    {"1", -2.540, 0.000, 1.270, 0.635, 2},
+    {"2", 2.540, 0.000, 1.270, 1.270, 1},
+    {"3", 3.810, 2.540, 2.032, 0.508, 1},
+};
+
+const char* kBridgeLib = "PAD-TEST";
+
+// A .PcbLib holding `pads` under the name `fp`, written by our CfbWriter. The
+// Header stream states the record count (the name record excluded), which the
+// reader checks: a fixture that lied there would be caught by its own warnings.
+QByteArray bridgeLib(const char* fp, const std::vector<PadSpec>& pads, bool withTrack = true)
+{
+    QByteArray data;
+    QByteArray nameRec;
+    nameRec.append(char(0x11));
+    nameRec.append(fp);
+    altiumfixture::put32(data, nameRec.size());
+    data += nameRec;
+    int records = 0;
+    for (const PadSpec& p : pads) {
+        data += altiumfixture::padRecord(p.designator, Vec2d{p.x, p.y}, Vec2d{p.sx, p.sy}, 1,
+                                         p.shape);
+        ++records;
+    }
+    if (withTrack) {
+        data += altiumfixture::trackRecord(33, Vec2d{-3.810, -1.270}, Vec2d{3.810, -1.270}, 0.127);
+        ++records;
+    }
+    QByteArray header;
+    altiumfixture::put32(header, records);
+
+    std::vector<altium::CfbStreamBytes> streams;
+    streams.push_back({QStringLiteral("FileHeader"),
+                       QByteArray("PCB 6.0 Binary Library File")});
+    streams.push_back({QStringLiteral("Library/Header"), QByteArray(4, '\0')});
+    streams.push_back({QStringLiteral("Library/Data"),
+                       altiumfixture::propRecord("|KIND=Protel_Advanced_PCB_Library|VERSION=3.00|")});
+    streams.push_back({QString::fromLatin1(fp) + QStringLiteral("/Header"), header});
+    streams.push_back({QString::fromLatin1(fp) + QStringLiteral("/Data"), data});
+    streams.push_back({QString::fromLatin1(fp) + QStringLiteral("/Parameters"),
+                       altiumfixture::propRecord(
+                           QStringLiteral("|PATTERN=%1|HEIGHT=0.9mm|DESCRIPTION=fixture|")
+                               .arg(QString::fromLatin1(fp))
+                               .toLatin1()
+                               .constData())});
+    QByteArray out;
+    QString error;
+    REQUIRE(altium::writeCfb(streams, out, error));
+    return out;
+}
+
+QString writeFixture(const QTemporaryDir& dir, const QByteArray& bytes,
+                     const QString& name = QStringLiteral("fixture.PcbLib"))
+{
+    const QString path = dir.filePath(name);
+    QFile f(path);
+    REQUIRE(f.open(QIODevice::WriteOnly));
+    f.write(bytes);
+    f.close();
+    return path;
+}
+
+// The pad entities of a designator, "PAD -> centre (x,y)" so a rotation is
+// measured rather than assumed.
+QStringList padCentres(const Document& doc, const QString& ref)
+{
+    QStringList out;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& t = e->extra();
+        if (t.value(QStringLiteral("pcb.role")).toString() != QLatin1String("pad"))
+            continue;
+        if (t.value(QStringLiteral("pcb.comp")).toString() != ref)
+            continue;
+        pcb::PadFrame frame;
+        if (!pcb::padFrame(*e, frame))
+            continue;
+        out << QStringLiteral("%1@%2,%3")
+                   .arg(t.value(QStringLiteral("pcb.pad")).toString())
+                   .arg(frame.centre.x, 0, 'f', 3)
+                   .arg(frame.centre.y, 0, 'f', 3);
+    }
+    out.sort();
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("ECO comp.add: the pattern is poured at the stated point, rotation included", "[eco][compadd]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const std::vector<PadSpec> allPads(std::begin(kBridgePads), std::end(kBridgePads));
+    const QString libPath = writeFixture(dir, bridgeLib(kBridgeLib, allPads));
+
+    const PcbLibLibrary lib = readPcbLib(libPath);
+    INFO(lib.error.toStdString());
+    REQUIRE(lib.ok);
+    const PcbLibFootprint* fp = lib.find(QString::fromLatin1(kBridgeLib));
+    REQUIRE(fp != nullptr);
+    CHECK(fp->padCount() == 3);
+
+    Document board;
+    {
+        // A board that already carries a Components6 table: the pour has to add
+        // its row there, with the pattern and the anchor it was given.
+        OpenTx tx(board);
+        addPad(board, QStringLiteral("R1"), QStringLiteral("1"), QStringLiteral("GND"), Vec2d{0, 0});
+        setComponentTable(board, {{QStringLiteral("R1"), QStringLiteral("R_0603"), QString()}});
+    }
+    const QString digestBefore = queryjson::documentDigest(board);
+
+    pcb::FootprintPlacement pl;
+    pl.name = QString::fromLatin1(kBridgeLib);
+    pl.position = Vec2d{100.0, 50.0};
+    pl.rotationDeg = 90.0;
+    pl.designator = QStringLiteral("U7");
+    const pcb::FootprintInsertResult r = pcb::insertPcbLibFootprint(board, *fp, pl);
+    INFO(r.error.toStdString());
+    REQUIRE(r.ok);
+    CHECK(r.designator == QLatin1String("U7"));
+    CHECK(int(r.pads.size()) == 3);
+    // 3 pads + 1 silkscreen segment + 1 designator text.
+    CHECK(r.entities == 5);
+
+    // THE PLACEMENT, MEASURED. R(90) sends (x,y) to (-y,x) about the anchor, so
+    // pad 1 (-2.54, 0) lands at (100.000, 47.460), pad 2 at (100.000, 52.540)
+    // and pad 3 (3.81, 2.54) at (97.460, 53.810) — the pattern's own offsets and
+    // its own anchor, nothing re-based on a centroid.
+    const QStringList centres = padCentres(board, QStringLiteral("U7"));
+    INFO(centres.join(QLatin1Char(' ')).toStdString());
+    REQUIRE(centres.size() == 3);
+    CHECK(centres.join(QLatin1Char(' '))
+          == QStringLiteral("1@100.000,47.460 2@100.000,52.540 3@97.460,53.810"));
+
+    // Every poured entity is a normal part of the board: `pcb.comp`, empty
+    // `pcb.net` (the nets are the ECO's net.add entries, not the pour's guess),
+    // and a real board layer.
+    int tagged = 0;
+    int netless = 0;
+    for (const EntityId id : board.drawOrder()) {
+        const Entity* e = board.entity(id);
+        if (!e)
+            continue;
+        const QJsonObject& t = e->extra();
+        if (t.value(QStringLiteral("pcb.comp")).toString() != QLatin1String("U7"))
+            continue;
+        ++tagged;
+        if (t.value(QStringLiteral("pcb.net")).toString().isEmpty())
+            ++netless;
+        const Layer* l = board.layer(e->layerId());
+        REQUIRE(l != nullptr);
+        // Copper for the pads, overlay for the silkscreen and the designator.
+        const QString name = l->name;
+        CHECK((name == QLatin1String("PCB_Cu_Top") || name == QLatin1String("PCB_Overlay_Top")));
+    }
+    CHECK(tagged == 5);
+    CHECK(netless == 5);
+
+    // The component table names the part with the pattern it was poured from and
+    // the anchor it was given.
+    const QJsonArray rows = board.pcbComponents().value(QStringLiteral("components")).toArray();
+    REQUIRE(rows.size() == 2);
+    const QJsonObject row = rows.at(1).toObject();
+    CHECK(row.value(QStringLiteral("designator")).toString() == QLatin1String("U7"));
+    CHECK(row.value(QStringLiteral("pattern")).toString() == QLatin1String(kBridgeLib));
+    CHECK(row.value(QStringLiteral("x")).toDouble() == Catch::Approx(100.0));
+    CHECK(row.value(QStringLiteral("y")).toDouble() == Catch::Approx(50.0));
+    CHECK(row.value(QStringLiteral("rotation")).toDouble() == Catch::Approx(90.0));
+
+    // ONE transaction, ONE undo: the board is byte-identical to what it was.
+    REQUIRE(board.canUndo());
+    board.undo();
+    CHECK(queryjson::documentDigest(board) == digestBefore);
+    CHECK(padCentres(board, QStringLiteral("U7")).isEmpty());
+    CHECK(board.pcbComponents().value(QStringLiteral("components")).toArray().size() == 1);
+}
+
+TEST_CASE("ECO comp.add: the diff names what is missing, then becomes applicable", "[eco][compadd]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const std::vector<PadSpec> pads(std::begin(kBridgePads), std::end(kBridgePads));
+    const QString libPath = writeFixture(dir, bridgeLib(kBridgeLib, pads));
+
+    // A sheet with ONE part named PAD-TEST and three pins, against a board that
+    // draws nothing: exactly one comp.add, nothing else to confuse it with.
+    Document sheet;
+    {
+        OpenTx tx(sheet);
+        for (const PadSpec& p : kBridgePads) {
+            const EntityId id = addPin(sheet, Vec2d{0, 0}, Vec2d{5, 0}, QStringLiteral("U8"),
+                                       QString::fromLatin1(p.designator), QStringLiteral("1k"));
+            sheet.entity(id)->setExtraValue(QStringLiteral("sch.compfp"),
+                                            QString::fromLatin1(kBridgeLib));
+        }
+    }
+    Document board;
+
+    // (1) No library named: refused, and the reason says which gesture is missing.
+    const pcb::EcoDiff bare = pcb::buildEcoDiff(sheet, QStringLiteral("s.vkd"), board,
+                                               QStringLiteral("b.vkd"));
+    const pcb::EcoEntry* e = bare.byId(QStringLiteral("comp.add:U8"));
+    REQUIRE(e != nullptr);
+    CHECK_FALSE(e->applicable);
+    CHECK(e->reason.contains(QStringLiteral("LIB")));
+    CHECK(e->footprint == QString::fromLatin1(kBridgeLib));
+
+    // (2) The library is named but carries no such pattern: refused, and the
+    //     library's own names are printed.
+    const QString otherPath =
+        writeFixture(dir, bridgeLib("OTHER-TEST", pads), QStringLiteral("other.PcbLib"));
+    const pcb::EcoGeometry other = pcb::loadEcoGeometry(otherPath);
+    REQUIRE(other.loaded);
+    const pcb::EcoDiff missing = pcb::buildEcoDiff(
+        sheet, QStringLiteral("s.vkd"), board, QStringLiteral("b.vkd"), &other,
+        pcb::EcoPlacement{});
+    const pcb::EcoEntry* em = missing.byId(QStringLiteral("comp.add:U8"));
+    REQUIRE(em != nullptr);
+    CHECK_FALSE(em->applicable);
+    CHECK(em->reason.contains(QStringLiteral("OTHER-TEST"))); // what the library carries
+
+    // (3) The geometry is found, but a new part has no position: still refused,
+    //     and the reason names the AT gesture rather than pretending it landed.
+    const pcb::EcoGeometry geo = pcb::loadEcoGeometry(libPath);
+    REQUIRE(geo.loaded);
+    const pcb::EcoDiff noPlace = pcb::buildEcoDiff(sheet, QStringLiteral("s.vkd"), board,
+                                                   QStringLiteral("b.vkd"), &geo,
+                                                   pcb::EcoPlacement{});
+    const pcb::EcoEntry* ep = noPlace.byId(QStringLiteral("comp.add:U8"));
+    REQUIRE(ep != nullptr);
+    CHECK_FALSE(ep->applicable);
+    CHECK(ep->reason.contains(QStringLiteral("AT")));
+    CHECK(ep->reason.contains(QStringLiteral("3 pad(s)")));
+
+    // (4) Library + placement: applicable, and the apply pours it.
+    pcb::EcoPlacement place;
+    place.stated = true;
+    place.position = Vec2d{20.0, 30.0};
+    place.rotationDeg = 0.0;
+    pcb::EcoDiff diff = pcb::buildEcoDiff(sheet, QStringLiteral("s.vkd"), board,
+                                         QStringLiteral("b.vkd"), &geo, place);
+    pcb::EcoEntry* add = diff.byId(QStringLiteral("comp.add:U8"));
+    REQUIRE(add != nullptr);
+    REQUIRE(add->applicable);
+    CHECK(add->action.contains(QStringLiteral("PAD-TEST")));
+    CHECK(add->action.contains(QStringLiteral("(20.000,30.000) rot 0.0")));
+
+    QString error;
+    REQUIRE(pcb::applyEcoEntry(board, *add, &error, &geo));
+    CHECK(add->state == pcb::EcoState::Applied);
+    CHECK(add->outcome.contains(QStringLiteral("3 pad(s)")));
+    CHECK(padCentres(board, QStringLiteral("U8")).join(QLatin1Char(' '))
+          == QStringLiteral("1@17.460,30.000 2@22.540,30.000 3@23.810,32.540"));
+
+    // (5) A pattern whose pads are NOT the sheet's pins is refused BEFORE the
+    //     pour: it would place a part that cannot be connected.
+    Document board2;
+    const std::vector<PadSpec> twoPads(std::begin(kBridgePads), std::begin(kBridgePads) + 2);
+    const QString lib2 =
+        writeFixture(dir, bridgeLib(kBridgeLib, twoPads), QStringLiteral("two.PcbLib"));
+    const pcb::EcoGeometry geo2 = pcb::loadEcoGeometry(lib2);
+    REQUIRE(geo2.loaded);
+    const pcb::EcoDiff mismatch = pcb::buildEcoDiff(sheet, QStringLiteral("s.vkd"), board2,
+                                                    QStringLiteral("b.vkd"), &geo2, place);
+    const pcb::EcoEntry* emis = mismatch.byId(QStringLiteral("comp.add:U8"));
+    REQUIRE(emis != nullptr);
+    CHECK_FALSE(emis->applicable);
+    CHECK(emis->reason.contains(QStringLiteral("cannot be")));
+    CHECK(board2.entityCount() == 0);
+}
+
+// The card's acceptance case: the REAL pair and the REAL library.
+//
+//   sch  ~/computer/sch-ref/S5M0PCBA1.SchDoc
+//   pcb  ~/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc
+//   lib  LDL1117S50R_.IntLib  sha256 7299eeea…c55  (vault mount on BigB)
+//
+// Skipped where those files are absent (the same rule the reader's own case
+// follows), so the suite never goes red on a machine without the kits.
+TEST_CASE("ECO comp.add: the S5M0 pair pours SOT230P700X180-4N, DRC stays at zero",
+          "[eco][compadd][ref]")
+{
+    const QString schPath = QString::fromLatin1(kSchRef) + QStringLiteral("/S5M0PCBA1.SchDoc");
+    const QString pcbPath = QString::fromLatin1(kPcbRef) + QStringLiteral("/S5M0PCBA1.PcbDoc");
+    const QString libPath = QString::fromLatin1(
+        "/mnt/ssd120/LSB/_3_Ressources/25-PCB_Desing/Library_and_schematic/ALTIUM/"
+        "Composantes_Telecharges/LDL1117S50R_.IntLib");
+    if (!QFile::exists(schPath) || !QFile::exists(pcbPath) || !QFile::exists(libPath))
+        SKIP("the S5M0 kits or the footprint library are not on this machine");
+
+    OpenFileResult openedSheet = openFileAny(schPath);
+    REQUIRE(openedSheet.ok);
+    OpenFileResult openedBoard = openFileAny(pcbPath);
+    REQUIRE(openedBoard.ok);
+    Document& board = *openedBoard.document;
+
+    // (0) WITHOUT a library the numbers PCB-ECO2 measured are unchanged: 46
+    //     entries, 26 applicable, and comp.add is one of the refusals.
+    const pcb::EcoDiff bare = pcb::buildEcoDiff(*openedSheet.document,
+                                                QStringLiteral("S5M0PCBA1.SchDoc"), board,
+                                                QStringLiteral("S5M0PCBA1.PcbDoc"));
+    CHECK(bare.entries.size() == 46);
+    CHECK(bare.applicableCount() == 26);
+    const pcb::EcoEntry* bareAdd = bare.byId(QStringLiteral("comp.add:VREG-5V"));
+    REQUIRE(bareAdd != nullptr);
+    CHECK_FALSE(bareAdd->applicable);
+    CHECK(bareAdd->footprint == QStringLiteral("SOT230P700X180-4N"));
+
+    // (1) With the library AND a stated placement, it becomes applicable — one
+    //     entry more, nothing else moved.
+    const pcb::EcoGeometry geo = pcb::loadEcoGeometry(libPath);
+    INFO(geo.error.toStdString());
+    REQUIRE(geo.loaded);
+    CHECK(geo.names() == QStringList{QStringLiteral("SOT230P700X180-4N")});
+    pcb::EcoPlacement place;
+    place.stated = true;
+    place.position = Vec2d{88.0, 78.0};
+    place.rotationDeg = 0.0;
+    pcb::EcoDiff diff = pcb::buildEcoDiff(*openedSheet.document,
+                                          QStringLiteral("S5M0PCBA1.SchDoc"), board,
+                                          QStringLiteral("S5M0PCBA1.PcbDoc"), &geo, place);
+    CHECK(diff.entries.size() == 46);
+    CHECK(diff.applicableCount() == 27);
+    pcb::EcoEntry* add = diff.byId(QStringLiteral("comp.add:VREG-5V"));
+    REQUIRE(add != nullptr);
+    REQUIRE(add->applicable);
+    CHECK(add->footprint == QStringLiteral("SOT230P700X180-4N"));
+    CHECK(add->position.x == Catch::Approx(88.0));
+    CHECK(add->position.y == Catch::Approx(78.0));
+
+    // (2) The DRC the card asks for, before.
+    pcb::NetClassSet classes;
+    pcb::RuleLibrary rules;
+    pcb::ClearanceMatrix matrix;
+    pcb::pcbDesignFromJson(board.pcbDesign(), classes, rules, matrix);
+    const pcb::DrcReport before = pcb::runDrc(board, classes, rules, matrix);
+    INFO(pcb::drcToText(before, QStringLiteral("before")).toStdString());
+    CHECK(before.totalViolations() == 0);
+
+    const int entitiesBefore = int(board.entityCount());
+    const QString digestBefore = queryjson::documentDigest(board);
+
+    // (3) The pour.
+    QString error;
+    REQUIRE(pcb::applyEcoEntry(board, *add, &error, &geo));
+    CHECK(add->state == pcb::EcoState::Applied);
+    // 4 pads + 16 drawn primitives (14 tracks + 2 arcs) + the designator text.
+    CHECK(int(board.entityCount()) == entitiesBefore + 21);
+    CHECK(add->outcome.contains(QStringLiteral("4 pad(s)")));
+    CHECK(add->outcome.contains(QStringLiteral("ONE transaction")));
+
+    // The geometry, measured against the ANCHOR: rotation 0 here, so the pads
+    // land at the point stated plus the offsets the library states — pad 1 at
+    // (-3.015, +2.300), pad 2 at (-3.015, 0), pad 3 at (-3.015, -2.300), the
+    // wide tab 4 at (+3.015, 0).
+    const QStringList centres = padCentres(board, QStringLiteral("VREG-5V"));
+    INFO(centres.join(QLatin1Char(' ')).toStdString());
+    REQUIRE(centres.size() == 4);
+    CHECK(centres.join(QLatin1Char(' '))
+          == QStringLiteral("1@84.985,80.300 2@84.985,78.000 3@84.985,75.700 4@91.015,78.000"));
+
+    // (4) ... and after. A net-less pad is NOT measured by the DRC (Drc.cpp
+    // collectObjects skips an empty net), so this zero is stated with that limit
+    // named: the placement was judged separately, with the part's nets attached
+    // (see docs/DEVLOG.md).
+    const pcb::DrcReport after = pcb::runDrc(board, classes, rules, matrix);
+    INFO(pcb::drcToText(after, QStringLiteral("after")).toStdString());
+    CHECK(after.totalViolations() == 0);
+
+    // (5) ONE transaction: UNDO puts the board back, digest included.
+    REQUIRE(board.canUndo());
+    board.undo();
+    CHECK(queryjson::documentDigest(board) == digestBefore);
+    CHECK(int(board.entityCount()) == entitiesBefore);
+    CHECK(padCentres(board, QStringLiteral("VREG-5V")).isEmpty());
 }

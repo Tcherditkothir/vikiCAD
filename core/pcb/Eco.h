@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "doc/Document.h"
+#include "io/altium/PcbLibIo.h"
 #include "sch/Netlist.h"
 
 // M11 — THE ECO: what the schematic says that the board does not, ONE ENTRY PER
@@ -49,8 +50,16 @@
 //              is another entry's business)
 //   comp.rm    delete the component's entities; REFUSED when any of its nets is
 //              routed — same rule as net.rm, so an ECO cannot tear a board
-//   comp.add   refused, always, and it says why: the pads of a part come from a
-//              footprint (.PcbLib), which no document here carries
+//   comp.add   pour the part ONTO the board from the footprint the sheet names,
+//              read out of an Altium library the session was given (`ECODIFF
+//              <sch> LIB <path.PcbLib|.IntLib>`) — pads, contour and designator
+//              text, in ONE transaction. It stays REFUSED (with a reason that
+//              names what is missing) when the sheet states no footprint, when
+//              no library was named, when the library does not carry that
+//              pattern, when the pattern's pad names disagree with the sheet's
+//              pins, or when the session states no position: a new part has no
+//              place on a board by nature, so `AT x,y [ROT deg]` is required
+//              rather than guessed
 //   comp.desig rename a designator: `pcb.comp` on every entity of the part, the
 //              designator TEXT (Texts6), and the component table row
 //   fp.chg     reported, refused: the table's PATTERN is a name, the geometry
@@ -118,6 +127,14 @@ struct EcoEntry {
     QStringList pads;       // sheet-side pads, "REF.PAD", sorted
     QStringList excessPads; // board-side pads the sheet does not claim
 
+    // --- comp.add: the pattern the sheet names and the placement the session
+    // states. The pattern is re-resolved in the library at APPLY time (this is a
+    // snapshot too), and the position is the ANCHOR the pour puts under the
+    // component's origin — the pattern's own pads keep their offsets/rotation.
+    QString footprint;
+    Vec2d position;
+    double rotationDeg = 0.0;
+
     // --- constraint entries (pcb/Constraints.h)
     QString constraintKind; // "width" | "clearance"
     QString targetKind;     // "net" | "class" | "component"
@@ -144,11 +161,52 @@ struct EcoDiff {
     const EcoEntry* byId(const QString& id) const;
 };
 
+// THE GEOMETRY SOURCE of `comp.add` — an Altium footprint library (.PcbLib or
+// .IntLib), named by the session and READ ONCE. It is a source, not a model: the
+// reader's result (io/altium/PcbLibIo.h) is kept as it was read, and the pour
+// runs through the one block model (io/altium/PcbLibBlock.h). A library that
+// fails to load keeps its error and answers `loaded=false`: the diff then refuses
+// `comp.add` with that reason instead of pretending there was no library.
+struct EcoGeometry {
+    QString path;
+    bool loaded = false;
+    QString error;
+    PcbLibLibrary library;
+
+    const PcbLibFootprint* find(const QString& pattern) const
+    {
+        return loaded ? library.find(pattern) : nullptr;
+    }
+    QStringList names() const { return loaded ? library.names() : QStringList(); }
+};
+EcoGeometry loadEcoGeometry(const QString& path);
+
+// WHERE a `comp.add` part goes. A schematic states no board coordinate, so this
+// cannot be derived: the session states it, and an entry whose session states
+// none stays refused rather than landing at a convenient origin.
+struct EcoPlacement {
+    bool stated = false;
+    Vec2d position;
+    double rotationDeg = 0.0;
+    QString text() const
+    {
+        if (!stated)
+            return QStringLiteral("(none stated)");
+        return QStringLiteral("(%1,%2) rot %3")
+            .arg(position.x, 0, 'f', 3)
+            .arg(position.y, 0, 'f', 3)
+            .arg(rotationDeg, 0, 'f', 1);
+    }
+};
+
 // The diff, computed from the two documents and nothing else. Pure: neither
 // document is modified. `sheetLabel` / `boardLabel` are only names for the
-// report (a file name, "open board").
+// report (a file name, "open board"). `geometry` (optional) is the library that
+// makes `comp.add` applicable; `placement` is where such a part would go.
 EcoDiff buildEcoDiff(const Document& sheet, const QString& sheetLabel,
-                     const Document& board, const QString& boardLabel);
+                     const Document& board, const QString& boardLabel,
+                     const EcoGeometry* geometry = nullptr,
+                     const EcoPlacement& placement = EcoPlacement());
 
 // The report: counters, then one line per entry — id, status, what it will do
 // (or why it cannot), and its evidence. Every number in it is measured.
@@ -159,7 +217,10 @@ QJsonObject ecoDiffToJson(const EcoDiff& diff);
 // set when the entry is not applicable or when the board no longer matches the
 // diff (the pad / net / designator it names is gone). `entry` is updated either
 // way: state Applied with an `outcome`, or state Refused with the reason.
-bool applyEcoEntry(Document& board, EcoEntry& entry, QString* error = nullptr);
+// `geometry` is the library a `comp.add` pours from — re-resolved here, never
+// trusted from the diff's snapshot.
+bool applyEcoEntry(Document& board, EcoEntry& entry, QString* error = nullptr,
+                   const EcoGeometry* geometry = nullptr);
 
 // The session state the commands carry (CommandContext::eco()): SESSION only,
 // like the mask and the cross-selection — it dies with the run and nothing about
@@ -168,11 +229,15 @@ struct EcoSession {
     bool valid = false;
     EcoDiff diff;
     QString sheetPath; // the file the diff was computed against (`ECODIFF` alone reuses it)
+    EcoGeometry geometry;   // `ECODIFF … LIB <path>`: the library `comp.add` reads
+    EcoPlacement placement; // `ECODIFF … AT x,y [ROT deg]`: where such a part goes
     void reset()
     {
         valid = false;
         diff = EcoDiff();
         sheetPath.clear();
+        geometry = EcoGeometry();
+        placement = EcoPlacement();
     }
 };
 

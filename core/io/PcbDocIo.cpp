@@ -351,15 +351,9 @@ EntityId Reader::addStroke(const std::vector<Vec2d>& pts, bool closed, double wi
 // cannot be a different shape from the pad it belongs to.
 pcb::PadShape padShapeOf(const Vec2d& size, int shapeCode)
 {
-    pcb::PadShape s = pcb::PadShape::Rect;
-    if (shapeCode == 1)
-        s = pcb::PadShape::Circle;
-    else if (shapeCode == 3)
-        s = pcb::PadShape::Octagon;
-    const bool round = std::abs(size.x - size.y) < 1e-9;
-    if (round && s != pcb::PadShape::Rect)
-        s = pcb::PadShape::Circle;
-    return s;
+    // The rule itself lives in pcb/PadStack.h: the pad's mask apertures and the
+    // .PcbLib bridge ask the same question and must get the same answer.
+    return pcb::padShapeFromAltium(size, shapeCode);
 }
 
 QString Reader::designatorOf(int compIndex) const

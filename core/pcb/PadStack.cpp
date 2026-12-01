@@ -125,6 +125,19 @@ PadGeometry padGeometry(const Vec2d& centre, const PadSize& size, double rotatio
     return g;
 }
 
+PadShape padShapeFromAltium(const Vec2d& size, int shapeCode)
+{
+    PadShape s = PadShape::Rect;
+    if (shapeCode == 1)
+        s = PadShape::Circle;
+    else if (shapeCode == 3)
+        s = PadShape::Octagon;
+    const bool round = std::abs(size.x - size.y) < kSame;
+    if (round && s != PadShape::Rect)
+        s = PadShape::Circle;
+    return s;
+}
+
 bool padFrame(const Entity& e, PadFrame& out)
 {
     if (e.extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("pad"))

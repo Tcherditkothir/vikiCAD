@@ -42,6 +42,12 @@
 // them, and a footprint dropped into the folder by hand is still usable with
 // the metadata its own block carries.
 namespace viki {
+
+// The read result of io/altium/PcbLibIo.h (one footprint as an Altium library
+// states it). Declared, not included: this header is the .vkd library's, and it
+// does not need the format's structures to name the pour.
+struct PcbLibFootprint;
+
 namespace pcb {
 
 // The key `BlockDef::meta` stores a footprint's tag bag under. A block of
@@ -154,6 +160,17 @@ struct FootprintInsertResult {
 // pcb::ensureBoardLayer, and carry `pcb.comp`/`pcb.pad`/`pcb.net=""`: the same
 // tags the `.PcbDoc` reader writes, so every consumer sees a normal part.
 FootprintInsertResult insertFootprint(Document& doc, const FootprintPlacement& pl);
+
+// THE SAME POUR, from a footprint READ out of an Altium library (.PcbLib /
+// .IntLib) instead of a native `.vkd` block. This is the entry the schematic→
+// board ECO calls for `comp.add` (pcb/Eco.h): the block is built in memory by
+// io/altium/PcbLibBlock.h, then `pourBlock` writes exactly what `FOOTPRINT`
+// writes — same entities, same `pcb.*` tags, same single transaction, so one
+// UNDO takes the whole part back. `pl.designator` is required in practice: a
+// .PcbLib states no auto-designator prefix, and the caller (the ECO entry) names
+// the part.
+FootprintInsertResult insertPcbLibFootprint(Document& doc, const PcbLibFootprint& fp,
+                                            const FootprintPlacement& pl);
 
 // -------------------------------------------------------------- text views
 QString footprintListText(const FootprintLibrary& lib);

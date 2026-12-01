@@ -87,6 +87,14 @@ struct PadGeometry {
 PadGeometry padGeometry(const Vec2d& centre, const PadSize& size, double rotationRad,
                         PadShape shape);
 
+// The SHAPE an Altium shape code means, given the drawn size: code 1 = circle —
+// which is an OVAL (a stadium) when the two sides differ —, 2 = rect, 3 =
+// octagon; a round pad of any non-rect code is a circle. THE ONE PLACE this
+// mapping lives: the .PcbDoc reader (io/PcbDocIo.cpp), the pad's mask apertures
+// and the .PcbLib bridge (io/altium/PcbLibBlock.cpp) all call it, so "what shape
+// is this pad" cannot answer differently depending on who asks.
+PadShape padShapeFromAltium(const Vec2d& size, int shapeCode);
+
 // One layer of the stack. Every field is optional, so the entry can say all of
 // "same size, cleared by an antipad" without repeating the pad.
 struct PadLayerEntry {
