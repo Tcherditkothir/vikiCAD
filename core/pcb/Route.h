@@ -211,6 +211,56 @@ struct CopperPick {
 };
 CopperPick copperAt(const Document& doc, const Vec2d& p, double tolerance);
 
+// PCB-UX2 — THE PROPAGATION RULE AT A TRACK END, IN ONE FUNCTION.
+//
+// Three faces used to answer this question three times — `moveTrackEnd` (the
+// typed `PCBTRACKMOVE`), the END gesture and the SEGMENT gesture — with three
+// hand-written scans of `drawOrder()`. Two answers that can drift are two bugs
+// waiting, and the card that asked for this gesture said so in as many words:
+// same rule as `PCBTRACKMOVE`, not a second implementation.
+//
+// The question: at `node`, which copper of `net` FOLLOWS a move of that node, and
+// which of it CANNOT follow (an anchor). Measured on S5M0PCBA1 (1580 track ends):
+// 1158 have a straight track of the same net and layer ending there and follow;
+// 364 sit on copper that cannot follow. The gesture refuses those by name
+// (pcb/Drag.h) instead of tearing the net; the typed command names what it
+// leaves.
+//
+//   followers  straight tracks (2 vertices) of `net` on `layer` with a vertex at
+//              `node`, `except` (the moved track itself) excluded;
+//   anchors    same-net copper at `node` that cannot follow: a pad or a via
+//              (terminals — whatever their layer), an arc / region / fill on
+//              `layer`, and any other polyline of the same net touching the node
+//              (a track that is not straight, or one passing through).
+struct TrackNode {
+    Vec2d point;
+    std::vector<EntityId> followers;
+    std::vector<EntityId> anchors;
+};
+TrackNode trackNodeAt(const Document& doc, const Vec2d& node, const QString& net, int layer,
+                      double tolerance, EntityId except = kInvalidEntityId);
+
+// PCB-UX2 — the tolerance that answers "is this the SAME NODE?", and it is NOT the
+// click tolerance.
+//
+// The two questions were answered with one number, and that is a tear: a press is
+// resolved with the canvas's 6 pixels, which at a fitted zoom is ~0.7 mm, and the
+// plans then dragged every vertex within 0.7 mm of the pressed end onto the
+// pointer — a neighbouring node 0.6 mm away was teleported onto the hand, and the
+// route came apart. Measured on S5M0PCBA1 (2026-12-01): with the click tolerance
+// the sweep refused 10 of the 340 armable end drags *by tearing them first*; with
+// this one, the node is the node.
+//
+// So: a NODE is the board's own file quantum, one 1/10 000 mil — the very tolerance
+// pcb::computeRatsnest and PCBDRC use to say two pieces of copper touch. One
+// question, one number, and the same one A1 measures connectivity with.
+constexpr double kTrackNodeToleranceMm = kDrcToleranceMm;
+
+// How a refusal NAMES the anchor it cannot carry: "pad D10.1" | "via" | "arc" |
+// "region" | "fill" | "track". The caller appends the point, which is the other
+// half of the name.
+QString anchorObjectName(const Entity& e);
+
 // ------------------------------------------------------------------ writing
 
 struct ViaPlacement {
@@ -419,6 +469,9 @@ struct MoveReport {
     int moved = 0;       // tracks whose endpoint moved
     int dragged = 0;     // neighbours dragged along, `moved` included
     std::vector<EntityId> ids;
+    // PCB-UX2 — same-net copper sitting on the moved node that could NOT follow
+    // (a pad, a via, an arc): named, because that copper is what stays behind.
+    QStringList warnings;
 };
 MoveReport moveTrackEnd(Document& doc, EntityId track, const Vec2d& from, const Vec2d& to,
                         double tolerance, const QString& net, int layer);

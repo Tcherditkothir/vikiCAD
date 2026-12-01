@@ -12,6 +12,7 @@
 #include "geom/Xform2d.h"
 #include "pcb/CrossSelect.h"
 #include "pcb/Drc.h"
+#include "pcb/Ratsnest.h"
 #include "pcb/Route.h"
 #include "render/HitTest.h"
 
@@ -46,69 +47,11 @@ const PolylineEntity* straightTrack(const Entity* e)
     return p;
 }
 
-// Does the copper of `e` pass within `tol` of `p`? Pads and vias are the two
-// shapes a route ends ON rather than in line with, so both the outline and the
-// interior count: a track may land in the middle of a pad.
-bool touches(const Entity& e, const Vec2d& p, double tol)
-{
-    if (const auto* c = dynamic_cast<const CircleEntity*>(&e)) {
-        const double d = (p - c->center()).length();
-        return d <= c->radius() + tol;
-    }
-    if (const auto* poly = dynamic_cast<const PolylineEntity*>(&e)) {
-        const auto& vs = poly->vertices();
-        if (vs.empty())
-            return false;
-        if (poly->isClosed() && roleOf(e) == QLatin1String("pad")) {
-            std::vector<Vec2d> pts;
-            pts.reserve(vs.size());
-            for (const PolyVertex& v : vs)
-                pts.push_back(v.pos);
-            // Inside a closed pad outline (ray casting, the rule pcb::copperAt
-            // uses for a pad click) counts as touching it.
-            bool in = false;
-            for (size_t i = 0, j = pts.size() - 1; i < pts.size(); j = i++) {
-                if ((pts[i].y > p.y) != (pts[j].y > p.y)
-                    && p.x < (pts[j].x - pts[i].x) * (p.y - pts[i].y)
-                                     / (pts[j].y - pts[i].y)
-                                 + pts[i].x)
-                    in = !in;
-            }
-            if (in)
-                return true;
-        }
-        const size_t n = vs.size();
-        const size_t last = poly->isClosed() ? n : n - 1;
-        for (size_t i = 0; i < last; ++i)
-            if (distanceToSegment(p, vs[i].pos, vs[(i + 1) % n].pos) <= poly->width() / 2.0 + tol)
-                return true;
-        if (!poly->isClosed() && n == 1 && (vs[0].pos - p).length() <= tol)
-            return true;
-    }
-    // Any other geometry (text, ellipse, region): its handles are the honest
-    // answer to "is it here".
-    for (const Vec2d& g : e.gripPoints())
-        if ((g - p).length() <= tol)
-            return true;
-    return false;
-}
-
 // Every distinct id, in document draw order.
 void addUnique(std::vector<EntityId>& ids, EntityId id)
 {
     if (std::find(ids.begin(), ids.end(), id) == ids.end())
         ids.push_back(id);
-}
-
-QString describeAnchor(const Entity& e)
-{
-    const QString role = roleOf(e);
-    QString label = role.isEmpty() ? QLatin1String(e.typeName()) : role;
-    const QString pad = e.extra().value(QStringLiteral("pcb.pad")).toString();
-    const QString comp = e.extra().value(QStringLiteral("pcb.comp")).toString();
-    if (role == QLatin1String("pad") && !comp.isEmpty())
-        return QStringLiteral("pad %1.%2").arg(comp, pad.isEmpty() ? QStringLiteral("?") : pad);
-    return label;
 }
 
 QString objectLabel(const QString& net, int layer)
@@ -155,6 +98,49 @@ Vec2d nearestEnd(const PolylineEntity& p, const Vec2d& from, bool& atStart, doub
     distance = std::min(da, db);
     return atStart ? a : b;
 }
+
+// PCB-UX2 — one net of a ratsnest report, in the two numbers the join guard
+// compares. `groups` is what the net's copper is joined into: one group = joined.
+const RatsnestNet* netOfReport(const RatsnestReport& r, const QString& net)
+{
+    for (const RatsnestNet& n : r.netsDetail)
+        if (n.name == net)
+            return &n;
+    return nullptr;
+}
+int netIslands(const RatsnestReport& r, const QString& net)
+{
+    const RatsnestNet* n = netOfReport(r, net);
+    return n ? n->groups : 0;
+}
+int netEdges(const RatsnestReport& r, const QString& net)
+{
+    const RatsnestNet* n = netOfReport(r, net);
+    return n ? n->edges : 0;
+}
+
+// The refusal the practitioner reads: WHICH net, WHERE, WHICH copper stayed behind
+// (object + coordinates), the rule that says so, and the measurement that proves
+// it. Nothing was written — the transaction was rolled back.
+QString joinRefusal(const DragOutcome& out, const DragPlan& plan, const Vec2d& node)
+{
+    QStringList stays = plan.anchors;
+    if (stays.size() > 3)
+        stays = stays.mid(0, 3)
+                << QStringLiteral("and %1 more").arg(plan.anchors.size() - 3);
+    return QStringLiteral("refused: stretching this end would tear net %1 apart at (%2, %3) — "
+                          "%4 cannot follow (the propagation rule carries straight tracks of "
+                          "the same net and layer only), and the net measured %5 island(s) "
+                          "before, %6 after. Nothing was written: move the anchor, or drag the "
+                          "other end of the track")
+        .arg(plan.net.isEmpty() ? QStringLiteral("(no net)") : plan.net,
+             QString::number(node.x, 'f', 3),
+             QString::number(node.y, 'f', 3),
+             stays.isEmpty() ? QStringLiteral("copper of that net") : stays.join(QStringLiteral(", ")),
+             QString::number(out.join.islandsBefore),
+             QString::number(out.join.islandsAfter));
+}
+
 
 } // namespace
 
@@ -305,7 +291,11 @@ DragPlan planSegmentDrag(const Document& doc, EntityId track, const Vec2d& from,
     plan.from = from;
     plan.to = to;
     plan.delta = to - from;
-    const double tol = tolerance > 0.0 ? tolerance : 1e-3;
+    // `tolerance` is the CLICK tolerance: a SEGMENT drag is armed by a press on the
+    // body, so only the node rule's own tolerance (pcb::kTrackNodeToleranceMm)
+    // decides which vertices are the same node. Kept in the signature for the
+    // caller's sake, unused here on purpose.
+    (void)tolerance;
 
     const Entity* e = doc.entity(track);
     const PolylineEntity* seg = straightTrack(e);
@@ -327,48 +317,26 @@ DragPlan planSegmentDrag(const Document& doc, EntityId track, const Vec2d& from,
     // The two joints of the segment. At each one: the straight tracks of the SAME
     // net and layer that end there FOLLOW (the route bends), and copper of the
     // same net that cannot follow REFUSES the move — because the drag would
-    // detach the route from it and no report would say so.
+    // detach the route from it and no report would say so. The rule is
+    // pcb::trackNodeAt, the same function `PCBTRACKMOVE` and the END gesture ask.
     std::vector<Vec2d> joints{seg->vertices()[0].pos, seg->vertices()[1].pos};
     std::vector<EntityId> followers;
     QStringList refusals;
     for (const Vec2d& joint : joints) {
-        for (const EntityId id : doc.drawOrder()) {
-            if (id == track)
-                continue;
+        const TrackNode node =
+            trackNodeAt(doc, joint, plan.net, plan.layer, kTrackNodeToleranceMm, track);
+        for (const EntityId id : node.followers)
+            addUnique(followers, id);
+        for (const EntityId id : node.anchors) {
             const Entity* other = doc.entity(id);
-            if (!other || netOf(*other) != plan.net)
+            if (!other)
                 continue;
-            const QString orole = roleOf(*other);
-            const bool isTrack = orole == QLatin1String("track");
-            // A pad or a via is a TERMINAL: it is on every layer, so the layer
-            // test does not apply to it.
-            const bool terminal = orole == QLatin1String("pad") || orole == QLatin1String("via");
-            if (!terminal && layerOf(*other) != plan.layer)
-                continue;
-            if (isTrack) {
-                if (const PolylineEntity* p = straightTrack(other)) {
-                    const auto& vs = p->vertices();
-                    if ((vs[0].pos - joint).length() <= tol
-                        || (vs[1].pos - joint).length() <= tol) {
-                        addUnique(followers, id);
-                        continue;
-                    }
-                    continue;
-                }
-                // A track that is not TWO vertices cannot follow a bend.
-                if (touches(*other, joint, tol))
-                    refusals << QStringLiteral("%1 at (%2, %3) — it is not a straight track")
-                                    .arg(describeAnchor(*other))
-                                    .arg(joint.x, 0, 'f', 3)
-                                    .arg(joint.y, 0, 'f', 3);
-                continue;
-            }
-            // Arc / region / fill / pad / via of the same net.
-            if (touches(*other, joint, tol))
-                refusals << QStringLiteral("%1 at (%2, %3)")
-                                .arg(describeAnchor(*other))
-                                .arg(joint.x, 0, 'f', 3)
-                                .arg(joint.y, 0, 'f', 3);
+            const QString named = QStringLiteral("%1 at (%2, %3)")
+                                      .arg(anchorObjectName(*other))
+                                      .arg(joint.x, 0, 'f', 3)
+                                      .arg(joint.y, 0, 'f', 3);
+            refusals << named;
+            plan.anchors << named;
         }
     }
     if (!refusals.isEmpty()) {
@@ -395,7 +363,7 @@ DragPlan planSegmentDrag(const Document& doc, EntityId track, const Vec2d& from,
         for (const PolyVertex& v : p->vertices()) {
             Vec2d pos = v.pos;
             for (const Vec2d& joint : joints)
-                if ((pos - joint).length() <= tol)
+                if ((pos - joint).length() <= kTrackNodeToleranceMm)
                     pos = pos + plan.delta;
             item.polyline.push_back(pos);
         }
@@ -448,34 +416,29 @@ DragPlan planEndpointDrag(const Document& doc, EntityId track, const Vec2d& from
         return plan;
     }
 
-    // The SAME propagation rule as PCBTRACKMOVE: straight tracks, same net, same
-    // layer, ending on the anchor. Anything of that net that lands here and
-    // cannot follow is NAMED rather than silently left behind.
+    // The SAME propagation rule as PCBTRACKMOVE — pcb::trackNodeAt, one function,
+    // one answer for the typed command and for this gesture. What cannot follow is
+    // NAMED in the notes; whether the net actually comes apart is MEASURED at
+    // release (performDrag's join guard), so an anchor the copper can afford to
+    // leave is not refused on a guess.
+    const TrackNode node =
+        trackNodeAt(doc, anchor, plan.net, plan.layer, kTrackNodeToleranceMm, track);
+    plan.node = anchor;
     std::vector<EntityId> ids;
     addUnique(ids, track);
+    for (const EntityId id : node.followers)
+        addUnique(ids, id);
     QStringList leftBehind;
-    for (const EntityId id : doc.drawOrder()) {
-        if (id == track)
-            continue;
+    for (const EntityId id : node.anchors) {
         const Entity* other = doc.entity(id);
-        if (!other || netOf(*other) != plan.net)
+        if (!other)
             continue;
-        const QString orole = roleOf(*other);
-        const bool terminal = orole == QLatin1String("pad") || orole == QLatin1String("via");
-        if (!terminal && layerOf(*other) != plan.layer)
-            continue;
-        if (const PolylineEntity* p = straightTrack(other)) {
-            const auto& vs = p->vertices();
-            if ((vs[0].pos - anchor).length() <= tol || (vs[1].pos - anchor).length() <= tol)
-                addUnique(ids, id);
-            continue;
-        }
-        if (orole == QLatin1String("pad") || orole == QLatin1String("via")
-            || orole == QLatin1String("arc") || orole == QLatin1String("region")
-            || orole == QLatin1String("fill")) {
-            if (touches(*other, anchor, tol))
-                leftBehind << describeAnchor(*other);
-        }
+        const QString named = QStringLiteral("%1 at (%2, %3)")
+                                  .arg(anchorObjectName(*other))
+                                  .arg(anchor.x, 0, 'f', 3)
+                                  .arg(anchor.y, 0, 'f', 3);
+        leftBehind << named;
+        plan.anchors << named;
     }
     for (const EntityId id : ids) {
         const auto* p = dynamic_cast<const PolylineEntity*>(doc.entity(id));
@@ -484,7 +447,7 @@ DragPlan planEndpointDrag(const Document& doc, EntityId track, const Vec2d& from
         DragItem item;
         item.id = id;
         for (const PolyVertex& v : p->vertices()) {
-            item.polyline.push_back((v.pos - anchor).length() <= tol ? to : v.pos);
+            item.polyline.push_back((v.pos - anchor).length() <= kTrackNodeToleranceMm ? to : v.pos);
         }
         plan.items.push_back(item);
         plan.entities += 1;
@@ -494,7 +457,8 @@ DragPlan planEndpointDrag(const Document& doc, EntityId track, const Vec2d& from
                       .arg(plan.dragged)
                       .arg(plan.net.isEmpty() ? QStringLiteral("(no net)") : plan.net);
     if (!leftBehind.isEmpty()) {
-        plan.notes << QStringLiteral("left at the old node (they are anchors, not tracks): %1")
+        plan.notes << QStringLiteral("anchors at the old node (%1): the release REFUSES this end "
+                                     "if the net comes apart there, and writes nothing")
                           .arg(leftBehind.join(QStringLiteral(", ")));
     }
     plan.ok = plan.entities > 0;
@@ -617,12 +581,45 @@ DragOutcome performDrag(Document& doc, const DragPlan& plan, bool checkDrc)
         }
     }
 
+    // PCB-UX2 — the guard needs the BEFORE island count, taken on the board as it
+    // is, before anything is written. Only a stretch answers for a net: a part is
+    // a translation (A3: its tracks are not stretched, and the report says so),
+    // and a net-less drawing has nothing to keep joined.
+    const bool stretch = plan.kind == DragKind::Endpoint || plan.kind == DragKind::Segment;
+    if (stretch && !plan.net.isEmpty()) {
+        const RatsnestReport before = computeRatsnest(doc, plan.net);
+        out.join.ran = true;
+        out.join.net = plan.net;
+        out.join.islandsBefore = netIslands(before, plan.net);
+        out.join.edgesBefore = netEdges(before, plan.net);
+    }
+
     {
         TransactionScope tx(doc, QStringLiteral("PCBDRAG"));
-        if (applyDrag(doc, plan, &out.plan))
-            tx.commit();
-        else
+        if (applyDrag(doc, plan, &out.plan)) {
+            // PCB-UX2 — a stretch answers for the net it stretches. The copper
+            // that cannot follow stays put, so the net is COUNTED after the write
+            // and, if it now needs more connections than before, the move is
+            // rolled back: a torn net is the friction this gesture exists to stop,
+            // and half a gesture is worse than a refusal that names its reason.
+            if (out.join.ran) {
+                const RatsnestReport after = computeRatsnest(doc, out.join.net);
+                out.join.islandsAfter = netIslands(after, out.join.net);
+                out.join.edgesAfter = netEdges(after, out.join.net);
+                if (out.join.islandsAfter > out.join.islandsBefore) {
+                    out.join.refused = true;
+                    out.plan.ok = false;
+                    out.plan.error = joinRefusal(out, plan, plan.node);
+                    tx.rollback();
+                } else {
+                    tx.commit();
+                }
+            } else {
+                tx.commit();
+            }
+        } else {
             tx.rollback();
+        }
     }
     if (!out.plan.ok)
         return out;

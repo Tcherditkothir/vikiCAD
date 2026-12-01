@@ -4,6 +4,78 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — PCB-UX2 : le glisser étire le cuivre attaché, et refuse par nom (carte `t_35c3d71f`) ✅
+
+**Mandat.** Friction mesurée en main par le praticien (carte V1 `t_7336b265`) : « **PCBDRAG sans
+stretch du cuivre** ». Quand le dessinateur déplace une extrémité, les segments voisins ne suivent
+pas et le cuivre se retrouve séparé. Le livrable demandait la **même** règle de propagation que
+`PCBTRACKMOVE` (pas une seconde implémentation), un **refus nommé** plutôt qu'un demi-geste, la
+**preuve de connectivité** (ratsnest `edges=0`, `PCBDRC` 0 avant/après) et l'`UNDO` qui ramène le
+digest d'origine.
+
+**Ce qui manquait, nommé et mesuré.**
+
+1. **Trois copies de la même règle.** `moveTrackEnd` (`PCBTRACKMOVE`), le geste `END` et le geste
+   `SEGMENT` scannaient chacun `drawOrder()` à la main pour répondre à la même question. Elles
+   pouvaient diverger sans que rien ne le dise. Livré : `pcb::trackNodeAt(doc, node, net, layer,
+   tol, except)` (`core/pcb/Route.h`), une fonction, trois appelants. Recensement sur
+   `S5M0PCBA1` : **1580** extrémités de piste, `990` n'étirent que des pistes, `211` ne tombent que
+   sur une ancre, `323` ont les deux ; `planEndpointDrag` et `moveTrackEnd` portent **exactement
+   les mêmes voisins sur 1580/1580**.
+2. **La tolérance de clic répondait à la mauvaise question.** Les plans utilisaient la tolérance
+   de PRESSE (6 px ≈ 0,7 mm au cadrage ajusté) pour décider « est-ce le même nœud ? », donc ils
+   téléportaient sur la main tout sommet à moins de 0,7 mm — un nœud voisin à 0,6 mm sautait et la
+   route se déchirait. Mesuré **dans le même harnais, avant/après** : avec la tolérance de clic, le
+   balayage des **340** extrémités saisissables en refusait **10** après les avoir étirées de
+   travers ; avec `pcb::kTrackNodeToleranceMm` (un 1/10 000 mil, la tolérance du ratsnest et du
+   DRC), **340/340 écrivent** et laissent le net d'un seul tenant. Deux questions, deux nombres.
+3. **Aucun refus pour la déchirure.** L'ancien geste `END` se contentait d'une note « ancres
+   laissées au nœud ». Livré : `performDrag` écrit **dans** la transaction, compte le **ratsnest
+   du net** (l'instrument d'A1), et si le net est dans plus d'îlots qu'avant **annule la
+   transaction** : `refused: stretching this end would tear net X apart at (…) — pad D10.1 at
+   (…) cannot follow (the propagation rule carries straight tracks of the same net and layer
+   only), and the net measured 1 island(s) before, 2 after. Nothing was written`. Le refus tombe
+   sur la MESURE, pas sur la forme : une ancre que le cuivre peut se permettre de quitter
+   (l'extrémité reste dans le même pour, une autre piste atteint encore la pastille) mesure zéro
+   îlot de plus et s'écrit. `PCBTRACKMOVE` reste la porte de sortie explicite : il écrit et NOMME
+   les ancres qu'il laisse (`MoveReport::warnings`).
+4. **La commande ne saisissait pas ce que la souris saisit.** `PCBDRAG END|SEGMENT` résolvait son
+   objet par `pcb::copperAt` (priorité du ROUTEUR : une pastille gagne sur une piste) au lieu de
+   `pcb::dragTargetAt` (la règle du canevas) : mesuré, `PCBDRAG END 134.100,30.100` répondait
+   « no track under » alors que la même presse, dans la fenêtre, arme une extrémité. Livré : les
+   deux faces demandent `dragTargetAt` ; quand la presse tomberait sur une pièce, la commande le
+   dit par son nom (« that press grabs component R116 — a pad covers the copper there »).
+
+**La preuve, dans la vraie fenêtre.** `scripts/pcb-ux2-drag-stretch.sh` (socket IPC privé,
+`systemd-run`, xdotool sous Xvfb, **release**) : **39/39**. À **42,887 px/mm**, presse sur
+l'extrémité d'un coude de `+3V3_reg` puis 9 px vers le haut → PENDANT le geste
+`drag.kind=endpoint`, aperçu `entities=2 / followed=1` ; au relâchement
+`lastDrag{entities:2, followed:1, transactions:1, join{ran:true, islandsBefore:1, islandsAfter:1,
+refused:false}, drc{before:0, after:0}}` ; `PCBRATSNEST NET +3V3_reg` → `edges=0` (`objects=104
+islands=1`) ; digest `882dc44f…` → `3e620bed…` → `UNDO` → `882dc44f…`. Et le refus par une **vraie
+presse** sur un segment dont une extrémité tombe sur `PIC24F.15` : `lastDrag.refused=true`,
+`transactions:0`, message nommé (`refused: moving this segment would detach net NetPIC24F_15 from
+pad PIC24F.15 at (155.875, 38.050)`), digest **inchangé**.
+
+**Le balayage `[.proof]`** (`PCBUX2 proof on S5M0PCBA1: no END gesture tears a net silently`,
+exclu de la suite par défaut, ~4 s) : **340** extrémités saisissables, **340** écrites avec le net
+dans un seul îlot, **0** refus, **1240** non saisissables comme extrémité. L'invariant du mandat
+est donc mesuré sur tout le board, pas épinglé sur un cas.
+
+**Compteurs.** Suite (`xvfb-run -a`, debug) : **818 cas · 814 verts · 4 sautés · 25 094
+assertions · 0 échec** (base `816/812/4/21 816` ; +2 cas visibles — le recensement des 1580
+extrémités et l'étirement écrit — et un balayage `[.proof]` exclu de la suite par défaut). Release
+reconstruit.
+
+**Limite nommée, pas tranchée.** Sur `S5M0PCBA1`, aucune des 340 extrémités saisissables ne
+déchire son net : le garde n'a rien à refuser sur cette carte, et le chemin de refus de l'`END`
+est prouvé par le cas jouet (via isolée) et par la mesure « avant la correction de tolérance »
+(10/340). Une presse qui tombe sur une pastille saisit la **pièce** (priorité du clic), pas la piste
+— c'est la friction suivante, et elle demande un arbitrage Altium/KiCad sur la priorité de clic :
+elle n'est pas tranchée ici.
+
+---
+
 ## 2026-12-01 — PCB-UX1 : le ratsnest suit la main (carte `t_1fb32c51`) ✅
 
 **Mandat.** Friction mesurée en main par le praticien (carte V1 `t_7336b265`) : « **le ratsnest

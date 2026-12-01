@@ -279,8 +279,30 @@ void CanvasWidget::finishObjectDrag(bool commit)
         update();
         return;
     }
+    // PCB-UX2 — a REFUSED gesture publishes itself too: what it was, what it meant
+    // to move, and the named reason nothing was written. `transactions: 0` is the
+    // card's "jamais un demi-geste" in machine-readable form.
+    const auto refusedJson = [&d](const QString& why) {
+        QJsonObject o;
+        o[QStringLiteral("kind")] = QLatin1String(pcb::dragKindName(d.kind));
+        o[QStringLiteral("object")] = d.target.object;
+        o[QStringLiteral("net")] = d.target.net;
+        o[QStringLiteral("layer")] = d.target.layer;
+        o[QStringLiteral("from")] = QJsonArray{d.from.x, d.from.y};
+        o[QStringLiteral("to")] = QJsonArray{d.to.x, d.to.y};
+        o[QStringLiteral("deltaMm")] = QJsonArray{d.delta.x, d.delta.y};
+        o[QStringLiteral("refused")] = true;
+        o[QStringLiteral("error")] = why;
+        o[QStringLiteral("entities")] = 0;
+        o[QStringLiteral("followed")] = 0;
+        o[QStringLiteral("transactions")] = 0;
+        return o;
+    };
     if (!d.plan.ok) {
         // A refused drag writes NOTHING and says why — the card's named refusal.
+        // `query ui` carries it too: a refusal is a result, not a silence, and a
+        // harness has to be able to read it without scraping a screenshot.
+        m_lastDrag = refusedJson(d.plan.error);
         if (m_processor)
             m_processor->ctx().info(QStringLiteral("DRAG %1: %2")
                                         .arg(QLatin1String(pcb::dragKindName(d.kind)),
@@ -292,6 +314,19 @@ void CanvasWidget::finishObjectDrag(bool commit)
     const pcb::DragOutcome out = pcb::performDrag(*m_doc, d.plan);
     const pcb::DragPlan& w = out.plan;
     if (!w.ok) {
+        m_lastDrag = refusedJson(w.error);
+        m_lastDrag[QStringLiteral("kind")] = QLatin1String(pcb::dragKindName(w.kind));
+        m_lastDrag[QStringLiteral("net")] = w.net;
+        m_lastDrag[QStringLiteral("join")] = QJsonObject{
+            {QStringLiteral("ran"), out.join.ran},
+            {QStringLiteral("net"), out.join.net},
+            {QStringLiteral("islandsBefore"), out.join.islandsBefore},
+            {QStringLiteral("islandsAfter"), out.join.islandsAfter},
+            {QStringLiteral("edgesBefore"), out.join.edgesBefore},
+            {QStringLiteral("edgesAfter"), out.join.edgesAfter},
+            {QStringLiteral("refused"), out.join.refused},
+        };
+        m_lastDrag[QStringLiteral("anchors")] = QJsonArray::fromStringList(w.anchors);
         if (m_processor)
             m_processor->ctx().info(
                 QStringLiteral("DRAG %1: %2").arg(QLatin1String(pcb::dragKindName(d.kind)), w.error));
@@ -317,6 +352,19 @@ void CanvasWidget::finishObjectDrag(bool commit)
     m_lastDrag[QStringLiteral("transactions")] = 1;
     m_lastDrag[QStringLiteral("undo")] = QStringLiteral("PCBDRAG");
     m_lastDrag[QStringLiteral("notes")] = QJsonArray::fromStringList(w.notes);
+    // PCB-UX2 — what the stretch could not carry, and whether the net it stretches
+    // is still ONE island. A harness reads both: the anchors name the refusal, the
+    // join numbers prove the copper did not come apart.
+    m_lastDrag[QStringLiteral("anchors")] = QJsonArray::fromStringList(w.anchors);
+    m_lastDrag[QStringLiteral("join")] = QJsonObject{
+        {QStringLiteral("ran"), out.join.ran},
+        {QStringLiteral("net"), out.join.net},
+        {QStringLiteral("islandsBefore"), out.join.islandsBefore},
+        {QStringLiteral("islandsAfter"), out.join.islandsAfter},
+        {QStringLiteral("edgesBefore"), out.join.edgesBefore},
+        {QStringLiteral("edgesAfter"), out.join.edgesAfter},
+        {QStringLiteral("refused"), out.join.refused},
+    };
     m_lastDrag[QStringLiteral("drc")] = QJsonObject{
         {QStringLiteral("ran"), out.hasDesign},
         {QStringLiteral("before"), out.violationsBefore},

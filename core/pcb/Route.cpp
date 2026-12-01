@@ -428,6 +428,118 @@ CopperPick copperAt(const Document& doc, const Vec2d& p, double tolerance)
     return best;
 }
 
+// ------------------------------------------------- PCB-UX2: the node rule
+
+namespace {
+
+QString roleTag(const Entity& e)
+{
+    return e.extra().value(QStringLiteral("pcb.role")).toString();
+}
+
+QString netTag(const Entity& e)
+{
+    return e.extra().value(QStringLiteral("pcb.net")).toString();
+}
+
+int layerTag(const Entity& e)
+{
+    return e.extra().value(QStringLiteral("pcb.layer")).toInt(0);
+}
+
+const PolylineEntity* straightTrackOf(const Entity* e)
+{
+    if (!e || roleTag(*e) != QLatin1String("track"))
+        return nullptr;
+    const auto* p = dynamic_cast<const PolylineEntity*>(e);
+    if (!p || p->vertices().size() != 2)
+        return nullptr;
+    return p;
+}
+
+// Does the copper of `e` pass within `tol` of `p`? A pad or a via is hit from its
+// INTERIOR as well as its rim (a track may end in the middle of a pad, which is
+// the ordinary way a route terminates), a stroked polyline from its centre-line
+// plus half its width, and any other geometry from its handles.
+bool copperReaches(const Entity& e, const Vec2d& p, double tol)
+{
+    if (const auto* c = dynamic_cast<const CircleEntity*>(&e))
+        return (p - c->center()).length() <= c->radius() + tol;
+    if (const auto* poly = dynamic_cast<const PolylineEntity*>(&e)) {
+        const auto& vs = poly->vertices();
+        if (vs.empty())
+            return false;
+        if (poly->isClosed() && roleTag(e) == QLatin1String("pad")) {
+            std::vector<Vec2d> pts;
+            pts.reserve(vs.size());
+            for (const PolyVertex& v : vs)
+                pts.push_back(v.pos);
+            if (pointInPolygon(pts, p))
+                return true;
+        }
+        const size_t n = vs.size();
+        const size_t last = poly->isClosed() ? n : n - 1;
+        for (size_t i = 0; i < last; ++i)
+            if (distanceToSegment(p, vs[i].pos, vs[(i + 1) % n].pos) <= poly->width() / 2.0 + tol)
+                return true;
+        if (n == 1 && (vs[0].pos - p).length() <= tol)
+            return true;
+    }
+    for (const Vec2d& g : e.gripPoints())
+        if ((g - p).length() <= tol)
+            return true;
+    return false;
+}
+
+} // namespace
+
+QString anchorObjectName(const Entity& e)
+{
+    const QString role = roleTag(e);
+    QString label = role.isEmpty() ? QLatin1String(e.typeName()) : role;
+    if (role == QLatin1String("pad")) {
+        const QString comp = e.extra().value(QStringLiteral("pcb.comp")).toString();
+        if (!comp.isEmpty()) {
+            const QString pad = e.extra().value(QStringLiteral("pcb.pad")).toString();
+            return QStringLiteral("pad %1.%2")
+                .arg(comp, pad.isEmpty() ? QStringLiteral("?") : pad);
+        }
+    }
+    return label;
+}
+
+TrackNode trackNodeAt(const Document& doc, const Vec2d& node, const QString& net, int layer,
+                      double tolerance, EntityId except)
+{
+    TrackNode out;
+    out.point = node;
+    const double tol = tolerance > 0.0 ? tolerance : 1e-3;
+    for (const EntityId id : doc.drawOrder()) {
+        if (id == except)
+            continue;
+        const Entity* e = doc.entity(id);
+        if (!e || netTag(*e) != net)
+            continue;
+        const QString role = roleTag(*e);
+        // A pad and a via are TERMINALS: they are copper on every layer the board
+        // uses, so the layer test does not apply to them.
+        const bool terminal = role == QLatin1String("pad") || role == QLatin1String("via");
+        if (!terminal && layerTag(*e) != layer)
+            continue;
+        if (const PolylineEntity* p = straightTrackOf(e)) {
+            const auto& vs = p->vertices();
+            if ((vs[0].pos - node).length() <= tol || (vs[1].pos - node).length() <= tol)
+                out.followers.push_back(id); // a route that bends here bends with it
+            else if (copperReaches(*e, node, tol))
+                out.anchors.push_back(id); // a track crossing the node cannot bend away
+            continue;
+        }
+        if (copperReaches(*e, node, tol))
+            out.anchors.push_back(id);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------- writing
 
 // A via is copper on every layer it crosses, and its footprint is a CIRCLE — so
@@ -1632,8 +1744,9 @@ MoveReport moveTrackEnd(Document& doc, EntityId track, const Vec2d& from, const 
         rep.error = QStringLiteral("that id is not a straight track");
         return rep;
     }
-    const double tol = tolerance > 0.0 ? tolerance : 1e-3;
-    // The endpoint that is actually at `from` (a click may be a few pixels off).
+    // Two tolerances, two questions (see kTrackNodeToleranceMm): the CLICK tolerance
+    // says which end the press meant, the NODE tolerance says which vertices move.
+    const double tol = tolerance > 0.0 ? tolerance : kTrackNodeToleranceMm;
     const bool atA = (e->vertices()[0].pos - from).length() <= tol;
     const bool atB = (e->vertices()[1].pos - from).length() <= tol;
     if (!atA && !atB) {
@@ -1644,27 +1757,25 @@ MoveReport moveTrackEnd(Document& doc, EntityId track, const Vec2d& from, const 
 
     // Drag every copper object of the SAME net and layer whose endpoint is at the
     // anchor: a route that bends there must bend with the move, or the copper
-    // detaches from itself.
+    // detaches from itself. The rule itself lives in ONE place (trackNodeAt) and
+    // the END/SEGMENT gestures ask the same function — measured on S5M0PCBA1, the
+    // two faces name the same followers on every one of the 1580 track ends.
+    const TrackNode node = trackNodeAt(doc, anchor, net, layer, kTrackNodeToleranceMm, track);
     rep.ids.push_back(track);
-    for (EntityId id : doc.drawOrder()) {
-        if (id == track)
+    for (EntityId id : node.followers)
+        rep.ids.push_back(id);
+    // What CANNOT follow is named rather than silently left behind: a pad, a via,
+    // an arc — the copper that stays at the old node, and therefore the reason the
+    // gesture refuses this end (pcb/Drag.h).
+    for (EntityId id : node.anchors) {
+        const Entity* a = doc.entity(id);
+        if (!a)
             continue;
-        const Entity* other = doc.entity(id);
-        if (!other)
-            continue;
-        const QJsonObject& x = other->extra();
-        if (x.value(QStringLiteral("pcb.role")).toString() != QLatin1String("track"))
-            continue;
-        if (x.value(QStringLiteral("pcb.net")).toString() != net)
-            continue;
-        if (x.value(QStringLiteral("pcb.layer")).toInt(0) != layer)
-            continue;
-        const auto* p = dynamic_cast<const PolylineEntity*>(other);
-        if (!p || p->vertices().size() != 2)
-            continue;
-        if ((p->vertices()[0].pos - anchor).length() <= tol
-            || (p->vertices()[1].pos - anchor).length() <= tol)
-            rep.ids.push_back(id);
+        rep.warnings << QStringLiteral("%1 at (%2, %3) stays at the old node — an anchor, "
+                                      "it does not follow")
+                            .arg(anchorObjectName(*a))
+                            .arg(anchor.x, 0, 'f', 3)
+                            .arg(anchor.y, 0, 'f', 3);
     }
 
     for (EntityId id : rep.ids) {
@@ -1676,7 +1787,7 @@ MoveReport moveTrackEnd(Document& doc, EntityId track, const Vec2d& from, const 
         std::vector<PolyVertex> verts = p->vertices();
         bool touched = false;
         for (PolyVertex& v : verts) {
-            if ((v.pos - anchor).length() <= tol) {
+            if ((v.pos - anchor).length() <= kTrackNodeToleranceMm) {
                 v.pos = to;
                 touched = true;
             }

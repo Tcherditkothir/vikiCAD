@@ -149,19 +149,36 @@ public:
                 ctx.info(QStringLiteral("PCBDRAG %1: the two points must be <x,y>").arg(verb));
                 return Step::cancelled();
             }
-            // The track under the first point: the gesture presses ON the object,
-            // so the command picks it with the same click priority.
-            const pcb::CopperPick pick = pcb::copperAt(ctx.doc(), *from, tol);
-            EntityId track = pick.found && pick.role == QLatin1String("track")
-                                 ? pick.id
-                                 : kInvalidEntityId;
-            if (track == kInvalidEntityId) {
-                ctx.info(QStringLiteral("PCBDRAG %1: no track under (%2, %3)")
-                             .arg(verb)
-                             .arg(from->x, 0, 'f', 3)
-                             .arg(from->y, 0, 'f', 3));
+            // The object a PRESS at `from` would grab — the very function the canvas
+            // arms its gesture with (pcb::dragTargetAt). It used to be copperAt,
+            // whose priority is the ROUTER's (a pad beats a track), so the command
+            // could not name a track end the mouse drags every day: measured on
+            // S5M0PCBA1, `PCBDRAG END 134.100,30.100` answered "no track under"
+            // while the same press in the window arms an ENDPOINT drag. One press,
+            // one answer, both faces.
+            const pcb::DragTarget target = pcb::dragTargetAt(ctx.doc(), *from, tol);
+            const pcb::DragKind want =
+                verb == QLatin1String("SEGMENT") ? pcb::DragKind::Segment : pcb::DragKind::Endpoint;
+            if (target.kind != want) {
+                QString why;
+                if (target.kind == pcb::DragKind::Component) {
+                    why = QStringLiteral(" %1 — a pad covers the copper there: press on the track "
+                                         "itself, or PCBDRAG COMPONENT the part")
+                              .arg(target.ref);
+                } else if (!target.refusal.isEmpty()) {
+                    why = QStringLiteral(": %1").arg(target.refusal);
+                } else {
+                    why = want == pcb::DragKind::Endpoint
+                              ? QStringLiteral("as a whole segment — press within the pick "
+                                               "tolerance of one of its ends for PCBDRAG END")
+                              : QStringLiteral("as an end — press on the body of the segment for "
+                                               "PCBDRAG SEGMENT");
+                }
+                ctx.info(QStringLiteral("PCBDRAG %1: that press grabs %2%3")
+                             .arg(verb, QLatin1String(pcb::dragKindName(target.kind)), why));
                 return Step::cancelled();
             }
+            const EntityId track = target.id;
             if (!ctx.mask().editable(track)) {
                 ctx.info(QStringLiteral("PCBDRAG %1: that track is masked and therefore "
                                         "non-editable (QUERY UNMASK lifts it)")
@@ -189,10 +206,12 @@ public:
                 plan = pcb::planComponentDrag(ctx.doc(), plan.ref, plan.from, to);
                 plan.object = plan.ref;
             } else {
-                const pcb::CopperPick pick = pcb::copperAt(ctx.doc(), plan.from, tol);
+                // Same press, same answer: the re-plan asks dragTargetAt too, so a
+                // grid step cannot change WHICH object the gesture holds.
+                const pcb::DragTarget again = pcb::dragTargetAt(ctx.doc(), plan.from, tol);
                 plan = plan.kind == pcb::DragKind::Segment
-                           ? pcb::planSegmentDrag(ctx.doc(), pick.id, plan.from, to, tol)
-                           : pcb::planEndpointDrag(ctx.doc(), pick.id, plan.from, to, tol);
+                           ? pcb::planSegmentDrag(ctx.doc(), again.id, plan.from, to, tol)
+                           : pcb::planEndpointDrag(ctx.doc(), again.id, plan.from, to, tol);
             }
         }
         if (!plan.ok) {
@@ -223,6 +242,19 @@ public:
                           QString::number(written.dragged)));
         for (const QString& note : written.notes)
             ctx.info(QStringLiteral("  %1").arg(note));
+
+        // PCB-UX2 — the net is the thing a stretch answers for: say whether it was
+        // measured joined, in the same breath as the geometry.
+        if (out.join.ran) {
+            ctx.info(QStringLiteral("  net %1: %2 island(s) before, %3 after — %4")
+                         .arg(out.join.net)
+                         .arg(out.join.islandsBefore)
+                         .arg(out.join.islandsAfter)
+                         .arg(out.join.islandsAfter <= out.join.islandsBefore
+                                  ? QStringLiteral("still joined (PCBRATSNEST %1 edge(s))")
+                                        .arg(out.join.edgesAfter)
+                                  : QStringLiteral("TORN")));
+        }
 
         if (!out.hasDesign) {
             ctx.info(QStringLiteral("  PCBDRC: not run (%1)")
