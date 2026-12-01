@@ -4,6 +4,82 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-11-30 — PCB-POURS-A : le contour d'un pour importé est lu, nommé — et son fill reste celui du fichier ✅
+
+**Mandat.** Carte `t_28e81001`, LOT A de PCB-POURS (`t_954b462f`), ouvert après la fusion de PCB-WDOC2
+(`037c821`) qui avait nommé la limite : « écrire `Polygons6` demanderait de porter le contour dans le
+document ». C'est ce portage, et rien de plus.
+
+**Mesuré AVANT de coder, avec le binaire d'`origin/main` (`9f07c9d`) sur une copie de `S5M0PCBA1.PcbDoc`** —
+pas une supposition, la sortie brute :
+
+```
+PCBPOLY: 0 zone(s) this editor owns, 293 imported pour(s)
+PCBPOLY REBUILD: 0 zone(s) — 0 rewritten, 0 exact, 0 refused, 293 imported pour(s) kept
+  293 imported pour(s) keep the fill their file states (Regions6): their outline lives in Polygons6,
+  which this document does not carry, so replaying the fill would be a guess — REBUILD does not touch them
+```
+
+Le record, lui, **porte le contour** : `Polygons6/Data` = 2 records (2 173 + 2 179 octets), `VX0…VX12` /
+`VY0…VY12` en **mil** (suffixe écrit par Altium), `KINDn = 0` partout (segment droit), le **13ᵉ sommet
+referme le 12ᵉ**, `NET=30` (GND) et `LAYER=TOP` / `BOTTOM` sur les deux. `Reader::polygons()` ne lisait que
+`NAME`, `NET`, `LAYER`. Les 293 entités de `Regions6` se répartissent en **288** qui désignent un polygone
+par `SUBPOLYINDEX` (174 pour le TOP : 3 îlots + 171 trous ; 114 pour le BOTTOM : 11 + 103) et **5** dessins
+sans net sur les couches mécaniques 35/69, qui n'ont aucun polygone.
+
+**Livré.**
+
+1. **La lecture** (`core/io/PcbDocIo.cpp`) : `VXn`/`VYn` parsés par `lengthMm()`, **l'unité existante du
+   lecteur** (elle gère le suffixe `mil` ; aucune seconde règle d'unité n'a été inventée), dans un `Ring`
+   qui **jette le sommet de fermeture** (tolérance 1 nm — un `Ring` ne répète pas son premier point,
+   `Polygon.h:51`). Un record dont un `KINDn` est un arc est **refusé par son nom** dans les avertissements
+   (`un Ring est une suite de points, pas une courbe`) : pas de corde tracée à travers l'arc, pas de
+   contour attaché, fill du fichier conservé. Stats neuves : `polygonContours`, `polygonArcs`,
+   `polygonsFiled`.
+2. **Le nom et l'appartenance** : chaque entité d'un pour reçoit `pcb.zone = Z1` / `Z2` (nom par record,
+   dans l'ordre du fichier) et `pcb.zone.imported = true` ; le **premier** `region` reçoit en plus
+   `pcb.zone.contour`, exactement le tag que `createZone` écrit déjà. Un pour a donc **un** contour quel
+   que soit son nombre d'îlots.
+3. **Le fill n'est PAS rejoué** : `pcb.zone.imported` sépare « nommé » de « possédé ». `rebuildZones`
+   compte ces zones à part (`importedNamed`) et ne les touche pas. **Éditer leur contour est refusé par
+   nom** (`MOVE`/`INSERT`/`REMOVE`) : le sommet bougerait et le fill non — et le recalculer déplacerait du
+   cuivre que la référence CAM tient déjà pour juste (0,1015978 mm mesuré contre une règle à 0,1016).
+   C'est la clause « si l'édition est impossible à garantir sans déplacer le fill, la refuser par nom ».
+4. **`PCBPOLY LIST` distingue les deux** et le mensonge est corrigé aux **trois** endroits qui le portaient
+   (`rebuildZones`, le verbe `PCBPOLY`, la note `Polygons6` de `PcbDocWriter`) — plus un quatrième trouvé
+   en route : le commentaire de `netGeometryDigest` disait « tags left out » alors que le digest hache le
+   JSON de l'entité, tags compris (mesuré : le digest GND bouge de `6feed222…` à `08ca47ef…` par le seul
+   ajout des tags).
+
+**Preuve — sur une copie de `S5M0PCBA1.PcbDoc`, binaire `build/debug`.**
+
+| Geste | Résultat mesuré |
+|---|---|
+| `PCBPOLY LIST` | `Z1 · net GND · TOP (layer 1) · 12 contour vertex/vertices · 3 filled object(s) + 171 hole(s) · imported pour: outline read from Polygons6…` ; idem `Z2` en BOTTOM (11 + 103) ; `5 imported pour(s) (Regions6) carry no outline` ; `PCBPOLY: 2 zone(s) carry a contour (2 imported from the file, 0 this editor owns), 5 imported pour(s) without one` |
+| `PCBPOLY SHOW Z1` | 12 sommets, valeurs rondes en mm : `175,36 173,36 173,30 157,30 157,10 103,10 103,30 87,30 87,36 85,36 85,60 175,60` (le 13ᵉ du fichier est bien absent) |
+| `PCBPOLY REBUILD` | `0 zone(s) — 0 rewritten … 2 named imported pour zone(s) kept, 5 unnamed imported pour(s) kept` ; `net GND digest 08ca47ef0e7e623d → 08ca47ef0e7e623d (unchanged)` et les 32 nets `(unchanged)` |
+| `PCBPOLY MOVE Z1 0 10,10` | refus nommé : « zone Z1 is a pour imported from the file … this pour is named and measured, not edited » |
+| `EXPORTPCBDOC` avant / après `REBUILD` | `sha256 27f471923f31b2…` **identique** aux deux, `107 (107 carry the source's bytes unchanged)` — le fill importé n'a pas bougé d'un octet |
+| `.vkd` puis `EXPORTPCBDOC FROM` | tags relus (`Z1`/`Z2` de nouveau listés), `sha256 27f4719…` **identique** : le disque natif ne perd ni le nom ni le contour |
+| `scripts/gerber-ref-diff.sh` | **32/32 vertes**, rc=0, pire dhash 161 (`PCBB1.TXT`, valeur déjà consignée le 2026-11-29) — le contour n'est pas du cuivre |
+| suite complète sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` | **802 cas · 798 verts · 4 sautés · 21 531 assertions · 0 échec** (sans `DISPLAY` : 802 · 793 · 9 · 21 251, les 5 sautés de plus sont `test_offscreen_render`) |
+
+Tests : `tests/test_pcbdoc.cpp` — `a poured zone's outline is read from Polygons6 and named` (2 records,
+**12** sommets et non 13, aucun autre sommet égal au premier, couches 1/32, net GND, `zoneContour()` non
+vide, 90 × 50 mm, aire signée −3756 mm², 174/114 entités, un seul contour par zone, 5 pours sans contour)
+et `a poured zone outlined with an arc is refused by name` (fixture CFB construite ici). Le cas existant
+de `test_pcb_polygon.cpp` a été **mis au nouveau contrat sans être affaibli** (il exige maintenant
+`importedNamed == 2`, l'absence de l'ancienne phrase, et les trois refus d'édition avec leur raison) ; le
+digest épinglé de `test_pcb_padstack.cpp` a bougé **une fois**, documenté comme « tags seulement »
+(entités 1519 → 1519, compteurs DRC identiques, export octet pour octet).
+
+**Reste ouvert, nommé.** `Polygons6` n'est toujours pas *écrit* : le document porte désormais le contour et
+le nom, mais pas les réglages du pourage (`GRIDSIZE`, `TRACKWIDTH`, `HATCHSTYLE`, `POURINDEX`,
+`AREATHRESHOLD`…), donc le record reste porté à l'octet près et la note du writer dit pourquoi. La mesure
+DRC des pours reste le LOT B (`core/pcb/Drc.cpp` n'a pas été touché).
+
+---
+
 ## 2026-11-30 — Issue #16 : la taille du via d'une voie est nommable, et bornée par la règle de la carte ✅
 
 **Mandat.** L'issue #16 referme la décision laissée ouverte par PCB-M8v (`t_77a39afb`) : la carte porte

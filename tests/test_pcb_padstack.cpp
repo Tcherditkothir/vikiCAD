@@ -656,10 +656,11 @@ TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[pads
     // `pcb.zone.imported` on the 288 entities of the two poured zones plus the
     // `pcb.zone.contour` of their first `region`. No geometry changed — the
     // entity count above and every DRC counter below are the ones this card did
-    // not touch, and `pcb::netGeometryDigest` (which leaves tags out by
-    // contract) still answers the same per-net digests through a REBUILD
-    // (tests/test_pcb_polygon.cpp). Measured on 2026-11-30:
-    // 6d380550… → 2b0e26e6…, entityCount 1519 → 1519.
+    // not touch, and the two exports of this board (before and after a REBUILD)
+    // are the same 107/107 streams, byte for byte. Measured on 2026-11-30:
+    // 6d380550… → 2b0e26e6…, entityCount 1519 → 1519. (This digest hashes the
+    // entity JSON, tags included — see pcb/Polygon.h `netGeometryDigest`, whose
+    // comment said "tags left out" and was wrong until A4 read the code.)
     CHECK(imp.document->entityCount() == 1519);
     CHECK(queryjson::documentDigest(*imp.document)
           == QLatin1String("2b0e26e62c4983ab40bc93bd71816101d0e8a49a4d52e1254b797f43b9c6a83f"));

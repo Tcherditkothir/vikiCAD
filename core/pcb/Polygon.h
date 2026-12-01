@@ -186,11 +186,13 @@ QString zoneNet(const Document& doc, const QString& zone);
 // by `zoneNames`, not here.)
 int importedPourCount(const Document& doc, const QString& net = QString());
 
-// A digest of one net's GEOMETRY: every entity carrying `pcb.net == net`, as
-// role/layer/width/vertices, sorted and hashed — ids, draw order and tags left
-// out, so two documents that hold the same copper of that net answer the same
-// digest. This is what "REBUILD changed nothing" and "moving a vertex moved this
-// net and no other" are measured on.
+// A digest of one net's GEOMETRY: every entity carrying `pcb.net == net`, as its
+// own entity JSON (geometry AND tags), one line per entity, sorted and hashed —
+// ids and draw order left out, so two documents that hold the same copper of that
+// net answer the same digest. Tags ride along: a tag this card added (A4's
+// `pcb.zone*`) moves it, which is why "REBUILD changed nothing" is still read
+// before/after inside ONE document. This is what "moving a vertex moved this net
+// and no other" is measured on.
 QString netGeometryDigest(const Document& doc, const QString& net);
 
 } // namespace pcb
