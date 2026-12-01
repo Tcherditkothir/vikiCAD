@@ -933,9 +933,9 @@ APPLY <id>` s'écrit à la main.
 | `net.ren` | aucune règle de conception n'est visée sur l'ANCIEN nom | une règle `InNet('<ancien>')` : renommer la re-ciblerait silencieusement sur rien |
 | `net.chg` | tous les pads manquants existent et sont libres | un pad absent / déjà sur un autre net ; les pads EN TROP sont nommés mais non effacés (c'est l'affaire d'une autre entrée) |
 | `comp.rm` | aucun net de la pièce n'est routé | ses pads sont sur des nets ROUTÉS (N objets) : supprimer la pièce laisserait du cuivre sur rien |
-| `comp.add` | jamais : les pads d'une pièce viennent d'une empreinte (`.PcbLib`), qu'aucun document ici ne porte | — |
+| `comp.add` | jamais : les pads d'une pièce viennent d'une empreinte (`.PcbLib`), qu'aucun document ici ne porte — le refus **nomme** l'empreinte que la feuille énonce | — |
 | `comp.desig` | toujours (même jeu de pads, candidat unique) : réécrit `pcb.comp`, le TEXTE de désignateur (Texts6) et la ligne de la table | — |
-| `fp.chg` | jamais : la table porte un NOM d'empreinte, pas sa géométrie | — |
+| `fp.chg` | jamais : la table porte un NOM d'empreinte, pas sa géométrie. **Aucune entrée sur `S5M0PCBA1`** : les 41 désignateurs partagés énoncent le MÊME nom des deux côtés | — |
 | `val.chg` | la carte énonce une valeur (une carte native peut ; Components6 n'écrit que PATTERN) — sinon **aucune entrée**, et le rapport le dit une fois | — |
 | `con.add` / `con.chg` | la directive M5c devient une règle de carte dans le set `eco` (priorité sous les sets importés), ou remplace la valeur d'une règle qui vise déjà ce sujet | — |
 
@@ -943,6 +943,16 @@ APPLY <id>` s'écrit à la main.
 par une entrée `comp.*` **n'est pas répété** : la liste des non-répétés est imprimée (`note:`), et la
 pièce porte le changement. Sur S5M0PCBA1 cela retire exactement le `net.chg:+5V_reg` que la paire
 `VREG-5V`/`VREG_5V` explique.
+
+**D'où vient l'empreinte qu'une feuille énonce.** Le paramètre `RECORD=41 NAME=Footprint` n'est pas
+la seule source : Altium écrit l'empreinte dans une **liste d'implémentation** — `RECORD=1` ←
+`RECORD=44` ← `RECORD=45` (`MODELTYPE=PCBLIB`, `ISCURRENT=T`). `S5M0PCBA1.SchDoc` n'a **aucun**
+paramètre `Footprint` et **44** listes d'implémentation : le lecteur marche la chaîne (le modèle
+courant gagne, un périmé sert de recours, le paramètre reste prioritaire s'il existe), donc **44/44**
+pièces énoncent leur empreinte. Conséquence mesurée sur cette paire : `ECODIFF` reste à **46
+entrées / 26 applicables / 0 `fp.chg`**, et les **41** désignateurs que les deux côtés partagent
+énoncent le **même** nom de motif — le refus de `comp.add:VREG-5V` nomme donc enfin l'empreinte
+manquante (`SOT230P700X180-4N`) au lieu d'affirmer que la feuille n'en énonce aucune.
 
 **Mesuré sur les fichiers S5M0** (`ECODIFF` entre `S5M0PCBA1.SchDoc` et le `.PcbDoc` importé) :
 **46 entrées** — 9 net ajouté, 5 retiré, 22 renommé, 3 changé, 1 composant ajouté, 6 retiré — dont

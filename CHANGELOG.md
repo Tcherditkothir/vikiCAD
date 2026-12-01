@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **A part's footprint is read from its implementation list, not only from a parameter
+  (PCB-ECO2).** `SchDocIo` filled `sch.compfp` from a `RECORD=41 NAME=Footprint` parameter alone.
+  `S5M0PCBA1.SchDoc` states **zero** such parameters and **44** component records that name a
+  pattern the modern Altium way: `RECORD=1` ← `RECORD=44` (implementation) ← `RECORD=45` (model,
+  `MODELTYPE=PCBLIB`, `ISCURRENT=T`). The reader now walks that chain — the current PCBLIB model
+  wins, a stale one is a fallback, the `Footprint` parameter keeps precedence when a sheet states
+  both — so **44/44** parts state a footprint where **0/44** did. The ECO's `comp.add` refusal was
+  therefore a **false statement** ("the sheet states no footprint for 'VREG-5V'"); it now names the
+  pattern the board is missing: "its pads come from the footprint `SOT230P700X180-4N` (`.PcbLib`),
+  which no document here carries". **`ECODIFF` on the S5M0 pair does not move: 46 entries,
+  26 applicable, 0 `fp.chg`** — and that is the finding: with the names read, **41** of the 43
+  designators the two sides share state the **same** pattern and **0** state a different one, so
+  the "are those 28 renames or real geometry divergences?" question the previous card opened has no
+  object on this pair. What is missing is the geometry of **one** footprint, not of a class.
+  Suite: 814 cases / 810 passed / 4 skipped / 21 758 assertions / 0 failure (base 813 / 809 / 4 /
+  21 749); the new case fails without the fix.
+
 - **The fill's clearance subtraction runs its pave filler in parallel (PCB-FILL-CUT).** `cut()` keeps
   the PCB-FILL-SPEED packing — one `BRepAlgoAPI_Cut` per lot of box-disjoint tools, 11 on `Z1` — but
   each of those booleans now runs on all cores (`SetRunParallel`). On `Z1` of `S5M0PCBA1`, release,

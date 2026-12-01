@@ -250,6 +250,9 @@ private:
         QString comment;
     };
     void buildComponentTable(const QVector<Rec>& recs);
+    // The pattern a component names through its implementation list:
+    // RECORD=44 (implementation) → RECORD=45 (model, MODELTYPE=PCBLIB).
+    QString modelFootprint(const QVector<Rec>& recs, int implOrdinal) const;
     const CompInfo* compFor(int ownerIndex) const
     {
         if (ownerIndex <= 0)
@@ -850,6 +853,40 @@ void Builder::busEntry(const Rec& r)
 // record; the published format description says 0-based. Decide ONCE, by
 // majority vote, instead of guessing per record — two adjacent components
 // would otherwise be confused.
+//
+// The footprint is NOT always one of those parameters. Altium keeps the model
+// links in an implementation list: a RECORD=44 owned by the component, which
+// owns one RECORD=45 per model (PCBLIB, SI, simulation), the current one
+// flagged ISCURRENT=T. S5M0PCBA1 states ZERO `NAME=Footprint` parameters and a
+// PCBLIB model on all 44 of its component records: a reader that only looks at
+// the parameter reports "the sheet states no footprint" for a part that names
+// one, and the ECO then refuses `comp.add` / `fp.chg` for the wrong reason.
+QString Builder::modelFootprint(const QVector<Rec>& recs, int implOrdinal) const
+{
+    QString current, stale;
+    for (const Rec& m : recs) {
+        const int owner = m.i(QStringLiteral("OWNERINDEX"), -1);
+        if (owner <= 0 || owner + m_ownerOffset != implOrdinal)
+            continue;
+        if (m.type() != QLatin1String("45"))
+            continue;
+        if (m.s(QStringLiteral("MODELTYPE")).compare(QLatin1String("PCBLIB"),
+                                                     Qt::CaseInsensitive) != 0)
+            continue;
+        const QString name = m.s(QStringLiteral("MODELNAME")).trimmed();
+        if (name.isEmpty())
+            continue;
+        // Several PCBLIB entries on one implementation: the CURRENT one is the
+        // footprint the board is built from; a stale one is only a fallback.
+        if (m.s(QStringLiteral("ISCURRENT")).compare(QLatin1String("T"),
+                                                    Qt::CaseInsensitive) == 0)
+            current = name;
+        else if (stale.isEmpty())
+            stale = name;
+    }
+    return current.isEmpty() ? stale : current;
+}
+
 void Builder::buildComponentTable(const QVector<Rec>& recs)
 {
     // OWNERINDEX is not 1-based on the sheets this repo has: the FileHeader's
@@ -886,7 +923,8 @@ void Builder::buildComponentTable(const QVector<Rec>& recs)
             continue;
         CompInfo ci;
         ci.libref = r.s(QStringLiteral("LIBREFERENCE"));
-        for (const Rec& ch : recs) {
+        for (int j = 0; j < recs.size(); ++j) {
+            const Rec& ch = recs[j];
             const int owner = ch.i(QStringLiteral("OWNERINDEX"), -1);
             if (owner <= 0)
                 continue;
@@ -906,6 +944,13 @@ void Builder::buildComponentTable(const QVector<Rec>& recs)
                 else if (n.compare(QLatin1String("Comment"), Qt::CaseInsensitive) == 0
                          && ci.comment.isEmpty())
                     ci.comment = v;
+            } else if (t == QLatin1String("44")) {
+                // The implementation list: its current PCBLIB model is the
+                // pattern. The `Footprint` parameter wins when the sheet states
+                // both (it is the name the designer typed); this is the fallback
+                // that the S5M0 sheets need, since they state no parameter.
+                if (ci.footprint.isEmpty())
+                    ci.footprint = modelFootprint(recs, j + 1);
             }
         }
         m_comp.insert(i + 1, ci);
