@@ -58,9 +58,14 @@ fait sur une branche » n'est pas un livrable.
 cas ajoutés par les cartes depuis). Aucune assertion affaiblie : le seul fichier de code touché ici est
 un script d'instrument, et sa modification **retire** une valeur en dur au lieu d'en ajouter une.
 
-**Ménage.** `bigb/pcb-j2-milestone` supprimée, locale et distante, après `rev-list --count
-main..origin/<b>` = **0** ; **PR #21 fermée** en la renvoyant à cette fusion — elle n'a plus d'objet :
-son contenu utile est dans `main`, son contenu périmé est refusé nommément ci-dessus.
+**Ménage.** `bigb/pcb-j2-milestone` supprimée, locale et distante, après **triage fichier par fichier**
+prouvé et non après un `rev-list --count` nul — il vaut **1** pour cette branche, et c'est normal :
+`479205b` lui-même n'est pas un ancêtre de `main`, son contenu y est arrivé réécrit. Ce qui est prouvé
+à la place : le bloc de 149 lignes de l'entrée J2 est **verbatim** dans `main` (`blk in main` = True),
+`scripts/pcb-export-pour-proof.sh` n'a **plus aucune différence** avec la branche, et `scripts/gui-smoke.sh`
+en a une — dans le seul sens où `main` est plus fort (les quatre assertions `nothing to undo` que la
+branche retirait y sont toujours). **PR #21 fermée** en la renvoyant à cette fusion : son contenu utile
+est dans `main`, son contenu périmé est refusé nommément ci-dessus.
 
 ---
 
