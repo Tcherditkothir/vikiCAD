@@ -244,6 +244,21 @@ QString Document::redo()
     return name;
 }
 
+void Document::markLoaded()
+{
+    assert(!m_openTransaction && "markLoaded with an open transaction — a load must be committed first");
+    assert(m_gestureStack.empty() && "markLoaded inside a gesture");
+    // The journal of a file read is dropped whole: nothing in it is an action
+    // the practitioner took, so nothing in it is a step a Ctrl+Z should take back.
+    m_undoStack.clear();
+    m_redoStack.clear();
+    // stateId 0 is "as built/loaded" — the very definition the undo history and
+    // the GUI's unsaved flag share. The state COUNTER is left alone: ids are
+    // never reused, so a stale id can never alias a later state.
+    m_currentStateId = 0;
+    notifyChanged();
+}
+
 // The design model's slot name inside a Change::Design (one place, so the
 // commands, the journal and the test spell it the same).
 namespace {
