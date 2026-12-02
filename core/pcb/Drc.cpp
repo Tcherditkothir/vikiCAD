@@ -10,6 +10,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "pcb/Constraints.h"
+#include "pcb/LayerTable.h"
 #include "pcb/PadStack.h"
 
 namespace viki {
@@ -132,14 +133,11 @@ bool isMeasuredCopperRole(const QString& role)
 }
 
 // Pad layers: a pad sits on one copper layer, or on EVERY copper layer when the
-// file writes the multi-layer code 74.
+// file writes the multi-layer code 74. THE rule lives in pcb/LayerTable.h since
+// LIB-11 (the 3D copper asks the same question and must not answer differently).
 std::vector<int> layerSetFor(int layer, const std::vector<int>& boardLayers)
 {
-    if (layer == 74)
-        return boardLayers;
-    if (copper(layer))
-        return {layer};
-    return {};
+    return copperLayersFor(layer, boardLayers);
 }
 
 QString padLabel(const Entity& e)

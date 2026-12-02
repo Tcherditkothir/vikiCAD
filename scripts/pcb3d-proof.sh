@@ -20,9 +20,30 @@
 #      `PCB3D CLEAR` la retire ;
 #   9. l'export STEP se relit : boîte et volume du fichier écrit.
 #
+# LIB-11 (le cuivre extrudé) ajoute, sur le MÊME board :
+#
+#  10. les films sont là où la carte le dit : top sur z = 0, bottom sous -t, avec
+#      l'épaisseur de cuivre de l'empilage (1.4 mil) ;
+#  11. les objets sont COMPTÉS par famille et par couche, et les pastilles+vias
+#      par couche tombent EXACTEMENT sur le nombre de flashes du Gerber de
+#      référence (.GTL 297, .GBL 200) — deux mesures indépendantes du même fait ;
+#  12. le volume de cuivre est mesuré par couche (union des profils fusionnés),
+#      confronté à sa borne haute (somme des objets) et à l'arithmétique de chaque
+#      objet (aire x épaisseur) : aucun objet ne s'en écarte de plus de 1e-6 ;
+#  13. ce qui n'est pas extrudable est NOMMÉ (406 dessins sur des couches non
+#      cuivre, comptés par rôle et par couche) et rien n'est refusé en silence ;
+#  14. la boîte XY du cuivre est celle du board + 0.0254 mm (une piste de 1 mil
+#      tracée sur l'arête déborde de 0.0127 de chaque côté), et le substrat, lui,
+#      n'a pas bougé ;
+#  15. dans la fenêtre, le cuivre se VOIT : la vue TOP vire au rouge de la palette
+#      CAM (couche 1) là où le board seul est vert, et le digest ne bouge pas.
+#
 #   xvfb-run -a env QT_QPA_PLATFORM=xcb scripts/pcb3d-proof.sh [options]
 #
 #   --board PATH          .PcbDoc à ouvrir (défaut : S5M0PCBA1 du kit)
+#   --gerbers DIR         dossier des Gerbers de référence (défaut :
+#                         ~/computer/pcb-ref/S5M0PCBA ; absent = comparaison
+#                         sautée et DITE, jamais silencieuse)
 #   --target debug|release  binaire utilisé (défaut : debug)
 #   --out DIR             dossier des preuves (défaut : /tmp/pcb3d-<horodatage>)
 #   --no-gui              sauter la moitié fenêtre (headless seul)
@@ -37,6 +58,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TARGET=debug
 OUT=""
 BOARD=""
+GERBERS=""
 KEEP=0
 WANT_GUI=1
 
@@ -45,6 +67,7 @@ while [ $# -gt 0 ]; do
         --target) TARGET="$2"; shift 2 ;;
         --out)    OUT="$2"; shift 2 ;;
         --board)  BOARD="$2"; shift 2 ;;
+        --gerbers) GERBERS="$2"; shift 2 ;;
         --no-gui) WANT_GUI=0; shift ;;
         --keep)   KEEP=1; shift ;;
         -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
@@ -53,6 +76,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$BOARD" ] || BOARD="$HOME/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc"
+[ -n "$GERBERS" ] || GERBERS="$HOME/computer/pcb-ref/S5M0PCBA"
 CLI="$ROOT/build/$TARGET/cli/vikicad-cli"
 GUI="$ROOT/build/$TARGET/gui/vikicad"
 [ -x "$CLI" ] || { echo "absent : $CLI (construire d'abord)" >&2; exit 3; }
@@ -261,6 +285,134 @@ PY
 )"
 record PASS "STEP : $(stat -c%s "$OUT/board.step") octets" "$STEP_BOX"
 
+
+# ---- (4bis) LE CUIVRE (LIB-11) ----------------------------------------------
+# Sur le MÊME .vkd : les films extrudés, comptés par famille et par couche,
+# mesurés, confrontés au Gerber de référence, et le digest qui ne bouge pas.
+echo "pcb3d-proof: cuivre (LIB-11)..."
+J_CU="$("$CLI" open "$OUT/board.vkd" --exec "PCB3D COPPER JSON" 2>>"$LOG")"
+printf '%s\n' "$J_CU" > "$OUT/pcb3d-copper.json"
+CJ="$(jget "$J_CU" "[m for m in d['result']['messages'] if m.startswith('{')][-1]")"
+[ -n "$CJ" ] || die cuivre "PCB3D COPPER n'a renvoyé aucun JSON lisible"
+cu() { jget "$CJ" "$1"; }
+LAYERS="$(cu "len(d['copper']['layerRows'])")"
+
+assert_eq "cuivre : couches extrudées" "2" "$LAYERS"
+assert_eq "cuivre : objets vus (pistes, arcs, pastilles, vias, fills, régions)" "1147" \
+    "$(cu "d['copper']['objects']")"
+assert_eq "cuivre : objets extrudés" "741" "$(cu "d['copper']['extruded']")"
+assert_eq "cuivre : solides ajoutés" "741" "$(cu "d['copper']['solids']")"
+assert_eq "cuivre : refusés (un refus doit être nommé, pas compté en silence)" "0" \
+    "$(cu "d['copper']['refused']")"
+assert_eq "cuivre : dessins sur couches non cuivre, nommés" "406" \
+    "$(cu "d['copper']['notOnCopper']")"
+assert_eq "cuivre : évidements de pour appliqués" "274" "$(cu "d['copper']['cutOuts']")"
+assert_eq "cuivre : évidements orphelins" "0" "$(cu "d['copper']['orphanHoles']")"
+assert_eq "cuivre : digest du document inchangé" "$DIGEST_FILE" "$(cu "d['digest']")"
+assert_eq "cuivre : arithmétique par objet (aucun écart nommé)" "0" \
+    "$(cu "sum(1 for w in d['copper']['warnings'] if 'prism measures' in w)")"
+
+# ---- les familles, par couche (les nombres du fichier, pas une attente ronde)
+for pair in "0:TOP:239:184:69:113:3:171" "1:BOTTOM:185:87:69:113:11:103"; do
+    IFS=':' read -r idx tok trk pad thr via reg cut <<<"$pair"
+    row="d['copper']['layerRows'][$idx]"
+    assert_eq "cuivre $tok : pistes" "$trk" "$(cu "$row['tracks']")"
+    assert_eq "cuivre $tok : pastilles (dont traversantes)" "$pad/$thr" \
+        "$(cu "str($row['pads'])+'/'+str($row['throughPads'])")"
+    assert_eq "cuivre $tok : vias" "$via" "$(cu "$row['vias']")"
+    assert_eq "cuivre $tok : îlots de pour" "$reg" "$(cu "$row['regions']")"
+    assert_eq "cuivre $tok : évidements soustraits" "$cut" "$(cu "$row['cutOuts']")"
+done
+
+# ---- où les films sont posés (la carte le dit : la pile du board)
+assert_eq "cuivre TOP : posé sur la face supérieure" "True" \
+    "$(cu "d['copper']['layerRows'][0]['posed']")"
+assert_num "cuivre TOP : z min = 0 (la face que la vue 2D dessine)" 0.0 \
+    "$(cu "d['copper']['layerRows'][0]['zMin']")" 1e-12
+assert_num "cuivre TOP : z max = 1.4 mil au-dessus de la face" 0.03556 \
+    "$(cu "d['copper']['layerRows'][0]['zMax']")" 1e-9
+assert_num "cuivre TOP : 1.4 mil d'épaisseur" 0.03556 \
+    "$(cu "d['copper']['layerRows'][0]['thickness']")" 1e-9
+assert_num "cuivre BOTTOM : z min = -t - 1.4 mil" -0.44704 \
+    "$(cu "d['copper']['layerRows'][1]['zMin']")" 1e-6
+assert_eq "cuivre BOTTOM : posé sous la face inférieure" "True" \
+    "$(cu "d['copper']['layerRows'][1]['posed']")"
+
+# ---- les volumes : l'union mesure le cuivre, la somme des objets sa borne haute
+assert_num "cuivre TOP : volume (union des profils)" 125.0841 \
+    "$(cu "d['copper']['layerRows'][0]['unionVolume']")" 1e-3
+assert_num "cuivre BOTTOM : volume (union des profils)" 123.9347 \
+    "$(cu "d['copper']['layerRows'][1]['unionVolume']")" 1e-3
+assert_num "cuivre TOP : aire de cuivre" 3517.551 \
+    "$(cu "d['copper']['layerRows'][0]['unionArea']")" 0.01
+assert_num "cuivre BOTTOM : aire de cuivre" 3485.229 \
+    "$(cu "d['copper']['layerRows'][1]['unionArea']")" 0.01
+assert_eq "cuivre : union <= somme des objets (les recouvrements sont retirés)" "True" \
+    "$(cu "d['copper']['overlapVolume'] > 0 and d['copper']['unionVolume'] < d['copper']['grossVolume']")"
+assert_num "cuivre : volume = aire x épaisseur, par couche" 0.0 \
+    "$(cu "abs(d['copper']['layerRows'][0]['unionVolume'] - d['copper']['layerRows'][0]['unionArea'] * d['copper']['layerRows'][0]['thickness']) + abs(d['copper']['layerRows'][1]['unionVolume'] - d['copper']['layerRows'][1]['unionArea'] * d['copper']['layerRows'][1]['thickness'])")" 1e-9
+assert_num "cuivre : solides mesurés (les traversants remplissent l'épaisseur)" 341.497 \
+    "$(cu "d['copper']['solidVolume']")" 0.01
+assert_eq "cuivre : les solides pèsent plus que les films (les barillets)" "True" \
+    "$(cu "d['copper']['solidVolume'] > d['copper']['unionVolume']")"
+
+# ---- le CONTRÔLE INDÉPENDANT : les flashes du Gerber de référence
+# Le .GTL/.GBL d'Altium portent un flash (D03) par ouverture de pastille ou de
+# via, par couche. Le modèle compte les mêmes objets : les deux nombres doivent
+# tomber ensemble, sinon c'est que le cuivre extrudé n'est pas celui du fichier.
+if [ -d "$GERBERS" ]; then
+    FLASHES="$(python3 - "$GERBERS" <<'PY'
+import glob, os, re, sys
+out = []
+for ext in ("GTL", "GBL"):
+    files = glob.glob(os.path.join(sys.argv[1], "*." + ext))
+    if not files:
+        out.append("?")
+        continue
+    text = open(files[0], encoding="latin-1").read()
+    out.append(str(len(re.findall(r"D0?3\*", text))))
+print(" ".join(out))
+PY
+)"
+    FL_TOP="${FLASHES%% *}"; FL_BOTTOM="${FLASHES##* }"
+    record PASS "Gerber de référence : flashes .GTL / .GBL" "$FL_TOP / $FL_BOTTOM"
+    assert_eq "cuivre TOP : pastilles+vias = flashes du .GTL" "$FL_TOP" \
+        "$(cu "d['copper']['layerRows'][0]['pads'] + d['copper']['layerRows'][0]['vias']")"
+    assert_eq "cuivre BOTTOM : pastilles+vias = flashes du .GBL" "$FL_BOTTOM" \
+        "$(cu "d['copper']['layerRows'][1]['pads'] + d['copper']['layerRows'][1]['vias']")"
+else
+    record PASS "Gerber de référence : comparaison SAUTÉE (dossier absent)" "$GERBERS"
+fi
+
+# ---- la boîte : le cuivre déborde de l'arête, et le substrat n'a pas bougé
+CU_W="$(cu "d['copper']['box'][3] - d['copper']['box'][0]")"
+CU_H="$(cu "d['copper']['box'][4] - d['copper']['box'][1]")"
+assert_num "cuivre : boîte X = board + 0.0254 (piste de 1 mil sur l'arête)" 90.0254 "$CU_W" 1e-4
+assert_num "cuivre : boîte Y = board + 0.0254" 50.0254 "$CU_H" 1e-4
+assert_num "cuivre : z min (film inférieur)" -0.44704 "$(cu "d['copper']['box'][2]")" 1e-6
+assert_num "cuivre : z max (film supérieur)" 0.03556 "$(cu "d['copper']['box'][5]")" 1e-5
+assert_num "substrat : INCHANGÉ avec le cuivre (90.000 x 50.000)" 90.0 \
+    "$(cu "d['substrateBox'][3] - d['substrateBox'][0]")" 1e-4
+
+# ---- l'export STEP nomme les solides par couche et par rôle
+J_STEP_CU="$(VIKICAD_FOOTPRINTS="$LIBDIR" "$CLI" open "$OUT/board.vkd" --exec "PCB3D $OUT/board-copper.step COPPER JSON" 2>>"$LOG")"
+CJ2="$(jget "$J_STEP_CU" "[m for m in d['result']['messages'] if m.startswith('{')][-1]")"
+assert_eq "cuivre : STEP écrit" "True" "$(jget "$CJ2" "d['exported']")"
+[ -s "$OUT/board-copper.step" ] || die step-cuivre "aucun STEP de cuivre écrit"
+STEP_CU_READ="$("$CLI" open "$OUT/board-copper.step" --exec "DESCRIBE" 2>>"$LOG")"
+assert_eq "cuivre : STEP relu — 1 substrat + 28 corps + 741 solides de cuivre" "770" \
+    "$(jget "$STEP_CU_READ" "d['result'].get('solids')")"
+NAMES="$(grep -o 'CU_\(TOP\|BOTTOM\)/[A-Z]*' "$OUT/board-copper.step" | sort -u | tr '\n' ' ')"
+case "$NAMES" in
+    *CU_TOP/TRACK*) : ;;
+    *) die step-cuivre "le STEP ne nomme pas CU_TOP/TRACK ($NAMES)" ;;
+esac
+case "$NAMES" in
+    *CU_BOTTOM/PAD*) : ;;
+    *) die step-cuivre "le STEP ne nomme pas CU_BOTTOM/PAD ($NAMES)" ;;
+esac
+record PASS "cuivre : STEP nomme les solides par couche et rôle" "$NAMES"
+
 # ---- (5) la fenêtre : la vue 3D montre l'assemblage -------------------------
 if [ "$WANT_GUI" = 1 ]; then
     rpc() { "$CLI" connect "$@" 2>>"$LOG"; }
@@ -356,6 +508,50 @@ PY
     else
         record FAIL "la capture ISO montre le board" "$ISO_INK pixels hors fond (attendu > 100000)"
     fi
+    # ---- le cuivre se VOIT (LIB-11) : la vue TOP vire au rouge de la couche 1
+    mean_rgb() { # "R G B" moyens d'une capture (PPM relu par PIL)
+        python3 - "$1" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("RGB")
+data = list(im.getdata())
+n = max(1, len(data))
+print("%.1f %.1f %.1f" % (sum(c[0] for c in data) / n, sum(c[1] for c in data) / n,
+                          sum(c[2] for c in data) / n))
+PY
+    }
+    # Le board SEUL, vu de dessus : le vert du substrat domine.
+    rpc viewdir TOP >/dev/null
+    sleep 0.6
+    out="$(rpc screenshot "$OUT/pcb3d-plain-top.ppm")"
+    [ -s "$OUT/pcb3d-plain-top.ppm" ] || die capture "capture TOP (sans cuivre) échouée : $out"
+    PLAIN_RGB="$(mean_rgb "$OUT/pcb3d-plain-top.ppm")"
+    # Le MÊME board avec `PCB3D COPPER` : le rouge de la couche 1 (palette CAM)
+    # recouvre la face, et il est DISTINCT du vert du substrat.
+    gexec "PCB3D COPPER dans la fenêtre" "PCB3D COPPER"
+    sleep 0.6
+    out="$(rpc screenshot "$OUT/pcb3d-copper-top.ppm")"
+    [ -s "$OUT/pcb3d-copper-top.ppm" ] || die capture "capture TOP (avec cuivre) échouée : $out"
+    ink "$OUT/pcb3d-copper-top.ppm"
+    COPPER_RGB="$(mean_rgb "$OUT/pcb3d-copper-top.ppm")"
+    verdict="$(python3 - "$PLAIN_RGB" "$COPPER_RGB" <<'PY'
+import sys
+pr, pg, pb = (float(v) for v in sys.argv[1].split())
+cr, cg, cb = (float(v) for v in sys.argv[2].split())
+ok = pg > pr and cr > cg and cr > cb and cr > pr
+print("PASS" if ok else "FAIL")
+PY
+)"
+    if [ "$verdict" = PASS ]; then
+        record PASS "cuivre visible : la face passe du vert au rouge de la couche 1" \
+            "board seul R/G/B = $PLAIN_RGB · avec cuivre = $COPPER_RGB"
+    else
+        record FAIL "cuivre visible : la face passe du vert au rouge de la couche 1" \
+            "board seul R/G/B = $PLAIN_RGB · avec cuivre = $COPPER_RGB"
+    fi
+    assert_eq "digest : inchangé avec le cuivre affiché" "$DIGEST_GUI_BEFORE" \
+        "$(jget "$(rpc query digest)" "d['result']['digest']")"
+
     # CLEAR retire la vue ; le document, lui, n'a jamais été touché.
     gexec "PCB3D CLEAR" "PCB3D CLEAR"
     sleep 0.4

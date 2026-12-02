@@ -7,6 +7,7 @@
 #include <QStringList>
 
 #include "geom/Vec2d.h"
+#include "pcb/Copper3d.h"    // Copper3dReport (the level 2 films)
 #include "pcb/Footprint3d.h" // FootprintModelBox (OCCT-free box)
 
 // THE BOARD IN 3D — substrate + the placed components (card LIB-8).
@@ -45,6 +46,10 @@ namespace pcb {
 struct Board3dOptions {
     double thicknessMm = 0.0; // 0 = the stack's own sum (or the named default)
     QString stepPath;         // non-empty = also write the assembly there
+    // LEVEL 2 (card LIB-11): also extrude the copper — tracks and arcs, pads, vias,
+    // fills and pours — as films on the board's faces. Off by default: `PCB3D`
+    // alone is exactly what LIB-8 delivered, and the copper is asked for by name.
+    bool copper = false;
 };
 
 // One component of the board, as the composition handled it.
@@ -104,6 +109,10 @@ struct Board3dReport {
     QStringList floatingDesignators;
     FootprintModelBox assemblyBox;   // substrate + every body
     std::vector<Board3dComponentRow> rows;
+
+    // ---- the copper (card LIB-11; only when Board3dOptions::copper)
+    bool copperRequested = false;
+    Copper3dReport copper;
 
     // ---- the optional export
     bool exported = false;

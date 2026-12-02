@@ -4,6 +4,89 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-11 : le board en 3D, niveau 2 — le cuivre extrudé (pistes, pastilles, vias, plans) (carte `t_831754cf`) ✅
+
+**Mandat.** LIB-8 (carte `t_7b7fd867`) avait livré le niveau 1 — substrate extrudé depuis `Board6`,
+composants placés — et **nommé le cuivre hors carte** comme niveau 2. Cette carte le ferme : `PCB3D
+COPPER` extrude le cuivre du board « sur la bonne face et la bonne cote ».
+
+**Livré.**
+
+- **`pcb/Copper3d.{h,cpp}`** : le cuivre se lit **sur les objets du board**, pas sur une image. Chaque
+  `pcb.role` a sa géométrie, et chacune vient de la fonction que le projet emploie déjà ailleurs :
+
+  | rôle | ce qui est extrudé | d'où |
+  |---|---|---|
+  | `track` / `arc` | la largeur balayée ronde (l'ouverture ronde du Gerber) : un **stade** exact par segment (2 lignes + 2 demi-cercles) — pas de booléen pour une piste à 2 sommets | `PolylineEntity::width` + sommets ; arcs déjà aplatis en 16 segments |
+  | `pad` | sa **vraie forme sur CETTE couche** (rect / octogone / ovale / cercle), table `pcb.padstack` respectée | `pcb::padGeometry` — **la fonction du DRC** |
+  | `via` | barillet sur la portée de `pcb.via_layers` | rayon + portée du fichier |
+  | `fill` | le rectangle fermé | 4 sommets |
+  | `region` | l'îlot **moins les `region_hole` qu'il contient** | anneau + containment (règle du writer) |
+
+- **Où les films se posent (décision écrite)** : le substrat est `z ∈ [−t, 0]` et le `.vkd` porte le
+  board comme **une** épaisseur (masque compris), sans interface cuivre/masque — un cuivre enterré serait
+  invisible, or c'est l'objet de la couche. Donc cuivre de dessus **posé** sur `z ∈ [0, +t_cu]`, cuivre de
+  dessous sous `z = −t`, couche interne **à la place que l'empilage énonce** (enterrée, dite). `t_cu` =
+  l'épaisseur de cuivre de l'empilage (1.4 mil = **0.035560 mm**), défaut 0.035 mm nommé. Une pastille sur
+  le code 74 et **tout** via sont **un seul solide** d'un film à l'autre : le cuivre passe l'épaisseur.
+- **La règle des couches atteintes est sortie de `Drc.cpp`** vers `pcb/LayerTable.h` (`copperLayersFor`) :
+  un code cuivre = sa couche, le code 74 = toutes les couches cuivre du board. Le DRC, le CAM et le 3D
+  répondent désormais la même chose. Effet mesuré : les **12 pistes tracées sur le code 74** du board de
+  référence existent sur **les deux** couches (la 2D ne le montre pas).
+- **Couleur** = la palette CAM (`pcbLayerInfo`), donc rouge pour la 1, bleu pour la 32, distincts du
+  substrat vert et des corps gris ; **nom STEP** `CU_TOP/TRACK`, `CU_BOTTOM/PAD`, `CU_TOP/VIA`,
+  `CU_TOP/REGION`…
+- **Refus nommés** : objet à rôle cuivre sur une couche non cuivre (compté par rôle **et** par couche),
+  polyligne ouverte de largeur 0, anneau non fermé, évidement orphelin, polyligne à arcs `bulge` (refusée,
+  pas dessinée en cordes).
+- **`PCB3D … COPPER`** (`cmd/CommandsPcb3d.cpp`), rapport texte **et** JSON (par couche : familles,
+  évidements, brut, union, aire, z, placement ; au total : solides mesurés, recouvrement, boîte). Sans le
+  mot `COPPER`, la commande rend **exactement** le modèle de LIB-8 — et c'est un cas de test.
+- **`tests/test_pcb3d.cpp`** : 4 cas, 152 assertions (une planche synthétique dont chaque volume est
+  calculable à la main, un perçage énoncé, une table par couche, le board réel, et « sans COPPER = LIB-8 »).
+  **`scripts/pcb3d-proof.sh`** : 35 → **84 vérifications**. `docs/AGENT.md` § LIB-11, `CHANGELOG.md`.
+
+**Preuves mesurées** (`S5M0PCBA1.PcbDoc`, sha256 `54c49d8b…add0e9` inchangé, digest du `.vkd` importé
+`882dc44f…c5d0906` **identique avant/après**, hors session et dans la fenêtre).
+
+- **Objets** : 1147 à rôle cuivre (pistes 790 dont 12 sur le code 74, arcs 23, pastilles 202, vias 113,
+  îlots de plan 19, évidements 274) → **741 extrudés en 741 solides**, **0 refusé**, **406** dessins sur
+  couches non cuivre **nommés** (`track on layer 33: 46`, `… 69: 158`, `… 71: 152`, `… 34: 22`, arcs 7/4/11/1,
+  régions 4/1).
+- **Par couche** : TOP 239 pistes, 184 pastilles (69 traversantes), 113 vias, 3 îlots, 171 évidements ;
+  BOTTOM 185 / 87 (69) / 113 / 11 / 103.
+- **Volumes** : film brut TOP **128.0529 mm³** → **union 125.0841 mm³** (aire **3517.551 mm²**),
+  recouvrement 2.9688 ; BOTTOM **125.4014** → **123.9347 mm³** (aire **3485.229 mm²**), recouvrement
+  1.4667. Total films **249.0188 mm³** ; **solides mesurés 341.4970 mm³** (les 69 pastilles traversantes
+  et les 113 vias remplissent les 0.41148 mm entre les films). L'union est mesurée sur les profils
+  **fusionnés** (un booléen par couche) et chaque objet est confronté à **aire × épaisseur** : **aucun**
+  des 741 ne s'en écarte (sinon la ligne serait nommée).
+- **Contrôle indépendant** : les flashes `D03` du Gerber de référence — **297** (`.GTL`) / **200** (`.GBL`)
+  — tombent **exactement** sur pastilles + vias par couche (184 + 113 ; 87 + 113).
+- **Boîte** : cuivre `90.0254 × 50.0254 × 0.4826`, `z ∈ [−0.447040, +0.035560]` — le board **plus
+  0.0127 mm de chaque côté** (demi-largeur d'une piste de 1 mil tracée sur l'arête) ; le substrat reste
+  **90.000 × 50.000**. **Correction de LIB-8** : son `90.0877 × 50.0254` prenait aussi un **dessin de
+  couche mécanique** ; sur les couches de cuivre c'est `90.0254 × 50.0254` (dit dans AGENT § LIB-8).
+- **Second board** (`S5M0PCBB1`, sha256 `a93fb7e9…74ba`, 1.601440 mm, 4 arcs de contour) : 1341 objets,
+  **892 solides**, 449 dessins nommés, **4 arcs de cuivre par couche**, films **157.5724 / 152.0665 mm³**,
+  boîte `98.0254 × 53.0254`, `z ∈ [−1.6370, +0.0356]`, STEP 45 MB (noms vérifiés).
+- **Les limites, nommées** : le document **ne porte aucun perçage** (`query --entities` : `pcb.role`,
+  `pcb.layer`, `pcb.net`, `pcb.padstack`, `pcb.via_layers` sur les 202 pastilles et 113 vias, **pas de
+  trou**) → pastilles et vias extrudés **pleins**, cuivre = borne haute, et le chemin `pcb.drill` est
+  implémenté (soustraction) pour le jour où la donnée arrivera — la porter est une **carte à part** (cela
+  change le digest d'import épinglé par `test_pcb_padstack.cpp`).
+- **Quatre défauts mesurés en l'écrivant** : profils construits à `zMin` **puis** translatés encore (tout
+  solide un `span` trop bas : `−0.89408` au lieu de `−0.44704`) ; évidement OCCT **enroulé comme son îlot**
+  = **face supplémentaire** (5 mm² au lieu de 3 pour un îlot 2 × 2 avec un trou 1 × 1 — sens forcé +
+  contrôle d'aire) ; `BRepPrimAPI_MakeCylinder::IsDone()` **faux** sur un cylindre qui se construit (le
+  perçage énoncé était gardé — la bonne question est `Shape().IsNull()`) ; les 12 pistes du code 74.
+- **Harnais** : `scripts/pcb3d-proof.sh --target release` **84/84 TOUT VERT** (rc=0), fenêtre comprise :
+  STEP relu **770** solides (1 substrat + 28 corps + 741 cuivre), et la capture TOP qui passe du vert du
+  substrat (moyenne R/G/B **78.5/114.8/99.1**) au **rouge de la couche 1** (**141.5/95.8/94.3**),
+  **338 503** pixels hors fond, `CLEAR` 5 062.
+- **Suite** : 920 → **924 cas · 915 verts · 9 sautés · 27 244 assertions · 0 échec** ; `build/debug` et
+  `build/release` rc=0.
+
 ## 2026-12-01 — LIB-8 : le board en 3D — substrat extrudé + composants placés, le cuivre nommé hors carte (carte `t_7b7fd867`) ✅
 
 **Mandat.** Second point soulevé par Lex le 2026-12-01 : « tout comme l'ensemble du board pour générer
