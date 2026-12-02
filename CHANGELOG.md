@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- **The drill reaches the model — `pcb.drill`, and PCB3D's copper stops being an upper bound (LIB-12, card
+  `t_f3ee8c9f`).** LIB-11 extruded the board's copper and measured that the `.vkd` carried **no hole**: the
+  drill lives in Pads6 sub-record 5 and Vias6 and the reader walked past it, so pads and vias were
+  extruded **solid**. Both offsets are now read and **measured, not supposed** — pad hole at Pads6
+  sub-record 5 **+45**, via hole at Vias6 **+25** — cross-read against KiCad 9's `altium_parser_pcb.cpp`
+  (APAD6/AVIA6) and against each kit's own NC-drill report, whose per-tool table lands **tool for tool**
+  on the histogram read at those offsets: S5M0PCBA1 **182** holes (69 drilled pads + 113 vias) = `.DRR`
+  "Totals 182", S5M0PCBB1 **330** = "Totals 330". The diameter goes on the entity as `pcb.drill` (mm);
+  an SMD pad states none and carries no key. The **writer follows**: the same bytes are patched back, an
+  untouched board rewrites **no** record and returns identical streams, a via the editor creates is a
+  clone whose donor's hole is **overwritten with the drill it receives**, and a drill the document would
+  lose is **named**, never dropped in silence. In the 3D board the hole is cut **twice** — the barrel
+  loses the cylinder over its whole z-span and **each layer's film loses the disc** (cutting the barrel
+  alone left the films exactly where they were, measured). On S5M0PCBA1 the copper drops from LIB-11's
+  125.0841 / 123.9347 mm³ to **122.1324 / 120.8968 mm³** (areas 3434.544 / 3399.797 mm²) and the solids
+  from 341.4970 to **294.0966 mm³** = −**47.4003 mm³**, exactly Σ(π r² × the 0.4826 mm span); the union
+  loses **83.0067 / 85.4325 mm²** rather than the 98.2187 mm² of discs, because the rest of each disc
+  lands where another object already closes the copper — the fusion decides, and the gap is cited, not
+  smoothed. **Two pads** (the 2.4 mm NPTH of `to_BB1`, drawn 2.4 mm round) state a hole as wide as their
+  copper: nothing is left of them, so no solid is added (**739** instead of 741), they are counted and
+  named, and their layer still counts them — the Gerber flashes them too, so the independent 297 / 200
+  check holds. S5M0PCBB1 follows: 330 holes, 193.8000 mm³ of barrels, films **154.3769 / 148.8471 mm³**.
+  **The import digest moves by tags only**: `882dc44f…c5d0906` → **`9e7a4b0c…a0fda37`** (182 entities gain
+  one key; entity count 1519 and every DRC counter unchanged) — the pin in `test_pcb_padstack.cpp` is
+  **updated**, not removed, and the older `882dc44f…` citations are marked as the values of their day.
+  Proofs: `scripts/pcb3d-proof.sh` **97 checks ALL GREEN** in release (80 headless — including the `.DRR`
+cross-check — plus the window), suite
+  927 cases / **27 508 assertions** / 0 failed, `build/debug` and `build/release` rc=0. Named limit: the
+  hole is ported as its **round diameter** (both reference boards state round holes only, per their
+  `.DRR`); a slotted hole's shape (Pads6 sub-record 6) is not distinguished. Side effect named, not
+  implemented here: FOOTCHECK and the DRC can now read the board's own drill instead of only the footprint
+  library's.
+
 - **`PCB3D … COPPER` — the board in 3D, level 2: the copper extruded (LIB-11, card `t_831754cf`).**
   LIB-8 composed the substrate and the component bodies and named the copper out of scope; this closes
   it. `PCB3D COPPER` extrudes **every copper object the board draws** — tracks and arcs (the drawn width

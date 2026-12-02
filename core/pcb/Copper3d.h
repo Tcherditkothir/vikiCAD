@@ -40,13 +40,14 @@
 //     0.035 mm BY NAME.
 //   * A THROUGH pad (code 74, or a per-layer table naming several copper layers)
 //     and every via span the whole thickness: one solid from the top film's outer
-//     face to the bottom film's. THE DOCUMENT CARRIES NO DRILL — measured:
-//     `query --entities` on the reference board shows `pcb.role`, `pcb.layer`,
-//     `pcb.net`, `pcb.padstack`, `pcb.comp`/`pcb.pad` and `pcb.via_layers` on pads
-//     and vias, and no hole anywhere (the hole is in Pads6 sub-record 5 / Vias6
-//     and the reader does not port it). So the hole is NOT subtracted, a pad is a
-//     solid barrel, and the report names it with the count. An object that DOES
-//     state `pcb.drill` (mm) has it cut.
+//     face to the bottom film's. THE DRILL IS PORTED (card LIB-12): the reader
+//     writes `pcb.drill` (mm) on the pads and vias whose record states a hole —
+//     182 of them on S5M0PCBA1, which is its own .DRR report's "Totals 182" — and
+//     it is CUT, twice over: the barrel loses a cylinder through the whole span,
+//     and each layer's FILM loses the disc, so the per-layer area and volume are
+//     the copper that is really there. An object that states no `pcb.drill` is
+//     extruded SOLID, and that is named once with its count (a via the file gives
+//     no hole is a solid barrel).
 //
 // IT IS A VIEW, NOT A MUTATION, like LIB-8: the solids go into the throwaway
 // document the caller owns, and the document digest does not move.
@@ -107,6 +108,14 @@ struct CopperLayerReport {
     int tracks = 0, arcs = 0, pads = 0, vias = 0, fills = 0, regions = 0;
     int throughPads = 0;    // pads whose copper spans several layers
     int cutOuts = 0;        // region_hole rings subtracted from their island here
+    // LIB-12: the drill. `drilled` counts the objects on this layer whose stated
+    // hole was CUT (from their film and from their barrel), and `drillAreaMm2` the
+    // disc area they state ON THIS LAYER (pi r^2 each). What the layer's union
+    // actually lost can be less: a disc that lands where another object's copper
+    // already ends, or that a neighbouring face refills, removes nothing — the
+    // union is the copper that is really there, not the sum of the holes.
+    int drilled = 0;
+    double drillAreaMm2 = 0.0;
     int withoutNet = 0;     // extruded although the document states no net
     double grossVolumeMm3 = 0.0;  // sum of the objects' films (overlaps counted)
     double unionAreaMm2 = 0.0;    // the layer's copper area, measured on the fused faces
@@ -130,6 +139,12 @@ struct Copper3dReport {
     int orphanHoles = 0;     // cut-out rings no island contains
     int holesKnown = 0;      // objects that state `pcb.drill`
     double drillVolumeMm3 = 0.0;   // copper removed by those drills
+    // LIB-12: objects whose stated hole is AT LEAST as wide as their copper (a
+    // 2.4 mm NPTH pad drawn 2.4 mm round). The cut leaves nothing, so no solid is
+    // added — counted and named, and the layer still counts the pad, because the
+    // file's own .GTL/.GBL flashes it (S5M0PCBA1: 2 such pads).
+    int consumedByDrill = 0;
+    QStringList consumedDetail;
     double grossVolumeMm3 = 0.0;   // sum of every object's film
     double unionVolumeMm3 = 0.0;   // sum of the per-layer union volumes
     double overlapVolumeMm3 = 0.0; // gross - union (copper counted twice at crossings)

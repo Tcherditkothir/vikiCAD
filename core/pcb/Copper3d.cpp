@@ -276,6 +276,31 @@ bool discFace(const Vec2d& centre, double radius, double z, TopoDS_Face& out)
     return true;
 }
 
+// THE HOLE IN THE FILM (card LIB-12). A stated drill is not only a barrel: the
+// copper of every layer it crosses loses the disc. Cutting the barrel alone left
+// the layer's area — and therefore its volume — at the upper bound this card
+// exists to end (measured: the films did not move at all while the solids dropped
+// by 47.40 mm3). The faces are built on z = 0 and the solids are placed by
+// prismOf, so the disc is built on z = 0 too.
+enum class FaceCut {
+    Cut,     // a disc was removed: `out` is the remaining copper
+    Emptied, // the hole is at least the copper: nothing of the film is left
+    Failed   // OCCT answered nothing: the caller keeps the undrilled face and SAYS so
+};
+
+FaceCut cutDiscFromFace(const TopoDS_Shape& face, const Vec2d& centre, double radius,
+                        TopoDS_Shape& out)
+{
+    TopoDS_Face disc;
+    if (!discFace(centre, radius, 0.0, disc))
+        return FaceCut::Failed;
+    BRepAlgoAPI_Cut cut(face, disc);
+    if (!cut.IsDone() || cut.Shape().IsNull())
+        return FaceCut::Failed;
+    out = cut.Shape();
+    return surfaceAreaOf(out) > 0.0 ? FaceCut::Cut : FaceCut::Emptied;
+}
+
 TopoDS_Wire ringWire(const std::vector<Vec2d>& ring, double z, bool& ok)
 {
     BRepBuilderAPI_MakePolygon poly;
@@ -835,7 +860,11 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
     // ------------------------------------------------------------- extrude
     struct LayerAcc {
         CopperLayerReport rep;
-        std::vector<TopoDS_Face> faces;
+        // The layer's copper as PLANAR FACES (built on z = 0), one per object or
+        // per swept segment. Shapes, not faces, because cutting a stated drill out
+        // of one returns what OCCT returns: a face with an inner wire, a compound
+        // of them, or nothing at all when the hole is bigger than the copper.
+        std::vector<TopoDS_Shape> faces;
         Bnd_Box box;
     };
     std::map<int, LayerAcc> accs;
@@ -889,13 +918,13 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
         // ---- the solid(s)
         TopoDS_Shape solid;
         QString why;
-        std::map<int, std::vector<TopoDS_Face>> facesOfLayer;
+        std::map<int, std::vector<TopoDS_Shape>> facesOfLayer;
         if (!item.perLayer) {
             const Profile p = item.profileOn(item.layers.front());
             std::vector<TopoDS_Face> faces;
             solid = solidOf(p, zMin, span, &faces, why);
             for (const int layer : item.layers)
-                facesOfLayer[layer] = faces;
+                facesOfLayer[layer].assign(faces.begin(), faces.end());
         } else {
             // A pad whose table states another size per layer: one slab per layer
             // plus a barrel at the outermost outline between them, fused.
@@ -909,7 +938,7 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
                 const TopoDS_Shape slab = solidOf(p, f->zMin, f->thicknessMm, &lf, why);
                 if (slab.IsNull())
                     break;
-                facesOfLayer[layer] = lf;
+                facesOfLayer[layer].assign(lf.begin(), lf.end());
                 if (acc.IsNull()) {
                     acc = slab;
                     continue;
@@ -966,6 +995,55 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
                     solid = cut.Shape();
                     ++r.holesKnown;
                     r.drillVolumeMm3 += M_PI * rr * rr * span;
+                    // …and the FILM loses the same disc, on every layer this object
+                    // puts copper on. Without this the per-layer area stays the
+                    // undrilled profile and its volume is still an upper bound.
+                    for (const int layer : item.layers) {
+                        auto fit = facesOfLayer.find(layer);
+                        if (fit == facesOfLayer.end())
+                            continue;
+                        std::vector<TopoDS_Shape> kept;
+                        kept.reserve(fit->second.size());
+                        int cutHere = 0, emptiedHere = 0, failedHere = 0;
+                        double before = 0.0, after = 0.0;
+                        for (const TopoDS_Shape& f : fit->second) {
+                            const double area = surfaceAreaOf(f);
+                            before += area;
+                            TopoDS_Shape drilledFace;
+                            switch (cutDiscFromFace(f, c, rr, drilledFace)) {
+                            case FaceCut::Cut:
+                                kept.push_back(drilledFace);
+                                after += surfaceAreaOf(drilledFace);
+                                ++cutHere;
+                                break;
+                            case FaceCut::Emptied:
+                                ++emptiedHere; // the hole is at least the copper
+                                break;
+                            case FaceCut::Failed:
+                                kept.push_back(f);
+                                after += area;
+                                ++failedHere;
+                                break;
+                            }
+                        }
+                        fit->second = kept;
+                        if (failedHere > 0 || cutHere + emptiedHere == 0)
+                            r.warnings << QStringLiteral("%1 '%2' (layer %3): its stated drill "
+                                                         "does not cut a disc out of the film — "
+                                                         "the layer's area keeps the undrilled "
+                                                         "profile there, and this line says so")
+                                              .arg(item.role, item.label)
+                                              .arg(layer);
+                        // What the film ACTUALLY lost on this layer, measured on the
+                        // faces themselves (a disc that only clips a segment of a
+                        // swept track removes less than its pi r^2, and a hole wider
+                        // than the copper removes exactly the copper).
+                        auto ait = accs.find(layer);
+                        if (ait != accs.end()) {
+                            ++ait->second.rep.drilled;
+                            ait->second.rep.drillAreaMm2 += std::max(0.0, before - after);
+                        }
+                    }
                 }
             } else {
                 ++r.refused;
@@ -975,6 +1053,21 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
 
         // ---- its own arithmetic against the measured prism
         const double measured = volumeOf(solid);
+
+        // A HOLE THAT IS THE COPPER (card LIB-12). A 2.4 mm NPTH pad drawn 2.4 mm
+        // round states as much hole as copper: the cut removes everything and there
+        // is no solid to add. It is COUNTED and NAMED, and the layer still counts
+        // the pad — the file flashes it too, and the .GTL/.GBL cross-check is
+        // exactly what says so.
+        const bool consumed = item.drillMm > kEpsilon && measured <= kEpsilon;
+        if (consumed) {
+            ++r.consumedByDrill;
+            if (r.consumedDetail.size() < 20)
+                r.consumedDetail << QStringLiteral("%1 '%2' (%3 mm hole, layer %4)")
+                                        .arg(item.role, item.label)
+                                        .arg(item.drillMm, 0, 'f', 4)
+                                        .arg(item.code);
+        }
         if (!item.perLayer) {
             const Profile shown = item.profileOn(item.layers.front());
             double analytic = shown.area * span;
@@ -997,34 +1090,36 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
         }
 
         // ---- the entity, named by layer and role (the STEP part name)
-        auto entity = std::make_unique<SolidEntity>(solid);
-        entity->component = QStringLiteral("CU_%1/%2").arg(layerToken(first->layer),
-                                                           item.role.toUpper());
-        ColorSpec colour;
-        colour.byLayer = false;
-        colour.rgb = pcbLayerInfo(first->layer).rgb; // the CAM palette, not a new one
-        entity->setColor(colour);
-        entity->setExtraValue(QStringLiteral("pcb.copper3d"), item.role);
-        entity->setExtraValue(QStringLiteral("pcb.layer"), first->layer);
-        if (!item.net.isEmpty())
-            entity->setExtraValue(QStringLiteral("pcb.net"), item.net);
-        entity->setExtraValue(QStringLiteral("pcb.side"),
-                              first->layer == 1
-                                  ? QStringLiteral("top")
-                                  : (first->layer == 32 ? QStringLiteral("bottom")
-                                                        : QStringLiteral("inner")));
-        if (layerCount > 1)
-            entity->setExtraValue(QStringLiteral("pcb.through"),
-                                  QStringLiteral("%1-%2").arg(first->layer).arg(last->layer));
-        if (!item.label.isEmpty())
-            entity->setExtraValue(QStringLiteral("pcb.label"), item.label);
-        assembly.addEntity(std::move(entity));
+        if (!consumed) {
+            auto entity = std::make_unique<SolidEntity>(solid);
+            entity->component = QStringLiteral("CU_%1/%2").arg(layerToken(first->layer),
+                                                               item.role.toUpper());
+            ColorSpec colour;
+            colour.byLayer = false;
+            colour.rgb = pcbLayerInfo(first->layer).rgb; // the CAM palette, not a new one
+            entity->setColor(colour);
+            entity->setExtraValue(QStringLiteral("pcb.copper3d"), item.role);
+            entity->setExtraValue(QStringLiteral("pcb.layer"), first->layer);
+            if (!item.net.isEmpty())
+                entity->setExtraValue(QStringLiteral("pcb.net"), item.net);
+            entity->setExtraValue(QStringLiteral("pcb.side"),
+                                  first->layer == 1
+                                      ? QStringLiteral("top")
+                                      : (first->layer == 32 ? QStringLiteral("bottom")
+                                                            : QStringLiteral("inner")));
+            if (layerCount > 1)
+                entity->setExtraValue(QStringLiteral("pcb.through"),
+                                      QStringLiteral("%1-%2").arg(first->layer).arg(last->layer));
+            if (!item.label.isEmpty())
+                entity->setExtraValue(QStringLiteral("pcb.label"), item.label);
+            assembly.addEntity(std::move(entity));
 
-        // ---- the bookkeeping
-        ++r.extruded;
-        ++r.solids;
-        r.solidVolumeMm3 += measured;
-        addBox(copperBox, solid);
+            // ---- the bookkeeping
+            ++r.extruded;
+            ++r.solids;
+            r.solidVolumeMm3 += measured;
+            addBox(copperBox, solid);
+        }
         for (const int layer : item.layers) {
             auto accIt = accs.find(layer);
             if (accIt == accs.end())
@@ -1033,9 +1128,16 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
             const CopperLayerFrame* f = frameOf.value(layer, nullptr);
             const double t = f ? f->thicknessMm : 0.0;
             const Profile pl = item.profileOn(layer);
-            const double film = pl.area * t;
+            // LIB-12: the film of a DRILLED object is its profile MINUS the disc —
+            // a film with a hole in it, not a full pad. Floored at 0 for a hole at
+            // least as wide as the copper, which is the answer the face cut gives
+            // too (FaceCut::Emptied).
+            const double holeArea =
+                item.drillMm > kEpsilon ? M_PI * item.drillMm * item.drillMm * 0.25 : 0.0;
+            const double film = std::max(0.0, pl.area - holeArea) * t;
             ++acc.rep.objects;
-            ++acc.rep.extruded;
+            if (!consumed)
+                ++acc.rep.extruded;
             if (item.net.isEmpty())
                 ++acc.rep.withoutNet;
             if (item.role == QLatin1String("track"))
@@ -1055,13 +1157,17 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
             acc.rep.grossVolumeMm3 += film;
             FamAcc& fam = famAcc[layer][item.role];
             ++fam.objects;
-            ++fam.solids;
+            if (!consumed) {
+                ++fam.solids;
+                addBox(fam.box, solid);
+            }
             fam.gross += film;
-            addBox(fam.box, solid);
-            auto& faces = acc.faces;
-            const auto it = facesOfLayer.find(layer);
-            if (it != facesOfLayer.end())
-                faces.insert(faces.end(), it->second.begin(), it->second.end());
+            if (!consumed) {
+                auto& faces = acc.faces;
+                const auto it = facesOfLayer.find(layer);
+                if (it != facesOfLayer.end())
+                    faces.insert(faces.end(), it->second.begin(), it->second.end());
+            }
         }
     }
 
@@ -1111,7 +1217,7 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
             }
             if (rep.unionError.isEmpty()) {
                 double sum = 0.0;
-                for (const TopoDS_Face& f : acc.faces)
+                for (const TopoDS_Shape& f : acc.faces)
                     sum += surfaceAreaOf(f);
                 if (rep.unionAreaMm2 > sum * (1.0 + 1e-6) + 1e-9)
                     rep.unionError = QStringLiteral("the fused area (%1 mm2) is larger than the "
@@ -1157,7 +1263,30 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
                                      "counted and named, never subtracted from an island that is "
                                      "not theirs")
                           .arg(r.orphanHoles);
-    if (r.holesKnown == 0) {
+    if (r.holesKnown > 0) {
+        QStringList per;
+        for (const CopperLayerReport& l : r.layerRows)
+            if (l.drilled > 0)
+                per << QStringLiteral("%1 %2 object(s) / %3 mm2")
+                           .arg(l.frame.token)
+                           .arg(l.drilled)
+                           .arg(l.drillAreaMm2, 0, 'f', 4);
+        r.warnings << QStringLiteral("the DRILL is cut: %1 object(s) state one — each barrel loses a "
+                                     "cylinder over its whole z-span (%2 mm3 in all) and each "
+                                     "layer's film loses the disc (%3) — the areas and volumes "
+                                     "reported here are the copper that is really there, not an "
+                                     "upper bound")
+                          .arg(r.holesKnown)
+                          .arg(r.drillVolumeMm3, 0, 'f', 4)
+                          .arg(per.join(QStringLiteral(", ")));
+        if (r.consumedByDrill > 0)
+            r.warnings << QStringLiteral("%1 object(s) state a hole at least as wide as their "
+                                         "copper — nothing of them is left, so NO solid is added: "
+                                         "the layer still counts them (the file flashes them) and "
+                                         "the copper they own is zero: %2")
+                              .arg(r.consumedByDrill)
+                              .arg(r.consumedDetail.join(QStringLiteral(", ")));
+    } else {
         int pads = 0, vias = 0;
         for (const Item& item : items) {
             if (item.role == QLatin1String("pad"))
@@ -1167,10 +1296,9 @@ Copper3dReport buildCopper3d(const Document& doc, const QJsonObject& board,
         }
         if (pads + vias > 0)
             r.warnings << QStringLiteral("the document states NO drill on any of its %1 pad(s) and "
-                                         "%2 via(s) (`pcb.drill` absent: the reader does not port "
-                                         "Pads6/Vias6's hole): every pad and via is extruded "
-                                         "SOLID, so its copper is an upper bound wherever a "
-                                         "drilled hole is")
+                                         "%2 via(s) (`pcb.drill` absent): every pad and via is "
+                                         "extruded SOLID, so its copper is an upper bound wherever "
+                                         "a drilled hole is")
                               .arg(pads)
                               .arg(vias);
     }

@@ -925,6 +925,13 @@ TEST_CASE("pcb3d copper: a drill the document states is CUT, and a pad table is 
     // The drilled pad: 1 x 1 x span, less pi x 0.2^2 x span.
     CHECK(c.holesKnown == 1);
     CHECK(c.drillVolumeMm3 == Approx(M_PI * 0.04 * span).margin(1e-9));
+    // LIB-12: the FILM loses the disc as well — a layer's area that ignored the
+    // stated hole would still be the upper bound this card ends. The pad is on the
+    // multi-layer code 74, so both films carry it.
+    CHECK(c.layerRows[0].drilled == 1);
+    CHECK(c.layerRows[1].drilled == 1);
+    CHECK(c.layerRows[0].drillAreaMm2 == Approx(M_PI * 0.04).margin(1e-9));
+    CHECK(c.layerRows[1].drillAreaMm2 == Approx(M_PI * 0.04).margin(1e-9));
     // The stacked pad: the top slab (1 x 1), the bottom slab (2 x 1.6) and the
     // barrel at the OUTERMOST outline, fused — so 1 x 1 x span plus the bottom
     // layer's extra 2.2 mm2 x 0.035.
@@ -942,7 +949,7 @@ TEST_CASE("pcb3d copper: a drill the document states is CUT, and a pad table is 
 // 5. The real board's copper — counted per layer, and the digest does not move
 // ---------------------------------------------------------------------------
 
-TEST_CASE("pcb3d copper: S5M0PCBA1 — 527 copper objects, 741 solids, the digest unmoved",
+TEST_CASE("pcb3d copper: S5M0PCBA1 — 1147 copper objects, 739 solids, the drill cut, the digest unmoved",
           "[pcb3d][copper]")
 {
     const QString path = QStringLiteral("/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc");
@@ -992,13 +999,40 @@ TEST_CASE("pcb3d copper: S5M0PCBA1 — 527 copper objects, 741 solids, the diges
     // ---- what could not be extruded is NAMED: the 406 drawings on the
     // silkscreens and mechanical layers, and nothing else.
     CHECK(c.objects == 1147);
-    CHECK(c.extruded == 741);
-    CHECK(c.solids == 741);
+    // 741 objects produce copper; 2 of them state a hole as wide as their copper
+    // (the 2.4 mm NPTH pads of to_BB1) and leave no solid — counted, named, and
+    // their layers still count the pads (the Gerber flashes them).
+    CHECK(c.extruded == 739);
+    CHECK(c.solids == 739);
+    CHECK(c.consumedByDrill == 2);
+    CHECK(c.consumedDetail.size() == 2);
     CHECK(c.refused == 0);
     CHECK(c.notOnCopper == 406);
     CHECK(c.cutOuts == 274);
     CHECK(c.orphanHoles == 0);
     CHECK(c.notOnCopperDetail.size() >= 8);
+
+    // ---- LIB-12: the drill IS in the document, and it is CUT. 182 objects state
+    // one (69 pads + 113 vias) — the kit's own NC-drill report says "Totals 182" —
+    // on both films, so the copper below is the copper that is really there and
+    // not the upper bound LIB-11 had to report.
+    CHECK(c.holesKnown == 182);
+    CHECK(top.drilled == 182);
+    CHECK(bottom.drilled == 182);
+    CHECK(top.drillAreaMm2 == Approx(98.2187).margin(1e-3)); // sum of pi r^2, 9 tools
+    CHECK(c.drillVolumeMm3 == Approx(47.4003).margin(1e-3)); // x the 0.4826 mm span
+    // The films, after the holes: LIB-11 measured 125.0841 / 123.9347 mm3 on the
+    // same board with pads and vias SOLID. What the union loses is the disc area
+    // that lands ON copper (83.0067 mm2 on top, 85.4325 on the bottom): the rest of
+    // the pi r^2 sum falls where another object's copper already ends, and the
+    // fusion is the truth of that, not the arithmetic.
+    CHECK(top.unionAreaMm2 == Approx(3434.5440).margin(1e-2));
+    CHECK(top.unionVolumeMm3 == Approx(122.1324).margin(1e-3));
+    CHECK(bottom.unionAreaMm2 == Approx(3399.7966).margin(1e-2));
+    CHECK(bottom.unionVolumeMm3 == Approx(120.8968).margin(1e-3));
+    CHECK(c.unionVolumeMm3 == Approx(243.0292).margin(1e-3));
+    // The solids lose the same cylinders through the substrate: 341.4970 - 47.4003.
+    CHECK(c.solidVolumeMm3 == Approx(294.0966).margin(1e-3));
 
     // ---- the volumes: the union is the copper, the gross is its upper bound
     CHECK(top.unionAreaMm2 > 3400.0);
@@ -1054,7 +1088,7 @@ TEST_CASE("pcb3d copper: the same board WITHOUT the flag is exactly the level 1 
     const pcb::Board3dReport coppered = pcb::buildBoard3d(*imp.document, options, &with);
     REQUIRE(coppered.ok);
     REQUIRE(with);
-    CHECK(with->entityCount() == 1 + 741);
+    CHECK(with->entityCount() == 1 + 739);
     // The substrate itself is the same solid: the copper does not move it.
     checkBox(coppered.substrateBox, without.substrateBox.xMin, without.substrateBox.yMin,
              without.substrateBox.zMin, without.substrateBox.xMax, without.substrateBox.yMax,

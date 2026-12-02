@@ -4,6 +4,82 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-02 — LIB-12 : le perçage dans le modèle (Pads6/Vias6) — le cuivre de PCB3D cesse d'être une borne haute (carte `t_f3ee8c9f`) ✅
+
+**Mandat.** LIB-11 (`t_831754cf`, fusionnée `92112f1`) extrudait le cuivre du board et butait sur un fait
+mesuré : le `.vkd` ne portait **aucun perçage** (202 pastilles et 113 vias sans `pcb.drill` sur
+S5M0PCBA1), donc le cuivre était extrudé **plein** — une borne haute là où il y a un trou. Le chemin de
+soustraction existait déjà (`Copper3d`, testé) ; il attendait la donnée. Cette carte la lui donne, à
+l'import, et la fait suivre au writer.
+
+**Les offsets, MESURÉS.** Pads6 sous-record 5 : le trou est à **+45** (i32 × 2.54e-5 mm, entre `botsize`
++37 et `topshape` +49). Vias6 : à **+25** (entre le diamètre +21 et les octets de couche +29/+30). Deux
+recoupements concordants, et c'est ce qui fait la preuve :
+
+- le parseur de **KiCad 9** (`altium_parser_pcb.cpp`, `APAD6` / `AVIA6`) lit exactement ces champs-là ;
+- le **rapport NC du kit** (`S5M0PCBA1.DRR`, `S5M0PCBB1.DRR`, écrit par le même outil que le board) tombe
+  **outil par outil** sur l'histogramme lu aux deux offsets, sur les deux cartes :
+  `A1 0.3×64 0.3048×49 0.7×4 0.78×36 0.9×18 1.02×3 2.3×4 2.4×2 (NPTH) 4.5×2 = Totals 182` (= 69
+  pastilles percées + 113 vias) ; `B1 0.3×58 0.3048×220 1.0×4 1.02×30 1.5×6 2.0×4 2.3×4 3.0×4 = Totals
+  330` (= 52 + 278). Le `.TXT` ASCII du même kit ne liste que 176 / 281 lignes — il perd des coups ; le
+  `.DRR` est le tableau qui colle au document, objet pour objet.
+
+**Livré.**
+
+- **Import (`io/PcbDocIo.cpp`)** : `pcb.drill` (mm) posé sur la pastille et sur le via qui énoncent un
+  trou — **69 + 113** sur S5M0PCBA1, **52 + 278** sur S5M0PCBB1 ; une pastille SMD (133 / 171) n'énonce
+  rien et ne porte pas la clé. Deux avertissements nomment les comptes (et ceux qui n'énoncent rien).
+  Limite dite : le trou est porté comme un **diamètre rond** — les deux cartes n'énoncent que des trous
+  ronds, leur `.DRR` le dit outil par outil ; un trou oblong (forme en sous-record 6) n'est pas distingué.
+- **Writer (`io/PcbDocWriter.cpp`)** : les **mêmes** octets sont patchés (Pads6 +45, Vias6 +25). Un
+  aller-retour sans édition ne réécrit **aucun** record et rend les flux **identiques** ; un via créé par
+  l'éditeur — bâti par **clone** d'un donneur — écrit le trou qu'il **reçoit**, pas celui du donneur ; et
+  un trou que le document perdrait est **nommé** (« written as 0, and the export says so »), jamais
+  silencieux.
+- **`pcb/Copper3d.cpp`** : le perçage est soustrait **deux fois** — le barillet perd le cylindre sur tout
+  son z-span, et **chaque film perd le disque** (coupe OCCT de la face par le même cylindre). Sans le
+  second, les films ne bougeaient pas d'un mm³ et l'aire restait la borne haute que la carte devait
+  terminer. Nouveaux compteurs par couche (`drilled`, `drillArea`) et au total (`drillVolume`,
+  `consumedByDrill` + détail nommé), exposés en JSON.
+- **Cas mesuré, nommé** : **2 pastilles** — les NPTH 2.4 mm de `to_BB1`, dessinées 2.4 mm rond — ont un
+  perçage **aussi large que leur cuivre**. La coupe ne laisse rien : aucun solide n'est ajouté (739 au
+  lieu de 741), elles sont comptées et nommées, et leur couche **continue de les compter** — le Gerber
+  les flashe aussi, donc le contrôle indépendant 297 / 200 tient.
+
+**Mesures (S5M0PCBA1, `PCB3D COPPER`, perçage retiré).**
+
+| | LIB-11 (plein) | LIB-12 (percé) | écart |
+|---|---|---|---|
+| film TOP (union) | 125.0841 mm³ | **122.1324 mm³** | −2.9517 |
+| film BOTTOM (union) | 123.9347 mm³ | **120.8968 mm³** | −3.0379 |
+| aire TOP / BOTTOM | 3517.551 / 3485.229 mm² | **3434.544 / 3399.797 mm²** | −83.0067 / −85.4325 |
+| solides mesurés | 341.4970 mm³ | **294.0966 mm³** | **−47.4003** = Σ(π r² × 0.4826) |
+| objets extrudés / solides | 741 / 741 | **739 / 739** | −2 (perçage = cuivre) |
+
+`drillVolume` = **47.4003 mm³** (Σ π r² × portée), `drillArea` = **98.2187 mm²** par couche (Σ π r² des
+182 trous). L'union ne perd pas 98.2187 mais **83.0067 / 85.4325 mm²** : le reste des disques tombe là
+où un autre objet ferme déjà le cuivre — c'est la fusion qui tranche, et l'écart est cité plutôt que
+lissé. Second board (S5M0PCBB1) : **330** trous, `drillVolume` 193.8000 mm³, films **157.5724 →
+154.3769** et **152.0665 → 148.8471 mm³**, 892 solides (aucun objet consommé).
+
+**Conséquence assumée : le digest d'import bouge.** `882dc44f…c5d0906` → **`9e7a4b0c…a0fda37`**, par
+**tags seulement** : 182 entités gagnent la clé `pcb.drill`, la géométrie et le nombre d'entités (1519)
+ne bougent pas, et les compteurs du DRC non plus. L'épingle `tests/test_pcb_padstack.cpp` est **mise à
+jour** (pas supprimée) avec la raison écrite à côté ; les citations antérieures de `882dc44f…` (DEVLOG
+daté, § ECO/UNDO/DRAG d'`AGENT.md`) sont les valeurs d'alors et sont annotées comme telles.
+
+**Preuves.** `scripts/pcb3d-proof.sh` en **release**, fenêtre comprise : **97 vérifications TOUT VERT**
+(80 hors fenêtre), dont deux contrôles indépendants — le `.DRR` du kit (`Totals 182` = `holesKnown`) et
+les flashes Gerber (297 / 200 = pastilles + vias par couche) — et la capture TOP qui passe au rouge de la
+couche 1 (`140.0/96.2/94.4`, le perçage compris) ; suite debug **927 cas · 918 verts · 9 sautés ·
+27 508 assertions · 0 échec** ; builds `build/debug` et `build/release` rc=0. Cas de test ajoutés :
+import (comptes + histogramme des 9 outils), writer (aller-retour sans édition, un trou édité de chaque
+sorte, un via créé qui écrit **son** trou, et un trou que le document ne connaît pas qui est **porté** au
+lieu d'être effacé), copper (le film perd le disque ; sur le board réel : 182 trous, films et solides
+ci-dessus).
+
+---
+
 ## 2026-12-01 — LIB-11 : le board en 3D, niveau 2 — le cuivre extrudé (pistes, pastilles, vias, plans) (carte `t_831754cf`) ✅
 
 **Mandat.** LIB-8 (carte `t_7b7fd867`) avait livré le niveau 1 — substrate extrudé depuis `Board6`,

@@ -988,7 +988,8 @@ inconnectable, c'est un refus nommé.
 `comp.add:VREG-5V` applicable ; `ECO APPLY comp.add:VREG-5V` → **1 appliquée · 0 refusée**,
 **+21 entités** (4 pastilles + 14 traits + 2 arcs + le texte de désignateur), pastilles posées à
 (84.985, 80.300), (84.985, 78.000), (84.985, 75.700), (91.015, 78.000) — l'ancre et les offsets de la
-bibliothèque, rotation 0 ; `UNDO` restitue le digest (`882dc44fda37dbfa…`) et la même entrée se
+bibliothèque, rotation 0 ; `UNDO` restitue le digest (`882dc44fda37dbfa…`, la valeur d'alors : le
+perçage n'était pas encore porté, § LIB-12) et la même entrée se
 réapplique ensuite (donc la pièce avait bien disparu).
 
 **Limite nommée du DRC, et comment elle a été mesurée.** `PCBDRC` **ne mesure pas** une pastille sans
@@ -1655,7 +1656,8 @@ PCB3D: board 90.000 x 50.000 mm — outline of 12 vertex/vertices (0 arc) on lay
   assembly bbox: x [85.0000, 175.0000] y [10.0000, 60.0000] z [-0.6000, 0.6000] = 90.0000 x 50.0000 x 1.2000 mm
   STEP written: /tmp/pcb3d-release/board.step (519360 byte(s))
   no 3D view in this front end (headless): the composition is measured and exported, not displayed
-  document digest 882dc44fda37dbfa657b39761d92d6976a55a8aafab9736771b58dea1c5d0906 — unchanged (a view, not a mutation)
+  document digest 9e7a4b0c75f8c88e4208aac577f05aefb47c6cc40c0934ad4a0f7fb30a0fda37 — unchanged (a view, not a mutation)
+  (the value of the day: the import carries the drill since LIB-12 — it was 882dc44f… before, see that section)
 ```
 
 Le harnais (`scripts/pcb3d-proof.sh`, 35 vérifications, GUI comprise) mesure en plus : la boîte de
@@ -1715,31 +1717,30 @@ PCB3D COPPER JSON                  # le jumeau machine, une ligne
   une polyligne portant des **arcs `bulge`** (que cet extrudeur ne balaie pas — et il ne les dessine pas
   non plus comme leurs cordes, ce serait une autre forme) : chacun avec son compte et son nom.
 
-**LE PERÇAGE N'EST PAS DANS LE DOCUMENT — mesuré, nommé.** `query --entities` sur le board importé montre
-sur les 202 pastilles et les 113 vias : `pcb.role`, `pcb.layer`, `pcb.net`, `pcb.comp`/`pcb.pad`,
-`pcb.via_layers`, et **aucun trou** (le perçage est dans Pads6 sous-record 5 / Vias6, le lecteur ne le
-porte pas). Donc chaque pastille et chaque via est extrudée **pleine**, le rapport le dit avec ses comptes
-(« 202 pastille(s) et 113 via(s), aucun perçage : le cuivre est une borne haute là où il y a un trou »), et
-un objet qui **énoncerait** `pcb.drill` (mm) voit son trou **soustrait** — le chemin est là, il attend la
-donnée. Porter le perçage est une carte à part : cela change le digest d'import (`882dc44f…` est épinglé
-par `tests/test_pcb_padstack.cpp`).
+**LE PERÇAGE EST PORTÉ DEPUIS LIB-12** : le `.vkd` porte `pcb.drill` (mm) sur les pastilles et les vias,
+et `PCB3D COPPER` le **soustrait** (barillet **et** film de chaque couche). Les nombres ci-dessous sont
+donc ceux d'un cuivre **percÉ** ; le § « LIB-12 — le perçage dans le modèle » dit ce que ça change, et
+pourquoi LIB-11 (qui n'avait pas la donnée) publiait `125.0841 / 123.9347 mm³` et **741 solides**.
 
-**Mesures (S5M0PCBA1, `PCB3D COPPER`)** : **1147** objets à rôle cuivre, **741 extrudés en 741 solides**,
-**0 refusé**, **406** dessins sur couches non cuivre nommés, **274** évidements de plan appliqués.
+**Mesures (S5M0PCBA1, `PCB3D COPPER`)** : **1147** objets à rôle cuivre, **739 extrudés en 739 solides**
+(741 objets produisent du cuivre, 2 pastilles NPTH dont le perçage **est** le cuivre n'en produisent
+aucun), **0 refusé**, **406** dessins sur couches non cuivre nommés, **274** évidements de plan appliqués,
+**182** objets percés.
 
-| couche | pistes | pastilles (traversantes) | vias | plans | évidements | film brut | film (union) | aire |
-|---|---|---|---|---|---|---|---|---|
-| TOP (1) | 239 | 184 (69) | 113 | 3 | 171 | 128.0529 mm³ | **125.0841 mm³** | 3517.551 mm² |
-| BOTTOM (32) | 185 | 87 (69) | 113 | 11 | 103 | 125.4014 mm³ | **123.9347 mm³** | 3485.229 mm² |
+| couche | pistes | pastilles (traversantes) | vias | percées | plans | évidements | film brut | film (union) | aire |
+|---|---|---|---|---|---|---|---|---|---|
+| TOP (1) | 239 | 184 (69) | 113 | 182 | 3 | 171 | 124.5603 mm³ | **122.1324 mm³** | 3434.544 mm² |
+| BOTTOM (32) | 185 | 87 (69) | 113 | 182 | 11 | 103 | 121.9087 mm³ | **120.8968 mm³** | 3399.797 mm² |
 
 - Le **volume par couche** est celui de l'**union** des profils fusionnés (un booléen par couche) ; la
-  somme des objets (128.05 / 125.40) est citée à côté, et l'écart (**2.97 / 1.47 mm³**) est le cuivre
+  somme des objets (124.56 / 121.91) est citée à côté, et l'écart (**2.43 / 1.01 mm³**) est le cuivre
   compté deux fois là où une piste entre dans un plan — nommé, pas additionné.
-- Le volume **des solides** (341.4970 mm³) dépasse celui des films : les 69 pastilles traversantes et les
-  113 vias **remplissent l'épaisseur** (0.41148 mm) entre les deux films.
-- **Chaque objet** est confronté à sa propre arithmétique (aire × épaisseur) : sur les 741, **aucun** ne
-  s'en écarte (sinon la ligne serait nommée) ; et chaque face de plan est confrontée à son anneau moins
-  ses évidements avant d'être acceptée.
+- Le volume **des solides** (294.0966 mm³) dépasse celui des films : les 69 pastilles traversantes et les
+  113 vias **remplissent l'épaisseur** (0.41148 mm) entre les deux films — perçage **ôté** (c'est
+  `341.4970 − 47.4003`).
+- **Chaque objet** est confronté à sa propre arithmétique (aire × épaisseur, trou déduit) : sur les 739,
+  **aucun** ne s'en écarte (sinon la ligne serait nommée) ; et chaque face de plan est confrontée à son
+  anneau moins ses évidements avant d'être acceptée.
 - **Boîte du cuivre** : `90.0254 × 50.0254 × 0.4826 mm`, `z ∈ [−0.447040, +0.035560]` — le board plus
   **0.0127 mm de chaque côté**, la demi-largeur d'une piste de **1 mil** tracée sur l'arête. Le substrat,
   lui, reste `90.000 × 50.000`. (Le `0.0877` de LIB-8 prenait aussi un dessin de couche mécanique.)
@@ -1748,8 +1749,9 @@ par `tests/test_pcb_padstack.cpp`).
   (184 + 113 = 297 ; 87 + 113 = 200). Deux mesures du même fait, l'une sur le fichier de fabrication,
   l'autre sur le modèle.
 - **Second board** (`S5M0PCBB1`, 1.601440 mm, 4 arcs de contour) : 1341 objets, **892 solides**, 449
-  dessins nommés, 4 arcs de cuivre **par couche**, films **157.5724 / 152.0665 mm³**, boîte
-  `98.0254 × 53.0254`, `z ∈ [−1.6370, +0.0356]`, STEP de 45 MB relu.
+  dessins nommés, 4 arcs de cuivre **par couche**, **330** objets percés, films **154.3769 / 148.8471 mm³**
+  (157.5724 / 152.0665 avant le perçage), boîte `98.0254 × 53.0254`, `z ∈ [−1.6370, +0.0356]`, STEP de
+  45 MB relu.
 
 **Quatre défauts mesurés en l'écrivant** (chacun dit dans le code, pour qu'il ne revienne pas) : les
 profils étaient construits à `zMin` **puis** translatés encore (tout solide un `span` trop bas : la
@@ -1759,11 +1761,57 @@ sens est maintenant forcé et l'aire contrôlée) ; `BRepPrimAPI_MakeCylinder::I
 cylindre qui se construit (un perçage énoncé était silencieusement gardé — la question posée est
 `Shape().IsNull()`) ; et les 12 pistes du code 74 ci-dessus.
 
-Le harnais `scripts/pcb3d-proof.sh` passe de 35 à **84 vérifications** (CLI **et** fenêtre) et prouve, en
+Le harnais `scripts/pcb3d-proof.sh` passe de 35 à **97 vérifications** (80 hors fenêtre — dont le `.DRR` du
+kit depuis LIB-12 — et la fenêtre) et prouve, en
 plus des nombres ci-dessus : le digest **identique** avant/après (hors session et dans la fenêtre), le
-STEP relu (**770** solides = 1 substrat + 28 corps + 741 de cuivre) et ses noms, et la **capture TOP** qui
-passe du vert du substrat (`R/G/B 78.5/114.8/99.1`) au **rouge de la couche 1** (`141.5/95.8/94.3`) —
-338 503 pixels hors fond. Suite : **924 cas · 915 verts · 9 sautés · 27 244 assertions · 0 échec**.
+STEP relu (**768** solides = 1 substrat + 28 corps + 739 de cuivre) et ses noms, et la **capture TOP** qui
+passe du vert du substrat (`R/G/B 78.5/114.8/99.1`) au **rouge de la couche 1** (`140.0/96.2/94.4`, le
+perçage compris) — 338 503 pixels hors fond. Suite : **924 cas · 915 verts · 9 sautés · 27 244 assertions · 0 échec**.
+
+### LIB-12 — le perçage dans le modèle (t_f3ee8c9f)
+
+**Où le fichier le dit, et comment les offsets ont été MESURÉS.** Le perçage d'une pastille est dans
+Pads6 sous-record 5 à **+45** (i32 × 2.54e-5 mm, entre `botsize` +37 et `topshape` +49) ; celui d'un via
+dans Vias6 à **+25** (entre le diamètre +21 et les deux octets de couche +29/+30 — les 4 octets libres que
+la taille du record laisse là). Deux recoupements concordants, et c'est ce qui fait la preuve :
+* le parseur de KiCad 9 (`altium_parser_pcb.cpp`, `APAD6` : topsize 21, midsize 29, botsize 37,
+  **holesize 45**, topshape 49 ; `AVIA6` : position 13, diamètre 21, **holesize 25**, couches 29/30) ;
+* le rapport NC du kit — `S5M0PCBA1.DRR` / `S5M0PCBB1.DRR`, écrit par le même outil que le board. Son
+  tableau tombe **outil par outil** sur l'histogramme lu aux deux offsets, sur les deux cartes :
+  `A1 0.3×64 0.3048×49 0.7×4 0.78×36 0.9×18 1.02×3 2.3×4 2.4×2 (NPTH) 4.5×2 = Totals 182` (= 69
+  pastilles + 113 vias) ; `B1 0.3×58 0.3048×220 1.0×4 1.02×30 1.5×6 2.0×4 2.3×4 3.0×4 = Totals 330`
+  (= 52 + 278). Le `.TXT` ASCII du même kit ne liste que 176 / 281 lignes — il perd des coups ; c'est le
+  `.DRR` qui fait foi, et le harnais le compare.
+
+**Ce que le modèle en fait.** `pcb.drill` (mm) sur la pastille et sur le via — **69 + 113** sur S5M0PCBA1,
+**52 + 278** sur S5M0PCBB1 ; une pastille SMD n'énonce rien et ne porte pas la clé (133 / 171). Le writer
+patche les **mêmes** octets (Pads6 +45, Vias6 +25) : un aller-retour sans édition ne réécrit **aucun**
+record et rend les flux identiques ; un via créé par l'éditeur (bâti par clone d'un donneur) écrit le trou
+qu'il **reçoit**, pas celui du donneur ; et un trou que le document perdrait est **nommé**, jamais
+silencieux.
+
+**Ce que ça change au cuivre (S5M0PCBA1).** Le perçage est soustrait **deux fois** : le barillet perd le
+cylindre sur tout son z-span, et **chaque film perd le disque** — sans le second, l'aire par couche
+restait la borne haute que LIB-12 devait terminer (mesuré : les films ne bougeaient pas d'un mm³). À côté
+des nombres de LIB-11 : films **125.0841 → 122.1324** (TOP) et **123.9347 → 120.8968** (BOTTOM), solides
+**341.4970 → 294.0966**, soit **−47.4003 mm³** = Σ(π r² × 0.4826). L'aire de l'union ne perd pas Σ π r²
+(98.2187 mm² par couche) mais **83.0067 / 85.4325 mm²** : le reste des disques tombe là où un autre objet
+ferme déjà le cuivre, et c'est la fusion qui tranche, pas l'arithmétique. **2 pastilles** (les NPTH 2.4 mm
+de `to_BB1`) ont un perçage aussi large que leur cuivre : aucun solide n'est ajouté, elles sont comptées
+et nommées, et leur couche continue de les compter — le Gerber les flashe aussi, donc 297 / 200 tient.
+
+**Conséquence assumée : le digest d'import bouge.** `882dc44f…c5d0906` → **`9e7a4b0c…a0fda37`**, par
+**tags seulement** : 182 entités gagnent la clé `pcb.drill` ; la géométrie, le nombre d'entités (1519) et
+tous les compteurs du DRC sont inchangés. L'épingle `tests/test_pcb_padstack.cpp` est à jour. Les
+citations antérieures de `882dc44f…` (mesures ECO / UNDO / DRAG de ce document, entrées datées du DEVLOG)
+sont les valeurs **d'alors** : toute mesure rejouée aujourd'hui rend `9e7a4b0c…`.
+
+**Preuves.** `scripts/pcb3d-proof.sh` **97 vérifications TOUT VERT** en release, fenêtre comprise (le
+`.DRR` du kit y est comparé : `Totals 182` = `holesKnown`) ; suite debug **927 cas · 918 verts · 9 sautés ·
+27 508 assertions · 0 échec** ; `build/debug` et `build/release` rc=0.
+
+**Effet de bord nommé, pas implémenté ici** : FOOTCHECK et le DRC peuvent désormais lire le perçage du
+**board** (`pcb.drill`) au lieu de la seule bibliothèque d'empreintes — c'est une carte, pas celle-ci.
 
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
@@ -3055,7 +3103,8 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   de `+3V3_reg` puis 9 px vers le haut → `drag.kind=endpoint`, aperçu
   `entities=2 / followed=1`, `lastDrag{entities:2, followed:1, transactions:1,
   join{1→1, refused:false}, drc{0→0}}`, `PCBRATSNEST NET +3V3_reg` → `edges=0`,
-  digest `882dc44f…` → `3e620bed…` puis `UNDO` → `882dc44f…`. Et le refus, par une
+  digest `882dc44f…` → `3e620bed…` puis `UNDO` → `882dc44f…` (valeurs d'alors, § LIB-12 : le
+  digest d'import est `9e7a4b0c…` depuis que le perçage est porté). Et le refus, par une
   vraie presse sur un segment dont une extrémité est sur `PIC24F.15` :
   `lastDrag.refused=true, transactions:0`, message nommé, digest inchangé. Le
   balayage `[.proof]` (340 extrémités saisissables) est l'invariant : aucune ne
@@ -3127,7 +3176,7 @@ $CLI open S5M0PCBA1.PcbDoc --exec "PCBROUTE CONFLICT PUSHSHOVE NET NetD10_1 LAYE
   (35,5 px/mm, tol. 0,169 mm) la presse ordinaire saisit `component R101`, la même
   presse avec `Shift` arme `endpoint MCLR` et écrit `entities=2, followed=1,
   transactions=1, join{1→1}`, `PCBRATSNEST NET MCLR` → `edges=0`, `UNDO` → digest
-  `882dc44f…`. Suite : **822 cas · 813 verts · 9 sautés · 24 380 assertions** ;
+  `882dc44f…` (valeur d'alors, § LIB-12). Suite : **822 cas · 813 verts · 9 sautés · 24 380 assertions** ;
   `gui-smoke` 513 vérifications vertes.
 
 - **Copper zones: create, edit the contour, rebuild the fill against the clearances

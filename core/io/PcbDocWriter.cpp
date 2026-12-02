@@ -960,6 +960,37 @@ bool patchVia(QByteArray& sub, const QString& path, int i, const Entity& e, Ctx&
     }
     changed |= patchPoint(sub, 13, c->center());
     changed |= patchI32(sub, 21, units(2.0 * c->radius()));
+    // THE DRILL (card LIB-12): Vias6 sub-record 1, +25, the same 1/10 000 mil
+    // unit as the diameter at +21. A record that came WITH the file already
+    // states its hole and the document says the same thing, so nothing is
+    // rewritten; a hole the document EDITED is carried here; and a via the
+    // editor CREATED is a CLONE of a donor record, whose hole is not this via's
+    // — it is overwritten with what the via states (0 = a solid barrel, which is
+    // what a via with no `pcb.drill` means).
+    {
+        const QJsonValue stated = e.extra().value(QStringLiteral("pcb.drill"));
+        const qint32 hole = stated.toDouble(0.0) > 0.0 ? units(stated.toDouble()) : 0;
+        const qint32 recorded = qint32(rd32(sub, 25));
+        if (required || stated.isDouble()) {
+            // A via the editor CREATED is a clone: the donor's hole is not this
+            // via's, so the bytes are written from what the document states (0 = a
+            // solid barrel). An EXISTING via is written when it states a hole.
+            if (recorded != hole) {
+                putU32(sub, 25, quint32(hole));
+                changed = true;
+            }
+        } else if (recorded > 0) {
+            // The document does not know this hole (a .vkd imported before LIB-12):
+            // the record's bytes are CARRIED, never erased — losing a drill is not
+            // an improvement, and the line says which object it happened on.
+            ctx.name(QStringLiteral("%1 record %2: the record states a %3 mm hole but the "
+                                    "document states no `pcb.drill` for this via — the bytes are "
+                                    "CARRIED as they are, and the export says so")
+                         .arg(path)
+                         .arg(i)
+                         .arg(double(recorded) * kUnitMm, 0, 'f', 4));
+        }
+    }
     const QString layers = extraString(e, "pcb.via_layers");
     if (!layers.isEmpty()) {
         const QStringList lr = layers.split(QLatin1Char('-'));
@@ -1129,6 +1160,34 @@ void patchPad(Stream& s, int i, const Entity& e, Ctx& ctx)
         if (int(rd16(sub, 3)) != net) {
             putU16(sub, 3, quint16(net));
             s.updated += 1;
+        }
+    }
+    // THE DRILL (card LIB-12): Pads6 sub-record 5, +45 — the four bytes between
+    // `botsize` (+37) and `topshape` (+49), which the reader reads back at the
+    // same offset. An imported pad already states its hole, so an untouched board
+    // rewrites nothing; a hole the document EDITED is carried here; and a record
+    // whose hole the document does NOT state (a .vkd imported before LIB-12) keeps
+    // its bytes — CARRIED and named, never erased in silence.
+    {
+        const QJsonValue stated = e.extra().value(QStringLiteral("pcb.drill"));
+        const qint32 hole = stated.toDouble(0.0) > 0.0 ? units(stated.toDouble()) : 0;
+        const qint32 recorded = qint32(rd32(sub, 45));
+        if (stated.isDouble()) {
+            // The pad states a hole (or states none): the bytes follow the document.
+            if (recorded != hole) {
+                putU32(sub, 45, quint32(hole));
+                s.updated += 1;
+            }
+        } else if (recorded > 0) {
+            // The document does not know this hole (a .vkd imported before LIB-12):
+            // the record's bytes are CARRIED, never erased, and the line says so.
+            ctx.name(QStringLiteral("%1 record %2 (pad '%3'): the record states a %4 mm hole but "
+                                    "the document states no `pcb.drill` — the bytes are CARRIED "
+                                    "as they are, and the export says so")
+                         .arg(s.path)
+                         .arg(i)
+                         .arg(padName)
+                         .arg(double(recorded) * kUnitMm, 0, 'f', 4));
         }
     }
 }
@@ -2640,8 +2699,8 @@ PcbDocWriteResult exportPcbDoc(const Document& doc, const QString& sourcePath,
                                    .arg(QString::fromLatin1(what)));
     };
     line(tracks6, "track layer/net/ends/width");
-    line(vias6, "via net/position/diameter/layers");
-    line(pads6, "pad position");
+    line(vias6, "via net/position/diameter/layers/drill");
+    line(pads6, "pad position/net/drill");
     line(texts6, "text position/height/rotation/string");
     line(rules6, "design rule fields and parameters");
     line(components6, "component origin X/Y and rotation");
