@@ -3,6 +3,7 @@
 #include <QString>
 
 #include <cstdint>
+#include <vector>
 
 #include "doc/Document.h"
 
@@ -40,6 +41,15 @@ QString pcbLayerField(int layer);
 // decimal number read as the Altium layer code itself. 0 when the token names no
 // layer — a caller that has to refuse must be able to say so.
 int pcbLayerFromField(const QString& field);
+
+// WHICH COPPER LAYERS A `pcb.layer` CODE PUTS COPPER ON — the one rule the DRC,
+// the CAM and PCB3D share (card LIB-11 lifted it out of Drc.cpp, where it was
+// `layerSetFor`): a copper code (1..32) means that layer alone; the MULTI-LAYER
+// code 74 that a through pad or a through via carries means every copper layer
+// the board actually uses (`boardLayers`, ascending); anything else means no
+// copper at all (a track drawn on the silkscreen is not copper). `boardLayers`
+// empty falls back to {1}, exactly as the DRC has always done.
+std::vector<int> copperLayersFor(int layer, const std::vector<int>& boardLayers);
 
 // Finds the document layer for an Altium layer number, creating it (with its
 // palette colour and paint rank) when the document does not carry it yet. This

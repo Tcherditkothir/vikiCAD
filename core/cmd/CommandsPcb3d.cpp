@@ -13,11 +13,14 @@
 
 // LIB-8 — THE BOARD IN 3D, from the one command processor.
 //
-//   PCB3D [<fichier.step>] [THICK <mm>] [CLEAR] [JSON]
+//   PCB3D [<fichier.step>] [THICK <mm>] [COPPER] [CLEAR] [JSON]
 //
 //     (no argument)   compose the board — the substrate extruded from the
 //                     document's own outline, plus every placed component whose
 //                     footprint states a 3D model — and show it in the 3D view.
+//     COPPER          also extrude the copper (card LIB-11): tracks and arcs, pads
+//                     at their real outline, vias, fills and pours, each layer as a
+//                     film on the board's face, coloured by the CAM palette.
 //     <fichier.step>  also write the composed assembly as STEP (the substrate
 //                     and the bodies are one document, so the exporter is the
 //                     one the project already has).
@@ -57,7 +60,8 @@ public:
     Step start(CommandContext&) override
     {
         return Step::cont(InputKind::Text,
-                          QStringLiteral("PCB3D [<fichier.step>] [THICK <mm>] [CLEAR] [JSON]:"));
+                          QStringLiteral("PCB3D [<fichier.step>] [THICK <mm>] [COPPER] [CLEAR] "
+                                         "[JSON]:"));
     }
 
     Step onInput(CommandContext& ctx, const InputValue& v) override
@@ -77,6 +81,8 @@ public:
             const QString& a = args[i];
             if (a.compare(QLatin1String("JSON"), Qt::CaseInsensitive) == 0) {
                 json = true;
+            } else if (a.compare(QLatin1String("COPPER"), Qt::CaseInsensitive) == 0) {
+                options.copper = true;
             } else if (a.compare(QLatin1String("CLEAR"), Qt::CaseInsensitive) == 0) {
                 clear = true;
             } else if (a.compare(QLatin1String("THICK"), Qt::CaseInsensitive) == 0) {
@@ -96,7 +102,7 @@ public:
                 options.stepPath = a;
             } else {
                 ctx.info(QStringLiteral("PCB3D: unexpected '%1' — PCB3D [<fichier.step>] "
-                                        "[THICK <mm>] [CLEAR] [JSON]").arg(a));
+                                        "[THICK <mm>] [COPPER] [CLEAR] [JSON]").arg(a));
                 return Step::cancelled();
             }
         }
@@ -202,23 +208,104 @@ public:
             ctx.info(QStringLiteral("  STEP written: %1 (%2 byte(s))")
                          .arg(r.stepPath)
                          .arg(r.stepBytes));
+
+        // -------------------------------------------------------------- copper
+        // Level 2 (card LIB-11): what was extruded, per layer and per family, with
+        // the two volumes that matter — the film's gross (overlaps counted) and the
+        // union measured on the fused profiles.
+        if (r.copperRequested) {
+            const pcb::Copper3dReport& c = r.copper;
+            ctx.info(QStringLiteral("  copper: %1 object(s) — %2 extruded into %3 solid(s), %4 "
+                                    "refused, %5 on a non-copper layer, %6 cut-out(s) applied")
+                         .arg(c.objects)
+                         .arg(c.extruded)
+                         .arg(c.solids)
+                         .arg(c.refused)
+                         .arg(c.notOnCopper)
+                         .arg(c.cutOuts - c.orphanHoles));
+            for (const pcb::CopperLayerReport& l : c.layerRows) {
+                ctx.info(QStringLiteral("    layer %1 (%2) — %3 track(s), %4 arc(s), %5 pad(s) "
+                                        "(%6 through), %7 via(s), %8 fill(s), %9 region(s)")
+                             .arg(l.frame.token)
+                             .arg(l.frame.layer)
+                             .arg(l.tracks)
+                             .arg(l.arcs)
+                             .arg(l.pads)
+                             .arg(l.throughPads)
+                             .arg(l.vias)
+                             .arg(l.fills)
+                             .arg(l.regions));
+                ctx.info(QStringLiteral("      %1, copper %2 mm thick")
+                             .arg(l.frame.placement)
+                             .arg(l.frame.thicknessMm, 0, 'f', 6));
+                QString line = QStringLiteral("      film: gross %1 mm3, union %2 mm3 (area %3 "
+                                              "mm2), overlap %4 mm3")
+                                   .arg(l.grossVolumeMm3, 0, 'f', 4)
+                                   .arg(l.unionVolumeMm3, 0, 'f', 4)
+                                   .arg(l.unionAreaMm2, 0, 'f', 3)
+                                   .arg(l.grossVolumeMm3 - l.unionVolumeMm3, 0, 'f', 4);
+                if (!l.unionError.isEmpty())
+                    line += QStringLiteral(" — UNION NOT MEASURED: %1").arg(l.unionError);
+                ctx.info(line);
+                if (l.cutOuts > 0)
+                    ctx.info(QStringLiteral("      %1 cut-out(s) subtracted from the pour island "
+                                            "that contains them").arg(l.cutOuts));
+                if (l.withoutNet > 0)
+                    ctx.info(QStringLiteral("      %1 object(s) carry no net and are extruded as "
+                                            "copper all the same (a drawing on a copper layer IS "
+                                            "copper)").arg(l.withoutNet));
+            }
+            ctx.info(QStringLiteral("    copper totals: %1 mm3 of films (union), %2 mm3 of solids "
+                                    "measured (the through pads and vias add their barrel through "
+                                    "the %3 mm substrate)%4")
+                         .arg(c.unionVolumeMm3, 0, 'f', 4)
+                         .arg(c.solidVolumeMm3, 0, 'f', 4)
+                         .arg(r.thicknessMm, 0, 'f', 6)
+                         .arg(c.holesKnown > 0
+                                  ? QStringLiteral(" — %1 stated drill(s) cut (%2 mm3)")
+                                        .arg(c.holesKnown)
+                                        .arg(c.drillVolumeMm3, 0, 'f', 4)
+                                  : QString()));
+            if (c.box.valid)
+                ctx.info(QStringLiteral("    copper box: x [%1, %2] y [%3, %4] z [%5, %6] = %7 x %8 "
+                                        "x %9 mm")
+                             .arg(c.box.xMin, 0, 'f', 4)
+                             .arg(c.box.xMax, 0, 'f', 4)
+                             .arg(c.box.yMin, 0, 'f', 4)
+                             .arg(c.box.yMax, 0, 'f', 4)
+                             .arg(c.box.zMin, 0, 'f', 4)
+                             .arg(c.box.zMax, 0, 'f', 4)
+                             .arg(c.box.width(), 0, 'f', 4)
+                             .arg(c.box.depth(), 0, 'f', 4)
+                             .arg(c.box.height(), 0, 'f', 4));
+            for (const QString& d : c.notOnCopperDetail)
+                ctx.info(QStringLiteral("    not copper: %1").arg(d));
+            for (const QString& d : c.refusedDetail)
+                ctx.info(QStringLiteral("    refused: %1").arg(d));
+        }
         for (const QString& w : r.warnings)
             ctx.info(QStringLiteral("  note: %1").arg(w));
 
         // ---------------------------------------------------------------- view
         QString viewLine;
         if (Pcb3dView* view = ctx.pcb3d()) {
+            const int solids = 1 + r.bodySolids + (r.copperRequested ? r.copper.solids : 0);
             const QString caption =
-                QStringLiteral("PCB3D — %1 x %2 mm, %3 mm thick, %4 part(s) placed")
+                QStringLiteral("PCB3D — %1 x %2 mm, %3 mm thick, %4 part(s) placed%5")
                     .arg(r.outlineBox.width(), 0, 'f', 3)
                     .arg(r.outlineBox.depth(), 0, 'f', 3)
                     .arg(r.thicknessMm, 0, 'f', 3)
-                    .arg(r.placed);
+                    .arg(r.placed)
+                    .arg(r.copperRequested
+                             ? QStringLiteral(", %1 copper solid(s) on %2 layer(s)")
+                                   .arg(r.copper.solids)
+                                   .arg(r.copper.layers)
+                             : QString());
             const bool shown = view->showPcb3d(std::move(assembly), caption);
             viewLine = shown
                            ? QStringLiteral("  shown in the 3D view — %1 solid(s), ONE composed "
                                             "model the document does not own")
-                                 .arg(1 + r.bodySolids)
+                                 .arg(solids)
                            : QStringLiteral("  the 3D view refused the model (no scene in this "
                                             "session) — the composition and the numbers stand");
             ctx.info(viewLine);
@@ -279,6 +366,73 @@ public:
                           {QStringLiteral("stepBytes"), double(r.stepBytes)}};
             if (!r.exportError.isEmpty())
                 o.insert(QStringLiteral("exportError"), r.exportError);
+            if (r.copperRequested) {
+                const pcb::Copper3dReport& c = r.copper;
+                QJsonObject copper{
+                    {QStringLiteral("objects"), c.objects},
+                    {QStringLiteral("extruded"), c.extruded},
+                    {QStringLiteral("solids"), c.solids},
+                    {QStringLiteral("refused"), c.refused},
+                    {QStringLiteral("notOnCopper"), c.notOnCopper},
+                    {QStringLiteral("cutOuts"), c.cutOuts},
+                    {QStringLiteral("orphanHoles"), c.orphanHoles},
+                    {QStringLiteral("holesKnown"), c.holesKnown},
+                    {QStringLiteral("layers"), c.layers},
+                    {QStringLiteral("thicknessSource"), c.stack.thicknessSource},
+                    {QStringLiteral("topThickness"), c.stack.topThicknessMm},
+                    {QStringLiteral("bottomThickness"), c.stack.bottomThicknessMm},
+                    {QStringLiteral("grossVolume"), c.grossVolumeMm3},
+                    {QStringLiteral("unionVolume"), c.unionVolumeMm3},
+                    {QStringLiteral("overlapVolume"), c.overlapVolumeMm3},
+                    {QStringLiteral("solidVolume"), c.solidVolumeMm3},
+                    {QStringLiteral("box"), boxJson(c.box)},
+                    {QStringLiteral("notOnCopperDetail"),
+                     QJsonArray::fromStringList(c.notOnCopperDetail)},
+                    {QStringLiteral("refusedDetail"), QJsonArray::fromStringList(c.refusedDetail)},
+                    {QStringLiteral("warnings"), QJsonArray::fromStringList(c.warnings)},
+                };
+                QJsonArray layerRows;
+                for (const pcb::CopperLayerReport& l : c.layerRows) {
+                    QJsonArray families;
+                    for (const pcb::CopperFamilyRow& f : l.families)
+                        families.append(QJsonObject{
+                            {QStringLiteral("role"), f.role},
+                            {QStringLiteral("objects"), f.objects},
+                            {QStringLiteral("solids"), f.solids},
+                            {QStringLiteral("grossVolume"), f.grossVolumeMm3},
+                            {QStringLiteral("box"), boxJson(f.box)},
+                        });
+                    layerRows.append(QJsonObject{
+                        {QStringLiteral("layer"), l.frame.layer},
+                        {QStringLiteral("token"), l.frame.token},
+                        {QStringLiteral("posed"), l.frame.posed},
+                        {QStringLiteral("zMin"), l.frame.zMin},
+                        {QStringLiteral("zMax"), l.frame.zMax},
+                        {QStringLiteral("thickness"), l.frame.thicknessMm},
+                        {QStringLiteral("placement"), l.frame.placement},
+                        {QStringLiteral("objects"), l.objects},
+                        {QStringLiteral("extruded"), l.extruded},
+                        {QStringLiteral("refused"), l.refused},
+                        {QStringLiteral("tracks"), l.tracks},
+                        {QStringLiteral("arcs"), l.arcs},
+                        {QStringLiteral("pads"), l.pads},
+                        {QStringLiteral("throughPads"), l.throughPads},
+                        {QStringLiteral("vias"), l.vias},
+                        {QStringLiteral("fills"), l.fills},
+                        {QStringLiteral("regions"), l.regions},
+                        {QStringLiteral("cutOuts"), l.cutOuts},
+                        {QStringLiteral("withoutNet"), l.withoutNet},
+                        {QStringLiteral("grossVolume"), l.grossVolumeMm3},
+                        {QStringLiteral("unionArea"), l.unionAreaMm2},
+                        {QStringLiteral("unionVolume"), l.unionVolumeMm3},
+                        {QStringLiteral("unionError"), l.unionError},
+                        {QStringLiteral("box"), boxJson(l.box)},
+                        {QStringLiteral("families"), families},
+                    });
+                }
+                copper.insert(QStringLiteral("layerRows"), layerRows);
+                o.insert(QStringLiteral("copper"), copper);
+            }
             QJsonArray rows;
             for (const pcb::Board3dComponentRow& row : r.rows) {
                 rows.append(QJsonObject{

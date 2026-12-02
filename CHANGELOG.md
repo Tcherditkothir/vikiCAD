@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+- **`PCB3D … COPPER` — the board in 3D, level 2: the copper extruded (LIB-11, card `t_831754cf`).**
+  LIB-8 composed the substrate and the component bodies and named the copper out of scope; this closes
+  it. `PCB3D COPPER` extrudes **every copper object the board draws** — tracks and arcs (the drawn width
+  swept round, Gerber's round aperture, built as one exact stadium per segment), pads at their **real
+  outline on each layer** (`pcb::padGeometry`, the DRC's own function, so a per-layer `pcb.padstack`
+  table gives the copper that layer actually has), vias across the span `pcb.via_layers` states, fills,
+  and pours (`region` islands with their `region_hole` cut-outs **subtracted from the island that
+  contains them**, the writer's containment rule) — as **films posed on the board's faces**: the top
+  copper on `z ∈ [0, +t_cu]`, the bottom copper under `z = −t`, an inner layer where the board's own
+  stack puts it (and named as buried), `t_cu` being the stack's copper thickness (**1.4 mil = 0.03556
+  mm** on both reference boards, never invented). A through pad (code 74) and every via are **one solid
+  from film to film**, i.e. through the whole thickness. Each layer takes the **CAM palette colour** of
+  its layer (top red, bottom blue — distinct from the green substrate and the grey bodies) and each STEP
+  solid is named `CU_TOP/TRACK`, `CU_BOTTOM/PAD`, … Measured on S5M0PCBA1: **1147** copper-role objects,
+  **741 extruded into 741 solids**, **0 refused**, **406** copper-role drawings on non-copper layers
+  (silkscreens and mechanical layers) **named per role and layer**, **274** pour cut-outs applied, copper
+  volume per layer **125.0841 mm³ top / 123.9347 mm³ bottom** (measured as the union of the fused
+  profiles, against a gross sum of 128.0529 / 125.4014 — the 2.97 / 1.47 mm³ of overlap named, not
+  summed), **341.4970 mm³** of solids (the 69 through pads and 113 vias fill the 0.41148 mm between the
+  films), copper box **90.0254 × 50.0254 mm** (the board plus 0.0127 mm of a 1 mil track's stroke on each
+  edge — LIB-8's 0.0877 came from a **mechanical-layer drawing** and is corrected here) with the
+  substrate itself unchanged at 90.000 × 50.000, and the **document digest identical** before/after
+  (`882dc44f…c5d0906`). The independent cross-check is the kit's own Gerber: **297 / 200 D03 flashes** in
+  `.GTL`/`.GBL` = exactly the pads + vias counted on layer 1 / layer 32. The second reference board
+  (S5M0PCBB1, 1.60144 mm, 4 outline arcs) composes too: 892 solids, 4 copper arcs per layer, **449**
+  drawings named, films 157.5724 / 152.0665 mm³. The one rule deciding which layers an object reaches
+  (`copperLayersFor`: the code itself, or every board copper layer for 74) moved out of `Drc.cpp` into
+  `pcb/LayerTable.h` so the DRC, the CAM and the 3D copper cannot answer it differently. Four defects
+  were measured and fixed while writing it (each named in the code): profiles built at `zMin` then
+  translated again (every solid one span too low), an OCCT cut-out wound like its island that came out as
+  **extra face** (a 2 × 2 island with a 1 × 1 cut-out enclosed 5 mm² instead of 3 — the winding is now
+  forced and each face's area is checked against its ring), `BRepPrimAPI_MakeCylinder::IsDone()`
+  answering false on a cylinder that builds (a stated drill was silently kept), and the reference board's
+  **12 tracks drawn on the multi-layer code 74**, which belong to both copper layers. Proofs:
+  `scripts/pcb3d-proof.sh` **84 checks ALL GREEN** (CLI + window: same digest, STEP re-read as 770
+  solids, and the TOP capture passing from green `78.5/114.8/99.1` to copper red `141.5/95.8/94.3`),
+  suite 920 → **924 cases / 27 244 assertions / 0 failed**, `build/debug` and `build/release` both rc=0.
+  **Named limits**: the document carries **no drill** (the hole lives in Pads6/Vias6 and is not ported),
+  so pads and vias are extruded **solid** and their copper is an upper bound there — counted and named,
+  and an object that *does* state `pcb.drill` has it cut; a polyline carrying **bulge arcs** is refused
+  by name rather than drawn as its chords.
 - **`PCB3D` — the whole board in 3D: substrate + placed components (LIB-8, card `t_7b7fd867`).** Lex's
   second point ("tout comme l'ensemble du board pour générer un rendu 3D") had no command behind it: the
   `.PcbDoc` reader **skipped `Board6` by name**, so neither the contour nor the thickness existed in the

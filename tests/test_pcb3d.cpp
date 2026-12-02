@@ -27,6 +27,8 @@
 #include "io/StepIo.h"
 #include "io/altium/Board6Io.h"
 #include "pcb/Board3d.h"
+#include "pcb/Copper3d.h"
+#include "pcb/LayerTable.h"
 #include "pcb/Placement3d.h"
 #include "solid/SolidEntity.h"
 
@@ -51,6 +53,22 @@
 //     component, plus the count — never moved in silence.
 //  5. THE DOCUMENT DOES NOT MOVE. Digest before == digest after, on the
 //     synthetic board and on the real S5M0PCBA1.
+//
+// LIB-11 adds the copper (level 2), and its claims are locked the same way:
+//
+//  6. THE COPPER IS THE OBJECT'S OWN. A track is its width swept round, a pad is
+//     its real outline, a pour is its ring MINUS the cut-outs it contains — and
+//     each solid's measured volume is confronted to its profile's arithmetic.
+//  7. THE FILMS SIT WHERE THE CARD SAYS. The top film on z = 0, the bottom film
+//     under z = -t, the through pads and vias across the whole thickness, and the
+//     thicknesses are the stack's own 1.4 mil.
+//  8. WHAT CANNOT BE EXTRUDED IS NAMED. A copper-role object on a non-copper
+//     layer, an open width-0 polyline, a cut-out no island contains: counted and
+//     named, never dropped.
+//  9. THE REAL BOARD'S COPPER IS COUNTED, per layer and per family, and the
+//     numbers are the file's (297 and 200 pad+via apertures, which the kit's own
+//     .GTL/.GBL flash counts confirm — that comparison lives in
+//     scripts/pcb3d-proof.sh, where the kit is).
 
 using namespace viki;
 using Catch::Approx;
@@ -649,4 +667,396 @@ TEST_CASE("pcb3d: S5M0PCBA1's bottom parts are turned over (measured on the file
     const auto bottom9 = footprintFrame(QStringLiteral("D9"), d9o, d9r);
     for (const QString& pad : bottom.keys())
         CHECK(bottom9.value(pad).x == Approx(bottom.value(pad).x).margin(1e-3));
+}
+
+// ---------------------------------------------------------------------------
+// 4. THE COPPER (card LIB-11) — a synthetic board whose copper is hand-computable
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// A copper object as the reader writes one: the geometry, then the four tags the
+// composition reads.
+EntityId addCircle(Document& doc, const Vec2d& centre, double radius, const char* role,
+                   const QString& net, int layer)
+{
+    auto c = std::make_unique<CircleEntity>(centre, radius);
+    c->setExtraValue(QStringLiteral("pcb.role"), QString::fromLatin1(role));
+    c->setExtraValue(QStringLiteral("pcb.net"), net);
+    c->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    c->setLayerId(pcb::ensureBoardLayer(doc, layer));
+    return doc.addEntity(std::move(c));
+}
+
+EntityId addPoly(Document& doc, const std::vector<Vec2d>& pts, bool closed, double width,
+                 const char* role, const QString& net, int layer)
+{
+    std::vector<PolyVertex> verts;
+    for (const Vec2d& p : pts)
+        verts.push_back(PolyVertex{p, 0.0});
+    auto poly = std::make_unique<PolylineEntity>(std::move(verts), closed);
+    if (width > 0.0)
+        poly->setWidth(width);
+    poly->setExtraValue(QStringLiteral("pcb.role"), QString::fromLatin1(role));
+    poly->setExtraValue(QStringLiteral("pcb.net"), net);
+    poly->setExtraValue(QStringLiteral("pcb.layer"), layer);
+    poly->setLayerId(pcb::ensureBoardLayer(doc, layer));
+    return doc.addEntity(std::move(poly));
+}
+
+// The board the copper tests compose: 10 x 8 mm, a four-layer stack whose two
+// copper layers are 0.035 mm (1.4 mil) and whose core is 1.500 mm, so the board
+// is 1.580 mm thick (0.010 of solder resist above and below are NOT in this
+// stack: the helper's kinds are resist/copper/core/copper).
+QJsonObject copperBoard()
+{
+    const QJsonArray ring{QJsonArray{0, 0}, QJsonArray{10, 0}, QJsonArray{10, 8},
+                          QJsonArray{0, 8}};
+    return boardObject(ring, QJsonArray{0.010, 0.035, 1.500, 0.035},
+                       {QStringLiteral("Top Solder"), QStringLiteral("Top Layer"),
+                        QStringLiteral("Dielectric 1"), QStringLiteral("Bottom Layer")});
+}
+
+} // namespace
+
+TEST_CASE("pcb3d copper: the films sit on the faces and every volume is the profile's own",
+          "[pcb3d][copper]")
+{
+    Rig rig;
+    rig.doc.setPcbBoard(copperBoard());
+    {
+        TransactionScope tx(rig.doc, QStringLiteral("copper"));
+        // A 4 mm track 0.5 wide: a stadium of 0.5 x 4 + pi x 0.25^2.
+        addPoly(rig.doc, {Vec2d{1, 1}, Vec2d{5, 1}}, false, 0.5, "track", QStringLiteral("N1"), 1);
+        // A round pad, radius 0.5.
+        addCircle(rig.doc, Vec2d{7, 5}, 0.5, "pad", QStringLiteral("N2"), 1);
+        // A through via, radius 0.3, joining layers 1 and 32.
+        const EntityId via = addCircle(rig.doc, Vec2d{3, 3}, 0.3, "via", QStringLiteral("N1"), 1);
+        rig.doc.entity(via)->setExtraValue(QStringLiteral("pcb.via_layers"),
+                                           QStringLiteral("1-32"));
+        // A through pad on the multi-layer code: a 1 x 1 square.
+        addPoly(rig.doc,
+                {Vec2d{7.5, 1.5}, Vec2d{8.5, 1.5}, Vec2d{8.5, 2.5}, Vec2d{7.5, 2.5}}, true, 0.0,
+                "pad", QStringLiteral("N3"), 74);
+        // A pour: a 2 x 2 island with a 1 x 1 cut-out, both on TOP.
+        addPoly(rig.doc,
+                {Vec2d{0, 6}, Vec2d{2, 6}, Vec2d{2, 8}, Vec2d{0, 8}}, true, 0.0, "region",
+                QStringLiteral("GND"), 1);
+        addPoly(rig.doc,
+                {Vec2d{0.5, 6.5}, Vec2d{1.5, 6.5}, Vec2d{1.5, 7.5}, Vec2d{0.5, 7.5}}, true, 0.0,
+                "region_hole", QStringLiteral("GND"), 1);
+        // A copper-role object on a NON-copper layer: a drawing, counted and named.
+        addPoly(rig.doc, {Vec2d{1, 4}, Vec2d{2, 4}}, false, 0.2, "track", QString(), 33);
+        // A cut-out no island contains: orphan, named.
+        addPoly(rig.doc,
+                {Vec2d{20, 20}, Vec2d{21, 20}, Vec2d{21, 21}, Vec2d{20, 21}}, true, 0.0,
+                "region_hole", QString(), 1);
+        // An open polyline of width 0 on a COPPER layer: it encloses no copper.
+        addPoly(rig.doc, {Vec2d{4, 4}, Vec2d{5, 5}}, false, 0.0, "track", QStringLiteral("N1"), 1);
+        tx.commit();
+    }
+
+    const QString digestBefore = queryjson::documentDigest(rig.doc);
+    pcb::Board3dOptions options;
+    options.copper = true;
+    std::unique_ptr<Document> assembly;
+    const pcb::Board3dReport r = pcb::buildBoard3d(rig.doc, options, &assembly);
+    REQUIRE(r.ok);
+    REQUIRE(r.copperRequested);
+    const pcb::Copper3dReport& c = r.copper;
+    REQUIRE(c.ok);
+
+    // ---- the z frame, from the stack's own numbers
+    // 0.010 + 0.035 + 1.500 + 0.035 = 1.580 mm; the top film on z = 0, the bottom
+    // film UNDER the board.
+    CHECK(r.thicknessMm == Approx(1.58).margin(1e-9));
+    REQUIRE(c.layers == 2);
+    REQUIRE(c.layerRows.size() == 2);
+    CHECK(c.layerRows[0].frame.layer == 1);
+    CHECK(c.layerRows[0].frame.token == QLatin1String("TOP"));
+    CHECK(c.layerRows[0].frame.posed);
+    CHECK(c.layerRows[0].frame.thicknessMm == Approx(0.035).margin(1e-12));
+    CHECK(c.layerRows[0].frame.zMin == Approx(0.0).margin(1e-12));
+    CHECK(c.layerRows[0].frame.zMax == Approx(0.035).margin(1e-12));
+    CHECK(c.layerRows[1].frame.layer == 32);
+    CHECK(c.layerRows[1].frame.token == QLatin1String("BOTTOM"));
+    CHECK(c.layerRows[1].frame.posed);
+    CHECK(c.layerRows[1].frame.zMin == Approx(-1.615).margin(1e-12));
+    CHECK(c.layerRows[1].frame.zMax == Approx(-1.58).margin(1e-12));
+
+    // ---- the objects: 5 extruded, 1 off-copper, 1 refused, 1 orphan cut-out
+    CHECK(c.objects == 7); // track, pad, via, through pad, pour, width-0 track, mech track
+    CHECK(c.extruded == 5);
+    CHECK(c.solids == 5);
+    CHECK(c.refused == 1);
+    CHECK(c.notOnCopper == 1);
+    CHECK(c.cutOuts == 2);
+    CHECK(c.orphanHoles == 1);
+    CHECK(c.holesKnown == 0);
+    CHECK(c.notOnCopperDetail.size() == 1);
+    CHECK(c.notOnCopperDetail.first().contains(QLatin1String("track on layer 33")));
+    bool namedRefusal = false;
+    for (const QString& d : c.refusedDetail)
+        if (d.contains(QLatin1String("width 0")))
+            namedRefusal = true;
+    CHECK(namedRefusal);
+
+    // ---- the layer films, computed by hand
+    const double w = 0.035;
+    const double trackArea = 0.5 * 4.0 + M_PI * 0.25 * 0.25; // 2.196350
+    const double padArea = M_PI * 0.25;                      // 0.785398
+    const double viaArea = M_PI * 0.09;                      // 0.282743
+    const double squareArea = 1.0;
+    const double pourArea = 4.0 - 1.0;                       // island minus its cut-out
+    const double topArea = trackArea + padArea + viaArea + squareArea + pourArea;
+    const double bottomArea = viaArea + squareArea;
+
+    const pcb::CopperLayerReport& top = c.layerRows[0];
+    const pcb::CopperLayerReport& bottom = c.layerRows[1];
+    CHECK(top.tracks == 1);
+    CHECK(top.pads == 2);      // the round one and the through one
+    CHECK(top.throughPads == 1);
+    CHECK(top.vias == 1);
+    CHECK(top.regions == 1);
+    CHECK(top.cutOuts == 1);
+    CHECK(top.withoutNet == 0);
+    CHECK(bottom.tracks == 0);
+    CHECK(bottom.pads == 1);
+    CHECK(bottom.throughPads == 1);
+    CHECK(bottom.vias == 1);
+    CHECK(bottom.cutOuts == 0);
+    CHECK(top.grossVolumeMm3 == Approx(topArea * w).margin(1e-9));
+    CHECK(bottom.grossVolumeMm3 == Approx(bottomArea * w).margin(1e-9));
+    // The five profiles do not overlap on TOP, so the union IS their sum — and it
+    // is measured on the fused faces, not assumed.
+    CHECK(top.unionError.isEmpty()); // the fusion answered, and answered sanely
+    CHECK(bottom.unionError.isEmpty());
+    CHECK(top.unionAreaMm2 == Approx(topArea).margin(1e-6));
+    CHECK(bottom.unionAreaMm2 == Approx(bottomArea).margin(1e-6));
+    CHECK(top.unionVolumeMm3 == Approx(topArea * w).margin(1e-9));
+    CHECK(bottom.unionVolumeMm3 == Approx(bottomArea * w).margin(1e-9));
+    CHECK(c.unionVolumeMm3 == Approx((topArea + bottomArea) * w).margin(1e-9));
+    CHECK(c.overlapVolumeMm3 == Approx(0.0).margin(1e-9));
+
+    // ---- the solids: a through object spans the whole board
+    const double span = 0.035 + 1.58 + 0.035;
+    CHECK(c.solidVolumeMm3 ==
+          Approx(trackArea * w + padArea * w + viaArea * span + squareArea * span + pourArea * w)
+              .margin(1e-9));
+
+    // ---- the box, computed by hand: x from the pour's 0 to the through pad's
+    // 8.5, y from the track's 0.75 to the pour's 8, z the two films.
+    checkBox(c.box, 0.0, 0.75, -1.615, 8.5, 8.0, 0.035, 1e-6);
+
+    // ---- the assembly: one substrate + one solid per extruded object
+    REQUIRE(assembly);
+    CHECK(assembly->entityCount() == 1 + 5);
+    int copperEntities = 0;
+    bool topTrackNamed = false;
+    bool throughNamed = false;
+    for (const EntityId id : assembly->drawOrder()) {
+        const Entity* e = assembly->entity(id);
+        if (!e)
+            continue;
+        if (!e->extra().contains(QStringLiteral("pcb.copper3d")))
+            continue;
+        ++copperEntities;
+        const QString role = e->extra().value(QStringLiteral("pcb.copper3d")).toString();
+        const auto* solid = dynamic_cast<const SolidEntity*>(e);
+        REQUIRE(solid);
+        if (e->extra().value(QStringLiteral("pcb.label")).toString() == QLatin1String("track")
+            && role == QLatin1String("track")
+            && solid->component == QLatin1String("CU_TOP/TRACK"))
+            topTrackNamed = true;
+        if (role == QLatin1String("via")
+            && e->extra().value(QStringLiteral("pcb.through")).toString()
+                   == QLatin1String("1-32"))
+            throughNamed = true;
+    }
+    CHECK(copperEntities == 5);
+    CHECK(topTrackNamed);
+    CHECK(throughNamed);
+
+    // ---- a view, not a mutation
+    CHECK(queryjson::documentDigest(rig.doc) == digestBefore);
+}
+
+TEST_CASE("pcb3d copper: a drill the document states is CUT, and a pad table is honoured",
+          "[pcb3d][copper]")
+{
+    Rig rig;
+    rig.doc.setPcbBoard(copperBoard());
+    {
+        TransactionScope tx(rig.doc, QStringLiteral("copper"));
+        // A through pad with a stated drill: its copper must lose pi r^2 x span.
+        const EntityId drilled =
+            addPoly(rig.doc,
+                    {Vec2d{1.5, 1.5}, Vec2d{2.5, 1.5}, Vec2d{2.5, 2.5}, Vec2d{1.5, 2.5}}, true,
+                    0.0, "pad", QStringLiteral("N1"), 74);
+        rig.doc.entity(drilled)->setExtraValue(QStringLiteral("pcb.drill"), 0.4);
+        REQUIRE(rig.doc.entity(drilled)->extra().value(QStringLiteral("pcb.drill")).toDouble()
+                == Approx(0.4).margin(1e-12));
+        // A pad whose table states 2 x 1.6 on layer 32 but is drawn 1 x 1: the
+        // table is the copper on that layer (pcb::padGeometry, the DRC's own).
+        const EntityId stacked =
+            addPoly(rig.doc,
+                    {Vec2d{5.5, 1.5}, Vec2d{6.5, 1.5}, Vec2d{6.5, 2.5}, Vec2d{5.5, 2.5}}, true,
+                    0.0, "pad", QStringLiteral("N2"), 1);
+        {
+            pcb::PadStack stack;
+            pcb::PadLayerEntry e;
+            e.hasSize = true;
+            e.size = pcb::PadSize{2.0, 1.6};
+            stack.setEntry(32, e);
+            pcb::setPadStack(*rig.doc.entity(stacked), stack);
+        }
+        tx.commit();
+    }
+
+    pcb::Board3dOptions options;
+    options.copper = true;
+    std::unique_ptr<Document> assembly;
+    const pcb::Board3dReport r = pcb::buildBoard3d(rig.doc, options, &assembly);
+    REQUIRE(r.ok);
+    const pcb::Copper3dReport& c = r.copper;
+    REQUIRE(c.ok);
+    const double span = 0.035 + 1.58 + 0.035;
+
+    // The drilled pad: 1 x 1 x span, less pi x 0.2^2 x span.
+    CHECK(c.holesKnown == 1);
+    CHECK(c.drillVolumeMm3 == Approx(M_PI * 0.04 * span).margin(1e-9));
+    // The stacked pad: the top slab (1 x 1), the bottom slab (2 x 1.6) and the
+    // barrel at the OUTERMOST outline, fused — so 1 x 1 x span plus the bottom
+    // layer's extra 2.2 mm2 x 0.035.
+    const double drilled = 1.0 * span - M_PI * 0.04 * span;
+    const double stackedVolume = 1.0 * span + (2.0 * 1.6 - 1.0) * 0.035;
+    CHECK(c.solidVolumeMm3 == Approx(drilled + stackedVolume).margin(1e-9));
+    CHECK(c.extruded == 2);
+    // 0.035 of copper on top, 0.035 under the board: the films' box. The bottom
+    // slab of the stacked pad is 2 x 1.6 on layer 32, so it reaches x 7.0 and
+    // y 1.2 — the table's own outline, not the drawn one.
+    checkBox(c.box, 1.5, 1.2, -1.615, 7.0, 2.8, 0.035, 1e-6);
+}
+
+// ---------------------------------------------------------------------------
+// 5. The real board's copper — counted per layer, and the digest does not move
+// ---------------------------------------------------------------------------
+
+TEST_CASE("pcb3d copper: S5M0PCBA1 — 527 copper objects, 741 solids, the digest unmoved",
+          "[pcb3d][copper]")
+{
+    const QString path = QStringLiteral("/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc");
+    if (!QFileInfo::exists(path))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const PcbDocImportResult imp = importPcbDoc(path);
+    REQUIRE(imp.ok);
+    REQUIRE(imp.document);
+
+    QTemporaryDir empty;
+    REQUIRE(empty.isValid());
+    LibraryRoot root(empty.path());
+
+    const QString digestBefore = queryjson::documentDigest(*imp.document);
+    pcb::Board3dOptions options;
+    options.copper = true;
+    const pcb::Board3dReport r = pcb::buildBoard3d(*imp.document, options);
+    REQUIRE(r.ok);
+    const pcb::Copper3dReport& c = r.copper;
+    REQUIRE(c.ok);
+
+    // ---- the layers, from the board's own stack: two 1.4 mil coppers
+    REQUIRE(c.layers == 2);
+    CHECK(c.stack.topThicknessMm == Approx(0.03556).margin(1e-9));
+    CHECK(c.stack.thicknessSource.contains(QLatin1String("stack")));
+    CHECK(c.layerRows[0].frame.posed);
+    CHECK(c.layerRows[0].frame.zMax == Approx(0.03556).margin(1e-9));
+    CHECK(c.layerRows[1].frame.zMin == Approx(-0.44704).margin(1e-9));
+
+    // ---- the file's own counts (measured on the .PcbDoc: 202 pads — 115 on 1,
+    // 18 on 32, 69 on the multi-layer code —, 400 routed tracks plus 12 drawn on
+    // the multi-layer code, 113 through vias, 14 copper pour islands)
+    const pcb::CopperLayerReport& top = c.layerRows[0];
+    const pcb::CopperLayerReport& bottom = c.layerRows[1];
+    CHECK(top.tracks == 239);   // 227 on TOP + the 12 multi-layer ones
+    CHECK(top.pads == 184);     // 115 + the 69 through pads
+    CHECK(top.throughPads == 69);
+    CHECK(top.vias == 113);
+    CHECK(top.regions == 3);
+    CHECK(top.cutOuts == 171);
+    CHECK(bottom.tracks == 185); // 173 + 12
+    CHECK(bottom.pads == 87);    // 18 + 69
+    CHECK(bottom.vias == 113);
+    CHECK(bottom.regions == 11);
+    CHECK(bottom.cutOuts == 103);
+
+    // ---- what could not be extruded is NAMED: the 406 drawings on the
+    // silkscreens and mechanical layers, and nothing else.
+    CHECK(c.objects == 1147);
+    CHECK(c.extruded == 741);
+    CHECK(c.solids == 741);
+    CHECK(c.refused == 0);
+    CHECK(c.notOnCopper == 406);
+    CHECK(c.cutOuts == 274);
+    CHECK(c.orphanHoles == 0);
+    CHECK(c.notOnCopperDetail.size() >= 8);
+
+    // ---- the volumes: the union is the copper, the gross is its upper bound
+    CHECK(top.unionAreaMm2 > 3400.0);
+    CHECK(top.unionAreaMm2 < 3756.0); // never more than the board it sits on
+    CHECK(top.unionAreaMm2 < top.grossVolumeMm3 / 0.03556);
+    CHECK(bottom.unionAreaMm2 > 3300.0);
+    CHECK(c.overlapVolumeMm3 > 0.0);
+    // The union volume is exactly area x the layer's copper thickness.
+    CHECK(top.unionVolumeMm3 == Approx(top.unionAreaMm2 * 0.03556).margin(1e-9));
+    CHECK(c.unionVolumeMm3 == Approx(top.unionVolumeMm3 + bottom.unionVolumeMm3).margin(1e-9));
+    // 69 through pads and 113 through vias fill the 0.41148 mm between the films.
+    CHECK(c.solidVolumeMm3 > c.unionVolumeMm3);
+
+    // ---- the copper stays ON the board: 0.0254 mm larger than the outline,
+    // because a 1 mil track runs along the edge and its stroke sticks out by
+    // 0.0127 mm on each side.
+    checkBox(r.substrateBox, 85.0, 10.0, -0.41148, 175.0, 60.0, 0.0, 1e-4);
+    CHECK(c.box.width() == Approx(90.0254).margin(1e-4));
+    CHECK(c.box.depth() == Approx(50.0254).margin(1e-4));
+    CHECK(c.box.zMin == Approx(-0.44704).margin(1e-6));
+    CHECK(c.box.zMax == Approx(0.03556).margin(1e-6));
+
+    // ---- a view, not a mutation
+    CHECK(queryjson::documentDigest(*imp.document) == digestBefore);
+}
+
+TEST_CASE("pcb3d copper: the same board WITHOUT the flag is exactly the level 1 model",
+          "[pcb3d][copper]")
+{
+    const QString path = QStringLiteral("/home/lex/computer/pcbdoc-ref/S5M0PCBA1.PcbDoc");
+    if (!QFileInfo::exists(path))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    const PcbDocImportResult imp = importPcbDoc(path);
+    REQUIRE(imp.ok);
+    REQUIRE(imp.document);
+    QTemporaryDir empty;
+    REQUIRE(empty.isValid());
+    LibraryRoot root(empty.path());
+
+    std::unique_ptr<Document> plain;
+    const pcb::Board3dReport without = pcb::buildBoard3d(*imp.document, pcb::Board3dOptions{},
+                                                         &plain);
+    REQUIRE(without.ok);
+    CHECK_FALSE(without.copperRequested);
+    CHECK(without.copper.layers == 0);
+    CHECK(without.copper.solids == 0);
+    REQUIRE(plain);
+    CHECK(plain->entityCount() == 1); // the substrate, and nothing else
+
+    std::unique_ptr<Document> with;
+    pcb::Board3dOptions options;
+    options.copper = true;
+    const pcb::Board3dReport coppered = pcb::buildBoard3d(*imp.document, options, &with);
+    REQUIRE(coppered.ok);
+    REQUIRE(with);
+    CHECK(with->entityCount() == 1 + 741);
+    // The substrate itself is the same solid: the copper does not move it.
+    checkBox(coppered.substrateBox, without.substrateBox.xMin, without.substrateBox.yMin,
+             without.substrateBox.zMin, without.substrateBox.xMax, without.substrateBox.yMax,
+             without.substrateBox.zMax, 1e-9);
 }

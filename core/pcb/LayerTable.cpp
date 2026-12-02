@@ -118,6 +118,15 @@ int pcbLayerFromField(const QString& field)
     return 0;
 }
 
+std::vector<int> copperLayersFor(int layer, const std::vector<int>& boardLayers)
+{
+    if (layer == 74)
+        return boardLayers.empty() ? std::vector<int>{1} : boardLayers;
+    if (isCopperLayer(layer))
+        return {layer};
+    return {};
+}
+
 LayerId ensureBoardLayer(Document& doc, int layer)
 {
     const PcbLayerInfo info = pcbLayerInfo(layer);

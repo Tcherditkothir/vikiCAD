@@ -114,6 +114,7 @@ add_library(vikicore STATIC
     pcb/Footprint3d.cpp
     pcb/Placement3d.cpp
     pcb/Board3d.cpp
+    pcb/Copper3d.cpp
     pcb/Footcheck.cpp
     query/Query.cpp
     query/Mask.cpp

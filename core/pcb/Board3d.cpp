@@ -477,6 +477,33 @@ Board3dReport buildBoard3d(const Document& doc, const Board3dOptions& options,
         r.warnings << QStringLiteral("the document carries no Components6 table: there is no "
                                      "component to place, and the substrate is the whole model");
     }
+
+    // --------------------------------------------------------------- the copper
+    // LEVEL 2 (card LIB-11). It is a separate module because it is a separate
+    // question: the substrate comes from the outline, the copper from every
+    // `pcb.role` object the board draws. It adds its solids to the same throwaway
+    // document, so the digest assertion below covers them too.
+    r.copperRequested = options.copper;
+    if (options.copper) {
+        r.copper = buildCopper3d(doc, board, r.thicknessMm, *asmDoc);
+        if (!r.copper.ok) {
+            r.error = QStringLiteral("the copper was asked for and refused: %1").arg(r.copper.error);
+            tx.commit();
+            return r;
+        }
+        if (r.copper.box.valid) {
+            Bnd_Box b;
+            b.Add(gp_Pnt(r.copper.box.xMin, r.copper.box.yMin, r.copper.box.zMin));
+            b.Add(gp_Pnt(r.copper.box.xMax, r.copper.box.yMax, r.copper.box.zMax));
+            assemblyBox.Add(b);
+        }
+        if (r.copper.refused > 0)
+            r.warnings << QStringLiteral("%1 copper object(s) are not extrudable and are named with "
+                                         "their reason (see the copper report)")
+                              .arg(r.copper.refused);
+        for (const QString& w : r.copper.warnings)
+            r.warnings << w;
+    }
     tx.commit();
 
     if (!assemblyBox.IsVoid()) {
