@@ -78,6 +78,15 @@ modèle 3D énoncé dont le chemin énonce une variable que ce build ne résout 
 `n/a` avec la raison (le refus nommé est celui de `FOOTPRINT3D`). Une empreinte sans pastille
 traverse le contrôle : `pad1` la refuse, `courtyard` et `clearance` répondent `n/a` faute de sujet.
 
+**Fichiers.** `core/pcb/Footcheck.{h,cpp}` (nouveaux), `core/pcb/FootprintLib.{h,cpp}` (perçage porté,
+origine du courtyard), `core/io/altium/PcbLibBlock.cpp`, `core/io/altium/PcbLibWriter.cpp`,
+`core/io/kicad/KicadModBlock.cpp`, `core/cmd/CommandsFootprint.cpp`, `core/CMakeLists.txt`,
+`tests/test_footcheck.cpp` (nouveau), `tests/test_kicadmod.cpp`, `tests/test_pcblib.cpp`,
+`tests/CMakeLists.txt`, `docs/AGENT.md`, `CHANGELOG.md`.
+
+**Livré sur `origin/main`** : commit `5ed76c1` (code, tests et docs), fusion `de9bf2e` — l'arbre
+fusionné est **identique** à l'arbre testé (`5ed76c1`), vérifié avant le push.
+
 ---
 
 ## 2026-12-01 — LIB-5 : le corps 3D d'une empreinte — lire la référence, la porter, charger et placer (carte `t_86a5916b`) ✅
