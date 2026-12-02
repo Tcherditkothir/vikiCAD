@@ -15,6 +15,11 @@ class Camera2d {
 public:
     double scale() const { return m_scale; } // px per mm
     Vec2d center() const { return m_center; }
+    // t_f8cdf536 — the CAMERA is per-document state now that several documents
+    // share one canvas: a tab hands back the centre and the scale it left, so
+    // switching tabs does not re-frame the drawing under the reader.
+    void setCenter(const Vec2d& c) { m_center = c; }
+    void setScale(double s) { m_scale = std::clamp(s, 1e-6, 1e6); }
     void setViewport(const QSize& sizePx) { m_viewport = sizePx; }
     bool mirroredX() const { return m_mirrorX; }
     void setMirroredX(bool on) { m_mirrorX = on; }

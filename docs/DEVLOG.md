@@ -4,6 +4,86 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-02 — GUI : plusieurs documents ouverts, en onglets (schéma + PCB côte à côte, Ctrl+Tab) (carte `t_f8cdf536`) ✅
+
+**Mandat.** Lex : « je ne peux pas ouvrir deux fichiers en même temps (un schéma et son PCB associé par
+exemple), sauf gerbers ». **Arbitrage de Lex (2026-12-02) : option A — onglets de documents.** Le corps de
+la carte mesurait l'existant : un seul emplacement `std::unique_ptr<Document> m_doc`, **162 références**
+dans `gui/MainWindow.cpp`, toutes les écritures passant déjà par `adoptDocument()` (1 canevas, 1 vue OCCT,
+7 panneaux, 1 `CommandContext` + 1 `CommandProcessor`) ; l'état de session porté par la FENÊTRE
+(`m_selection`, `m_ctx`, `m_processor`, `m_savedStateId`, `m_docSourcePath`) et le cadrage privé dans
+`CanvasWidget`.
+
+**Livré.**
+
+- **`MainWindow::DocumentTab` + `m_tabs`** : `m_doc` / `m_selection` / `m_ctx` / `m_processor` /
+  `m_savedStateId` / `m_docSourcePath` **restent le document ACTIF** — les 162 références n'ont pas bougé.
+  Chaque onglet PARQUE sa copie de cet état (document, sélection, contexte, processeur, état d'undo, chemin
+  source) **et son cadrage** (centre, échelle, miroir). Bascule = `parkActiveTab()` → `pullTabState()` →
+  `installActiveSession()` (le corps d'`adoptDocument`, extrait) : 1 canevas, 1 vue OCCT, les 7 panneaux,
+  le masque, le pont de lien. Un onglet neuf (`openDocumentTab`) refait `markLoaded()`, donc **un Ctrl+Z
+  après ouverture n'efface pas le document** — la règle de `t_f8ea33cf` est préservée par onglet.
+- **La barre est un `QTabBar`, pas un `QTabWidget`** — et c'est mesuré, pas un raccourci : un `QTabWidget`
+  exige **un widget par page**, or les documents PARTAGENT le même canevas et le même stack OCCT (c'est ce
+  qui garde les panneaux et les références uniques). Mêmes signaux (`currentChanged`,
+  `tabCloseRequested`), même surface au-dessus de `m_viewStack` ; le commentaire du champ et cette entrée
+  disent pourquoi. La barre est **masquée tant qu'un seul document est ouvert** (rien à naviguer, et toutes
+  les captures mono-document — refdiff Gerber, preuves existantes — gardent leur géométrie validée) ; elle
+  apparaît avec le deuxième document.
+- **Navigation** : `Ctrl+Tab` / `Ctrl+Shift+Tab` / `Ctrl+F4` viennent de la **table `core/cmd/Keymap.cpp`**
+  (nouvelles lignes `doc.tab.next|prev|close`, `installedBy="window"` : la table possède la combinaison et
+  la rend rebindable, la fenêtre installe le `QShortcut`). Les combinaisons sont **lues** dans la page
+  Altium « Shortcuts » (pas inventées) : « Ctrl+Tab — Cycle forward to the next open tabbed document »,
+  « Shift+Ctrl+Tab — Cycle backward… », « Ctrl+F4 — Close the active document ». **Écart assumé et nommé** :
+  la carte suggérait aussi Ctrl+PgUp/PgDn ; la page PCB d'Altium les donne à « 400% magnification » et
+  « display all design objects » — ce sont des touches de VUE documentées, les lier aux onglets les volerait.
+- **Ouverture en onglet** : `File > Open`, `Ctrl+N`, le verbe IPC `open`, les imports (DXF/EAGLE/STEP/
+  IGES/STL, kit Gerber dossier ou sélection) passent par `openDocumentTab()` (`OpenMode::NewTab`). **Le
+  glisser-déposer garde son contrat livré** (`t_59a9787d`) : `OpenMode::ReplaceActive` — un dépôt remplace
+  le document actif derrière la même garde, et les 18 cas de `gui-drop-proof.sh` restent verts. Le panneau
+  **compagnon** sch↔pcb reste tel quel (la vue côte à côte) ; le split par onglet est hors périmètre.
+- **Fermeture** : par onglet (le X de la barre, `Ctrl+F4`, ou `tab close`) derrière la **même garde** que
+  File>Open (`maybeSaveBeforeDiscard`) ; en IPC la garde **ne dialogue pas** : la fermeture est REFUSÉE avec
+  `tab N (nom) has unsaved changes`. Fermer le dernier onglet laisse un document vide neuf (la fenêtre ne
+  vit pas sans document). **Fermer la FENÊTRE demande tous les onglets** en un seul dialogue
+  (Save/Discard/Cancel), plus seulement celui qui est devant.
+- **Surface headless** : `query ui` publie `tabs:[{index,active,path,title,modified,mode}]`, `activeTab`,
+  `tabBarVisible` et `tabKeys` (les combinaisons lues dans la table) ; verbes IPC `tab open FILE` /
+  `tab activate N` / `tab close [N]` / `tab list` (`cli/main.cpp`), où `activate` répond avec la
+  **sélection** et la **caméra** de l'onglet restauré — une restitution est une mesure, pas une affirmation.
+- **Tests** : `tests/gui/test_tabs.cpp` (nouvel exécutable `vikicad-gui-tabs-tests`, Qt6::Test, QPA
+  offscreen, **8 cas**) construit la vraie fenêtre : 2 documents → 2 onglets (le premier toujours ouvert),
+  aller-retour qui rend **sélection ET cadrage** (centre + px/mm identiques), fermeture d'un onglet modifié
+  refusée en IPC puis acceptée après `save`, dernier onglet → document vide neuf, et **Ctrl+Tab /
+  Ctrl+Shift+Tab réellement tapés** (`QTest::keyClick`) qui changent d'onglet.
+- **Preuves** : build rc=0 ; suite **928 cas · 919 verts · 9 sautés · 27 563 assertions · 0 échec**
+  (`+18` assertions = les 3 nouvelles lignes de keymap, chacune vérifiée) ; `ctest` GUI **2/2** ;
+  `scripts/gui-smoke.sh` **561/561 ALL GREEN** ; `scripts/gui-tabs-proof.sh` (nouveau, xvfb) **15/15** sur
+  la **vraie paire** S5M0PCBA1 (`board.vkd` + `S5M0PCBA1.SchDoc`) : 2 onglets, modes pcb/schematic,
+  aller-retour cadrage `7.802285113 | 136.437636700 | 33.056050728` identique, fermeture refusée
+  « unsaved changes », barre masquée à un document ; capture `/tmp/tabs-proof/two-tabs.png`
+  (sha256 `3089ec47a69da6739c075e3d7a74f9654f921eb2d750cf9079c5fe5735ddae91`).
+
+**Pièges mesurés.**
+
+- **`Document::addChangeListener` ne se retire pas** : adopter deux fois le même document (partir, revenir)
+  posait un SECOND listener, donc deux rafraîchissements de chaque panneau par changement. Le listener est
+  installé **une fois par objet `Document`** (`m_watchedDocs`), et il ignore les changements d'un document
+  qui n'est pas le document actif.
+- **Le `CommandContext` lie `SelectionSet&` — celui de la FENÊTRE** (c'est ce qui permet aux panneaux et au
+  canevas de lire `m_selection` sans bouger). Un onglet parqué doit donc **copier le CONTENU** de la
+  sélection, pas garder une référence : à la restauration, le contexte retrouve le même objet, rempli.
+- **`QTabBar::removeTab` émet `currentChanged`** : fermer un onglet actif peut rappeler `activateTab()`
+  pendant qu'on détruit son état. La fermeture bloque les signaux de la barre et détruit dans l'ordre
+  **processeur → contexte → document** (le contexte porte une référence au document).
+- **La géométrie d'une capture dépend du cadre** : ajouter une barre toujours visible aurait changé la
+  hauteur du canevas et donc le zoom d'ajustement de **toutes** les captures mono-document (le refdiff
+  Gerber est sensible : 55 px de largeur avaient déjà fait bouger un dhash de 219 à 266). La barre masquée
+  à un document garde ces preuves intactes ; `updateTabBar()` applique la nouvelle géométrie
+  (`layout()->activate()`) AVANT qu'un cadrage neuf ne lise `size()`.
+
+---
+
 ## 2026-12-02 — GUI : le glisser-déposer d'un fichier sur la fenêtre (schéma, PCB, `.vkd`, DXF, STEP, kit Gerber) (carte `t_59a9787d`) ✅
 
 **Mandat.** Lex : « le drag-drop en sch… ça marche juste pas ». Constat mesuré : `grep -rn

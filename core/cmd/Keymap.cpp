@@ -27,6 +27,20 @@ const char* kUrlRouting =
 // a combination Altium never showed.
 const char* kUrlSch =
     "https://www.altium.com/documentation/altium-designer/shortcut-keys/schematic-editors";
+// t_f8cdf536 — the GENERAL shortcut page ("Shortcuts"), read 2026-12-02: it is
+// the page that documents DOCUMENT-TAB navigation and it is a DIFFERENT page
+// from the PCB editor one:
+//   Ctrl+Tab         Cycle forward to the next open tabbed document, making it
+//                    the active document in the design space.
+//   Shift+Ctrl+Tab   Cycle backward to the previous open tabbed document.
+//   Ctrl+F4          Close the active document.
+// The card also suggested Ctrl+PageUp/PageDown; the PCB page assigns Ctrl+PgUp
+// to "400% magnification" and Ctrl+PgDn to "display all design objects", so
+// those are DOCUMENTED VIEW KEYS and binding them to tab navigation would steal
+// them. The documentation wins over the suggestion, and the gap is named here
+// instead of being invented.
+const char* kUrlApp =
+    "https://www.altium.com/documentation/altium-designer/shortcut-keys";
 
 QString up(const QString& s) { return s.trimmed().toUpper(); }
 
@@ -233,6 +247,19 @@ KeyBinding groupGap(const char* action, const char* label, const char* altium,
     return b;
 }
 
+// t_f8cdf536 — a GLOBAL row the WINDOW installs itself: the TABLE owns the chord
+// (it is seeded in keymap.json, can be rebound, and KEYS prints it) while the
+// window owns the effect. Document-tab navigation is not a command line — it
+// moves the window's tabs — so it cannot be an `owned()` command row, and it is
+// not `windowKey()` either (those are menu-owned and cannot be rebound).
+KeyBinding windowAction(const char* action, const char* label, const char* chord,
+                        const char* altium, const char* source, const char* note = nullptr)
+{
+    KeyBinding b = row(action, label, chord, "", KeyScope::Global, "Window", altium, source, note);
+    b.installedBy = QStringLiteral("window");
+    return b;
+}
+
 } // namespace
 
 Keymap Keymap::builtin()
@@ -288,6 +315,26 @@ Keymap Keymap::builtin()
                  "width source (pcb.route.width.mode, implemented), and the keymap has one "
                  "chord namespace where two actions on one combination fire NEITHER. The 3D "
                  "mode stays reachable by Ctrl+Alt+3, the mode chip and View ▸ 3D"));
+
+    // --------------------------------------- document tabs (t_f8cdf536, option A)
+    // Lex: « je ne peux pas ouvrir deux fichiers en même temps ». The window now
+    // opens each document in a TAB; these three rows are the documented
+    // navigation, quoted from the Altium "Shortcuts" page (see kUrlApp):
+    // Ctrl+Tab forward, Shift+Ctrl+Tab backward, Ctrl+F4 close. The window
+    // installs them (runWindowAction), the table owns the chords.
+    add(windowAction("doc.tab.next", "Cycle forward to the next open document",
+                     "Ctrl+Tab", "Ctrl+Tab", kUrlApp,
+                     "Altium: 'Cycle forward to the next open tabbed document, making it the "
+                     "active document in the design space'"));
+    add(windowAction("doc.tab.prev", "Cycle backward to the previous open document",
+                     "Shift+Ctrl+Tab", "Shift+Ctrl+Tab", kUrlApp,
+                     "Altium: 'Cycle backward to the previous open tabbed document, making it "
+                     "the active document in the design space'"));
+    add(windowAction("doc.tab.close", "Close the active document", "Ctrl+F4", "Ctrl+F4",
+                     kUrlApp,
+                     "Altium: 'Close the active document'. The unsaved-changes guard is the "
+                     "same one File > Open uses; Ctrl+PgUp/Ctrl+PgDn are NOT tab keys in "
+                     "Altium (400% magnification / display all objects on the PCB page)"));
 
 
     // ------------------------------------------------ PCB: global
@@ -430,6 +477,19 @@ Keymap Keymap::builtin()
 
 // ------------------------------------------------------------------ loading
 
+namespace {
+// The rows THIS TABLE owns: their chord is seeded in keymap.json, may be rebound
+// from it, and is refused on a collision. Menu-owned rows (installedBy
+// "mainwindow") are listed in KEYS for reference but cannot be stolen or moved.
+// "window" rows (t_f8cdf536) are installed by MainWindow as QShortcuts but the
+// table still owns the chord — that is the whole point of keeping them here.
+bool tableOwned(const KeyBinding& b)
+{
+    return b.installedBy == QLatin1String("keymap")
+        || b.installedBy == QLatin1String("window");
+}
+} // namespace
+
 void Keymap::recordIssue(KeymapIssue issue) { m_issues.push_back(std::move(issue)); }
 
 const KeyBinding* Keymap::find(const QString& action) const
@@ -555,7 +615,7 @@ bool Keymap::loadFile(const QString& path)
             recordIssue(std::move(i));
             continue;
         }
-        if (target->installedBy != QLatin1String("keymap")) {
+        if (!tableOwned(*target)) {
             const QString asked = e.value(QStringLiteral("key")).toString();
             if (keymapChord(asked) == target->chord)
                 continue; // restating the menu-owned chord is not a request to change it
@@ -628,11 +688,11 @@ bool Keymap::loadFile(const QString& path)
         for (const size_t i : idx) {
             const KeyBinding& b = m_bindings[i];
             names << QStringLiteral("'%1' (%2)").arg(b.label, b.action);
-            if (b.installedBy == QLatin1String("keymap"))
+            if (tableOwned(b))
                 refused << b.action;
         }
         for (const size_t i : idx)
-            if (m_bindings[i].installedBy == QLatin1String("keymap"))
+            if (tableOwned(m_bindings[i]))
                 m_bindings[i].chord.clear();
         KeymapIssue issue;
         issue.kind = QStringLiteral("collision");
@@ -702,7 +762,7 @@ QString Keymap::toJson() const
         // rebound from the file (Qt would then have two actions on one chord and
         // fire neither), so seeding it into the editable file would only invite an
         // error. It still appears in `KEYS`, which is the complete reference.
-        if (b.installedBy != QLatin1String("keymap"))
+        if (!tableOwned(b))
             continue;
         QJsonObject o;
         o.insert(QStringLiteral("action"), b.action);

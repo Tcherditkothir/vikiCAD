@@ -157,6 +157,21 @@ public:
     // x/y are GLOBAL pixels (root window), so an X11 driver can click them.
     QJsonObject viewMapJson() const;
 
+    // t_f8cdf536 — the framing, per document. Several documents share this one
+    // canvas, so the tab that is being left hands its camera over and the tab
+    // that comes back gets it back. Without this, every switch re-frames
+    // (zoomExtents) and the reader loses the place they were working at — the
+    // visible defect the card names.
+    Vec2d cameraCenter() const { return m_camera.center(); }
+    double cameraScale() const { return m_camera.scale(); }
+    void setCamera(const Vec2d& center, double scale)
+    {
+        m_camera.setViewport(size());
+        m_camera.setCenter(center);
+        m_camera.setScale(scale);
+        markDocumentDirty();
+    }
+
     // The render latency an agent has to be able to cite (E1): rebuilds the
     // committed-entity layer at the CURRENT camera — exactly the work a zoom
     // or a layer-visibility toggle costs — and reports how long it took, how
