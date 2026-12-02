@@ -291,9 +291,17 @@ public:
                 o.insert(QStringLiteral("description"), e.description);
                 o.insert(QStringLiteral("prefix"), e.prefix);
                 o.insert(QStringLiteral("height_mm"), e.heightMm);
+                // LIB-10: `layer` names WHERE the rectangle was read — the
+                // Altium format has no courtyard field, so it is a vendor's
+                // convention (MECH15 for Altium's own libraries, MECH16 for
+                // UltraLibrarian), and `rejected_layer` names the layer a
+                // fallback did not use. Empty strings mean "not stated".
                 o.insert(QStringLiteral("courtyard"),
                          QJsonObject{{QStringLiteral("w"), e.courtyardW},
-                                     {QStringLiteral("h"), e.courtyardH}});
+                                     {QStringLiteral("h"), e.courtyardH},
+                                     {QStringLiteral("layer"), e.courtyardLayer},
+                                     {QStringLiteral("rejected_layer"),
+                                      e.courtyardRejectedLayer}});
                 o.insert(QStringLiteral("reference_layer"), e.referenceLayer);
                 // The trio link, stated on every entry: that is what this
                 // library adds to the repository.

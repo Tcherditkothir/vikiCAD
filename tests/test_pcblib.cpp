@@ -6,6 +6,7 @@
 
 #include <QByteArray>
 #include <QFile>
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 #include <QTemporaryDir>
@@ -167,6 +168,108 @@ QByteArray syntheticIntLib(const QByteArray& pcblib)
 const char* kRealIntLib =
     "/mnt/ssd120/LSB/_3_Ressources/25-PCB_Desing/Library_and_schematic/ALTIUM/"
     "Composantes_Telecharges/LDL1117S50R_.IntLib";
+
+// A rectangle DRAWN as four tracks, the way every vendor draws a courtyard.
+QByteArray rectTracks(int layer, double half, double widthMm)
+{
+    QByteArray out;
+    out += trackRecord(layer, Vec2d{-half, -half}, Vec2d{half, -half}, widthMm);
+    out += trackRecord(layer, Vec2d{half, -half}, Vec2d{half, half}, widthMm);
+    out += trackRecord(layer, Vec2d{half, half}, Vec2d{-half, half}, widthMm);
+    out += trackRecord(layer, Vec2d{-half, half}, Vec2d{-half, -half}, widthMm);
+    return out;
+}
+
+// One footprint's three streams, appended to a library being assembled.
+void addFootprintStreams(std::vector<altium::CfbStreamBytes>& streams, const QString& name,
+                         const QByteArray& data, int records, const char* parameters)
+{
+    QByteArray header;
+    put32(header, records);
+    streams.push_back({name + QStringLiteral("/Header"), header});
+    streams.push_back({name + QStringLiteral("/Data"), data});
+    streams.push_back({name + QStringLiteral("/Parameters"), propRecord(parameters)});
+}
+
+// LIB-10 — THE TWO VENDOR CONVENTIONS OF THE COURTYARD, and the one case neither
+// convention answers. All numbers are invented for this test; no vendor byte is
+// stored. Nothing here is a copy of UltraLibrarian or Altium: it is the ARRANGE-
+// MENT those libraries were measured to have (see docs/DEVLOG.md, card LIB-10).
+//   BODY15-COURT16  body on Mechanical 15 (±4.0), courtyard on Mechanical 16
+//                   (±6.0), pads reaching ±5.0 — a reader that assumes 15
+//                   reads the body and refuses a part the vendor drew validly;
+//   BOTH-COURT15    15 and 16 both drawn and both containing the pads (±2.0):
+//                   Altium's own convention must win and nothing is "rejected";
+//   NEITHER         pads reach ±5.0, 15 draws ±4.0 and 16 draws ±4.5: no
+//                   rectangle contains them, so the DEFAULT layer (15) is what
+//                   the report must name — the control then fails on a rectangle
+//                   the vendor really drew, not on a layer this reader picked.
+QByteArray syntheticVendorCourtyardLib()
+{
+    std::vector<altium::CfbStreamBytes> streams;
+    streams.push_back({QStringLiteral("FileHeader"),
+                       QByteArray("PCB 6.0 Binary Library File")});
+    streams.push_back({QStringLiteral("Library/Header"), QByteArray(4, '\0')});
+    streams.push_back({QStringLiteral("Library/Data"),
+                       propRecord("|KIND=Protel_Advanced_PCB_Library|VERSION=3.00|")});
+
+    { // BODY15-COURT16 — the UltraLibrarian arrangement.
+        const QString fp = QStringLiteral("BODY15-COURT16");
+        QByteArray data;
+        QByteArray nameRec;
+        nameRec.append(char(0x11));
+        nameRec.append(fp.toLatin1());
+        put32(data, nameRec.size());
+        data += nameRec;
+        for (int i = 0; i < 4; ++i)
+            data += padRecord(QByteArray::number(i + 1).constData(),
+                              Vec2d{i < 2 ? -5.0 : 5.0, i % 2 ? -5.0 : 5.0},
+                              Vec2d{1.0, 1.0});
+        data += rectTracks(71, 4.0, 0.1); // the BODY
+        data += rectTracks(72, 6.0, 0.05); // the COURTYARD
+        addFootprintStreams(streams, fp, data, 10,
+                            "|PATTERN=BODY15-COURT16|HEIGHT=1.0mm|DESCRIPTION=fixture|");
+    }
+    { // BOTH-COURT15 — Altium's own arrangement, with a 16 drawn as well.
+        const QString fp = QStringLiteral("BOTH-COURT15");
+        QByteArray data;
+        QByteArray nameRec;
+        nameRec.append(char(0x11));
+        nameRec.append(fp.toLatin1());
+        put32(data, nameRec.size());
+        data += nameRec;
+        data += padRecord("1", Vec2d{-2.0, 0.0}, Vec2d{1.0, 1.0});
+        data += padRecord("2", Vec2d{2.0, 0.0}, Vec2d{1.0, 1.0});
+        data += rectTracks(71, 4.0, 0.05);  // the COURTYARD (contains the pads)
+        data += rectTracks(72, 6.0, 0.05);  // also drawn, and not preferred
+        addFootprintStreams(streams, fp, data, 10,
+                            "|PATTERN=BOTH-COURT15|HEIGHT=1.0mm|DESCRIPTION=fixture|");
+    }
+    { // NEITHER — both rectangles too small for the pads.
+        const QString fp = QStringLiteral("NEITHER");
+        QByteArray data;
+        QByteArray nameRec;
+        nameRec.append(char(0x11));
+        nameRec.append(fp.toLatin1());
+        put32(data, nameRec.size());
+        data += nameRec;
+        data += padRecord("1", Vec2d{-5.0, 0.0}, Vec2d{1.0, 1.0});
+        data += padRecord("2", Vec2d{5.0, 0.0}, Vec2d{1.0, 1.0});
+        data += rectTracks(71, 4.0, 0.1);
+        data += rectTracks(72, 4.5, 0.05);
+        addFootprintStreams(streams, fp, data, 10,
+                            "|PATTERN=NEITHER|HEIGHT=1.0mm|DESCRIPTION=fixture|");
+    }
+
+    QByteArray out;
+    QString error;
+    REQUIRE(altium::writeCfb(streams, out, error));
+    return out;
+}
+
+// The three REAL UltraLibrarian .PcbLib files the card names, when this machine
+// has them (BigB: ~/computer/importlib-ref, the LIB-7 reference folder).
+const char* kUltraLibrarianRef = "/home/lex/computer/importlib-ref";
 
 } // namespace
 
@@ -542,6 +645,142 @@ TEST_CASE("PcbLib: looksLikePcbLib accepts a library file and refuses a board fi
     CHECK(fromFile.names() == QStringList{QStringLiteral("SOT-TEST")});
 }
 
+// LIB-10 — THE COURTYARD IS READ, NOT ASSUMED.
+//
+// Two real vendors put the rectangle on different mechanical layers, and the
+// format states no courtyard field at all: Altium's OWN libraries draw the
+// courtyard on Mechanical 15 with the body on 69 (`LDL1117S50R_.IntLib`), while
+// UltraLibrarian draws the BODY on 15 and the COURTYARD on 16 (three packages,
+// measured — see docs/DEVLOG.md). The discriminating question is the one a
+// courtyard exists to answer — does the rectangle CONTAIN the pads? — and the
+// answer is NAMED, so no report has to guess which layer was read, nor hide
+// which one was skipped.
+TEST_CASE("PcbLib: the courtyard is read from the layer that contains the pads", "[pcblib]")
+{
+    const PcbLibLibrary lib =
+        readPcbLibBytes(syntheticVendorCourtyardLib(), QStringLiteral("vendor"));
+    INFO(lib.error.toStdString());
+    REQUIRE(lib.ok);
+    QStringList names = lib.names();
+    names.sort();
+    CHECK(names.join(QLatin1Char('|'))
+          == QStringLiteral("BODY15-COURT16|BOTH-COURT15|NEITHER"));
+    const double tol = 2.6e-5;
+
+    SECTION("Mechanical 15 is the body: the courtyard comes from 16, and it is said")
+    {
+        const PcbLibFootprint* fp = lib.find(QStringLiteral("BODY15-COURT16"));
+        REQUIRE(fp != nullptr);
+        const PcbLibCourtyard c = fp->courtyardRect();
+        REQUIRE(c.found);
+        CHECK(c.layer == 72);
+        CHECK(c.rejectedLayer == 71);
+        CHECK(c.min.x == Catch::Approx(-6.0).margin(tol));
+        CHECK(c.min.y == Catch::Approx(-6.0).margin(tol));
+        CHECK(c.max.x == Catch::Approx(6.0).margin(tol));
+        CHECK(c.max.y == Catch::Approx(6.0).margin(tol));
+        // The reduced answer is the same rectangle: one answer, two shapes.
+        Vec2d lo, hi;
+        REQUIRE(fp->courtyard(lo, hi));
+        CHECK(lo.x == Catch::Approx(-6.0).margin(tol));
+        CHECK(hi.y == Catch::Approx(6.0).margin(tol));
+
+        // The block names WHERE it was read and WHICH layer it did not use —
+        // that pair is what makes a fallback auditable downstream.
+        BlockDef block;
+        const PcbLibBlockResult made = buildPcbLibBlock(*fp, block);
+        REQUIRE(made.ok);
+        const QJsonObject bag = block.meta.value(QString::fromLatin1(pcb::kBlockMetaKey)).toObject();
+        const QJsonObject court = bag.value(QStringLiteral("courtyard")).toObject();
+        CHECK(court.value(QStringLiteral("layer")).toString() == QStringLiteral("MECH16"));
+        CHECK(court.value(QStringLiteral("rejected_layer")).toString()
+              == QStringLiteral("MECH15"));
+        CHECK(court.value(QStringLiteral("w")).toDouble() == Catch::Approx(12.0).margin(tol));
+        // ... and the metadata reads back into the model's own field.
+        pcb::FootprintEntry entry;
+        QString metaError;
+        REQUIRE(pcb::footprintMeta(block.meta, entry, &metaError));
+        CHECK(entry.courtyardLayer == QStringLiteral("MECH16"));
+        CHECK(entry.courtyardRejectedLayer == QStringLiteral("MECH15"));
+        CHECK(made.notes.join(QLatin1Char('\n'))
+                  .contains(QStringLiteral("does not contain the pads")));
+    }
+
+    SECTION("Mechanical 15 holds the courtyard: it wins, and nothing is rejected")
+    {
+        const PcbLibFootprint* fp = lib.find(QStringLiteral("BOTH-COURT15"));
+        REQUIRE(fp != nullptr);
+        const PcbLibCourtyard c = fp->courtyardRect();
+        REQUIRE(c.found);
+        CHECK(c.layer == 71);
+        CHECK(c.rejectedLayer == 0);
+        CHECK(c.max.x == Catch::Approx(4.0).margin(tol));
+        BlockDef block;
+        REQUIRE(buildPcbLibBlock(*fp, block).ok);
+        const QJsonObject court =
+            block.meta.value(QString::fromLatin1(pcb::kBlockMetaKey))
+                .toObject()
+                .value(QStringLiteral("courtyard"))
+                .toObject();
+        CHECK(court.value(QStringLiteral("layer")).toString() == QStringLiteral("MECH15"));
+        CHECK_FALSE(court.contains(QStringLiteral("rejected_layer")));
+    }
+
+    SECTION("neither rectangle holds the pads: the default layer is named, so the control fails on it")
+    {
+        const PcbLibFootprint* fp = lib.find(QStringLiteral("NEITHER"));
+        REQUIRE(fp != nullptr);
+        const PcbLibCourtyard c = fp->courtyardRect();
+        REQUIRE(c.found);
+        CHECK(c.layer == 71);      // Altium's default, not a layer this reader invented
+        CHECK(c.rejectedLayer == 0); // nothing was preferred over it
+        CHECK(c.max.x == Catch::Approx(4.0).margin(tol));
+    }
+}
+
+// THE REAL VENDOR PACKAGES. The three UltraLibrarian .PcbLib files of the LIB-7
+// reference folder (skipped when a machine does not have them): each one's
+// courtyard is on Mechanical 16, and each rectangle really contains the pads —
+// which is exactly what a reader assuming Mechanical 15 (the body) denies.
+TEST_CASE("PcbLib: the real UltraLibrarian packages draw their courtyard on Mechanical 16",
+          "[pcblib][ref]")
+{
+    const QString root = QString::fromLatin1(kUltraLibrarianRef);
+    struct Expect {
+        const char* lib;
+        const char* footprint;
+        int layer;
+        int rejected;
+    };
+    const Expect cases[] = {
+        {"stm32/Altium/QFP50P2200X2200X160-144N.PcbLib", "QFP50P2200X2200X160-144N", 72, 71},
+        {"div/Altium/524265E.PcbLib", "524265E", 72, 71},
+        {"b2b/Altium/B2BXHAMLFSN.PcbLib", "B2BXHAMLFSN", 71, 0},
+    };
+    if (!QFile::exists(root + QStringLiteral("/") + QString::fromLatin1(cases[0].lib)))
+        SKIP("the LIB-7 reference folder is not on this machine");
+
+    for (const Expect& e : cases) {
+        INFO(e.lib);
+        const PcbLibLibrary lib =
+            readPcbLib(root + QStringLiteral("/") + QString::fromLatin1(e.lib));
+        INFO(lib.error.toStdString());
+        REQUIRE(lib.ok);
+        const PcbLibFootprint* fp = lib.find(QString::fromLatin1(e.footprint));
+        REQUIRE(fp != nullptr);
+        const PcbLibCourtyard c = fp->courtyardRect();
+        REQUIRE(c.found);
+        CHECK(c.layer == e.layer);
+        CHECK(c.rejectedLayer == e.rejected);
+        Vec2d padLo, padHi;
+        REQUIRE(fp->padBounds(padLo, padHi));
+        CHECK(c.min.x <= padLo.x);
+        CHECK(c.min.y <= padLo.y);
+        CHECK(c.max.x >= padHi.x);
+        CHECK(c.max.y >= padHi.y);
+    }
+}
+
 // THE CARD'S ACCEPTANCE CASE. LDL1117S50R_.IntLib is a real Altium integrated
 // library (BigB's vault mount): `PCBLib/0.pcblib` = 0x02 + zlib -> 134 144 bytes
 // of CFB holding one footprint. The numbers asserted below were read out of the
@@ -649,6 +888,11 @@ TEST_CASE("PcbLib: the real SOT230P700X180-4N library answers with its full geom
     CHECK(courtMax.x == Catch::Approx(4.255).margin(tol));
     CHECK(courtMin.y == Catch::Approx(-3.5).margin(tol));
     CHECK(courtMax.y == Catch::Approx(3.5).margin(tol));
+    // LIB-10: THE COUNTER-EXAMPLE that forbids "just read Mechanical 16". This
+    // library is Altium's own: its courtyard IS Mechanical 15 (and the body is
+    // on 69), so 15 wins here even though UltraLibrarian uses 16.
+    CHECK(fp->courtyardRect().layer == 71);
+    CHECK(fp->courtyardRect().rejectedLayer == 0);
 
     // The raw form of the same question: one extent per layer that carries
     // artwork. Three of them here — silkscreen 33, body 69, courtyard 71.
@@ -871,6 +1115,10 @@ TEST_CASE("PcbLib writer: a stated footprint comes back field by field with the 
     REQUIRE(back->courtyard(courtLo, courtHi));
     CHECK(courtLo.x == Catch::Approx(-0.635).margin(tol));
     CHECK(courtHi.y == Catch::Approx(1.905).margin(tol));
+    // LIB-10: and the layer is NAMED, because the format states no courtyard
+    // field and another vendor draws the same rectangle on Mechanical 16.
+    CHECK(back->courtyardRect().layer == 71);
+    CHECK(back->courtyardRect().rejectedLayer == 0);
 
     // THE FILE ON DISK, and the report that says it reads back.
     QTemporaryDir dir;

@@ -76,7 +76,8 @@ board ») : ni contour ni épaisseur n'existaient dans le modèle.
   capture BOTTOM = **342 754** ; après `PCB3D CLEAR`, **5 094** (cube de vue + axes seuls) — la vue
   s'ajoute et se retire, le document ne bouge pas.
 - **Suite** : base `origin/main` (`c80c45c`, sans affichage) **907 cas / 898 verts / 9 sautés /
-  26 814 assertions** → avec cette carte **917 / 908 / 9 / 26 999** (+10 cas, +185 assertions, 0 échec).
+  26 814 assertions** → avec cette carte **917 / 908 / 9 / 26 999** (+10 cas, +185 assertions, 0 échec) ;
+  après fusion de LIB-10 (`dd48c89`) **920 / 911 / 9 / 27 092**, 0 échec.
   `scripts/gui-smoke.sh` : **552 vérifications, ALL GREEN**. `build/debug` et `build/release`
   reconstruits ; `scripts/pcb3d-proof.sh --target release` : **35/35**.
 
@@ -94,6 +95,79 @@ board ») : ni contour ni épaisseur n'existaient dans le modèle.
   qui est prouvé, pas la fidélité d'un modèle vendeur.
 - `V3d_View::Dump` écrit un **PPM** quelle que soit l'extension : le harnais convertit en PNG (le
   fichier de preuve est bien l'image qu'on ouvre) et le nomme.
+
+## 2026-12-01 — LIB-10 : le courtyard se **lit** sur la couche où le vendeur l'a dessiné, et le rapport la nomme (carte `t_d6156248`) ✅
+
+**Mandat.** LIB-9 avait mesuré sans corriger — décision de convention, pas un bug à réparer d'office :
+chez UltraLibrarian la **Mechanical 15 porte le CORPS** et la **Mechanical 16 le COURTYARD**, alors
+que `PcbLibFootprint::courtyard()` lisait la 15 par convention. `FOOTCHECK` refusait donc deux bons
+paquets réels au titre de leur propre corps (`QFP50P2200X2200X160-144N` : 144 pastilles sur 144 hors
+du rectangle ; `524265E` : 10 sur 12). La carte fille portait quatre options chiffrées ; la décision
+prise est **C** — lire 15 **et** 16, choisir celui qui contient les pastilles, **nommer** la couche
+retenue et celle qu'un repli a écartée — la seule qui réponde juste sur les deux conventions réelles
+**et** qui rende le repli auditable.
+
+**La mesure corrige la carte, sur deux points.** Lecture directe des `.PcbLib` (extents des pistes
+par couche) et des jumeaux `.kicad_mod` (lignes `F.Fab`/`F.CrtYd`), tous réels :
+
+| Paquet | pastilles | M15 (centre de trait) | M16 | KiCad `F.Fab` | KiCad `F.CrtYd` |
+|---|---|---|---|---|---|
+| `QFP50P2200X2200X160-144N` | ±11,476 | ±10,000 (5 traits, 0,1) | ±11,725 (4 traits, 0,05) | ±10,000 | ±11,725 |
+| `524265E` | x ±21,550 · y ±3,800 | x ±20,900 · y ±2,500 | x ±22,550 · y ±4,800 | identique à M15 | identique à M16 |
+| `B2BXHAMLFSN` | x[-3,288;1,925] y[-0,788;2,325] | x[-4,950;2,450] y[-2,350;3,400] | x[-5,950;3,450] y[-3,350;4,400] | identique à M15 | identique à M16 (y retourné) |
+| `LDL1117S50R_.IntLib` / `SOT230P700X180-4N` | x ±4,005 · y ±2,765 | x ±4,255 · y ±3,500 | **absente** | — | — |
+
+1. La carte disait la Mechanical 16 « non dessinée » pour `524265E` et `B2BXHAMLFSN` : **faux**, les
+   deux la dessinent, et c'est exactement le `F.CrtYd` du jumeau KiCad. C'est ce qui rend l'option
+   cohérente : sans 16 dessinée, un repli n'aurait rien à lire.
+2. La correspondance est **exacte au centre de trait** (20,000 = `F.Fab`, 23,450 = `F.CrtYd`) ; les
+   « 20,10 / 23,50 » de la carte ajoutaient la largeur du trait. Notre `addDrawn` lit les centres de
+   trait, ce qui est aussi la convention de KiCad : rien à corriger là.
+
+**Livré.** `PcbLibCourtyard PcbLibFootprint::courtyardRect()` (`io/altium/PcbLibIo.{h,cpp}`) rend le
+rectangle **et** sa provenance : `Mechanical 15` (code 71) quand son rectangle contient les pastilles
+— la convention d'Altium lui-même — sinon `Mechanical 16` (code 72) quand c'est là que le vendeur l'a
+dessiné, `rejectedLayer` nommant alors la 15 écartée ; si aucun des deux ne contient les pastilles,
+la 15 est rendue (le défaut documenté) pour que le contrôle **échoue sur un rectangle que le vendeur
+a réellement dessiné**, jamais sur une couche choisie par nous. `courtyard()` reste l'ancienne
+réponse, réduite au rectangle. Le nom voyage : `courtyard.layer` / `courtyard.rejected_layer` dans
+le bloc (`PcbLibBlock.cpp`), `F.CrtYd`/`B.CrtYd` côté KiCad (`KicadModBlock.cpp` — le seul format qui
+ÉNONCE son courtyard), deux champs dans le modèle (`FootprintEntry::courtyardLayer`,
+`courtyardRejectedLayer`), lus par le bloc, par `index.json` et par `loadFootprint`, publiés par
+`FOOTLIB`/`FOOTPRINT`, et rendus par `FOOTCHECK` : `Mechanical 16, x[…] … read on Mechanical 16
+(Mechanical 15 does not contain the pads)`.
+
+**Preuves (BigB, 2026-12-01, `CLEARANCE 0.15`, avant = `main` `c80c45c`, après = cette carte).**
+
+| Paquet | avant | après |
+|---|---|---|
+| `QFP50P2200X2200X160-144N` | `courtyard FAIL 144 of 144 pad(s) outside the courtyard x[-10.000,10.000] …` | `courtyard pass Mechanical 16, x[-11.725,11.725] … tightest margin 0.250 mm; read on Mechanical 16 (Mechanical 15 does not contain the pads)` |
+| `524265E` | `courtyard FAIL 10 of 12 pad(s) outside … x[-20.900,20.900] …` | `courtyard pass Mechanical 16, x[-22.550,22.550] y[-4.800,4.800] … margin 1.000 mm; …` |
+| `B2BXHAMLFSN` | `courtyard pass x[…] y[…] … margin 0.525 mm` | identique, **plus** `Mechanical 15` nommée, aucun repli |
+| `LDL1117S50R_.IntLib` / `SOT230P700X180-4N` | `courtyard pass … margin 0.250 mm` (4/0/1, `ACCEPTED`) | identique, **plus** `Mechanical 15` nommée (4/0/1, `ACCEPTED`) |
+
+Le seul échec qui reste sur les trois paquets UltraLibrarian est `height` (le vendeur n'énonce aucune
+hauteur) : fait antérieur, hors périmètre de cette carte, nommé tel quel. `scripts/importlib-proof.sh`
+gagne la **section 8** (11 vérifications : les trois paquets, le repli nommé, le rectangle qui contient
+les pastilles jamais remplacé, le round-trip par notre écrivain, et l'IntLib Altium qui reste sur 15) ;
+le cycle entier rend **59 PASS / 0 FAIL — ALL CHECKS PASSED**. Suite complète :
+**910 cas / 901 verts / 9 sautés / 26 907 assertions / 0 échec** (base 907 / 898 / 9 / 26 814 :
++3 cas, +93 assertions — la règle à trois branches, les trois paquets réels, les trois formes de
+rapport et le passage par `index.json`).
+
+**Limites nommées.** Un vendeur qui dessinerait autre chose que le courtyard sur 72 serait lu comme
+un courtyard : le rapport le dit (couche + marge) mais ne peut pas le deviner — c'est le prix de
+l'option C face à l'option D (lire le jumeau KiCad, inutile pour un `.PcbLib` seul). Un `.vkd`
+antérieur n'énonce pas la couche : le rapport ne prétend alors rien. `PcbLibWriter` ne dessine aucun
+courtyard : il réécrit les traits tels quels (la 16 reste une piste sur 72), donc un export se relit
+avec la même réponse — mesuré : `EXPORTPCBLIB` puis ré-import du QFP rend encore `pass Mechanical 16`
+(marge 0,250).
+
+**Fichiers.** `core/io/altium/PcbLibIo.{h,cpp}`, `core/io/altium/PcbLibBlock.cpp`,
+`core/io/kicad/KicadModBlock.cpp`, `core/io/ComponentLibrary.cpp`, `core/pcb/FootprintLib.{h,cpp}`,
+`core/pcb/Footcheck.cpp`, `core/cmd/CommandsFootprint.cpp`, `tests/test_pcblib.cpp`,
+`tests/test_footcheck.cpp`, `tests/test_kicadmod.cpp`, `tests/test_importlib.cpp`,
+`scripts/importlib-proof.sh`, `docs/AGENT.md`, `CHANGELOG.md`.
 
 ## 2026-12-01 — LIB-9 : un trou nu n'est pas un trou plaqué — `pcb.plated` dans le modèle et dans `FOOTCHECK` (carte `t_1fe55f00`) ✅
 

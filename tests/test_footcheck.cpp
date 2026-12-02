@@ -178,6 +178,57 @@ TEST_CASE("footcheck: the shipped R_0603 passes every check that applies to it",
     CHECK(check(r, pcb::FootcheckId::Height)->verdict == pcb::FootcheckVerdict::NotJudged);
 }
 
+// LIB-10 — THE COURTYARD VERDICT NAMES THE LAYER IT WAS READ FROM. The Altium
+// format states no courtyard field: the layer is a vendor convention (Altium's
+// own libraries put it on Mechanical 15, UltraLibrarian on 16), so the report
+// says which one was read — and, when a fallback happened, which rectangle it
+// did NOT use, so a vendor's genuinely too-small courtyard cannot be silenced.
+TEST_CASE("footcheck: the courtyard verdict names the layer it was read from", "[footcheck]")
+{
+    SECTION("the layer read, and the layer a fallback rejected, are both reported")
+    {
+        pcb::FootprintDefinition d = goodDef();
+        d.entry.courtyardX = -1.5; // x[-1.5,1.5] y[-1.0,1.0]
+        d.entry.courtyardY = -1.0;
+        d.entry.courtyardOrigin = true;
+        d.entry.courtyardLayer = QStringLiteral("MECH16");
+        d.entry.courtyardRejectedLayer = QStringLiteral("MECH15");
+        const pcb::FootcheckReport r =
+            pcb::checkFootprint(d, options(), pcb::FootcheckModel{});
+        const pcb::FootcheckCheck* cy = check(r, pcb::FootcheckId::Courtyard);
+        REQUIRE(cy != nullptr);
+        CHECK(cy->verdict == pcb::FootcheckVerdict::Pass);
+        CHECK(cy->summary.startsWith(QStringLiteral("Mechanical 16, x[-1.500,1.500]")));
+        CHECK(cy->summary.contains(QStringLiteral("read on Mechanical 16 (Mechanical 15 does "
+                                                  "not contain the pads)")));
+    }
+
+    SECTION("a bag written before this card states no layer, and no layer is claimed")
+    {
+        pcb::FootprintDefinition d = goodDef();
+        const pcb::FootcheckReport r =
+            pcb::checkFootprint(d, options(), pcb::FootcheckModel{});
+        const pcb::FootcheckCheck* cy = check(r, pcb::FootcheckId::Courtyard);
+        REQUIRE(cy != nullptr);
+        CHECK(cy->summary.startsWith(QStringLiteral("3.000 x 2.000 mm")));
+        CHECK_FALSE(cy->summary.contains(QStringLiteral("Mechanical")));
+        CHECK_FALSE(cy->summary.contains(QStringLiteral("read on")));
+    }
+
+    SECTION("a refusal names the layer too")
+    {
+        pcb::FootprintDefinition d = goodDef();
+        d.entry.courtyardW = 1.0; // the pads reach ±1.25 mm
+        d.entry.courtyardLayer = QStringLiteral("MECH15");
+        const pcb::FootcheckReport r =
+            pcb::checkFootprint(d, options(), pcb::FootcheckModel{});
+        const pcb::FootcheckCheck* cy = check(r, pcb::FootcheckId::Courtyard);
+        REQUIRE(cy != nullptr);
+        CHECK(cy->verdict == pcb::FootcheckVerdict::Fail);
+        CHECK(cy->summary.contains(QStringLiteral("Mechanical 15, 1.000 x 2.000 mm")));
+    }
+}
+
 TEST_CASE("footcheck: SOT23's courtyard is exactly its pads' extent, and it passes", "[footcheck]")
 {
     const pcb::FootprintLibrary lib = pcb::scanFootprintLibrary();

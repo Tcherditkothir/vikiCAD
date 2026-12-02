@@ -199,6 +199,27 @@ struct PcbLibLayerExtent {
     int items = 0;
 };
 
+// WHERE a courtyard came from (card LIB-10). The format has no courtyard field:
+// Altium draws a rectangle on a mechanical layer, and WHICH layer is the
+// vendor's choice, not the format's. Two conventions are measured on real
+// libraries, and both must be read:
+//   * Altium's own default template draws the courtyard on Mechanical 15
+//     (code 71) and the body on Mechanical 13 — the real `LDL1117S50R_.IntLib`
+//     is exactly that (15 = x[-4.255,4.255] y[-3.5,3.5], body on 69);
+//   * UltraLibrarian draws the BODY on Mechanical 15 and the COURTYARD on
+//     Mechanical 16 (code 72) — measured on three real packages, where 15 is
+//     exactly the KiCad twin's `F.Fab` and 16 exactly its `F.CrtYd`.
+// So the rectangle is READ, not assumed: Mechanical 15 wins when it can be a
+// courtyard for this footprint (it contains the pads), Mechanical 16 is the
+// fallback when 15 is drawn but the pads fall outside it, and `rejectedLayer`
+// records that fallback so the caller can SAY which layer it did not use.
+struct PcbLibCourtyard {
+    bool found = false;
+    int layer = 0;              // 71 (Mechanical 15) or 72 (Mechanical 16)
+    Vec2d min, max;             // the rectangle read from `layer`
+    int rejectedLayer = 0;      // 0 = no fallback; else the layer tried first
+};
+
 struct PcbLibFootprint {
     QString name;         // the storage name (how a library names a pattern)
     QString statedPattern;// Parameters PATTERN (warned about when it differs)
@@ -228,10 +249,14 @@ struct PcbLibFootprint {
     // any. The honest raw form of "what is the footprint's enclosure".
     std::vector<PcbLibLayerExtent> layerExtents() const;
     // The courtyard. THE FORMAT HAS NO COURTYARD FIELD: Altium draws a rectangle
-    // on a mechanical layer, and its own default template puts it on Mechanical
-    // 15 (layer code 71) — the layer this method reads. Derived, therefore, and
-    // named: false when the footprint draws nothing there, so a caller can say
-    // "no courtyard stated" instead of getting a zero-sized one.
+    // on a mechanical layer, and the layer is the vendor's convention. This is
+    // the READ answer (card LIB-10): Mechanical 15 (code 71, Altium's own
+    // template) when it contains the pads, Mechanical 16 (code 72,
+    // UltraLibrarian's courtyard) when 15 is drawn but the pads fall outside it.
+    // False when the footprint draws nothing on either layer, so a caller can
+    // say "no courtyard stated" instead of getting a zero-sized one.
+    PcbLibCourtyard courtyardRect() const;
+    // The same answer reduced to the rectangle (`courtyardRect().found`).
     bool courtyard(Vec2d& min, Vec2d& max) const;
     // THE COPPER SIDE. The format states no per-footprint layer either: the PADS
     // state theirs (1 top, 32 bottom, 74 every copper layer) and a library

@@ -179,6 +179,15 @@ struct FootprintEntry {
     double courtyardX = 0.0;
     double courtyardY = 0.0;
     bool courtyardOrigin = false;
+    // WHERE that rectangle was READ (card LIB-10). The Altium format has no
+    // courtyard field: the layer is a vendor's convention, and two are real —
+    // Altium's own libraries draw it on Mechanical 15, UltraLibrarian draws the
+    // BODY on 15 and the courtyard on Mechanical 16. The bag names the layer
+    // ("MECH15"/"MECH16" for Altium, "F.CrtYd"/"B.CrtYd" for KiCad) and stays
+    // empty when the block states none; `courtyardRejectedLayer` names the layer
+    // a fallback did NOT use, so a report can say so instead of hiding the swap.
+    QString courtyardLayer;
+    QString courtyardRejectedLayer;
     int referenceLayer = 0;    // Altium copper layer the part is drawn for
     QString symbol;            // TRIO: the symbol, by canonical name
     QString model3d;           // TRIO: the 3D model, by canonical name

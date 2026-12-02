@@ -168,6 +168,11 @@ bool footprintMeta(const QJsonObject& blockMeta, FootprintEntry& out, QString* e
             out.courtyardY = cy.value(QStringLiteral("y")).toDouble();
             out.courtyardOrigin = true;
         }
+        // LIB-10: WHICH layer the rectangle was read from, and which one a
+        // fallback rejected. Absent in a bag written before this card — the
+        // strings stay empty and no report pretends to know.
+        out.courtyardLayer = cy.value(QStringLiteral("layer")).toString();
+        out.courtyardRejectedLayer = cy.value(QStringLiteral("rejected_layer")).toString();
     }
     // The 3D model is OPTIONAL: a bag that states none reads as "no model", not
     // as an error (most libraries have none, and a footprint without a body is
@@ -407,6 +412,11 @@ FootprintLibrary scanFootprintLibrary(const QStringList& roots)
                             e.courtyardY = cy.value(QStringLiteral("y")).toDouble();
                             e.courtyardOrigin = true;
                         }
+                        // LIB-10: the layer the rectangle was read from travels
+                        // through index.json exactly as the block states it.
+                        e.courtyardLayer = cy.value(QStringLiteral("layer")).toString();
+                        e.courtyardRejectedLayer =
+                            cy.value(QStringLiteral("rejected_layer")).toString();
                     }
                     for (const QJsonValue& t : o.value(QStringLiteral("tags")).toArray())
                         e.tags << t.toString();
@@ -516,6 +526,10 @@ FootprintDefinition loadFootprint(const FootprintEntry& entry)
             def.entry.courtyardY = fromBlock.courtyardY;
             def.entry.courtyardOrigin = true;
         }
+        if (def.entry.courtyardLayer.isEmpty())
+            def.entry.courtyardLayer = fromBlock.courtyardLayer;
+        if (def.entry.courtyardRejectedLayer.isEmpty())
+            def.entry.courtyardRejectedLayer = fromBlock.courtyardRejectedLayer;
         if (def.entry.prefix.isEmpty())
             def.entry.prefix = fromBlock.prefix;
         if (def.entry.symbol.isEmpty())
