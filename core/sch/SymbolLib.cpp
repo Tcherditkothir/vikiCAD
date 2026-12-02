@@ -97,6 +97,10 @@ QString pinRoleName(PinRole role)
         return QStringLiteral("passive");
     case PinRole::Power:
         return QStringLiteral("power");
+    case PinRole::OpenCollector:
+        return QStringLiteral("open_collector");
+    case PinRole::OpenEmitter:
+        return QStringLiteral("open_emitter");
     }
     return QStringLiteral("passive");
 }
@@ -116,6 +120,10 @@ bool pinRoleFromName(const QString& name, PinRole* out)
         *out = PinRole::Passive;
     else if (n == QLatin1String("POWER") || n == QLatin1String("PWR"))
         *out = PinRole::Power;
+    else if (n == QLatin1String("OPEN_COLLECTOR") || n == QLatin1String("OPENCOLLECTOR"))
+        *out = PinRole::OpenCollector;
+    else if (n == QLatin1String("OPEN_EMITTER") || n == QLatin1String("OPENEMITTER"))
+        *out = PinRole::OpenEmitter;
     else
         return false;
     return true;
@@ -243,6 +251,7 @@ SymbolLibrary scanSymbolLibrary(const QStringList& roots)
                     e.description = o.value(QStringLiteral("description")).toString();
                     e.prefix = o.value(QStringLiteral("prefix")).toString(QStringLiteral("U"));
                     e.value = o.value(QStringLiteral("value")).toString();
+                    e.footprint = o.value(QStringLiteral("footprint")).toString();
                     for (const QJsonValue& t : o.value(QStringLiteral("tags")).toArray())
                         e.tags << t.toString();
                     if (!e.file.isEmpty() && !QFileInfo(e.file).isAbsolute())
@@ -279,6 +288,9 @@ SymbolLibrary scanSymbolLibrary(const QStringList& roots)
                 e.file = file;
                 e.prefix = prefixFromDesignator(attDefDefault(*def, QStringLiteral("DESIGNATOR")));
                 e.value = attDefDefault(*def, QStringLiteral("VALUE"));
+                // The trio link lives in the block, not in the index: a symbol
+                // dropped into the folder by hand still knows its footprint.
+                e.footprint = attDefDefault(*def, QStringLiteral("FOOTPRINT"));
                 fromRoot.push_back(std::move(e));
             }
         }
@@ -289,6 +301,16 @@ SymbolLibrary scanSymbolLibrary(const QStringList& roots)
                 lib.warnings.append(QStringLiteral("symbol '%1' shadowed: %2 wins over %3")
                                         .arg(e.name, it->second, e.file));
                 continue;
+            }
+            // The index is metadata and an accelerator, and an index written
+            // before the trio field existed states no footprint: read the block
+            // rather than publish an empty link for a symbol that has one.
+            if (e.footprint.isEmpty()) {
+                QString readError;
+                if (std::unique_ptr<Document> doc = NativeStore::load(e.file, readError)) {
+                    if (const BlockDef* def = doc->blockByName(e.name))
+                        e.footprint = attDefDefault(*def, QStringLiteral("FOOTPRINT"));
+                }
             }
             seen.emplace(e.name, e.file);
             if (e.description.isEmpty())
@@ -463,6 +485,12 @@ QString symbolInfoText(const SymbolDefinition& def)
                .arg(def.entry.file, coord(def.basePoint))
                .arg(def.pins.size())
                .arg(def.entry.prefix, def.entry.value);
+    // THE TRIO LINK, printed where a human looks for it: the symbol names the
+    // footprint it belongs with, by the name the footprint library answers to.
+    out << (def.entry.footprint.isEmpty()
+                ? QStringLiteral("trio: no footprint named (the block states no FOOTPRINT "
+                                 "AttDef)")
+                : QStringLiteral("trio: footprint \"%1\"").arg(def.entry.footprint));
     for (const SymbolPin& p : def.pins)
         out << QStringLiteral("  pin %1 name=\"%2\" role=%3 loc=%4 dir=%5 len=%6 tip=%7")
                    .arg(p.number, p.name, pinRoleName(p.role), coord(p.location))

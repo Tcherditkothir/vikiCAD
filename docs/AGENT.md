@@ -1237,6 +1237,91 @@ EXPORTKICADMOD: /tmp/lib/R_0603.kicad_mod — 2 pad(s), 5 graphic(s), 0 text(s),
   pastille par pastille avec la réémission de KiCad donne **8/8, écart 0,000000000 mm** ; idem pour
   `R_0603` (2/2) et `SOT23` (3/3) écrits par `EXPORTKICADMOD`.
 
+### LIB-4b — la bibliothèque de SYMBOLES : `.SchLib` et `.kicad_sym`, lus ET écrits
+
+Le trou du plan : l'empreinte et le 3D étaient couverts, le **symbole** ne l'était pas — alors qu'un
+composant est un trio (symbole + empreinte + modèle 3D) et qu'une archive UltraLibrarian/SnapEDA
+livre exactement les deux formats du symbole à côté de ceux de l'empreinte. Quatre verbes, dans le
+`CommandProcessor` unique (CLI, IPC, GUI), et le même contrat que les passerelles d'empreinte :
+
+```sh
+IMPORTSCHLIB f.SchLib [dossier]     # Altium : lire (et écrire les .vkd natifs, un par symbole)
+IMPORTKICADSYM f.kicad_sym [dossier] # KiCad : idem
+EXPORTSCHLIB out.SchLib [nom …]     # nos blocs → une bibliothèque Altium (ou un dossier)
+EXPORTKICADSYM out.kicad_sym [nom …] # nos blocs → une bibliothèque KiCad (ou un dossier)
+```
+
+```
+$ vikicad-cli new --exec "IMPORTSCHLIB ~/computer/schlib-ref/STM32H723ZGT6.SchLib /tmp/lib"
+Altium symbol library — 1 symbol(s), 159 record(s), version 5.0
+  symbol STM32H723ZGT6 — 144 pin(s), 1 shape(s), designator 'B?', footprint 'QFP50P2200X2200X160-144N'
+  STM32H723ZGT6: 144 pin(s), 1 shape(s), footprint '…', pins digest 9184502e94d4
+    trio: footprint 'QFP50P2200X2200X160-144N' is not yet in the footprint library
+  wrote /tmp/lib/STM32H723ZGT6.vkd — 149 entity/ies, 144 pin(s), digest 9184502e94d4 (same before and after the write)
+
+$ vikicad-cli new --exec "EXPORTSCHLIB /tmp/out/STM32.SchLib STM32H723ZGT6"
+EXPORTSCHLIB: /tmp/out/STM32.SchLib — 1 symbol(s), 144 pin(s), 2 shape(s), 11264 byte(s),
+              read back identical, byte fixed point
+```
+
+- **Deux trames dans un même flux.** Un `.SchLib` est le conteneur OLE2 du `.SchDoc`, mais chaque
+  record est `u32 en-tête + payload` dont les **24 bits bas sont la longueur** et **l'octet haut le
+  format** (0 = texte `|CLÉ=VALEUR|`, 1 = binaire). Lire l'en-tête comme une longueur simple — ce
+  que le lecteur `.SchDoc` fait, à juste titre, pour des records texte — transforme la **première
+  broche** en record de 16 Mo. Mesuré sur les 52 `.SchLib` du corpus (162 symboles, 2 332 broches) :
+  cette trame consomme chaque flux exactement, 0 trame cassée.
+- **Une broche est le seul record binaire** : `u8 code = 0x02`, index de propriétaire, id de partie,
+  mode d'affichage, quatre codes IEEE, une chaîne Pascal de description, type formel, **type
+  électrique 0..7**, conglomérat (orientation 0..3, caché, nom affiché, numéro affiché), longueur et
+  position en `i16` (1/100 pouce), couleur, puis cinq chaînes Pascal (nom, désignateur, deux
+  identifiants d'échange, valeur par défaut). Le type électrique a **huit** valeurs, pas six :
+  `sch.elec` porte donc aussi `open_collector` et `open_emitter` (le corpus en contient 7 et 9) —
+  les replier sur `output` rendrait le round-trip menteur.
+- **Un `.SchLib` = un stockage par symbole** (`<LIBREFERENCE>/Data`), et l'en-tête est un **index** :
+  `COMPCOUNT`, `LIBREF0..`, `COMPDESCR0..`, `PARTCOUNT0..`, plus la table de polices `SIZE1..SIZE7`
+  (un texte n'énonce qu'un `FONTID`). Les clés d'en-tête **ne sont pas à casse fixe** d'un writer
+  Altium à l'autre (`COMPCOUNT` en 5.0, `CompCount` en 5.3) : toute lecture de propriété se fait en
+  majuscules, sinon une bibliothèque parfaitement saine répond « pas de COMPCOUNT ».
+- **Refus nommés** : en-tête qui n'est pas une bibliothèque de symboles (un `.SchDoc` est refusé en
+  le disant, et renvoyé vers le lecteur de feuilles) ; **version non couverte** (seule la 5.x est
+  mesurée — une 6.0 est refusée, pas devinée) ; `COMPCOUNT` absent ; code binaire ≠ 0x02 ; type
+  électrique hors 0..7 ; trame qui ne consomme pas son flux ; nom de symbole > 31 caractères (la
+  limite d'un nom de stockage MS-CFB).
+- **Lus et NON modélisés, nommés** : les flux annexes facultatifs (`PinPackageLength`,
+  `PinSymbolLineWidth`, `PinTextData`, `PinFrac`, `PinDesc`, `PinMiscData`, `PinWideText`,
+  `PinPropagationDelay`, `PinFunctionData`) sont comptés et listés ; une image (`RECORD=30`) et les
+  records de harnais sont sautés par type. Le `.vkd` écrit ne les recrée pas : Altium les dérive.
+- **KiCad** : `(kicad_symbol_lib (version N) …)`, un fichier = **plusieurs** symboles, sous-symboles
+  `<NOM>_<unité>_<style>` (l'unité 0 est commune). Repère **Y vers le haut**, comme le document :
+  rien n'est retourné ici (contrairement à `.kicad_mod`). Version inconnue (connues : 20211014,
+  20220914, 20231120, 20241209) = refus nommé ; `(extends "X")` dont la base manque = refus nommé
+  (un symbole dérivé lu seul perdrait toutes ses broches).
+- **La broche s'énonce à l'envers** : Altium donne l'extrémité **corporelle** et la direction qui
+  s'en éloigne, KiCad l'extrémité **électrique** et l'angle qui va **vers** le corps. Le pont
+  inverse les deux, et la preuve est un même composant lu par les deux chemins : **144/144 broches,
+  mêmes numéros, mêmes noms, mêmes directions, écart de position 0,000000 mm** — et le **même digest
+  de table de broches** (`9184502e94d4`).
+- **Le trio** : le champ `FOOTPRINT` du symbole (`RECORD=45 MODELTYPE=PCBLIB`, propriété
+  `"Footprint"` côté KiCad) atterrit dans l'`ATTDEF FOOTPRINT` du bloc **et** dans `meta.symbol`, donc
+  `SYMBLIB` l'affiche et `SYMBLIB JSON` le publie avec `footprintInLibrary` (le nom existe-t-il dans
+  la bibliothèque d'empreintes ?). Mesuré : le `.SchLib` et le `.kicad_sym` de la même archive
+  annoncent `QFP50P2200X2200X160-144N`, et l'index d'empreintes bâti depuis le `.kicad_mod` de la
+  même archive répond `true`.
+- **L'écrivain est l'inverse du lecteur** : les octets sont relus avant d'être écrits, chaque symbole
+  doit revenir identique (le refus dit **quel champ** a bougé), et réécrire cette lecture redonne les
+  mêmes octets (`byte fixed point`). Ce que le FORMAT ne peut pas énoncer est **légalisé puis dit** :
+  une taille de texte native de 0,900 mm devient 0,889 mm (un `SIZE_n` est un entier de 1/100
+  pouce × 0,875) et le rapport le nomme. Ce que le BLOC ne peut pas porter (rectangle, arc
+  elliptique, Bézier, tarte) est porté en géométrie approchée **et nommé** — le round-trip par le
+  format reste exact, celui par le bloc ne l'est pas et le dit.
+- **Juges tiers** : `altium_monkey` (implémentation Python indépendante) lit le `.SchLib` que nous
+  écrivons et y trouve 1 symbole, 144 broches, la broche 1 = `PE2` et l'implémentation
+  `QFP50P2200X2200X160-144N` (PCBLIB) ; `kicad-cli 9.0.8` fait `sym upgrade --force` de notre
+  `.kicad_sym` (144 broches conservées) et le trace en SVG (618 Ko).
+- **Aucun schéma n'est modifié** : les quatre verbes ne prennent **aucun `Document`** — ils lisent un
+  fichier et écrivent un fichier nouveau. Le test le vérifie sur la feuille de référence (compteurs
+  du document identiques avant/après une passe de lecture de toute la bibliothèque).
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :
