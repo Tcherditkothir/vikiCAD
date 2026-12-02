@@ -58,6 +58,17 @@ public:
     // command bar). false = refused or failed.
     bool openPaths(const QStringList& paths, bool interactive = false);
 
+protected:
+    // t_59a9787d — Lex: « le drag-drop en sch… ça marche juste pas ». Qt was
+    // never ASKED to take a drop (no setAcceptDrops anywhere), so nothing
+    // happened for ANY format. The window now accepts local-file URLs and hands
+    // them to the same dispatch File>Open uses. The gate is the extension table
+    // of loadFile(): a payload with nothing openable is IGNORED (the drag cursor
+    // says "no") instead of silently doing nothing after the release.
+    void dragEnterEvent(QDragEnterEvent* event) override;
+    void dragMoveEvent(QDragMoveEvent* event) override;
+    void dropEvent(QDropEvent* event) override;
+
 private slots:
     void onCommandEntered(const QString& line);
     void onInteraction();
@@ -95,6 +106,17 @@ private:
     // generic "could not open" line, so a headless caller reads the SAME
     // reason the command bar shows. Cleared on every loadFile().
     QString m_lastOpenError;
+    // t_59a9787d — the last "drop: N fichier(s) → …" line, verbatim. The command
+    // bar shows it and the IPC "drop" reply carries the SAME text, so a headless
+    // harness reads what a user would read instead of inferring it.
+    QString m_lastDropMessage;
+    // t_59a9787d — ONE funnel for a dropped path list, shared by dropEvent() and
+    // the IPC "drop" verb (so an agent proves with a verb what a mouse does).
+    // A SINGLE file that is the OTHER side of the open document opens the
+    // companion pane; anything else REPLACES the document through openPaths(),
+    // behind the unsaved-changes guard File>Open uses (interactive=false never
+    // prompts: it REFUSES and says why). Always leaves a "drop: …" line.
+    bool dropPaths(const QStringList& paths, bool interactive);
     // additive, shared by the menu action (multi-select loop) and IPC
     // "insertstep"; refreshView=false skips the 3D/assembly-panel refresh so
     // a multi-file batch can do it once at the end instead of per file.
@@ -149,6 +171,11 @@ private:
     // core/pcb/CrossSelect — this half only shows it.
     class LinkBridge; // LinkHook: what the commands ask the view to display
     bool openCompanion(const QString& path, QString& error);
+    // The tail of openCompanion(): adopt an ALREADY-READ document as the other
+    // side. Split out so a drop can learn one file's side without reading it
+    // twice (a 100 MB board must not be parsed just to be thrown away).
+    bool adoptCompanion(std::unique_ptr<Document> doc, const QString& path,
+                        QString& error);
     void closeCompanion();
     // The ONE funnel: an ordered designator selection, mirrored into both views.
     void applyCrossSelection(const QStringList& refs);

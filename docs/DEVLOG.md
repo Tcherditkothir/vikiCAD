@@ -4,6 +4,76 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-02 — GUI : le glisser-déposer d'un fichier sur la fenêtre (schéma, PCB, `.vkd`, DXF, STEP, kit Gerber) (carte `t_59a9787d`) ✅
+
+**Mandat.** Lex : « le drag-drop en sch… ça marche juste pas ». Constat mesuré : `grep -rn
+"setAcceptDrops|dropEvent|dragEnterEvent|QDropEvent" gui/ core/` → **0 résultat**. Qt n'était jamais mis
+en position d'accepter un dépôt, donc **aucun** format ne marchait — pas seulement le schéma, et pas un
+bug de sélection : il n'y avait pas de code du tout.
+
+**Livré.**
+
+- **`setAcceptDrops(true)`** sur `MainWindow` + `dragEnterEvent` / `dragMoveEvent` / `dropEvent`. La
+  **porte** du drag est la table d'extensions de `loadFile()` (`.vkd .dxf .dwg .step .stp .igs .iges
+  .stl .brd .sch .lbr .pcbdoc .schdoc`, les sorties fab `.gtl … .tap`, un dossier = kit) plus le sniff de
+  contenu (`looksLikeGerberOrExcellon`) qui attrape un Gerber renommé. Un payload **sans rien d'ouvrable
+  est ignoré** (le curseur dit « non ») au lieu de promettre un chargement qui finirait en « unsupported
+  file type ».
+- **`dropPaths(QStringList, interactive)`** : le **seul** entonnoir, appelé par `dropEvent` **et** par le
+  nouveau verbe IPC **`drop`** (`connect drop PATH...`), donc un agent prouve sans souris ce qu'un geste
+  fait. Règle du compagnon : **un seul** fichier dont le côté (`pcb::sideOf`, lu sur les tags `sch.*`/
+  `pcb.*`) est **l'opposé** du document ouvert ouvre le **panneau compagnon** au lieu de remplacer la
+  planche ; tout le reste **remplace** le document via `openPaths()` derrière la garde
+  `maybeSaveBeforeDiscard` déjà en place. Le fichier n'est lu qu'**une fois** : `adoptCompanion()` a été
+  extrait d'`openCompanion()` pour adopter un document déjà lu (une planche de 100 Mo ne se parse pas
+  deux fois pour être jetée).
+- **Retour toujours visible** : `drop: N fichier(s) → …`, `→ refusé — <raison>` ou `→ annulé — …` dans
+  la barre de commandes, et le **même texte** dans le champ `message` de la réponse IPC. En IPC, un
+  document modifié est **refusé avec sa raison**, jamais un dialogue (règle déjà posée pour `open`).
+- **Harnais de test GUI** : les sources de `gui/` passent dans une bibliothèque statique **`vikicad_gui`**
+  (`vikicad` = `main.cpp` + la lib, une seule définition de la fenêtre), et `tests/gui/test_drop.cpp`
+  (Qt6::Test, QPA `offscreen`) construit la **vraie** fenêtre et poste de vrais `QDragEnterEvent`/
+  `QDropEvent` avec des URLs locales : feuille sur planche → compagnon ; `.vkd` → remplacement ; 3 Gerber
+  → **un** document 3 couches ; fichier inouvrable → refus à la porte **et** raison nommée sur un payload
+  mixte ; plus le verbe IPC `drop`. `ctest` le ramasse (`vikicad-gui-tests`, test n° 929). Si Qt6Test
+  manque, le test est sauté avec un avertissement — un module de test absent ne casse pas le produit.
+- **`docs/AGENT.md`** : le verbe `drop` dans la table des méthodes (règle du compagnon, garde, champ
+  `message`) et une ligne « Drag a file … from the file manager » dans le tableau des jumeaux headless.
+
+**Pièges mesurés, et ce qu'ils ont changé.**
+
+- **Un `QDropEvent` posté sans le `DragEnter` qui le précède n'arrive jamais au widget** — mesuré : les
+  trois cas qui n'envoyaient que le `Drop` échouaient sur `drop.isAccepted()`, celui qui envoyait
+  `DragEnter` puis `Drop` passait. La cause est dans Qt 6.10 (`qwidgetwindow.cpp`, lu) :
+  `handleDropEvent` ignore le dépôt quand `m_dragTarget` est nul, et `m_dragTarget` n'est posé que par
+  `handleDragEnterEvent`. Un harnais de drop doit donc rejouer les **deux moitiés** du geste — c'est
+  aussi ce que fait un vrai glisser.
+- **La fenêtre n'a pas besoin d'un `setAcceptDrops` par enfant** : `findDnDTarget()` (même fichier)
+  remonte du widget sous le curseur jusqu'au premier ancêtre qui accepte — un dépôt sur le canevas, un
+  panneau ou la barre d'état arrive donc à `MainWindow`.
+- **La règle du compagnon force une lecture avant de décider** : savoir si le fichier déposé est « l'autre
+  côté » demande de l'avoir lu. Sans le découpage d'`adoptCompanion()`, ou bien on lisait deux fois, ou
+  bien on remplaçait le document avant de savoir qu'il fallait l'ouvrir à côté. Le compagnon garde sa
+  règle existante (même côté refusé, côté `None` refusé) : un `.vkd` de dessin déposé remplace, il
+  n'ouvre pas un panneau.
+- **Un document importé est « modifié » par construction** (`markNeverSaved`) : la preuve IPC ouvre donc
+  un `.vkd` avant les dépôts de remplacement — et le refus sur le kit fraîchement importé
+  (`the open document has unsaved changes`) est précisément la garde qui fonctionne, pas un défaut.
+
+**Preuve.** `vikicad-gui-tests` : **7 passés / 0 échec** (init + 5 cas + cleanup, 561 ms). Suite cœur :
+**928 cas · 919 verts · 9 sautés · 27 545 assertions · 0 échec, rc=0** — identique à la baseline, le
+split CMake ne casse rien. `scripts/gui-drop-proof.sh` (Xvfb 1600×1000, socket privé, PID de l'unité
+vérifié) : **18 pass / 0 fail** — planche `.vkd` réelle (1519 entités) ouverte, `drop` du vrai
+`S5M0PCBA1.SchDoc` → `mode.companion{open:true, side:"sheet", path:…}` et titre `VikiCAD — PCB —
+board.vkd` lu dans X ; `drop` d'un `.vkd` → `mode.doc=drawing` + titre `VikiCAD — DESSIN —
+drawing.vkd` ; `drop` de `GTL+GBL+GTS` réels → `query layers = 3` et `Gerber kit: 3 file(s)` ; `.xyz` →
+erreur nommée + ligne `refusé` ; document modifié → `annulé — modifications non enregistrées` et le kit
+reste ouvert (3 couches). Capture `~/computer/captures/gui-drop/companion-two-panes.png`
+(sha256 `021c2630…c2efc8fd`) : les deux panneaux côte à côte et la ligne `drop: 1 fichier → compagnon
+(sheet) — S5M0PCBA1.SchDoc` dans la barre de commandes. `scripts/gui-smoke.sh` : **ALL GREEN, 561
+vérifications** — la fenêtre lancée reste celle d'avant le split.
+
+
 ## 2026-12-02 — GUI : le chip de mode (2D / SCHÉMA / PCB / 3D) et la navigation entre les vues (carte `t_dbb9537f`) ✅
 
 **Mandat.** Lex : « je ne vois pas comment savoir dans quel mode je suis (2D, schéma, PCB, 3D), ni
