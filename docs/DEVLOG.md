@@ -103,6 +103,9 @@ FOOTPRINT3D SOT230P700X180-4N: model '3d/SOT230P700X180-4N_step_temp.STEP' (pcbl
 `tests/CMakeLists.txt`, `tools/footprints-gen.cpp`, `share/footprints/index.json`, `docs/AGENT.md`,
 `CHANGELOG.md`.
 
+**Livré sur `origin/main`** : commit `065456c` (code + tests), `c2e3099` (ce journal), fusion
+`890f5c0` — l'arbre fusionné est **identique** à l'arbre testé (`f9c5e79c`), vérifié avant le push.
+
 ---
 
 ## 2026-12-01 — LIB-4b : la bibliothèque de SYMBOLES, `.SchLib` et `.kicad_sym` lus ET écrits (carte `t_14e71310`) ✅
