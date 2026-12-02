@@ -142,6 +142,7 @@ add_library(vikicore STATIC
     io/EagleImporter.cpp
     io/SchDocIo.cpp
     io/KicadSchIo.cpp
+    io/SexpRead.cpp
     io/PcbDocIo.cpp
     io/PcbDocPadStack.cpp
     io/PcbDocWriter.cpp
@@ -150,6 +151,9 @@ add_library(vikicore STATIC
     io/altium/PcbLibIo.cpp
     io/altium/PcbLibBlock.cpp
     io/altium/PcbLibWriter.cpp
+    io/kicad/KicadModIo.cpp
+    io/kicad/KicadModBlock.cpp
+    io/kicad/KicadModWriter.cpp
     io/GerberWriter.cpp
     io/ExcellonIo.cpp
     io/ExcellonWriter.cpp
