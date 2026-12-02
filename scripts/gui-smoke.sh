@@ -319,6 +319,22 @@ else
         "missing '$missing_docks' from '$observed_docks'"
 fi
 
+# t_dbb9537f — the MODE CHIP. Lex: "I can't tell which mode I am in". The window
+# now says it three times (chip, title, canvas caption) and `query ui` publishes
+# the same word, so the standing harness pins it here: a fresh document is a
+# DRAWING on the 2D canvas, and the chip is a real widget with a rect (a driver
+# can click it — a shortcut never fires under a WM-less Xvfb).
+assert_eq "ui: mode.doc on a fresh document" "drawing" \
+    "$(jget "$ui_json" "d['result']['mode']['doc']")"
+assert_eq "ui: mode.label names the drawing" "DESSIN" \
+    "$(jget "$ui_json" "d['result']['mode']['label']")"
+assert_eq "ui: mode.view is the 2D canvas" "2d" \
+    "$(jget "$ui_json" "d['result']['mode']['view']")"
+assert_eq "ui: mode.companion is closed" "False" \
+    "$(jget "$ui_json" "d['result']['mode']['companion']['open']")"
+assert_ge "ui: the mode chip has a clickable rect" \
+    "$(jget "$ui_json" "d['result']['modeChipRect']['w']")" 30
+
 # --- 2D phase ---------------------------------------------------------------
 assert_eq "2d: fresh document empty" 0 "$(count)"
 
@@ -374,6 +390,12 @@ assert_eq "inspect: Edges scope lists no faces" 0 "$(jget "$out" \
 
 out="$(rpc view3d on)"
 assert_eq "3d: view3d on" True "$(jget "$out" "d['result'].get('is3d')")"
+# t_dbb9537f — `view` is read from the PANE STACK, and the label composes it:
+# this document is a solids drawing, so the chip reads "3D — DESSIN".
+assert_eq "3d: mode.view follows the pane" "3d" \
+    "$(jget "$(rpc query ui)" "d['result']['mode']['view']")"
+assert_eq "3d: mode.label composes the pane" "3D — DESSIN" \
+    "$(jget "$(rpc query ui)" "d['result']['mode']['label']")"
 
 shot "3d: screenshot A (box)" "$TMP/a.png"
 
@@ -1756,6 +1778,13 @@ if [[ -f "$PCBA" ]] && command -v xdotool >/dev/null 2>&1; then
     out="$(rpc open "$PCBA")"
     assert_eq "pcb2: open S5M0PCBA1 (IPC)" True "$(jget "$out" "d['result'].get('ok')")"
     assert_eq "pcb2: 1519 objects on the board" 1519 "$(count)"
+    # t_dbb9537f — a BOARD announces itself as PCB (the chip, the title and the
+    # canvas caption read the same pure function), and adopting a board comes back
+    # to the 2D canvas even if the previous document was left in 3D.
+    assert_eq "pcb2: mode.doc names the board" "pcb" \
+        "$(jget "$(rpc query ui)" "d['result']['mode']['doc']")"
+    assert_eq "pcb2: mode.label says PCB on the 2D canvas" "PCB" \
+        "$(jget "$(rpc query ui)" "d['result']['mode']['label']")"
     gexec "pcb2: ZOOM E frames the board" "ZOOM E"
 
     # The filter entry is a real widget: empty, and maskless, on arrival.

@@ -55,7 +55,9 @@ population plus grande — le cas `[mode]` en compte 13 à lui seul). `scripts/g
 planche `.vkd`, feuille `.SchDoc`, dessin `.dxf` et planche en 3D, **titres lus dans X** pour les quatre,
 retour 3D → 2D, chip **cliqué**, captures `statusbar.png` (chip `PCB ▾` avant SNAP, POLAR/3D/mm visibles)
 et `mode-menu-crop.png` (le menu : `✓ 2D`, `3D`, `Ouvrir l'autre côté du lien…`, `Fermer le panneau
-compagnon` grisé). `scripts/gui-smoke.sh` : voir le résultat de la carte.
+compagnon` grisé). `scripts/gui-smoke.sh` : **ALL GREEN, 561 vérifications** (552 + les **9** du chip
+ajoutées au harnais permanent — `mode.doc/label/view/companion` sur le document neuf, sur la planche
+S5M0PCBA1 et après `view3d on`, plus le rectangle cliquable du chip).
 
 **Fichiers.** `core/pcb/CrossSelect.{h,cpp}` · `core/cmd/Keymap.cpp` · `core/cmd/CommandsKeys.cpp`
 (le rapport `KEYS` distingue « installé par la fenêtre » de « nourri au geste ») · `gui/MainWindow.{h,cpp}` ·
