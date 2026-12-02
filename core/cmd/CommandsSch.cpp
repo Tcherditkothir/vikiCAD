@@ -197,6 +197,8 @@ void registerSchCommands(CommandProcessor& p)
     // S3.4 — SHEET, SHEETENTRY, SHEETINFO (CommandsHierarchy.cpp).
     registerHierarchyCommands(p);
     registerSchGatewayCommands(p);
+    // LIB-4b — the symbol library gateways (.SchLib / .kicad_sym, both ways).
+    registerSymbolGatewayCommands(p);
 }
 
 } // namespace viki

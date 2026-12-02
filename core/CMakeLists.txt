@@ -85,6 +85,7 @@ add_library(vikicore STATIC
     sch/Props.cpp
     cmd/CommandsWiring.cpp
     cmd/CommandsSymbol.cpp
+    cmd/CommandsSymbolGateways.cpp
     cmd/CommandsSchProps.cpp
     pcb/Connectivity.cpp
     pcb/Ratsnest.cpp
@@ -151,6 +152,9 @@ add_library(vikicore STATIC
     io/altium/PcbLibIo.cpp
     io/altium/PcbLibBlock.cpp
     io/altium/PcbLibWriter.cpp
+    io/SymbolBridge.cpp
+    io/altium/SchLibIo.cpp
+    io/kicad/KicadSymIo.cpp
     io/kicad/KicadModIo.cpp
     io/kicad/KicadModBlock.cpp
     io/kicad/KicadModWriter.cpp

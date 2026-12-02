@@ -5,6 +5,7 @@
 #include <QJsonObject>
 #include <QStringList>
 
+#include "pcb/FootprintLib.h"
 #include "sch/SymbolLib.h"
 
 // S3.1 — SYMBOL (insert a library symbol) and SYMBLIB (list / inspect the
@@ -170,6 +171,12 @@ public:
 
         const sch::SymbolLibrary lib = sch::scanSymbolLibrary();
         if (json) {
+            // THE TRIO, PUBLISHED. A symbol names its footprint by the same
+            // canonical name the footprint library answers to, so the machine
+            // twin of SYMBLIB states both the link and whether the other half
+            // is actually installed — a link that resolves is worth more than
+            // a name that merely exists.
+            const pcb::FootprintLibrary fpLib = pcb::scanFootprintLibrary();
             QJsonObject root;
             root.insert(QStringLiteral("units"), QStringLiteral("mm"));
             QJsonArray roots;
@@ -217,6 +224,10 @@ public:
                 o.insert(QStringLiteral("value"), e->value);
                 o.insert(QStringLiteral("base"), QJsonArray{def.basePoint.x, def.basePoint.y});
                 o.insert(QStringLiteral("pins"), pinsJson(def.pins));
+                o.insert(QStringLiteral("footprint"), e->footprint);
+                o.insert(QStringLiteral("footprintInLibrary"),
+                         !e->footprint.isEmpty()
+                             && pcb::findFootprint(fpLib, e->footprint) != nullptr);
                 root.insert(QStringLiteral("symbol"), o);
             } else {
                 QJsonArray arr;
@@ -229,6 +240,10 @@ public:
                     o.insert(QStringLiteral("value"), e.value);
                     const sch::SymbolDefinition def = sch::loadSymbol(e);
                     o.insert(QStringLiteral("pins"), pinsJson(def.pins));
+                    o.insert(QStringLiteral("footprint"), e.footprint);
+                    o.insert(QStringLiteral("footprintInLibrary"),
+                             !e.footprint.isEmpty()
+                                 && pcb::findFootprint(fpLib, e.footprint) != nullptr);
                     arr.append(o);
                 }
                 root.insert(QStringLiteral("symbols"), arr);

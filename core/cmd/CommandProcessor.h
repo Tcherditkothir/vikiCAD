@@ -129,6 +129,9 @@ void registerSchPropsCommands(CommandProcessor& processor);
 void registerHierarchyCommands(CommandProcessor& processor);
 // S4 — schematic gateways (EXPORTNET, SCHPLOT).
 void registerSchGatewayCommands(CommandProcessor& processor);
+// LIB-4b — symbol library gateways (IMPORTSCHLIB, IMPORTKICADSYM,
+// EXPORTSCHLIB, EXPORTKICADSYM).
+void registerSymbolGatewayCommands(CommandProcessor& processor);
 void registerPcbCommands(CommandProcessor& processor);
 // A2 — EXPORTPCBDOC: rewrite the Altium board the document came from, carrying
 // the edits (io/PcbDocWriter.h).

@@ -41,7 +41,13 @@ namespace sch {
 
 // Electrical role of a pin, as carried by `sch.elec`. `tristate` is spelled
 // "tri-state" in Altium exports; both spellings are accepted on read.
-enum class PinRole { Input, Output, Bidir, TriState, Passive, Power };
+//
+// The list is EIGHT values, not six: open collector and open emitter exist in
+// Altium (`ELECTRICAL` 3 and 6) and in KiCad (`open_collector`,
+// `open_emitter`), and the reference corpus carries 7 open-collector pins. A
+// six-value vocabulary would have to collapse them into "output" and the round
+// trip could no longer give back the type it was handed (LIB-4b).
+enum class PinRole { Input, Output, Bidir, TriState, Passive, Power, OpenCollector, OpenEmitter };
 
 QString pinRoleName(PinRole role);                       // "bidir", "tristate"
 bool pinRoleFromName(const QString& name, PinRole* out); // accepts "tri-state"
@@ -66,6 +72,13 @@ struct SymbolEntry {
     QString prefix = QStringLiteral("U"); // default designator prefix
     QString value;       // default value shown on insert
     QStringList tags;    // free labels ("power", "connector", ...)
+    // THE TRIO LINK: the footprint this symbol belongs with, BY CANONICAL NAME
+    // — the name the footprint library answers to (pcb/FootprintLib.h), never a
+    // path. It comes from the symbol block's FOOTPRINT AttDef (the same field
+    // an Altium `.SchLib` states through RECORD=45 MODELTYPE=PCBLIB, and a
+    // KiCad `.kicad_sym` through its "Footprint" property), so the `.vkd`
+    // stays the source of truth and `SYMBLIB JSON` can publish the trio.
+    QString footprint;
 };
 
 struct SymbolLibrary {

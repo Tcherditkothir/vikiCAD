@@ -1172,8 +1172,9 @@ SchDocImportResult importSchDoc(const QString& path)
     }
     const QByteArray header = cfb.stream(QStringLiteral("FileHeader"));
     if (header.contains("Schematic Library Editor")) {
-        res.error = QStringLiteral("%1 is a schematic LIBRARY (.SchLib), not a "
-                                   "schematic sheet — libraries are not imported yet")
+        res.error = QStringLiteral("%1 is a schematic LIBRARY (.SchLib), not a schematic sheet "
+                                   "— open it with IMPORTSCHLIB (a library is symbols, not a "
+                                   "drawing)")
                         .arg(path);
         return res;
     }
