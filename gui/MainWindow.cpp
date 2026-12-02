@@ -4,6 +4,9 @@
 #include <QCloseEvent>
 #include <QDir>
 #include <QDockWidget>
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QGuiApplication>
 #include <QJsonArray>
@@ -25,6 +28,7 @@
 #include <QShortcut>
 #include <QToolBar>
 #include <QToolButton>
+#include <QUrl>
 #include <QAction>
 #include <QComboBox>
 #include <QDialog>
@@ -110,11 +114,56 @@ SystemClipboardHook& systemClipboardHook()
     return hook;
 }
 
+// t_59a9787d — THE DROP GATE. The same set of paths loadFile() dispatches on
+// (the card's "même table d'extensions"): a DIRECTORY is a Gerber kit, the known
+// suffixes go to their importer, and a fab file under any other extension is
+// recognized by its content (the same sniff loadFile() falls back on). Anything
+// else is not a drop this window can honour, so the drag cursor says "no"
+// instead of promising a load that would end in "unsupported file type".
+bool pathLooksOpenable(const QString& path)
+{
+    if (path.isEmpty())
+        return false;
+    if (QFileInfo(path).isDir())
+        return true;
+    static const char* const kSuffixes[] = {
+        ".vkd",  ".dxf", ".dwg",  ".step", ".stp", ".igs", ".iges", ".stl",
+        ".brd",  ".sch", ".lbr",  ".pcbdoc", ".schdoc",
+        // Fabrication outputs: one layer per file, or a drill report (.txt).
+        ".gtl",  ".gbl", ".gts",  ".gbs", ".gto", ".gbo", ".gtp", ".gbp",
+        ".gko",  ".gm1", ".gm13", ".gm15", ".gm16", ".gpt", ".gpb",
+        ".gbr",  ".txt", ".drl",  ".tap",
+    };
+    for (const char* suffix : kSuffixes)
+        if (path.endsWith(QLatin1String(suffix), Qt::CaseInsensitive))
+            return true;
+    return looksLikeGerberOrExcellon(path);
+}
+
+// The LOCAL paths a drag payload carries. A remote URL (http, ftp) is not a file
+// this process can open, so it is not part of the list.
+QStringList localPathsFromMime(const QMimeData* mime)
+{
+    QStringList paths;
+    if (!mime || !mime->hasUrls())
+        return paths;
+    for (const QUrl& url : mime->urls()) {
+        const QString local = url.toLocalFile();
+        if (url.isLocalFile() && !local.isEmpty() && !paths.contains(local))
+            paths << local;
+    }
+    return paths;
+}
+
 } // namespace
 
 MainWindow::MainWindow()
 {
     resize(1400, 860);
+    // t_59a9787d — accept drops on the whole window. Qt refuses a drop on a
+    // widget that never called this, which is why "le drag-drop … ça marche
+    // juste pas" for every format: the release went nowhere.
+    setAcceptDrops(true);
 
     m_canvas = new CanvasWidget(this);
     m_viewStack = new QStackedWidget(this);
@@ -1759,6 +1808,35 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                 QJsonArray::fromStringList(m_openWarnings);
         return reply;
     }
+    if (method == QLatin1String("drop")) {
+        // t_59a9787d — the drop WITHOUT a mouse. A headless harness feeds the
+        // same path list the window would receive from a file manager, and reads
+        // back the very line the command bar shows (plus the new entity count).
+        // interactive=false: an IPC drop never opens a modal dialog — it REFUSES
+        // a modified document and says why, exactly like the IPC "open".
+        QStringList paths;
+        const QJsonArray list = params.value(QStringLiteral("paths")).toArray();
+        for (const QJsonValue v : list)
+            if (const QString p = v.toString(); !p.isEmpty())
+                paths << p;
+        const QString single = params[QStringLiteral("path")].toString();
+        if (!single.isEmpty())
+            paths << single;
+        if (paths.isEmpty())
+            return {{QStringLiteral("error"), QStringLiteral("drop needs a path")}};
+        if (!dropPaths(paths, /*interactive=*/false))
+            return {{QStringLiteral("error"),
+                     m_lastOpenError.isEmpty()
+                         ? QStringLiteral("could not drop %1 file(s)").arg(paths.size())
+                         : m_lastOpenError}};
+        QJsonObject reply{{QStringLiteral("ok"), true},
+                          {QStringLiteral("message"), m_lastDropMessage},
+                          {QStringLiteral("count"), qint64(m_doc->entityCount())}};
+        if (!m_openWarnings.isEmpty())
+            reply[QStringLiteral("warnings")] =
+                QJsonArray::fromStringList(m_openWarnings);
+        return reply;
+    }
     if (method == QLatin1String("save")) {
         QString path = params[QStringLiteral("path")].toString();
         if (path.isEmpty())
@@ -2315,7 +2393,13 @@ bool MainWindow::openCompanion(const QString& path, QString& error)
         error = opened.error.isEmpty() ? QStringLiteral("cannot read %1").arg(path) : opened.error;
         return false;
     }
-    const pcb::DocSide side = pcb::sideOf(*opened.document);
+    return adoptCompanion(std::move(opened.document), path, error);
+}
+
+bool MainWindow::adoptCompanion(std::unique_ptr<Document> doc, const QString& path,
+                                QString& error)
+{
+    const pcb::DocSide side = pcb::sideOf(*doc);
     if (side == pcb::DocSide::None) {
         error = QStringLiteral("%1 carries neither sch.* nor pcb.* tags — it is not a sheet "
                                "or a board")
@@ -2371,7 +2455,7 @@ bool MainWindow::openCompanion(const QString& path, QString& error)
                 [this] { linkFromClick(/*fromCompanion=*/false); });
     }
 
-    m_companionDoc = std::move(opened.document);
+    m_companionDoc = std::move(doc);
     m_companionPath = path;
     m_companionSelection.clear();
     m_companionCanvas->attach(m_companionDoc.get(), /*processor=*/nullptr,
@@ -3549,6 +3633,128 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
     if (looksLikeGerberOrExcellon(path))
         return loadGerberKit(path, interactive);
     return reportError(QStringLiteral("unsupported file type: %1").arg(path));
+}
+
+// ----------------------------------------------- t_59a9787d — file drag & drop
+void MainWindow::dragEnterEvent(QDragEnterEvent* event)
+{
+    const QStringList paths = localPathsFromMime(event->mimeData());
+    for (const QString& path : paths) {
+        if (pathLooksOpenable(path)) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    // Refusing HERE is what makes the cursor show "no" instead of promising a
+    // load that would end in "unsupported file type".
+    event->ignore();
+}
+
+void MainWindow::dragMoveEvent(QDragMoveEvent* event)
+{
+    // The same gate: some platforms deliver only DragMove once the pointer is
+    // inside, and a move left ignored would cancel an accepted drag.
+    const QStringList paths = localPathsFromMime(event->mimeData());
+    for (const QString& path : paths) {
+        if (pathLooksOpenable(path)) {
+            event->acceptProposedAction();
+            return;
+        }
+    }
+    event->ignore();
+}
+
+void MainWindow::dropEvent(QDropEvent* event)
+{
+    if (dropPaths(localPathsFromMime(event->mimeData()), /*interactive=*/true))
+        event->acceptProposedAction();
+    else
+        event->ignore();
+}
+
+bool MainWindow::dropPaths(const QStringList& paths, bool interactive)
+{
+    m_lastOpenError.clear();
+    m_lastDropMessage.clear();
+    const auto logDrop = [this](const QString& line) {
+        m_lastDropMessage = line;
+        m_commandBar->appendHistory(line);
+    };
+    const auto refuse = [&](const QString& why) {
+        m_lastOpenError = why;
+        logDrop(QStringLiteral("drop: %1 fichier(s) → refusé — %2")
+                    .arg(paths.size())
+                    .arg(why));
+        return false;
+    };
+    const auto cannotDiscard = [&] {
+        m_lastOpenError = QStringLiteral("the open document has unsaved changes");
+        logDrop(QStringLiteral("drop: %1 fichier(s) → annulé — le document ouvert a "
+                               "des modifications non enregistrées")
+                    .arg(paths.size()));
+        return false;
+    };
+
+    if (paths.isEmpty()) {
+        m_lastOpenError = QStringLiteral("the payload carries no local file");
+        logDrop(QStringLiteral("drop: aucun fichier local dans le dépôt — rien à ouvrir"));
+        return false;
+    }
+
+    // RULE OF THE CARD: ONE file that is the OTHER side of the open document
+    // opens the COMPANION pane (the sheet beside the board) instead of replacing
+    // the document. The side is read from the file's own tags, so the file has
+    // to be READ — once: the loaded document is handed to the adoption, never
+    // parsed again.
+    if (paths.size() == 1 && m_doc) {
+        const QString path = paths.first();
+        OpenFileResult probe = openFileAny(path);
+        if (!probe.ok || !probe.document)
+            return refuse(probe.error.isEmpty()
+                              ? QStringLiteral("impossible de lire %1").arg(path)
+                              : probe.error);
+        const pcb::DocSide other = pcb::sideOf(*probe.document);
+        const pcb::DocSide here = pcb::sideOf(*m_doc);
+        if (other != pcb::DocSide::None && here != pcb::DocSide::None && other != here) {
+            QString error;
+            if (!adoptCompanion(std::move(probe.document), path, error))
+                return refuse(error);
+            logDrop(QStringLiteral("drop: 1 fichier → compagnon (%1) — %2")
+                        .arg(QLatin1String(pcb::sideName(other)),
+                             QFileInfo(path).fileName()));
+            return true;
+        }
+        // A drawing, or a file of the SAME side: it REPLACES the document, with
+        // the guard File>Open uses. An IPC drop never prompts (see openPaths):
+        // it refuses a modified document and says why.
+        if (interactive ? !maybeSaveBeforeDiscard() : isDocumentModified())
+            return cannotDiscard();
+        m_openWarnings = probe.warnings;
+        m_docSourcePath = path;
+        adoptDocument(std::move(probe.document));
+        if (probe.importedKind())
+            markNeverSaved();
+        for (const QString& line : probe.messages) // File>Open parity lines
+            m_commandBar->appendHistory(line);
+        logDrop(QStringLiteral("drop: 1 fichier → %1").arg(QFileInfo(path).fileName()));
+        return true;
+    }
+
+    // Several files — a Gerber/Excellon selection is ONE kit, one layer per
+    // file — or a directory: the SAME entry point File>Open and the command
+    // line use, so the three channels cannot drift apart.
+    if (interactive ? !maybeSaveBeforeDiscard() : isDocumentModified())
+        return cannotDiscard();
+    if (!openPaths(paths, /*interactive=*/false)) {
+        return refuse(m_lastOpenError.isEmpty()
+                          ? QStringLiteral("impossible d'ouvrir %1 fichier(s)").arg(paths.size())
+                          : m_lastOpenError);
+    }
+    logDrop(paths.size() == 1
+                ? QStringLiteral("drop: 1 fichier → %1").arg(QFileInfo(paths.first()).fileName())
+                : QStringLiteral("drop: %1 fichier(s) → un seul kit (une couche par fichier)")
+                      .arg(paths.size()));
+    return true;
 }
 
 bool MainWindow::openPaths(const QStringList& paths, bool interactive)

@@ -820,7 +820,7 @@ int cmdConnect(const QStringList& args)
                          QStringLiteral("connect needs a method: ping|exec|query|open|"
                                         "save|screenshot|view3d|viewdir|pick3d|"
                                         "export|insertstep|sketchface|anim|companion|pick2d|"
-                                        "nets|drc|boardsetup|ruleinspector"));
+                                        "nets|drc|boardsetup|ruleinspector|drop"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -882,6 +882,16 @@ int cmdConnect(const QStringList& args)
         // (File>Open multi-select parity). The reply and the command-bar
         // messages read exactly as if the same files had been picked in the
         // dialog.
+        QJsonArray paths;
+        for (int i = 1; i < rest.size(); ++i)
+            paths.append(rest[i]);
+        params[QStringLiteral("paths")] = paths;
+    }
+    // t_59a9787d — `connect drop PATH [PATH...]` simulates a file-manager drop
+    // on the window: ONE file of the other side opens the companion pane,
+    // anything else replaces the document / opens a fab selection as one kit.
+    // Prouvable headless, no mouse involved.
+    else if (method == QLatin1String("drop") && rest.size() > 1) {
         QJsonArray paths;
         for (int i = 1; i < rest.size(); ++i)
             paths.append(rest[i]);

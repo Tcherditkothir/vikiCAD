@@ -152,3 +152,17 @@ target_link_libraries(vikicad-tests PRIVATE SQLite::SQLite3)
 
 include(Catch)
 catch_discover_tests(vikicad-tests)
+
+# --- GUI tests --------------------------------------------------------------
+# A real MainWindow (gui/ builds it as the `vikicad_gui` static library) driven
+# by posted Qt events and the same local-socket verbs an agent uses. Only when
+# the GUI was built at all, and only when Qt6Test is installed: a missing test
+# module must not break the build of the product.
+if(TARGET vikicad_gui)
+    find_package(Qt6 QUIET COMPONENTS Test)
+    if(TARGET Qt6::Test)
+        add_subdirectory(gui)
+    else()
+        message(WARNING "Qt6Test not found — the GUI tests (vikicad-gui-tests) are skipped")
+    endif()
+endif()
