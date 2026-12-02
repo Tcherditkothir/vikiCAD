@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **`IMPORTLIB` — a real component archive in, end to end (LIB-7, card `t_5e1cd85e`).** What
+  justifies the whole LIB chantier: UltraLibrarian and SnapEDA deliver ONE component as a multi-format
+  ZIP (Altium, KiCad, EAGLE, PADS, CADSTAR…), a STEP and a PDF — and a user who downloaded one had no
+  way in. `IMPORTLIB <archive.zip|dossier> [<library>] [TOL <mm>] [CLEARANCE <mm>] [MARGIN <mm>]`
+  works in four stages, and each one says what it found before the next acts: (1) **inventory** —
+  formats with counts, the retained files with their sizes, the STEP and the PDF named, and what is
+  present but NOT read by this build (KiCad 5 `.mod`, EAGLE) counted and named; a `.zip` is recognised
+  by its signature, unpacked (stored + deflate) with the **CRC32 verified**, and refused by name when
+  encrypted, spanned, ZIP64, or when an entry would climb out of the folder (`..`, absolute path,
+  drive letter); (2) **choice by a written priority** — Altium `.PcbLib` (then `.IntLib`) first, KiCad
+  `.kicad_mod` second, and when BOTH are shipped both are read and **compared** by designator (count,
+  centre, pad EXTENT — not the raw size pair: a vertical oval pad is carried rotated 90° and comparing
+  the raw pair invented a 1.25 mm divergence on two identical pads); a disagreement is reported, the
+  diverging pad is named with both sizes, and Altium keeps the entry; (3) **the native entry** —
+  `footprints/<N>.vkd`, `symbols/<N>.vkd`, `3d/<file>`, and an `index.json` MERGED (never rewritten
+  blind) and DERIVED from the re-read `.vkd`s, with the trio links; subfolders because both library
+  readers load every `*.vkd` of a root, and the 3D reference is `../3d/<file>` because it is relative
+  to the `.vkd`; the body is bound by a named rule (the stated reference when the archive carries it →
+  an embedded `.IntLib` body inflated → the archive's single STEP by stated convention → otherwise NO
+  model, with the reason); an entry the package cannot complete is **named INCOMPLETE**, never
+  completed by invention; (4) **`FOOTCHECK`** on what was imported, failures REPORTED, never repaired.
+  Measured on real packages: the UltraLibrarian STM32H723ZGT6 (144 pads in both formats, 144
+  designators, max centre/size delta 0.0000 mm — agree; 144-pin symbol; STEP bound by convention;
+  entry complete; the trio resolves from the OUTSIDE through `FOOTLIB` and `SYMBLIB`), the real
+  divergent `524265-E` (pad 11: 0.800×0.800 mm in Altium vs 1.600×1.600 mm in KiCad, centres identical
+  — DISAGREE), the SnapEDA `SM02B-SRSS-TB` (KiCad only, no `.PcbLib`, stated `${KIPRJMOD}` reference
+  bound to the shipped STEP, entry INCOMPLETE), and two genuine SamacSys ZIPs (one imported from its
+  KiCad footprint, one REFUSED by name with the formats it does hold and nothing written). A
+  14-component measurement campaign found 12 agreements at 0.0000 mm and 2 real vendor divergences —
+  the comparison is not a rubber stamp. Two facts the card NAMES and does not fix (they belong to a
+  separate card): a pad's PLATED flag is read by the `.PcbLib` reader and dropped by the bridge, so a
+  bare mounting hole (Altium 0.800 mm pad / 1.600 mm drill, KiCad 1.600/1.600 — both mean "no copper
+  ring") is refused by the hole check; and the real STM32 footprint's Mechanical-15 rectangle is
+  20.000×20.000 mm for pads reaching ±11.476 mm. Also fixed in passing: `scanFootprintLibrary` never
+  read the `model` object of an index entry (so an indexed library answered "no model" where its block
+  carried one) — it now reads it through the same `footprintModelFromMeta` as the block. Suite: 904
+  cases / 900 passed / 4 skipped / 27 032 assertions; `scripts/importlib-proof.sh` all checks pass.
+
 - **`FOOTCHECK` — validate a footprint before it enters a board (LIB-6, card `t_337ef45f`).** A library
   that applies no rule to its own footprints manufactures wrong boards in series, so the control is
   five checks by name, each with its own verdict (`pass`/`FAIL`/`n/a`), its counters and its lines:
