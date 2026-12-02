@@ -94,6 +94,14 @@ PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
         // would export a through-hole pad as a surface one.
         if (p.holeSize > 0.0)
             e->setExtraValue(QLatin1String(pcb::kPadHoleKey), p.holeSize);
+        // THE PLATED STATE (card LIB-9). Altium states a `plated` flag on every
+        // pad; a bare mounting hole states 0, and the control must know it has
+        // no annular ring to judge rather than measure one that was never drawn.
+        // Written as "1"/"0" from the file's own vocabulary, on every pad — an
+        // SMD pad really is flagged 0 in the measured archives, and copying it
+        // is what keeps an export faithful.
+        e->setExtraValue(QLatin1String(pcb::kPadPlatedKey),
+                         p.plated ? QStringLiteral("1") : QStringLiteral("0"));
         block.entities.push_back(std::move(e));
         ++res.pads;
         if (p.holeSize > 0.0) {

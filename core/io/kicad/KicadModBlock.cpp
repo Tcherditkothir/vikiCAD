@@ -144,6 +144,13 @@ KicadModBlockResult buildKicadModBlock(const KicadModFootprint& fp, BlockDef& bl
             drill = std::max(p.drillX, p.drillY);
         if (drill > 0.0)
             e->setExtraValue(QLatin1String(pcb::kPadHoleKey), drill);
+        // THE PLATED STATE (card LIB-9). KiCad names it in the pad's KIND:
+        // `np_thru_hole` is the pad that carries no copper ring, and every other
+        // kind (`thru_hole`, `smd`, `connect` — a PLATED connection between
+        // copper layers) is plated. Written from that vocabulary, as "1"/"0".
+        e->setExtraValue(QLatin1String(pcb::kPadPlatedKey),
+                         p.kind == KicadPadKind::NpThroughHole ? QStringLiteral("0")
+                                                               : QStringLiteral("1"));
         block.entities.push_back(std::move(e));
         ++res.pads;
         if (p.hasDrill()) {

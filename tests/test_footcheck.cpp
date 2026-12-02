@@ -523,6 +523,108 @@ TEST_CASE("footcheck: a drill carried by the .vkd is read and judged", "[footche
     CHECK(tightText.contains(QStringLiteral("— REFUSED")));
 }
 
+TEST_CASE("footcheck: a NON-PLATED hole has no annular ring to judge, and says so", "[footcheck]")
+{
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+
+    struct PadSpec {
+        const char* designator;
+        double x;
+        double side;
+        double hole;
+        bool plated;
+    };
+    const auto writeFootprint = [&dir](const QString& name, const std::vector<PadSpec>& pads) {
+        Document doc;
+        BlockDef* block = doc.createBlock(name, Vec2d{0.0, 0.0});
+        for (const PadSpec& s : pads) {
+            const pcb::PadGeometry g = pcb::padGeometry(
+                Vec2d{s.x, 0.0}, pcb::PadSize{s.side, s.side}, 0.0, pcb::PadShape::Rect);
+            std::vector<PolyVertex> verts;
+            for (const Vec2d& v : g.outline)
+                verts.push_back(PolyVertex{v, 0.0});
+            auto e = std::make_unique<PolylineEntity>(std::move(verts), true);
+            e->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("pad"));
+            e->setExtraValue(QStringLiteral("pcb.layer"), 1);
+            e->setExtraValue(QStringLiteral("pcb.pad"), QString::fromLatin1(s.designator));
+            if (s.hole > 0.0)
+                e->setExtraValue(QLatin1String(pcb::kPadHoleKey), s.hole);
+            // The tag both import bridges write (LIB-9): "1"/"0".
+            e->setExtraValue(QLatin1String(pcb::kPadPlatedKey),
+                             s.plated ? QStringLiteral("1") : QStringLiteral("0"));
+            block->entities.push_back(std::move(e));
+        }
+        QJsonObject bag;
+        bag[QStringLiteral("name")] = name;
+        bag[QStringLiteral("height_mm")] = 1.0;
+        bag[QStringLiteral("courtyard")] =
+            QJsonObject{{QStringLiteral("x"), -3.0},
+                        {QStringLiteral("y"), -1.0},
+                        {QStringLiteral("w"), 6.0},
+                        {QStringLiteral("h"), 2.0}};
+        block->meta[QString::fromLatin1(pcb::kBlockMetaKey)] = bag;
+        QString error;
+        REQUIRE(NativeStore::save(doc, dir.filePath(name + QStringLiteral(".vkd")), error));
+    };
+
+    // A MIXED footprint: one plated through-hole and one BARE mounting hole whose
+    // drill is WIDER than its copper (0.8 mm pad, 1.6 mm hole — the measured
+    // 524265-E shape). The plated one is judged; the bare one is named, not
+    // refused: a bare hole has no ring, so there is nothing for the rule to hold.
+    writeFootprint(QStringLiteral("MIXED"),
+                   {{"1", -1.27, 1.6, 0.8, true}, {"MH1", 1.27, 0.8, 1.6, false}});
+    {
+        LibraryRoot root(dir.path());
+        Rig rig;
+        const auto res = rig.run(QStringLiteral("FOOTCHECK MIXED"));
+        CHECK(res.ok);
+        const QString text = rig.joinedMessages();
+        INFO(text.toStdString());
+        CHECK(text.contains(QStringLiteral("hole      pass 1 through-hole pad(s): every hole fits "
+                                           "inside its pad")));
+        CHECK(text.contains(QStringLiteral("1 non-plated hole(s) 'MH1': no annular ring is "
+                                           "expected")));
+        CHECK_FALSE(text.contains(QStringLiteral("— REFUSED")));
+        CHECK(text.contains(QStringLiteral("4 passed, 0 failed, 1 not judged")));
+    }
+
+    // ALL BARE: nothing to judge, so the check says `n/a` — never `pass`, which
+    // would claim it had verified a ring that does not exist. Pad '1' (no hole)
+    // keeps the pad1 check out of the picture.
+    writeFootprint(QStringLiteral("BARE"),
+                   {{"1", -2.54, 0.8, 0.0, true}, {"MH1", 0.0, 0.8, 1.6, false},
+                    {"MH2", 2.54, 0.8, 1.3, false}});
+    {
+        LibraryRoot root(dir.path());
+        Rig rig;
+        rig.run(QStringLiteral("FOOTCHECK BARE"));
+        const QString text = rig.joinedMessages();
+        INFO(text.toStdString());
+        CHECK(text.contains(QStringLiteral("hole      n/a  2 non-plated hole(s) 'MH1', 'MH2': no "
+                                           "annular ring is expected")));
+        CHECK(text.contains(QStringLiteral("3 passed, 0 failed, 2 not judged")));
+        CHECK_FALSE(text.contains(QStringLiteral("— REFUSED")));
+    }
+
+    // THE PLATED CASE IS NOT WEAKENED. The same 0.8 mm pad with a 1.6 mm drill,
+    // stated PLATED, is still refused exactly as before — the rule did not get
+    // softer, it got an exception that only a bare hole can claim.
+    writeFootprint(QStringLiteral("PLATED"),
+                   {{"1", 0.0, 0.8, 1.6, true}, {"2", 2.54, 0.8, 0.6, true}});
+    {
+        LibraryRoot root(dir.path());
+        Rig rig;
+        rig.run(QStringLiteral("FOOTCHECK PLATED"));
+        const QString text = rig.joinedMessages();
+        INFO(text.toStdString());
+        CHECK(text.contains(QStringLiteral("1 of 2 through-hole pad(s) wider than their copper")));
+        CHECK(text.contains(QStringLiteral("hole 1.600 mm > pad 0.800 mm - margin 0.000 mm = 0.800 "
+                                           "mm")));
+        CHECK(text.contains(QStringLiteral("— REFUSED")));
+    }
+}
+
 TEST_CASE("footcheck: the command answers for the library, refuses an unknown name, and an "
           "explicit CLEARANCE decides",
           "[footcheck]")

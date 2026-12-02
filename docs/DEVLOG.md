@@ -4,6 +4,92 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-9 : un trou nu n'est pas un trou plaqué — `pcb.plated` dans le modèle et dans `FOOTCHECK` (carte `t_1fe55f00`) ✅
+
+**Mandat.** LIB-7 avait mesuré le fait sur deux vraies archives UltraLibrarian et l'avait nommé sans le
+corriger : la pastille d'un trou de fixation **nu** y est énoncée `0,800 mm` avec un perçage de `1,600`
+(resp. `0,650` / `1,300`), et `FOOTCHECK` refusait ces deux bonnes empreintes pour « pas d'anneau de
+cuivre » — exactement ce qu'un contrôle ne doit pas faire. Le fait manquait au modèle : le lecteur
+`.PcbLib` lisait `PcbLibPad::plated` et le pont le jetait, le lecteur `.kicad_mod` lisait
+`KicadPadKind::NpThroughHole` et le pont le jetait aussi.
+
+**Livré.**
+
+- **Le fait est porté par le modèle** : tag `pcb.plated` (`"1"`/`"0"`) sur l'entité pastille, écrit par
+  les deux ponts depuis **leur propre vocabulaire** — `PcbLibBlock.cpp` recopie le flag du fichier
+  Altium (mesuré : 0 sur les pastilles de surface ET sur les trous nus, 1 sur les traversants
+  plaqués), `KicadModBlock.cpp` écrit 0 pour `np_thru_hole` et 1 pour `thru_hole`/`smd`/`connect`.
+  `FootprintPad::plated` le relit (`pcb::padPlatedFromTag`), **absent = plaqué** : tout `.vkd`
+  antérieur se lit exactement comme avant. `PcbLibWriter` le réécrit (défaut plaqué) et le nomme
+  (« N drilled pad(s) are written NON-PLATED ») — sans quoi un export Altium rendrait le trou nu
+  plaqué, donc avec un cuivre qui n'existe pas.
+- **`FOOTCHECK` distingue les deux cas** (`pcb/Footcheck.cpp`, contrôle `hole`) : un trou plaqué est
+  jugé et refusé comme avant ; un trou nu est **nommé** et n'est pas jugé ; si tous les trous sont nus,
+  le contrôle rend `n/a` (jamais `pass`, qui prétendrait avoir vérifié un anneau inexistant). La ligne
+  dit lequel des deux cas elle a vu.
+- **Tests** : `tests/AltiumLibFixture.h` gagne `holeMm`/`plated` (défauts inchangés → fixtures
+  identiques au bit près) ; `test_pcblib.cpp` suit le flag lecteur → pont → `FootprintPad` → writer →
+  lecteur (digest égal) ; `test_kicadmod.cpp` prouve `np_thru_hole` → `pcb.plated "0"` ;
+  `test_footcheck.cpp` couvre mixte / tout-nu / plaqué-encore-refusé.
+- `scripts/importlib-proof.sh` : section 7 — les deux paquets réels, et le **round-trip** natif →
+  `.PcbLib` → natif (si le writer perdait le flag, le ré-import refuserait le trou).
+- `docs/AGENT.md` (les deux vocabulaires, la règle `n/a`), `CHANGELOG.md`.
+
+**Preuves mesurées.**
+
+- `524265E` (archive `div/`), avant : `hole FAIL 2 of 2 … width than their copper` ; après :
+  `hole      n/a  2 non-plated hole(s) '11', '12': no annular ring is expected — nothing to judge`.
+  Les deux autres refus du même paquet (`courtyard` 10/12, `height` aucune hauteur déclarée) sont
+  **antérieurs et inchangés** — voir le point non corrigé ci-dessous pour le courtyard.
+- `B2BXHAMLFSN` (archive `b2b/`), avant : `hole FAIL 1 of 3` ; après :
+  `hole      pass 2 through-hole pad(s): every hole fits inside its pad (margin 0.000 mm); 1
+  non-plated hole(s) 'MH1': no annular ring is expected`.
+- Round-trip : `EXPORTPCBLIB` du natif → `1 drilled pad(s) are written NON-PLATED (pcb.plated = "0")`,
+  puis ré-import du `.PcbLib` écrit → `hole pass …; 1 non-plated hole(s) 'MH1'` et **ACCEPTED**.
+- `scripts/importlib-proof.sh` : **ALL CHECKS PASSED** sur les quatre paquets réels (+ b2b), section 7
+  comprise (9 vérifications de plus).
+- Suite complète : **907 cas / 898 verts / 9 sautés / 26 814 assertions / 0 échec** (base : 904 / 895 /
+  9 / 26 752 → +3 cas, +62 assertions).
+
+**Sources (paquets réels, aucune octet vendeur n'est committé).** STM32 et 524265-E : voir l'entrée
+LIB-7 (URL et sha256 par fichier). Paquet ajouté par cette carte, même dépôt
+`github.com/OpenVVVF/Hardware` @ `14a6a1a3fd1138271f955fa604095d248758a510`, dossier
+`PartsLib/Lib/LIB_B2B-XH-AM_LF__SN_/B2B-XH-AM_LF__SN_/` :
+
+| Fichier | sha256 | octets |
+|---|---|---|
+| `Altium/B2BXHAMLFSN.PcbLib` | `a8de8518ebc75d71b61f3d371eb929ed4b3e756cc44157ba08ae447863ff93ee` | 108 544 |
+| `Altium/B2B-XH-AM_LF__SN_.SchLib` | `c3eea1a65c486e73ff27045b362cae92464a468f613a3d93fc33f21784bf710a` | 5 632 |
+| `KiCad/B2BXHAMLFSN.kicad_mod` | `e6de3a8f0e76b7709abe8461fa1acfd83948ca56159ba8d27c81ea0aaf477726` | 3 010 |
+| `KiCad/B2B-XH-AM_LF__SN_.kicad_sym` | `39333392aae76897c577c2ea746fea7db07f985f797dab7dcf980ae58b962968` | 2 135 |
+| `3D/B2B-XH-AM_LF__SN_.stp` | `2e6059257190969d0b402abe1ac8b91e5d9105351ea456b1593a579750676a21` | 785 849 |
+
+**Ce que la carte a trouvé et n'a PAS corrigé (carte fille `t_d6156248`, décision de Lex).** Le
+courtyard d'UltraLibrarian **n'est pas sur Mechanical 15** : sur les trois paquets mesurés, la
+Mechanical 15 porte exactement le **`F.Fab`** du jumeau KiCad (corps) et la Mechanical 16 son
+**`F.CrtYd`** (STM32 : 20,00 mm sur 71 contre 23,45 sur 72, pastilles à ±11,476 ; 524265-E :
+x[-20,90;20,90] sur 71 contre x[-22,55;22,55] sur 72). Notre `courtyard()` lit la 15 par convention
+(juste pour l'IntLib Altium `LDL1117S50R_`, dont la 15 EST le courtyard) et attrape donc le corps.
+La prémisse de la carte LIB-9 (« le jumeau KiCad n'a aucun `F.CrtYd` ») est **fausse** : le
+`QFP50P2200X2200X160-144N.kicad_mod` en a un, lignes 14-17. Quatre options chiffrées (statu quo /
+repli 15→16 / choix nommé par couche / lecture du jumeau KiCad) sont dans la carte fille ; rien n'a
+été changé ici.
+
+**Limites nommées.** Un `.vkd` antérieur ne porte pas `pcb.plated` : il se lit **plaqué**, et c'est
+nommé dans `FootprintLib.h` (c'est la seule hypothèse compatible avec les fichiers déjà écrits). Un
+pad de surface dont le fichier Altium dit `plated = 0` porte le tag `"0"` sans que cela ne juge quoi
+que ce soit : le contrôle perçage ne regarde que les pastilles qui ont un trou. `KicadModWriter`
+n'écrit pas encore de pastille traversante (il refuse la couche 74 sans perçage, limite de LIB-4) :
+le flag n'a donc pas de chemin d'export KiCad, ce qui est dit plutôt que laissé croire.
+
+**Fichiers.** `core/pcb/FootprintLib.{h,cpp}`, `core/pcb/Footcheck.{h,cpp}`,
+`core/io/altium/PcbLibBlock.cpp`, `core/io/altium/PcbLibWriter.cpp`, `core/io/kicad/KicadModBlock.cpp`,
+`tests/AltiumLibFixture.h`, `tests/test_pcblib.cpp`, `tests/test_kicadmod.cpp`,
+`tests/test_footcheck.cpp`, `scripts/importlib-proof.sh`, `docs/AGENT.md`, `CHANGELOG.md`.
+
+**Livré sur `origin/main`** : commit `eb47c69` (code, tests, script), puis cette entrée ; fusion
+`--no-ff` de `bigb/pad-plated` dans `main`.
+
 ## 2026-12-01 — LIB-7 : `IMPORTLIB`, une vraie archive de composant entre dans la bibliothèque (carte `t_5e1cd85e`) ✅
 
 **Mandat.** Le cas d'usage réel, celui qui justifie tout le chantier LIB : UltraLibrarian et SnapEDA ne

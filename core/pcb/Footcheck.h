@@ -26,7 +26,11 @@
 //              `hole > padDiameter - margin`. `padDiameter` is the largest
 //              circle the drawn pad contains (min of its two sides) and the
 //              margin is 0 unless the caller states one, so a pad smaller than
-//              its own hole is an ERROR, exactly as the card says.
+//              its own hole is an ERROR, exactly as the card says. A NON-PLATED
+//              hole (card LIB-9, `pcb.plated = "0"`) is NOT judged by this rule:
+//              a bare mounting hole has no copper ring, so there is no ring of
+//              which to ask that it fit — the check says so by name, and a
+//              footprint whose holes are all bare reports `n/a`, never `pass`.
 //   courtyard  present (w > 0 and h > 0) and CONTAINING every pad. WHERE the
 //              rectangle sits comes from the block's own min corner when it
 //              states one (both import bridges write it, card LIB-6); a block

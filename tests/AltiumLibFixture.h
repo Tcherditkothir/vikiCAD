@@ -47,7 +47,12 @@ inline QByteArray propRecord(const char* body)
 
 // Sub-record 5 of a pad: the drawn geometry. 110 bytes = the short form, so the
 // hole-rotation field is absent and the reader must answer 0 for it.
-inline QByteArray padSub5(int layer, viki::Vec2d pos, viki::Vec2d size, int shape)
+// `holeMm` and `plated` are stated so a fixture can carry a DRILLED pad (card
+// LIB-6) and a BARE hole (card LIB-9: `plated=false`, what Altium writes for a
+// mounting hole and what KiCad calls `np_thru_hole`). Defaults keep every
+// existing fixture byte-identical.
+inline QByteArray padSub5(int layer, viki::Vec2d pos, viki::Vec2d size, int shape,
+                          double holeMm = 0.0, bool plated = true)
 {
     QByteArray s(110, '\0');
     const auto w8 = [&s](int at, int v) { s[at] = char(v & 0xFF); };
@@ -71,20 +76,21 @@ inline QByteArray padSub5(int layer, viki::Vec2d pos, viki::Vec2d size, int shap
     w32(33, units(size.y));
     w32(37, units(size.x));
     w32(41, units(size.y));
-    w32(45, 0);     // no hole
+    w32(45, units(holeMm)); // 0 = surface mount
     w8(49, shape);
     w8(50, shape);
     w8(51, shape);
     char rot[8] = {0};
     std::memcpy(s.data() + 52, rot, 8);
-    w8(60, 1);      // plated (the file's flag; the reader keeps it)
+    w8(60, plated ? 1 : 0); // the file's flag; the reader keeps it
     w8(62, 0);      // simple pad
     return s;
 }
 
 // One pad record: type byte 2, then SIX length-prefixed sub-records.
 inline QByteArray padRecord(const char* designator, viki::Vec2d pos, viki::Vec2d size,
-                            int layer = 1, int shape = 1)
+                            int layer = 1, int shape = 1, double holeMm = 0.0,
+                            bool plated = true)
 {
     QByteArray out;
     out.append(char(2));
@@ -95,7 +101,7 @@ inline QByteArray padRecord(const char* designator, viki::Vec2d pos, viki::Vec2d
     out += name;
     for (int i = 0; i < 3; ++i) // sub-records 2, 3, 4: empty in these fixtures
         put32(out, 0);
-    const QByteArray sub5 = padSub5(layer, pos, size, shape);
+    const QByteArray sub5 = padSub5(layer, pos, size, shape, holeMm, plated);
     put32(out, sub5.size());
     out += sub5;
     put32(out, 0); // sub-record 6: the per-layer table, absent here

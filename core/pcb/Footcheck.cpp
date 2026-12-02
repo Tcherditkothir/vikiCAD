@@ -314,9 +314,23 @@ void checkClearance(const FootprintDefinition& def, const FootcheckOptions& opti
 void checkHole(const FootprintDefinition& def, const FootcheckOptions& options, FootcheckCheck& c)
 {
     c.id = FootcheckId::Hole;
+    // THE TWO KINDS OF HOLE (card LIB-9). A drill whose source states "plated"
+    // must fit inside its copper, as it always did. A BARE hole states no
+    // annular ring at all — Altium's `plated=0` and KiCad's `np_thru_hole` are
+    // the same fact — so judging it by the ring rule would refuse a good
+    // footprint, which is exactly the fault LIB-7 measured on two real
+    // UltraLibrarian packages. Both kinds are counted and named in the summary,
+    // so the line says which case the check saw.
+    int bareHoles = 0;
+    QStringList barePads;
     for (const FootprintPad& p : def.pads) {
         if (p.holeMm <= 0.0)
             continue;
+        if (!p.plated) {
+            ++bareHoles;
+            barePads << padName(p);
+            continue;
+        }
         ++c.measured;
         // The largest circle the drawn copper contains: the shorter side. A
         // hole wider than that has no annular ring on at least one axis.
@@ -335,9 +349,17 @@ void checkHole(const FootprintDefinition& def, const FootcheckOptions& options, 
             c.findings.push_back(std::move(f));
         }
     }
+    QString bareNote;
+    if (bareHoles > 0) {
+        bareNote = QStringLiteral("%1 non-plated hole(s) '%2': no annular ring is expected")
+                       .arg(bareHoles)
+                       .arg(barePads.join(QLatin1String("', '")));
+    }
     if (c.measured == 0) {
         c.verdict = FootcheckVerdict::NotJudged;
-        c.summary = QStringLiteral("no through-hole pad: no drill to compare");
+        c.summary = bareHoles > 0
+                        ? bareNote + QStringLiteral(" — nothing to judge")
+                        : QStringLiteral("no through-hole pad: no drill to compare");
         return;
     }
     if (c.failures == 0) {
@@ -354,6 +376,8 @@ void checkHole(const FootprintDefinition& def, const FootcheckOptions& options, 
                         .arg(c.measured)
                         .arg(num(options.holeMarginMm));
     }
+    if (bareHoles > 0)
+        c.summary += QStringLiteral("; ") + bareNote;
 }
 
 void checkCourtyard(const FootprintDefinition& def, FootcheckCheck& c)

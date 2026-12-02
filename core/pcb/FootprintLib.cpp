@@ -27,6 +27,21 @@ namespace pcb {
 
 const char* const kBlockMetaKey = "footprint";
 const char* const kPadHoleKey = "pcb.hole";
+const char* const kPadPlatedKey = "pcb.plated";
+
+bool padPlatedFromTag(const QJsonValue& value, bool fallback)
+{
+    if (value.isUndefined() || value.isNull())
+        return fallback;
+    if (value.isBool())
+        return value.toBool();
+    if (value.isDouble())
+        return value.toDouble() != 0.0;
+    const QString s = value.toString().trimmed();
+    if (s.isEmpty())
+        return fallback;
+    return !(s == QLatin1String("0") || s.compare(QLatin1String("false"), Qt::CaseInsensitive) == 0);
+}
 
 namespace {
 
@@ -314,6 +329,10 @@ std::vector<FootprintPad> readBlockPads(const BlockDef& def)
         const QJsonValue hole = e->extra().value(QLatin1String(kPadHoleKey));
         if (hole.isDouble())
             pad.holeMm = hole.toDouble();
+        // THE PLATED STATE (card LIB-9), with an ABSENT tag meaning PLATED: a
+        // `.vkd` written before this card states nothing, and a pad with no hole
+        // is plated by definition of the question being asked.
+        pad.plated = padPlatedFromTag(e->extra().value(QLatin1String(kPadPlatedKey)), true);
         pads.push_back(std::move(pad));
     }
     std::stable_sort(pads.begin(), pads.end(), [](const FootprintPad& a, const FootprintPad& b) {
