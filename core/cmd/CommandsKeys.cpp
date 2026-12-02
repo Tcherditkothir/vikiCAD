@@ -79,9 +79,17 @@ public:
                      .arg(b->status == KeyStatus::Gap
                               ? QStringLiteral("gap — Altium has it, vikiCAD does not (see note)")
                               : QStringLiteral("implemented")));
-        ctx.info(QStringLiteral("  command   : %1")
-                     .arg(b->command.isEmpty() ? QStringLiteral("(fed to the gesture)")
-                                               : b->command));
+        // An empty command means two different things, and the reader must not
+        // have to guess which: a ROUTE-scope row is fed to the running gesture, a
+        // WINDOW-installed row (the 2D/3D pane switch) has no command line at all
+        // — the window does the work.
+        const QString command =
+            !b->command.isEmpty()
+                ? b->command
+                : (b->installedBy == QLatin1String("mainwindow")
+                       ? QStringLiteral("(installed by the window — no command line)")
+                       : QStringLiteral("(fed to the gesture)"));
+        ctx.info(QStringLiteral("  command   : %1").arg(command));
         ctx.info(QStringLiteral("  altium    : %1").arg(b->altiumChord));
         ctx.info(QStringLiteral("  source    : %1").arg(b->source));
         ctx.info(QStringLiteral("  installed : %1").arg(b->installedBy));

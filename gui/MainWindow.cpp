@@ -1687,6 +1687,18 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                     {QStringLiteral("h"), m_filterClearBtn->height()},
                 };
             }
+            // t_dbb9537f — where the mode chip sits on screen, so a driver can
+            // CLICK it and read its menu: under Xvfb with no window manager a
+            // shortcut never fires, but a click does (the filter entry's lesson).
+            if (m_modeChip) {
+                const QPoint tl = m_modeChip->mapToGlobal(QPoint(0, 0));
+                result[QStringLiteral("modeChipRect")] = QJsonObject{
+                    {QStringLiteral("x"), tl.x()},
+                    {QStringLiteral("y"), tl.y()},
+                    {QStringLiteral("w"), m_modeChip->width()},
+                    {QStringLiteral("h"), m_modeChip->height()},
+                };
+            }
             // E5 — what the link is showing: the two sides, the ordered
             // cross-selection and the digest EACH view would compute, the
             // highlighted net, and the named gap. An agent proves the two views
@@ -3164,14 +3176,20 @@ QString MainWindow::currentModeLabel() const
 }
 
 // "La planche a des solides" (the card's words): the 3D pane can show the
-// document's own solids, or a composed PCB3D board. A sheet has neither, and a
+// document's own solids, or a composed PCB3D board. A SHEET has neither, and a
 // drawing with only lines has nothing to extrude — the entry is then disabled
 // with the reason in its tooltip instead of switching to an empty black pane.
+// A BOARD always qualifies, even with no imported body: PCB3D extrudes its own
+// substrate and copper (LIB-8/11/12), and a board whose 3D entry was greyed out
+// is a board whose reader concludes the feature does not exist (measured on
+// S5M0PCBA1: 1519 entities, not one `solid`).
 bool MainWindow::has3dContent() const
 {
     if (!m_doc)
         return false;
     if (hasPcb3d())
+        return true;
+    if (pcb::sideOf(*m_doc) == pcb::DocSide::Board)
         return true;
     for (const EntityId id : m_doc->drawOrder()) {
         const Entity* e = m_doc->entity(id);
@@ -3294,8 +3312,14 @@ void MainWindow::updateWindowTitle()
         setWindowTitle(QStringLiteral("VikiCAD"));
         return;
     }
-    const QString file = m_doc->filePath().isEmpty() ? QStringLiteral("untitled")
-                                                     : QFileInfo(m_doc->filePath()).fileName();
+    // An IMPORTED document has no filePath() (a .SchDoc/.dxf is never written
+    // back), so the title used to answer "untitled" about a document the reader
+    // had just opened by name; m_docSourcePath is the path it came from.
+    QString source = m_doc->filePath();
+    if (source.isEmpty())
+        source = m_docSourcePath;
+    const QString file = source.isEmpty() ? QStringLiteral("untitled")
+                                          : QFileInfo(source).fileName();
     setWindowTitle(QStringLiteral("VikiCAD — %1 — %2%3")
                        .arg(currentModeLabel(), file,
                             isDocumentModified() ? QStringLiteral(" *")

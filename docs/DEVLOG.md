@@ -4,6 +4,65 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-02 — GUI : le chip de mode (2D / SCHÉMA / PCB / 3D) et la navigation entre les vues (carte `t_dbb9537f`) ✅
+
+**Mandat.** Lex : « je ne vois pas comment savoir dans quel mode je suis (2D, schéma, PCB, 3D), ni
+comment naviguer d'un à l'autre ». Constat mesuré sur `0079bbb` : la barre d'état ne portait que
+coordonnées, survol, sketche, SNAP/GRID/ORTHO/POLAR, le bouton `3D` et les unités — **aucun libellé de
+mode** ; le titre ne disait que le chemin ; et le panneau compagnon sch↔pcb (E5) n'était atteignable que
+par *View ▸ Open the other side of the link…*.
+
+**Livré.**
+
+- **`pcb::modeLabel(DocSide, bool is3d)`** (`core/pcb/CrossSelect`, à côté de `sideOf`/`sideName`), avec
+  `modeDocKey()` : une **fonction pure**, donc le chip, le titre, la légende du canevas et `query ui`
+  lisent le même mot au lieu de trois ternaires qui divergent. `DESSIN` / `SCHÉMA` / `PCB`, préfixés
+  `3D — ` quand le panneau 3D est celui qu'on voit.
+- **Le chip** (`modeChip`, un `QToolButton` à menu, dans la barre d'état **avant SNAP**) : son texte EST
+  le mode, et son menu est le hub de navigation — `2D`, `3D` (grisé avec sa raison quand le document n'a
+  rien de 3D), `Ouvrir l'autre côté du lien…`, `Fermer le panneau compagnon`, et le **nom des deux
+  fichiers** quand le lien est ouvert. `View ▸ Open the other side…` appelle la **même** routine
+  (`openCompanionDialog`), il n'y a pas deux surfaces qui peuvent diverger.
+- **Titre** : `VikiCAD — <MODE> — <fichier> *`. La version quitte le titre : elle répondait à une question
+  que personne ne pose en dessinant, le mode est celle qu'on se pose.
+- **`query ui`** publie `mode{doc:"drawing|schematic|pcb", view:"2d|3d", label, companion{open,side,path}}`
+  et `modeChipRect` (le chip est cliquable par un pilote — sous Xvfb un raccourci ne part pas, un clic si).
+  `view` est lu sur la **pile de vues** (`m_viewStack->currentWidget() == m_occtView`), pas sur l'état du
+  bouton : c'est le panneau que le lecteur voit.
+- **Keymap** (`core/cmd/Keymap.cpp`, section *Viewing the Board* de la doc Altium, lue le 2026-12-02) :
+  `view.2d` = `2`, `view.2d.keep` = `Ctrl+Alt+2`, `view.3d` = `Ctrl+Alt+3` — toutes **lues**, aucune
+  inventée. Le `3` nu d'Altium est un **écart nommé** (`view.3d.plain`) : pendant `PCBROUTE` c'est déjà la
+  source de largeur (`pcb.route.width.mode`), et une table à un seul espace de noms ne peut pas porter deux
+  actions sur une combinaison (aucune ne partirait). `docs/KEYMAP.md` porte l'écart et la source.
+
+**Pièges mesurés, et ce qu'ils ont changé.**
+
+- **« untitled » sur un document importé** : le titre prenait `Document::filePath()`, vide pour un
+  `.SchDoc`/`.dxf` (jamais réécrits) — le titre disait donc « untitled » d'un fichier qu'on venait
+  d'ouvrir par son nom. `m_docSourcePath` (déjà tenu pour les légendes) le nomme maintenant ; mesuré par
+  `xdotool getwindowname` : `VikiCAD — SCHÉMA — S5M0PCBA1.SchDoc *`.
+- **La légende du canevas appelait « PCB » tout ce qui n'était pas une feuille** : un `.dxf` s'annonçait
+  comme une planche. Elle lit `modeLabel` aussi — c'est le même mot partout, ou ce n'est pas un repère.
+- **`3D` grisé sur une planche sans corps 3D** : la première règle (« des solides » = des entités `solid`)
+  grisait le panneau sur `S5M0PCBA1` — 1519 entités importées, **zéro** `solid`, alors que `PCB3D` extrude
+  la planche elle-même (LIB-8/11/12). Une planche `DocSide::Board` qualifie donc toujours ; un dessin a
+  besoin d'un vrai solide ; une feuille n'a ni l'un ni l'autre.
+
+**Preuve.** `vikicad-tests` : **928 cas · 919 verts · 9 sautés · 27 545 assertions · 0 échec, rc=0**
+(les 24 sautés de la baseline documentée sont les kits PCB ; ils sont **présents** sur BigB, d'où la
+population plus grande — le cas `[mode]` en compte 13 à lui seul). `scripts/gui-mode-chip-proof.sh`
+(Xvfb 1600×1000, socket privé, PID de l'unité vérifié) : **17 pass / 0 fail** — `query ui` conforme sur
+planche `.vkd`, feuille `.SchDoc`, dessin `.dxf` et planche en 3D, **titres lus dans X** pour les quatre,
+retour 3D → 2D, chip **cliqué**, captures `statusbar.png` (chip `PCB ▾` avant SNAP, POLAR/3D/mm visibles)
+et `mode-menu-crop.png` (le menu : `✓ 2D`, `3D`, `Ouvrir l'autre côté du lien…`, `Fermer le panneau
+compagnon` grisé). `scripts/gui-smoke.sh` : voir le résultat de la carte.
+
+**Fichiers.** `core/pcb/CrossSelect.{h,cpp}` · `core/cmd/Keymap.cpp` · `core/cmd/CommandsKeys.cpp`
+(le rapport `KEYS` distingue « installé par la fenêtre » de « nourri au geste ») · `gui/MainWindow.{h,cpp}` ·
+`tests/test_crossselect.cpp` · `docs/KEYMAP.md` · `docs/AGENT.md` · `scripts/gui-mode-chip-proof.sh`.
+
+---
+
 ## 2026-12-02 — LIB-12 : le perçage dans le modèle (Pads6/Vias6) — le cuivre de PCB3D cesse d'être une borne haute (carte `t_f3ee8c9f`) ✅
 
 **Mandat.** LIB-11 (`t_831754cf`, fusionnée `92112f1`) extrudait le cuivre du board et butait sur un fait

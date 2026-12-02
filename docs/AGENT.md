@@ -3666,6 +3666,22 @@ proximité, décide. `query pick X Y` rend la même pile en JSON (c'est le canev
 drapeaux `hidden`/`locked`/`masked`/`reachable`), et `query ui` publie `selection`, `hover`, `filter`, `mask`
 (compte + digest), `focusWidget` et le rectangle de l'entrée de filtre.
 
+**Quel mode, et où aller (`mode`).** `query ui` publie aussi le mode de la fenêtre — le même mot que le
+**chip de la barre d'état** (avant SNAP), que le **titre** et que la légende du canevas, parce que les trois
+lisent `pcb::modeLabel()` (`core/pcb/CrossSelect`), une fonction pure de `sideOf(doc)` et de la pile de vues :
+
+```sh
+$CLI connect query ui | python3 -c 'import json,sys; print(json.load(sys.stdin)["result"]["mode"])'
+# {"companion":{"open":false,"path":"","side":""},"doc":"pcb","label":"PCB","view":"2d"}
+```
+
+`doc` ∈ `drawing|schematic|pcb` (jamais un libellé traduit : `DESSIN`/`SCHÉMA`/`PCB` vivent dans `label`),
+`view` ∈ `2d|3d` (lu sur la **pile de vues**, pas sur l'état du bouton), `companion` donne le panneau
+compagnon ouvert, son côté et son chemin. `modeChipRect` donne la position écran du chip — un pilote le
+**clique** (le menu du chip : `2D`, `3D`, `Ouvrir l'autre côté du lien…`, `Fermer le panneau compagnon`, les
+deux noms de fichiers) là où, sous Xvfb sans gestionnaire de fenêtres, aucun raccourci ne se déclenche.
+Basculer la vue se fait par le même chemin partout : `connect view3d on|off`, `Ctrl+Alt+3`, le chip, View ▸ 3D.
+
 **Survol.** Le canevas nomme l'objet sous le curseur dans la barre d'état — `pad 1 · PCB_Multi · net GND ·
 C101.1` — et le surligne (blanc, distinct de la sélection cyan). Ce que le survol nomme est exactement ce que
 le clic prendrait.

@@ -192,6 +192,35 @@ Les touches du menu Edit restent installées par `MainWindow` (elles y sont list
 table pour que `KEYS` soit complet et pour qu'un rebind dessus soit refusé **en nommant
 l'action qui les possède**, au lieu de produire un raccourci mort).
 
+### Changer de vue — 2D / 3D (le chip de mode, 2026-12-02)
+
+Demande de Lex : « je ne vois pas comment savoir dans quel mode je suis (2D, schéma, PCB,
+3D), ni comment naviguer d'un à l'autre ». Le **chip de mode** de la barre d'état (avant
+SNAP) NOMME le mode — `DESSIN`, `SCHÉMA`, `PCB`, `3D — PCB` — et son menu est le hub :
+`2D`, `3D`, `Ouvrir l'autre côté du lien…`, `Fermer le panneau compagnon`, et le nom des
+deux fichiers quand le lien est ouvert. Le titre de la fenêtre porte le même mot :
+`VikiCAD — PCB — board.vkd`.
+
+| Touche | Action | Altium | État |
+|---|---|---|---|
+| `2` | Revenir au canevas 2D | `2` (*2D Layout Mode*) | implémenté |
+| `Ctrl+Alt+2` | Idem, en gardant la vue | `Ctrl+Alt+2` | implémenté (vikiCAD garde de toute façon la caméra 2D) |
+| `Ctrl+Alt+3` | Passer au panneau 3D | `Ctrl+Alt+3` | implémenté |
+| `3` | Passer au panneau 3D | `3` (*3D Layout Mode*) | **écart** — voir ci-dessous |
+
+Les trois combinaisons implémentées sont **lues** dans la section « Viewing the Board » de la
+page PCB (2026-12-02), pas récitées. Le chip et le menu View sont l'autre chemin : le chip
+est un `QToolButton` à menu, cliquable là où un raccourci ne peut pas l'être.
+
+**Pourquoi `3` n'est pas lié** (et pourquoi ce n'est pas un oubli). Deux raisons qui se
+cumulent : (a) pendant `PCBROUTE`, `3` est le **cyclage de la source de largeur**
+(`pcb.route.width.mode`, implémenté et mesuré — voir le tableau du routage), et la table a
+**un seul espace de noms** : deux lignes sur une combinaison font que Qt n'en déclenche
+**aucune** (la leçon du `Ctrl+Z` mort). (b) Une touche chiffre seule appartient à la barre
+de commande quand elle a le focus. `Ctrl+Alt+3` est la combinaison qu'Altium documente pour
+le même geste, et elle est libre : c'est elle qui est liée. `KEYS view.3d.plain` porte
+l'écart avec sa raison, et le menu View l'affiche grisé.
+
 ### Le menu
 
 - **Route** — toutes les actions ci-dessus, avec leur combinaison dans la colonne de droite.
@@ -236,6 +265,7 @@ Ces combinaisons existent dans Altium et **ne sont pas** reprises ici. Chacune e
 | `L` | Panneau View Configuration | une **lettre seule** appartient à la barre de commande : `L` est l'alias de `LINE`. Le lier volerait `L` à la saisie. Le même panneau est le dock Couches (menu View) |
 | `L` | Retourner l'objet en cours de pose | même conflit de lettre seule, et il n'y a pas de « mode pose » hors commande |
 | `Espace` (schéma) | Faire tourner l'objet en cours de pose | `Espace` répète la dernière commande / accepte l'étape ; la rotation est la commande `ROTATE`. L'édition en place de S3.3 et `Ctrl+Z` sont inchangés |
+| `3` (vue 3D) | Passer le PCB en *3D Layout Mode* | pendant `PCBROUTE`, `3` est déjà la source de largeur (`pcb.route.width.mode`) et une combinaison ne peut pas servir deux actions (aucune ne partirait). `Ctrl+Alt+3`, le chip de mode et View ▸ 3D font le geste |
 
 ## Sources
 
@@ -257,12 +287,29 @@ Les combinaisons ont été **lues** (2026-11-30), pas récitées :
    — *Interactive Routing* : § « Snapping to Objects » (`Shift+E` cycle les trois états du
    snap objet), § « Changing the Routing Layer » (le changement de couche **pose un via**),
    § « How the router forms the corners » (`Shift+Spacebar` cycle les cinq styles).
+4. <https://www.altium.com/documentation/altium-designer/shortcut-keys/pcb-editors> (§
+   **Viewing the Board**, lue le 2026-12-02) — `1` *Board Planning Mode*, `2` *2D Layout
+   Mode*, `3` *3D Layout Mode*, `Ctrl+Alt+2` / `Ctrl+Alt+3` les mêmes modes « and see the
+   same location and orientation of the board as you switch », `Ctrl+F` flip, `Shift+S`
+   single-layer modes, `Ctrl+PgDn` fit.
 
 > La documentation Altium n'est plus versionnée depuis AD18 ; les pages lues sont la
 > documentation courante, qui a conservé ces combinaisons. C'est écrit ici plutôt que de
 > laisser croire à une page AD18 qui n'existe plus.
 
 ## Preuves
+
+- **Mode 2D/3D (chip, titre, `query ui`)** — `tests/test_crossselect.cpp` cas
+  `t_dbb9537f` : les six libellés (`None/Sheet/Board` × 2D/3D) plus `modeDocKey`, 13
+  assertions. Côté fenêtre : `scripts/gui-mode-chip-proof.sh` (Xvfb 1600×1000, socket
+  privé) — **17 vérifications** : `query ui` publie
+  `mode{doc,view,label,companion{open,side,path}}` conforme sur **quatre** fixtures réelles
+  (planche `.vkd`, feuille `.SchDoc`, dessin `.dxf`, planche en 3D), le **titre lu dans X**
+  (`xdotool getwindowname`) est `VikiCAD — PCB — board.vkd`, `VikiCAD — SCHÉMA —
+  S5M0PCBA1.SchDoc *`, `VikiCAD — DESSIN — drawing.dxf *` et `VikiCAD — 3D — PCB —
+  board.vkd`, le retour 3D → 2D ramène l'étiquette `PCB`, le chip est **cliqué** (le
+  pointeur marche sous Xvfb, un raccourci non) et les deux captures
+  (`statusbar.png`, `mode-menu-crop.png`) sont jointes au résultat de la carte.
 
 - **Table** : `tests/test_keymap.cpp` — 5 cas : chaque ligne livrée cite une URL Altium,
   aucune combinaison n'est réclamée deux fois, les orthographes d'Altium (`Spacebar`, `Esc`,
