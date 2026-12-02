@@ -785,6 +785,39 @@ TEST_CASE("E5: a drawing knows its side and a designator owns all its entities",
     (void)stray;
 }
 
+TEST_CASE("t_dbb9537f: the mode is one word, and the 3D pane is named on top of it",
+          "[crossselect][mode]")
+{
+    // The whole table the card asks for (None/Sheet/Board × 2D/3D). Asserted with
+    // QStringLiteral: the labels carry a non-ASCII letter (SCHÉMA) and a
+    // QLatin1String comparison would silently miss it (the cadratin lesson).
+    CHECK(pcb::modeLabel(pcb::DocSide::None, false) == QStringLiteral("DESSIN"));
+    CHECK(pcb::modeLabel(pcb::DocSide::Sheet, false) == QStringLiteral("SCHÉMA"));
+    CHECK(pcb::modeLabel(pcb::DocSide::Board, false) == QStringLiteral("PCB"));
+    CHECK(pcb::modeLabel(pcb::DocSide::None, true) == QStringLiteral("3D — DESSIN"));
+    CHECK(pcb::modeLabel(pcb::DocSide::Sheet, true) == QStringLiteral("3D — SCHÉMA"));
+    CHECK(pcb::modeLabel(pcb::DocSide::Board, true) == QStringLiteral("3D — PCB"));
+
+    // The 2D word never claims a pane it is not showing: the plate stays the
+    // side's own name.
+    CHECK(pcb::modeLabel(pcb::DocSide::Board, false) != pcb::modeLabel(pcb::DocSide::Board, true));
+
+    // The machine name `query ui` publishes: stable, lowercase, never a label.
+    CHECK(QLatin1String(pcb::modeDocKey(pcb::DocSide::None)) == QLatin1String("drawing"));
+    CHECK(QLatin1String(pcb::modeDocKey(pcb::DocSide::Sheet)) == QLatin1String("schematic"));
+    CHECK(QLatin1String(pcb::modeDocKey(pcb::DocSide::Board)) == QLatin1String("pcb"));
+
+    // And the label follows sideOf(), not a caller's guess: a real board says PCB,
+    // a real sheet says SCHÉMA, an empty document says DESSIN.
+    Document board;
+    buildBoard(board);
+    CHECK(pcb::modeLabel(pcb::sideOf(board), false) == QStringLiteral("PCB"));
+    Document sheet;
+    buildSheet(sheet, {QStringLiteral("C1")});
+    CHECK(pcb::modeLabel(pcb::sideOf(sheet), false) == QStringLiteral("SCHÉMA"));
+    CHECK(pcb::modeLabel(pcb::sideOf(Document{}), false) == QStringLiteral("DESSIN"));
+}
+
 TEST_CASE("E5: the gap names what one drawing has and the other does not",
           "[crossselect][link]")
 {

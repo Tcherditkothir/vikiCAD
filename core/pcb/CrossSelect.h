@@ -89,6 +89,20 @@ enum class DocSide { None, Sheet, Board };
 DocSide sideOf(const Document& doc);
 const char* sideName(DocSide side); // "none" | "sheet" | "board"
 
+// THE MODE, IN ONE WORD (card t_dbb9537f). Lex: "I can't tell which mode I am
+// in (2D, schematic, PCB, 3D)". The answer is a pure function of what the
+// window already knows — the document's side and whether the 3D pane is up —
+// so the status-bar chip, the window title and `query ui` cannot disagree:
+//   (None,  false) "DESSIN"      (None,  true) "3D — DESSIN"
+//   (Sheet, false) "SCHÉMA"      (Sheet, true) "3D — SCHÉMA"
+//   (Board, false) "PCB"         (Board, true) "3D — PCB"
+QString modeLabel(DocSide side, bool is3d);
+
+// The same fact in a STABLE MACHINE NAME (`query ui` -> mode.doc): "drawing" |
+// "schematic" | "pcb". Never a label — a translated string must not decide what
+// a harness asserts on.
+const char* modeDocKey(DocSide side);
+
 // The entities a designator owns on `doc`: everything carrying that designator
 // in `sch.comp` or `pcb.comp`, in document draw order (a board component is its
 // pads AND its silkscreen, exactly as M3 defines it).
