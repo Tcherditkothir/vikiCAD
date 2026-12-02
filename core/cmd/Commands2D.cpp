@@ -832,6 +832,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     registerDescribeCommands(p);
     registerSchCommands(p);
     registerPcbCommands(p);
+    registerImportLibCommands(p);
     registerKeymapCommands(p);
     registerCrossSelectCommands(p);
     registerArrangeCommands(p);

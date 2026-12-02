@@ -367,6 +367,18 @@ FootprintLibrary scanFootprintLibrary(const QStringList& roots)
                     e.referenceLayer = o.value(QStringLiteral("reference_layer")).toInt(0);
                     e.symbol = o.value(QStringLiteral("symbol")).toString();
                     e.model3d = o.value(QStringLiteral("model3d")).toString();
+                    // LIB-7: the index also states the 3D FILE reference (the
+                    // shape the block carries), and reading it here is what
+                    // makes an indexed entry answer the same thing its block
+                    // does. An entry that states `null` (the shipped library
+                    // does) leaves `model` empty, exactly as a block without a
+                    // model does — no assumption either way.
+                    if (const QJsonValue modelValue = o.value(QStringLiteral("model"));
+                        modelValue.isObject()) {
+                        QJsonObject bag;
+                        bag.insert(QStringLiteral("model"), modelValue);
+                        footprintModelFromMeta(bag, e.model);
+                    }
                     if (const QJsonValue c = o.value(QStringLiteral("courtyard")); c.isObject()) {
                         const QJsonObject cy = c.toObject();
                         e.courtyardW = cy.value(QStringLiteral("w")).toDouble();
