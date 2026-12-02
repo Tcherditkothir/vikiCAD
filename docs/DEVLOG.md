@@ -4,6 +4,105 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-4 : la seconde passerelle, `.kicad_mod` lu ET écrit (carte `t_7a563ae5`) ✅
+
+**Mandat.** La décision du 2026-12-01 (« le modèle est natif, Altium et KiCad sont des passerelles
+qu'on lit ET qu'on écrit ») n'était tenue que pour Altium : `.PcbLib` entre (`t_b68ad103` →
+`t_184903a6`) et sort (`t_fef5ce0b`), mais rien ne lisait ni n'écrivait un `.kicad_mod` — le format
+**texte**, celui des archives UltraLibrarian/SnapEDA, et la passerelle de secours quand un `.PcbLib`
+est d'une version non couverte. LIB-4 est cette passerelle, dans les deux sens.
+
+**Livré.**
+
+- `core/io/kicad/KicadModIo.{h,cpp}` — lecteur/écrivain de `.kicad_mod` : **deux générations** de
+  syntaxe (`(module …)` KiCad 5, `(footprint … (version N))` KiCad 6+), pastilles (`smd`,
+  `thru_hole`, `np_thru_hole`, `connect` × `circle|rect|oval|roundrect|trapezoid`) avec taille,
+  position, rotation, **foret** (rond ou ovale, avec offset), couches nommées, `roundrect_rratio`,
+  `rect_delta` ; graphismes `fp_line`, `fp_arc` (les deux formes), `fp_circle`, `fp_rect`,
+  `fp_poly` (anneau, remplissage) ; textes `fp_text` **et** la forme `(property "Reference" …)` de
+  KiCad 9 ; le lien 3D (`model` + échelle/offset/rotation) ; `attr`, `descr`, `tags`, hauteur.
+- `core/io/kicad/KicadModBlock.{h,cpp}` — le pont vers le **modèle natif** : mêmes entités que le
+  lecteur `.PcbDoc` (`pcb::padGeometry`, polylignes `pcb.role`, 16 segments pour un arc), mêmes
+  tags, et les métadonnées dans `BlockDef::meta` (hauteur, description, couche de référence,
+  courtyard — KiCad est le format qui l'ÉNONCE, sur `F.CrtYd`).
+- `core/io/kicad/KicadModWriter.{h,cpp}` — le sens inverse : `kicadModFootprintFromBlock` (pastilles
+  par `pcb::padFrame`, jamais une copie privée des nombres) et l'écrivain qui **relit et réécrit**
+  ce qu'il vient d'écrire ; octets identiques + digest identique, sinon refus et aucun fichier.
+- `IMPORTKICADMOD <f> [out.vkd]` et `EXPORTKICADMOD <fichier|dossier> [nom …]` dans la famille
+  `FOOTPRINT`/`FOOTLIB`, donc par le `CommandProcessor` unique (CLI, IPC, GUI).
+- `core/io/SexpRead.{h,cpp}` — le lecteur s-expression extrait de `io/KicadSchIo.cpp` et **partagé** :
+  une seule définition de la grammaire KiCad, deux lecteurs (schéma, empreinte), qui ne peuvent plus
+  diverger sur ce qu'ils acceptent.
+
+**Preuve (BigB, 2026-12-01).**
+
+- **Fichier de référence réel (SnapEDA)**, téléchargé et haché : `SOP65P490X110-8N.kicad_mod`,
+  dossier `legacy/pcb/snapeda/footprints` du dépôt `49bitcat/nileswan` @`290e4cc`,
+  https://raw.githubusercontent.com/49bitcat/nileswan/290e4cc8963fd199b38e9deb83bb4a97b4bcecac/legacy/pcb/snapeda/footprints/SOP65P490X110-8N.kicad_mod
+  — **sha256 `8a638d02d39729ce21fd5c4ffac616381193269d6f58209b7c5de012d9746832`** (3 968 B),
+  syntaxe `(footprint … (version 20221018))`, **8 pastilles `roundrect`** 1,47 × 0,48 (rratio 0,06)
+  + `(model "${KIPRJMOD}/snapeda/models/TPS3619-50DGK.step" (rotate (xyz -90 0 0)))`.
+  Second fichier, autre génération : `HRS_DF40HC(3.0)-100DS-0.4V(58-snapeda).kicad_mod`
+  (`luxonis/oak-hardware` @`0df22b2`, **sha256 `e0f7e605…75d0`**, 24 276 B), syntaxe **legacy
+  `(module … (tedit …))`** : **100 pastilles** et 107 graphismes, dont 100 `fp_poly` sur
+  `Dwgs.User` — lu sans un seul élément non modélisé.
+- **Juge tiers — KiCad 9.0.8 lui-même** : `kicad-cli fp upgrade <lib.pretty> -o out --force` ré-émet
+  le fichier dans sa syntaxe courante (donc KiCad le PARSE et annonce sa propre lecture), et
+  `kicad-cli fp export svg <lib.pretty> -l F.Cu` le trace. Comparaison pastille par pastille entre
+  la réémission de KiCad et notre rapport (`/tmp/kicad-judge/compare.py`, aucune ligne de code
+  commune) : SnapEDA SOP **8/8, écart max 0,000000000 mm** sur x, y (retournement de Y compris) et
+  taille ; `R_0603` **2/2** et `SOT23` **3/3**, écart nul. Les trois fichiers sont aussi tracés en
+  SVG par KiCad — un fichier « valide pour notre lecteur » mais refusé par KiCad ne passerait pas.
+- **Round-trip natif** : `R_0603` de `share/footprints` → `.kicad_mod` → relu → **même digest** et
+  mêmes 2 pastilles (centre, taille, forme, couche) à 1 µm ; la **hauteur** (0,5 mm) voyage par
+  `(property "Height" "0.5")`, que KiCad 9 conserve verbatim (mesuré), et le bloc relu la retrouve.
+  Sur le vrai SOP SnapEDA : lire → écrire → relire = **même digest** (`ea729227…5a7d`), fichier
+  fixed point.
+- **`IMPORTKICADMOD` écrit un document natif et le relit** : `/tmp/kicad-proof/SOP65.vkd`
+  (22 entités, 8 pastilles) → relu : **les mêmes 8 pastilles**, positions à 1 nm.
+- **Refus nommés, tous couverts par un test** : version inconnue, `(footprint …)` sans version,
+  anneau de `fp_poly` qui revient sur son premier sommet avant de fermer, point qui n'est pas un
+  `(xy …)`, valeur qui n'est pas un nombre en mm (« aucune unité ne peut être supposée »), pastille
+  `custom`, empreinte placée hors de son origine, pastille `trapezoid` côté pont, ratio
+  `roundrect` hors de (0, 0,5], pastille traversante sans foret côté écrivain.
+- Suite debug **868 cas · 864 verts · 4 sautés · 26 429 assertions · 0 échec** (sous
+  `xvfb-run`, rc=0) — soit la base 860/856/4/26 177 **plus** 8 cas neufs (248 assertions) et +4
+  assertions de registre pour les deux commandes. Sans `xvfb-run`, 5 cas de rendu hors écran
+  sautent (pas de contexte GL dans cette session) : c'est l'environnement, pas une régression.
+- `PCBDRC` sur `S5M0PCBA1` (sha256 `54c49d8b…0e9`, **inchangé**) : width 400 objets / 0 violation
+  (plus fin 0,2000 mm), clearance 1 110 objets / 259 066 paires / 0 violation.
+
+**Décisions, et pièges.**
+
+- **La génération de syntaxe n'est pas l'identité d'une empreinte** : le digest ne replie ni
+  `version`, ni `generator`, ni le fait qu'un arc ait été lu sous la forme legacy. Sans ça,
+  `read(legacy) → write → read` ne peut pas donner le même digest, et la preuve « le fichier est un
+  fixed point » devient impossible à énoncer.
+- **Y se retourne, les angles non.** Mesuré contre le tracé SVG de KiCad 9 : `(at 0 0 30)` dessine
+  l'axe long à 30° anti-horaire à l'écran. Retourner aussi l'angle aurait mirroré silencieusement
+  toutes les pastilles tournées — le genre d'erreur qu'aucune pastille symétrique ne révèle.
+- **La hauteur n'a pas de champ dans le format** : on ne l'invente pas, on la porte en
+  `(property "Height" …)`. Vérifié : KiCad 9 la parse, la conserve à la réémission, ne la perd pas.
+- **`roundrect` → rectangle est une décision du MODÈLE, pas du pont** : `PcbDocIo` applique déjà
+  cette règle aux pastilles arrondies d'Altium ; le pont la nomme au lieu d'inventer une cinquième
+  forme de pastille. Corollaire mesuré : quand le rayon vaut la demi-largeur, c'est un **stade** et
+  l'ovale est exact — le pont le fait, sans note.
+- **Un `.kicad_mod` de bibliothèque n'a pas de placement** : son ancre EST l'origine. Un fichier qui
+  énonce `(at 10 20)` est une empreinte levée d'une carte, et la lire comme une empreinte de
+  bibliothèque déplacerait toutes ses pastilles en silence → refus nommé.
+- **L'entité texte du document ne porte qu'une hauteur** : un texte KiCad dont la police énonce
+  `size w != h` est donc nommé à l'import, pas aplati en silence.
+- **Un courtyard ÉNONCÉ mais non DESSINÉ ne s'écrit pas** : `R_0603` porte 3,1 × 1,6 mm en
+  métadonnée et ne dessine rien sur la couche 71 ; un courtyard KiCad est une géométrie sur
+  `F.CrtYd` et la métadonnée n'énonce aucun centre. L'export le dit — placer un rectangle au centre
+  serait deviner (l'écrivain `.PcbLib` a la même limite, pour la même raison).
+
+**Limites nommées (dites à chaque appel, jamais silencieuses) :** le foret d'une pastille
+traversante n'entre pas dans le modèle de document (contour seulement) ; une pastille `trapezoid`
+est refusée ; une pastille `custom` est refusée ; le modèle 3D reste une RÉFÉRENCE (carte LIB-5 pour
+le champ natif) ; les champs de pastille non modélisés (`solder_mask_margin`, `tstamp`…) sont
+**comptés et nommés** (`16 element(s) this reader does not model` sur le fichier SnapEDA).
+
 ## 2026-12-01 — LIB-3 : écrire un `.PcbLib` — l'écrivain, et le round-trip prouvé au digest (carte `t_fef5ce0b`) ✅
 
 **Mandat.** La décision du 2026-12-01 (« le modèle est natif, Altium et KiCad sont des passerelles

@@ -2,6 +2,39 @@
 
 ## Unreleased
 
+- **The SECOND gateway: a `.kicad_mod` is now read AND written (LIB-4, card `t_7a563ae5`).**
+  `core/io/kicad/KicadModIo.{h,cpp}` reads KiCad footprints in BOTH syntax generations — the legacy
+  `(module … (tedit …))` form (KiCad 5) and `(footprint "…" (version N))` (KiCad 6+, versions
+  20211014/20221018/20240108/20241229; any other version is REFUSED by name, never guessed) — with
+  pads (`smd`, `thru_hole`, `np_thru_hole`, `connect` × `circle|rect|oval|roundrect|trapezoid`,
+  sizes, positions, rotations, round or oval drills with their offset, named layers, round-rect
+  ratio, trapezoid delta), graphics (`fp_line`, `fp_arc` in both forms, `fp_circle`, `fp_rect`,
+  `fp_poly` with its fill), texts (both `fp_text` and KiCad 9's `(property "Reference" …)`), the 3D
+  link (`model` + offset/scale/rotate), `attr`, `descr`, `tags` and the height. `IMPORTKICADMOD
+  <f.kicad_mod> [out.vkd]` reports the read footprint and, with a second argument, writes it as a
+  NATIVE library document and re-reads it (same pads, positions to 1 nm).
+  `core/io/kicad/KicadModBlock.{h,cpp}` is the bridge into the one geometry model (pads through
+  `pcb::padGeometry`, the same entities `PcbDocIo` writes), and `core/io/kicad/KicadModWriter.{h,cpp}`
+  is the way back out: `EXPORTKICADMOD <out.kicad_mod|folder> [name …]` writes the native
+  `share/footprints` blocks, re-reads the file, writes it again and reports `verified` only when the
+  bytes and the digest are unchanged — a refusal writes no file. Two measured facts fix the frame:
+  KiCad stores Y DOWN and the document draws Y UP (one flip), while ANGLES are NOT flipped (measured
+  against KiCad 9's own SVG plot: `(at 0 0 30)` is 30° counter-clockwise on screen); and the format
+  states no height, so ours travels in `(property "Height" …)`, which KiCad 9 parses and preserves
+  verbatim. Named limits, never silent: a round-rect pad is carried as a RECTANGLE with its radius
+  quoted (the rule `PcbDocIo` already applies to Altium's rounded pads — exactly an oval when the
+  radius is half the short side), a trapezoid pad is refused, a drill is not carried (the document
+  states an outline), and the 3D model stays a REFERENCE (card LIB-5 owns the native field).
+  The s-expression grammar now lives in ONE place (`core/io/SexpRead.{h,cpp}`, extracted from
+  `io/KicadSchIo.cpp`) so the schematic and footprint readers cannot drift apart. Third-party judge —
+  `kicad-cli 9.0.8`: it parses, re-emits (`fp upgrade --force`) and plots (`fp export svg`) the
+  files we write, and its own parse of the SnapEDA reference
+  `SOP65P490X110-8N.kicad_mod` (sha256 `8a638d02…6832`) agrees with our reader pad for pad —
+  **8/8, worst delta 0.000000000 mm** (`R_0603` 2/2, `SOT23` 3/3). Round trip on the real vendor
+  file: read → write → read = **same digest** (`ea729227…5a7d`). Suite 868 cases · 864 passed ·
+  4 skipped · 26 429 assertions · 0 failure; `PCBDRC` on `S5M0PCBA1` unchanged (width 400 objects /
+  0 violation, clearance 1 110 objects / 259 066 pairs / 0 violation).
+
 - **A `.PcbLib` can be WRITTEN: the Altium gateway now runs both ways (LIB-3, card `t_fef5ce0b`).**
   `core/io/altium/PcbLibWriter.{h,cpp}` turns the reader's own result back into a library, and
   `EXPORTPCBLIB <out.PcbLib> [name …]` (or a folder: one `<NAME>.PcbLib` per pattern) writes the

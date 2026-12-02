@@ -1,11 +1,17 @@
 #include "CommandProcessor.h"
 
+#include <QDir>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStringList>
 
+#include "io/NativeStore.h"
 #include "io/altium/PcbLibWriter.h"
+#include "io/kicad/KicadModBlock.h"
+#include "io/kicad/KicadModIo.h"
+#include "io/kicad/KicadModWriter.h"
 #include "pcb/FootprintLib.h"
 #include "pcb/LayerTable.h"
 
@@ -29,6 +35,14 @@
 //                                          library (all of them when no name
 //                                          is given)
 //   EXPORTPCBLIB <folder> [name ...]       one `<NAME>.PcbLib` per footprint
+//
+//   IMPORTKICADMOD <f.kicad_mod> [out.vkd]  read the KiCad gateway IN: the
+//                                          footprint, its pads/lines/arcs/polygons
+//                                          and its 3D reference; with a second
+//                                          argument, write it as a native library
+//                                          document and re-read it
+//   EXPORTKICADMOD <out.kicad_mod|dossier> [name ...]
+//                                          the KiCad gateway OUT (card LIB-4)
 //
 // The second half of the Altium gateway (card LIB-3): the reader
 // (io/altium/PcbLibIo.h) brings a library in, this writes one OUT of the native
@@ -433,6 +447,278 @@ public:
     }
 };
 
+class ImportKicadModCommand : public Command {
+public:
+    const char* name() const override { return "IMPORTKICADMOD"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("KiCad footprint file (.kicad_mod), then optionally a "
+                                         "native .vkd to write:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QStringList parts;
+        if (v.kind == InputValue::Kind::Text)
+            parts = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        if (parts.isEmpty()) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: no file — IMPORTKICADMOD <f.kicad_mod> "
+                                    "[<out.vkd>]"));
+            return Step::cancelled();
+        }
+        const QString file = parts.takeFirst();
+        const QString out = parts.isEmpty() ? QString() : parts.takeFirst();
+
+        const KicadModFootprint fp = readKicadMod(file);
+        if (!fp.ok) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: REFUSED — %1").arg(fp.error));
+            return Step::cancelled();
+        }
+
+        BlockDef block;
+        const KicadModBlockResult bridged = buildKicadModBlock(fp, block);
+        if (!bridged.ok) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: REFUSED — %1").arg(bridged.error));
+            return Step::cancelled();
+        }
+
+        ctx.info(QStringLiteral("IMPORTKICADMOD: %1 — '%2', syntax %3, layer %4, attr %5 — "
+                                "%6 pad(s), %7 graphic(s), %8 text(s), %9 model(s), height %10 mm")
+                     .arg(file, fp.name,
+                          fp.version == 0 ? QStringLiteral("legacy (module ...)")
+                                          : QString::number(fp.version),
+                          fp.layerName.isEmpty() ? QStringLiteral("?") : fp.layerName,
+                          fp.attr.isEmpty() ? QStringLiteral("none") : fp.attr)
+                     .arg(fp.pads.size())
+                     .arg(fp.graphics.size())
+                     .arg(fp.texts.size())
+                     .arg(fp.models.size())
+                     .arg(fp.heightMm, 0, 'f', 3));
+        for (const QString& line : fp.padDescription())
+            ctx.info(QStringLiteral("  pad %1").arg(line));
+        for (const KicadModModel& m : fp.models) {
+            ctx.info(QStringLiteral("  model %1 offset=(%2,%3,%4) scale=(%5,%6,%7) "
+                                    "rotate=(%8,%9,%10)")
+                         .arg(m.path)
+                         .arg(m.offsetX, 0, 'f', 3)
+                         .arg(m.offsetY, 0, 'f', 3)
+                         .arg(m.offsetZ, 0, 'f', 3)
+                         .arg(m.scaleX, 0, 'f', 3)
+                         .arg(m.scaleY, 0, 'f', 3)
+                         .arg(m.scaleZ, 0, 'f', 3)
+                         .arg(m.rotateX, 0, 'f', 1)
+                         .arg(m.rotateY, 0, 'f', 1)
+                         .arg(m.rotateZ, 0, 'f', 1));
+        }
+        for (const QString& w : fp.warnings)
+            ctx.info(QStringLiteral("  warning: %1").arg(w));
+        ctx.info(QStringLiteral("  block: %1 pad(s), %2 stroke(s), %3 text(s)")
+                     .arg(bridged.pads)
+                     .arg(bridged.strokes)
+                     .arg(bridged.texts));
+        for (const QString& n : bridged.notes)
+            ctx.info(QStringLiteral("  note: %1").arg(n));
+        ctx.info(QStringLiteral("  digest: %1").arg(kicadModFootprintDigest(fp)));
+
+        if (out.isEmpty())
+            return Step::done();
+
+        // The second argument turns "read into a BlockDef" into a document: the
+        // same shape `share/footprints/*.vkd` has (one block per file), so the
+        // result is usable by FOOTLIB and by the pour.
+        Document doc;
+        BlockDef* def = doc.createBlock(block.name, block.basePoint);
+        def->entities = std::move(block.entities);
+        def->meta = block.meta;
+        QString saveError;
+        if (!QDir().mkpath(QFileInfo(out).absolutePath())) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: cannot create the folder of %1").arg(out));
+            return Step::cancelled();
+        }
+        if (!NativeStore::save(doc, out, saveError)) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: cannot write %1: %2").arg(out, saveError));
+            return Step::cancelled();
+        }
+        std::unique_ptr<Document> back = NativeStore::load(out, saveError);
+        const BlockDef* reread = back ? back->blockByName(fp.name) : nullptr;
+        if (!reread) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: %1 does not read back with a block '%2' (%3)")
+                         .arg(out, fp.name, saveError));
+            return Step::cancelled();
+        }
+        // The pads of the block BEFORE and AFTER the .vkd write must agree: a
+        // library file that carries a different part than the one just read is
+        // worse than no file at all.
+        // `block` was MOVED into the document, so the before-picture is taken
+        // from the document's own block.
+        const std::vector<pcb::FootprintPad> before = pcb::readBlockPads(*def);
+        const std::vector<pcb::FootprintPad> after = pcb::readBlockPads(*reread);
+        bool same = before.size() == after.size();
+        QString firstDiff;
+        for (size_t i = 0; same && i < before.size(); ++i) {
+            const pcb::FootprintPad& a = before[i];
+            const pcb::FootprintPad& b = after[i];
+            if (a.designator != b.designator || (a.centre - b.centre).length() > 1e-9
+                || std::abs(a.size.w - b.size.w) > 1e-9 || std::abs(a.size.h - b.size.h) > 1e-9
+                || a.shape != b.shape || a.layer != b.layer) {
+                same = false;
+                firstDiff = QStringLiteral("pad '%1'").arg(a.designator);
+            }
+        }
+        if (!same) {
+            ctx.info(QStringLiteral("IMPORTKICADMOD: the .vkd does not carry the same pads "
+                                    "(%1), %2 before / %3 after")
+                         .arg(firstDiff.isEmpty() ? QStringLiteral("count differs") : firstDiff)
+                         .arg(before.size())
+                         .arg(after.size()));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("IMPORTKICADMOD: wrote %1 (%2 entities, %3 pad(s)); re-read: the "
+                                "same %3 pad(s)")
+                     .arg(out)
+                     .arg(reread->entities.size())
+                     .arg(after.size()));
+        return Step::done();
+    }
+};
+
+class ExportKicadModCommand : public Command {
+public:
+    const char* name() const override { return "EXPORTKICADMOD"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("Destination (.kicad_mod file or a folder), then optional "
+                                         "footprint names (FOOTLIB lists them):"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QStringList parts;
+        if (v.kind == InputValue::Kind::Text)
+            parts = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        if (parts.isEmpty()) {
+            ctx.info(QStringLiteral("EXPORTKICADMOD: no destination — EXPORTKICADMOD "
+                                    "<out.kicad_mod|dossier> [name ...]"));
+            return Step::cancelled();
+        }
+        const QString destination = parts.takeFirst();
+        const bool oneFile = destination.endsWith(QLatin1String(".kicad_mod"), Qt::CaseInsensitive);
+
+        const pcb::FootprintLibrary lib = pcb::scanFootprintLibrary();
+        std::vector<const pcb::FootprintEntry*> chosen;
+        if (parts.isEmpty()) {
+            for (const pcb::FootprintEntry& e : lib.entries)
+                chosen.push_back(&e);
+        } else {
+            for (const QString& want : parts) {
+                const pcb::FootprintEntry* e = pcb::findFootprint(lib, want);
+                if (!e) {
+                    ctx.info(QStringLiteral("EXPORTKICADMOD: no footprint '%1' (library: %2)")
+                                 .arg(want, lib.entries.empty() ? QStringLiteral("empty")
+                                                                : [&lib] {
+                                       QStringList n;
+                                       for (const pcb::FootprintEntry& x : lib.entries)
+                                           n << x.name;
+                                       return n.join(QLatin1Char(' '));
+                                   }()));
+                    return Step::cancelled();
+                }
+                chosen.push_back(e);
+            }
+        }
+        if (chosen.empty()) {
+            ctx.info(QStringLiteral("EXPORTKICADMOD: the footprint library is empty (%1) — nothing "
+                                    "to write").arg(lib.roots.join(QLatin1Char(' '))));
+            return Step::cancelled();
+        }
+        if (oneFile && chosen.size() != 1) {
+            ctx.info(QStringLiteral("EXPORTKICADMOD: one .kicad_mod holds ONE footprint, and %1 "
+                                    "were asked for — name a single footprint or a folder")
+                         .arg(chosen.size()));
+            return Step::cancelled();
+        }
+
+        // The footprints first, the file second: an export either states every
+        // footprint it was asked for, or writes nothing at all.
+        std::vector<KicadModFootprint> footprints;
+        QStringList refusals;
+        for (const pcb::FootprintEntry* entry : chosen) {
+            const pcb::FootprintDefinition def = pcb::loadFootprint(*entry);
+            if (!def.ok) {
+                refusals << QStringLiteral("%1: %2").arg(entry->name, def.error);
+                continue;
+            }
+            const BlockDef* block = def.document->blockByName(entry->name);
+            if (!block) {
+                refusals << QStringLiteral("%1: %2 holds no block of that name")
+                                .arg(entry->name, entry->file);
+                continue;
+            }
+            const KicadModBlockExport exported = kicadModFootprintFromBlock(*block);
+            for (const QString& note : exported.notes)
+                ctx.info(QStringLiteral("  %1: note: %2").arg(entry->name, note));
+            if (!exported.ok) {
+                refusals << exported.error;
+                continue;
+            }
+            footprints.push_back(exported.footprint);
+        }
+        if (!refusals.isEmpty()) {
+            for (const QString& why : refusals)
+                ctx.info(QStringLiteral("EXPORTKICADMOD: REFUSED — %1").arg(why));
+            ctx.info(QStringLiteral("EXPORTKICADMOD: nothing was written"));
+            return Step::cancelled();
+        }
+
+        const auto say = [&ctx](const KicadModWriteReport& r) {
+            if (!r.ok) {
+                ctx.info(QStringLiteral("EXPORTKICADMOD: REFUSED — %1").arg(r.error));
+                for (const QString& note : r.named)
+                    ctx.info(QStringLiteral("  note: %1").arg(note));
+                return false;
+            }
+            ctx.info(QStringLiteral("EXPORTKICADMOD: %1 — %2 pad(s), %3 graphic(s), %4 text(s), "
+                                    "%5 model(s) — %6 byte(s), sha256 %7")
+                         .arg(r.path)
+                         .arg(r.pads)
+                         .arg(r.graphics)
+                         .arg(r.texts)
+                         .arg(r.models)
+                         .arg(r.bytes)
+                         .arg(r.sha256));
+            ctx.info(QStringLiteral("  digest: %1").arg(r.digest));
+            ctx.info(QStringLiteral("  verified: the file re-reads and writes again to the same "
+                                    "bytes, with the same digest (fixed point of the writer)"));
+            return true;
+        };
+
+        if (oneFile) {
+            const KicadModWriteReport r = writeKicadModFile(destination, footprints.front());
+            return say(r) ? Step::done() : Step::cancelled();
+        }
+        bool allOk = true;
+        const std::vector<KicadModWriteReport> reports =
+            writeKicadModDirectory(destination, footprints);
+        for (const KicadModWriteReport& r : reports)
+            allOk = say(r) && allOk;
+        return allOk ? Step::done() : Step::cancelled();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> makeFp()
 {
@@ -446,6 +732,8 @@ void registerFootprintCommands(CommandProcessor& p)
     p.registerCommand(&makeFp<FootprintCommand>);
     p.registerCommand(&makeFp<FootLibCommand>);
     p.registerCommand(&makeFp<ExportPcbLibCommand>);
+    p.registerCommand(&makeFp<ImportKicadModCommand>);
+    p.registerCommand(&makeFp<ExportKicadModCommand>);
 }
 
 } // namespace viki

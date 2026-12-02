@@ -7,6 +7,8 @@
 #include <QFileInfo>
 #include <QTextStream>
 
+#include "SexpRead.h"
+
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
@@ -16,156 +18,11 @@ namespace viki {
 namespace {
 
 // ---------------------------------------------------------------- s-expression
-// A tiny reader, not a grammar: KiCad's format is a tree of lists of atoms.
-// Quoted strings are unescaped on the way in, because every consumer below
-// wants the text, not its spelling.
-struct Node {
-    QString tok;            // atom text, or the head keyword of a list
-    std::vector<Node> kids; // list members, head excluded
-    bool atom() const { return kids.empty() && !m_list; }
-    bool m_list = false;
-
-    const Node* child(const char* key) const
-    {
-        for (const Node& k : kids)
-            if (k.m_list && k.tok == QLatin1String(key))
-                return &k;
-        return nullptr;
-    }
-    std::vector<const Node*> all(const char* key) const
-    {
-        std::vector<const Node*> out;
-        for (const Node& k : kids)
-            if (k.m_list && k.tok == QLatin1String(key))
-                out.push_back(&k);
-        return out;
-    }
-    QString str(int i) const
-    {
-        return (i >= 0 && i < int(kids.size())) ? kids[size_t(i)].tok : QString();
-    }
-    double num(int i, double dflt = 0.0) const
-    {
-        if (i < 0 || i >= int(kids.size()))
-            return dflt;
-        bool ok = false;
-        const double v = kids[size_t(i)].tok.toDouble(&ok);
-        return ok ? v : dflt;
-    }
-    bool has(int i) const { return i >= 0 && i < int(kids.size()); }
-};
-
-class Reader {
-public:
-    explicit Reader(const QString& text) : m_s(text) {}
-
-    bool parse(Node& out)
-    {
-        skip();
-        if (!read(out))
-            return false;
-        return true;
-    }
-    QString error() const { return m_error; }
-    int position() const { return m_pos; }
-
-private:
-    void skip()
-    {
-        while (m_pos < m_s.size()) {
-            const QChar c = m_s.at(m_pos);
-            if (c.isSpace())
-                ++m_pos;
-            else if (c == QLatin1Char(';')) { // comment to end of line
-                while (m_pos < m_s.size() && m_s.at(m_pos) != QLatin1Char('\n'))
-                    ++m_pos;
-            } else
-                break;
-        }
-    }
-
-    bool read(Node& out)
-    {
-        skip();
-        if (m_pos >= m_s.size()) {
-            m_error = QStringLiteral("unexpected end of file");
-            return false;
-        }
-        if (m_s.at(m_pos) == QLatin1Char('(')) {
-            ++m_pos;
-            std::vector<Node> items;
-            for (;;) {
-                skip();
-                if (m_pos >= m_s.size()) {
-                    m_error = QStringLiteral("unbalanced '(' at byte %1").arg(m_pos);
-                    return false;
-                }
-                if (m_s.at(m_pos) == QLatin1Char(')')) {
-                    ++m_pos;
-                    break;
-                }
-                Node kid;
-                if (!read(kid))
-                    return false;
-                items.push_back(std::move(kid));
-            }
-            if (items.empty()) {
-                m_error = QStringLiteral("empty list '()' at byte %1").arg(m_pos);
-                return false;
-            }
-            out.m_list = true;
-            out.tok = items.front().tok;
-            out.kids.assign(items.begin() + 1, items.end());
-            return true;
-        }
-        if (m_s.at(m_pos) == QLatin1Char('"')) {
-            ++m_pos;
-            QString text;
-            while (m_pos < m_s.size()) {
-                const QChar c = m_s.at(m_pos++);
-                if (c == QLatin1Char('\\')) {
-                    if (m_pos >= m_s.size())
-                        break;
-                    const QChar e = m_s.at(m_pos++);
-                    switch (e.unicode()) {
-                    case 'n': text += QLatin1Char('\n'); break;
-                    case 't': text += QLatin1Char('\t'); break;
-                    default: text += e; break;
-                    }
-                    continue;
-                }
-                if (c == QLatin1Char('"'))
-                    break;
-                text += c;
-            }
-            out.m_list = false;
-            out.tok = text;
-            return true;
-        }
-        QString tok;
-        while (m_pos < m_s.size()) {
-            const QChar c = m_s.at(m_pos);
-            if (c.isSpace() || c == QLatin1Char('(') || c == QLatin1Char(')')
-                || c == QLatin1Char('"'))
-                break;
-            tok += c;
-            ++m_pos;
-        }
-        if (tok.isEmpty()) {
-            m_error = QStringLiteral("unexpected character '%1' at byte %2")
-                          .arg(m_s.at(m_pos))
-                          .arg(m_pos);
-            return false;
-        }
-        out.m_list = false;
-        out.tok = tok;
-        return true;
-    }
-
-    QString m_s;
-    int m_pos = 0;
-    QString m_error;
-};
+// The grammar lives in ONE place (io/SexpRead.h): the schematic reader and the
+// footprint reader (io/kicad/KicadModIo.cpp) parse the same syntax, so they
+// cannot drift into accepting different files. Everything below reads a tree of
+// lists whose head is a keyword.
+using Node = sexp::Node;
 
 // ---------------------------------------------------------------- coordinates
 // KiCad: millimetres, Y DOWN. vikiCAD: millimetres, Y UP. One flip, applied at
@@ -676,12 +533,13 @@ KicadSchImportResult importKicadSch(const QString& path)
     if (text.startsWith(QChar(0xFEFF)))
         text.remove(0, 1);
 
-    Reader reader(text);
     Node root;
-    if (!reader.parse(root)) {
+    QString parseError;
+    int parseByte = 0;
+    if (!sexp::parse(text, root, &parseError, &parseByte)) {
         res.error = QStringLiteral("not a KiCad schematic: %1 (at byte %2)")
-                        .arg(reader.error())
-                        .arg(reader.position());
+                        .arg(parseError)
+                        .arg(parseByte);
         return res;
     }
     if (root.tok != QLatin1String("kicad_sch")) {

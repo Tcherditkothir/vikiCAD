@@ -1168,6 +1168,75 @@ EXPORTPCBLIB: /tmp/lib/R_0603.PcbLib — 1 footprint(s), 2 pad(s), 5 track(s), �
   (un vrai fichier en porte 91 ko de `V9_MASTERSTACK_*`, que notre lecteur ignore), la table de
   cuivre par couche d'une pastille (sous-record 6), et les champs d'en-tête non décodés.
 
+### LIB-4 — la seconde passerelle : `IMPORTKICADMOD` / `EXPORTKICADMOD` (`.kicad_mod`)
+
+Altium n'est pas le seul chemin d'échange : KiCad est le format **texte**, lisible et éditable à la
+main, celui que la communauté produit le plus, et la passerelle de secours quand un `.PcbLib` est
+d'une version que notre lecteur ne couvre pas. Les deux sens vivent dans la même famille
+`FOOTPRINT`/`FOOTLIB`, donc dans le `CommandProcessor` unique (CLI, IPC, GUI) :
+
+```sh
+IMPORTKICADMOD f.kicad_mod              # lire : empreintes, pastilles, graphismes, modèle 3D
+IMPORTKICADMOD f.kicad_mod out.vkd      # …et l'écrire en document natif (un bloc, comme share/footprints)
+EXPORTKICADMOD out.kicad_mod R_0603     # une empreinte native → un fichier KiCad
+EXPORTKICADMOD dossier/                 # une `<NOM>.kicad_mod` par empreinte du dossier
+```
+
+```
+$ vikicad-cli new --exec "IMPORTKICADMOD ~/computer/kicadmod-ref/SOP65P490X110-8N.kicad_mod /tmp/lib/SOP65.vkd"
+IMPORTKICADMOD: … — 'SOP65P490X110-8N', syntax 20221018, layer F.Cu, attr smd — 8 pad(s), 12 graphic(s),
+                2 text(s), 1 model(s), height 0.000 mm
+  pad 1 smd roundrect 1.470x0.480 @ (-2.150,0.975) rratio 0.060 [F.Cu F.Paste F.Mask]
+  …
+  block: 8 pad(s), 12 stroke(s), 2 text(s)
+  digest: ea7292270b9dd6327d30e9562b49543b0a808702e032f18b17aa6007a8205a7d
+IMPORTKICADMOD: wrote /tmp/lib/SOP65.vkd (22 entities, 8 pad(s)); re-read: the same 8 pad(s)
+
+$ vikicad-cli new --exec "EXPORTKICADMOD /tmp/lib"
+EXPORTKICADMOD: /tmp/lib/R_0603.kicad_mod — 2 pad(s), 5 graphic(s), 0 text(s), 0 model(s) — 1058 byte(s), …
+  digest: 47a4aeec…f3877
+  verified: the file re-reads and writes again to the same bytes, with the same digest (fixed point)
+```
+
+- **Les deux générations de syntaxe sont lues** : `(module … (layer F.Cu) (tedit …))` (KiCad 5,
+  `version = 0`) et `(footprint "…" (version N))` (KiCad 6+). Un `(version N)` inconnu — ou absent
+  sur la forme moderne — est un **refus nommé** qui cite les versions connues (20211014, 20221018,
+  20240108, 20241229). Un lecteur qui devine la grammaire d'un fichier plus récent perd en silence
+  ce qu'il ne comprend pas : c'est exactement ce qu'on refuse.
+- **Repère** : KiCad écrit en millimètres **Y vers le bas**, le document dessine **Y vers le haut** —
+  un seul retournement, à la frontière (`(x,-y)`), comme pour `.kicad_sch`. Les **angles ne sont pas
+  retournés** : mesuré contre le tracé SVG de KiCad 9 lui-même, `(at 0 0 30)` dessine l'axe long à
+  30° **anti-horaire à l'écran**, ce que la rotation du document veut dire aussi.
+- **Les arcs sont normalisés en trois points** (début, milieu, fin) à la lecture : KiCad 5 les énonce
+  `(start CENTRE) (end POINT) (angle SWEEP)`, KiCad 6+ `(start/mid/end)`. Les deux générations
+  comparent donc égal, et l'écrivain n'émet qu'une forme.
+- **Couches** : une seule table (`kicadLayerTable()`) fait la correspondance nom KiCad ↔ code du
+  document, et trois choix y sont écrits : `F.CrtYd`/`B.CrtYd` → mécanique 15 (le courtyard, celui
+  d'Altium et le nôtre), `F.Fab`/`B.Fab` → mécanique 13 (le corps, comme la bibliothèque Altium
+  mesurée), et les couches utilisateur (`User.Drawings`, `User.Comments`, `User.Eco1/2`, `Margin`)
+  → les mécaniques 14/16/1/2 et le keep-out. Une couche sans code n'est **jamais** devinée : elle
+  est portée avec le code 0 et son nom KiCad (`pcb.kicad_layer`), que l'écrivain remet tel quel.
+- **La hauteur** n'existe pas dans `.kicad_mod` (KiCad la dérive de la boîte du modèle 3D). Nous
+  l'écrivons en `(property "Height" "0.5")`, que KiCad 9 **parse et conserve verbatim** (mesuré :
+  `kicad-cli fp upgrade --force` la garde), et le lecteur la relit. Absente = 0, jamais devinée.
+- **Pont vers le natif** (`io/kicad/KicadModBlock.h`) : les pastilles deviennent les mêmes entités que
+  celles d'un `.PcbDoc` (par `pcb::padGeometry`), les traits des `track`, les arcs des polylignes à 16
+  segments (`arc`), les rectangles/`fp_poly` remplis des `fill`/`region`, les textes des `text`.
+  Ce que le document ne tient pas est **nommé** : une pastille `roundrect` est portée en RECTANGLE
+  avec son rayon cité (la règle que `PcbDocIo` applique déjà aux pastilles arrondies d'Altium) — sauf
+  si le rayon vaut la demi-largeur, où c'est un stade et l'ovale est exact ; une pastille
+  `trapezoid` est REFUSÉE ; le foret n'est pas porté (le document énonce un contour) ; le modèle 3D
+  reste une RÉFÉRENCE (la carte LIB-5 porte le champ natif).
+- **L'écrivain est l'inverse du lecteur** : le fichier est relu, réécrit, et seuls des octets
+  identiques et un digest identique font un `ok` (`verified`) ; un refus n'écrit aucun fichier. Le
+  digest (`kicadModFootprintDigest`) ne replie **pas** la génération de syntaxe ni le générateur :
+  `(module …)` et `(footprint …)` sont la même empreinte.
+- **Juge tiers** : `kicad-cli 9.0.8` de la machine. `kicad-cli fp upgrade <lib.pretty> -o out --force`
+  fait **parser** le fichier par KiCad et le ré-émet ; `kicad-cli fp export svg <lib.pretty> -l F.Cu`
+  le trace. Sur le vrai `SOP65P490X110-8N` (SnapEDA, sha256 `8a638d02…6832`) la comparaison
+  pastille par pastille avec la réémission de KiCad donne **8/8, écart 0,000000000 mm** ; idem pour
+  `R_0603` (2/2) et `SOT23` (3/3) écrits par `EXPORTKICADMOD`.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :
