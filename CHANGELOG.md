@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+- **The symbol library gateway: `.SchLib` and `.kicad_sym`, read AND written (LIB-4b, card
+  `t_14e71310`).** The component trio was missing its schematic half. `core/io/altium/SchLibIo.{h,cpp}`
+  reads and writes Altium symbol libraries — MS-CFB container, one storage per symbol, the
+  `u32`-header framing whose low 24 bits are the payload length and whose high byte is the format
+  flag (0 text, 1 binary: reading it as a plain length turns the first pin into a 16 MB record), the
+  component/parameter/designator/implementation records, the drawing records, and the BINARY pin
+  record (code 0x02: packed struct + five Pascal strings, eight-value electrical type, orientation,
+  `1/100 in` geometry). `core/io/kicad/KicadSymIo.{h,cpp}` does the same for `.kicad_sym` (versions
+  20211014/20220914/20231120/20241209, any other REFUSED by name; `extends` without a base REFUSED;
+  Y is UP here, unlike a footprint). `core/io/SymbolBridge.{h,cpp}` is the ONE translation into the
+  native model — pins as `sch.role="pin"` polylines with `sch.pinnumber`/`sch.pinname`/`sch.elec`/
+  `sch.pindir`/`sch.pinlen`, body as ordinary entities, `DESIGNATOR`/`VALUE`/`FOOTPRINT` as
+  `ATTDEF`, the tag bag in `BlockDef::meta["symbol"]`. `IMPORTSCHLIB <f.SchLib> [folder]`,
+  `IMPORTKICADSYM <f.kicad_sym> [folder]`, `EXPORTSCHLIB <out.SchLib|folder> [name …]` and
+  `EXPORTKICADSYM <out.kicad_sym|folder> [name …]` live in the single `CommandProcessor`. The
+  writers are their readers' inverse (re-read before writing, every symbol must return identical,
+  the bytes are a fixed point); what the format cannot state is legalised then named (a 0.900 mm
+  text becomes 0.889 mm — `SIZE_n` is an integer). `sch::PinRole` gains `open_collector` and
+  `open_emitter` because both formats carry them (the reference corpus has 7 and 9). The TRIO link
+  travels: the symbol's footprint (`RECORD=45 MODELTYPE=PCBLIB`, KiCad's `Footprint` property) lands
+  in the block's FOOTPRINT AttDef, so `SYMBLIB` prints it and `SYMBLIB JSON` publishes it with
+  `footprintInLibrary`. Measured on one real UltraLibrarian archive (STM32H723ZGT6,
+  `OpenVVVF/Hardware` @14a6a1a3): both symbol formats read **144/144 pins with the SAME pin-table
+  digest** `9184502e94d4`, `kicad-cli 9.0.8` parses and plots our `.kicad_sym`, `altium_monkey`
+  (independent implementation) reads our `.SchLib` (144 pins, implementation
+  `QFP50P2200X2200X160-144N`), and the footprint of the SAME archive resolves the trio link.
+  `scripts/symbol-gateway-proof.sh` re-runs the chain. Suite: 880 cases / 876 passed / 4 skipped /
+  26 576 assertions.
 - **The SECOND gateway: a `.kicad_mod` is now read AND written (LIB-4, card `t_7a563ae5`).**
   `core/io/kicad/KicadModIo.{h,cpp}` reads KiCad footprints in BOTH syntax generations — the legacy
   `(module … (tedit …))` form (KiCad 5) and `(footprint "…" (version N))` (KiCad 6+, versions

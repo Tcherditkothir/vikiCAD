@@ -4,6 +4,115 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-4b : la bibliothèque de SYMBOLES, `.SchLib` et `.kicad_sym` lus ET écrits (carte `t_14e71310`) ✅
+
+**Mandat.** Trou identifié en écrivant le plan, pas dans l'inventaire initial : la décision de Lex
+(« les deux en échange, natif à nous ») était tenue pour l'**empreinte** (`.PcbLib` dans les deux
+sens, `t_b68ad103`/`t_fef5ce0b` ; `.kicad_mod` dans les deux sens, `t_7a563ae5`) et pour le 3D
+(`t_86a5916b`), mais **pas pour le symbole** — alors qu'un composant est un trio et qu'une archive
+UltraLibrarian/SnapEDA livre le `.SchLib` **et** le `.kicad_sym` à côté du `.PcbLib`. La carte LIB-7
+(`t_5e1cd85e`) supposait déjà de savoir le faire (« si présent, symbole »).
+
+**Livré.**
+
+- `core/io/altium/SchLibIo.{h,cpp}` — lecteur/écrivain de `.SchLib` : conteneur OLE2 (le lecteur
+  CFB partagé), **une trame à deux formats** (`u32` dont les 24 bits bas sont la longueur et
+  l'octet haut le format : 0 texte, 1 binaire), un stockage **par symbole**
+  (`<LIBREFERENCE>/Data`), l'en-tête-index (`COMPCOUNT`, `LIBREF0..`, table de polices
+  `SIZE1..SIZE7`), les records 1/41/34/13/14/6/7/12/8/9/10/11/5/4, la liste d'implémentation
+  44/45/46/48 (dont `MODELTYPE=PCBLIB` → le nom d'empreinte, `PCB3D` → le modèle 3D) et les
+  **broches binaires** (code 0x02 : structure compacte + cinq chaînes Pascal).
+- `core/io/kicad/KicadSymIo.{h,cpp}` — lecteur/écrivain de `.kicad_sym` : `(kicad_symbol_lib
+  (version N) …)`, plusieurs symboles par fichier, sous-symboles `<NOM>_<unité>_<style>`,
+  propriétés (Reference/Value/Footprint/Description), `rectangle`/`polyline`/`circle`/`arc`/`text`,
+  broches typées, `extends`, `pin_names hide`, `power` ; versions connues **20211014, 20220914,
+  20231120, 20241209** (la 20241209 est celle que `kicad-cli 9.0.8` écrit quand il met à jour une
+  bibliothèque — mesuré).
+- `core/io/SymbolBridge.{h,cpp}` — le pont **unique** vers le modèle natif : broches en
+  `PolylineEntity` taguées `sch.role="pin"`/`sch.pinnumber`/`sch.pinname`/`sch.elec`/`sch.pindir`/
+  `sch.pinlen`, corps en polylignes/arcs/ellipses/textes, `DESIGNATOR`/`VALUE`/`FOOTPRINT` en
+  `ATTDEF`, métadonnées dans `BlockDef::meta["symbol"]`. Les deux vocabulaires du fichier y sont
+  traduits une seule fois, donc les deux passerelles ne peuvent pas diverger.
+- Quatre verbes dans le `CommandProcessor` unique (CLI, IPC, GUI) : `IMPORTSCHLIB`,
+  `IMPORTKICADSYM`, `EXPORTSCHLIB`, `EXPORTKICADSYM` (`core/cmd/CommandsSymbolGateways.cpp`).
+- `sch::PinRole` passe de **six à huit** valeurs (`open_collector`, `open_emitter`) : Altium et
+  KiCad les portent tous les deux, et le corpus de référence en contient 7 et 9 — les replier sur
+  `output` rendrait le round-trip menteur.
+- Le **trio** : `sch::SymbolEntry::footprint` (lu dans l'`ATTDEF FOOTPRINT` du bloc, ou dans
+  l'index), affiché par `SYMBLIB`, publié par `SYMBLIB JSON` avec `footprintInLibrary`.
+- `tests/test_schlib.cpp` (12 cas, 139 assertions) et `scripts/symbol-gateway-proof.sh` (la preuve
+  rejouable de bout en bout, y compris les juges tiers quand ils sont installés).
+
+**Preuve (BigB, 2026-12-01).** Fichiers de référence : **une seule archive UltraLibrarian**, celle
+de `STM32H723ZGT6` — dépôt `github.com/OpenVVVF/Hardware` @`14a6a1a3`, dossier
+`PartsLib/Lib/LIB_STM32H723ZGT6/STM32H723ZGT6/` :
+
+| Fichier | URL brute | sha256 | taille |
+|---|---|---|---|
+| `Altium/STM32H723ZGT6.SchLib` | `https://raw.githubusercontent.com/OpenVVVF/Hardware/14a6a1a3fd1138271f955fa604095d248758a510/PartsLib/Lib/LIB_STM32H723ZGT6/STM32H723ZGT6/Altium/STM32H723ZGT6.SchLib` | `05d376fbefcd81e5311fd320457d40a3d5bb0771dc17911d1fb624bf9657099b` | 12 288 |
+| `KiCad/STM32H723ZGT6.kicad_sym` | `…/14a6a1a3/…/KiCad/STM32H723ZGT6.kicad_sym` | `c4c1faf38ccc058d932c75058db8c513233d3b511824d5ce3871f7fc111ff5eb` | 27 030 |
+| `KiCad/QFP50P2200X2200X160-144N.kicad_mod` | `…/14a6a1a3/…/KiCad/QFP50P2200X2200X160-144N.kicad_mod` | `c878d6f876cd6dd3f052a04745b71292915b2b57f172509edb375d4f28d9acbb` | 14 295 |
+
+- **Les deux formats donnent la MÊME table de broches** : 144/144, mêmes numéros, mêmes noms,
+  mêmes directions, écart de position **0,000000 mm** après centrage, et le **même digest**
+  `9184502e94d4` (`IMPORTSCHLIB` et `IMPORTKICADSYM` sur la même archive). C'est l'assertion qui
+  vaut : elle ne peut passer que si la trame binaire de l'un et la convention de broche de l'autre
+  sont justes toutes les deux. Le `.SchLib` et le `.kicad_sym` annoncent tous deux l'empreinte
+  `QFP50P2200X2200X160-144N`.
+- **Round-trip natif → format → natif** : les deux imports écrivent un `.vkd` dont la table de
+  broches est identique avant/après (`digest … (same before and after the write)`) ; les deux
+  exports relisent leurs octets, retrouvent chaque symbole identique et réécrivent **les mêmes
+  octets** (`byte fixed point`) — 11 264 octets pour le `.SchLib` (144 broches, 2 formes), 29 593
+  pour le `.kicad_sym`. Un aller-retour par le FORMAT est exact (`schLibSymbolDigest` identique sur
+  le vrai fichier) ; un aller-retour par le BLOC ne l'est que pour les broches, et c'est dit.
+- **Juges tiers.** `kicad-cli 9.0.8` fait `sym upgrade --force` de notre `.kicad_sym` (KiCad le
+  parse, le ré-émet en 20241209, **144/144 broches conservées**) et le trace en SVG (618 087
+  octets). `altium_monkey` (implémentation Python **indépendante**, installée dans un venv) lit
+  notre `.SchLib` : **1 symbole, 144 broches**, broche 1 = `PE2`, implémentation
+  `QFP50P2200X2200X160-144N` (PCBLIB). Le `.SchLib` de référence se relit d'ailleurs avec **0
+  record non modélisé** (`skipped = 0`).
+- **Le trio, de bout en bout sur la même archive** : le `.kicad_mod` de l'archive versé dans une
+  bibliothèque d'empreintes (`IMPORTKICADMOD`), puis `SYMBLIB JSON STM32H723ZGT6` →
+  `footprint = "QFP50P2200X2200X160-144N"`, `footprintInLibrary = true`.
+- **Aucun schéma existant n'est modifié** : les quatre verbes ne prennent **aucun `Document`**
+  (signatures : des chemins), et le cas `[schlib]` « reading a symbol library never touches an open
+  schematic » charge la feuille de référence et vérifie ses compteurs avant/après une passe de
+  lecture de toute la bibliothèque. Les trois fichiers de référence sont intacts (sha256 ci-dessus
+  inchangés après la passe).
+- **Refus nommés, testés** : version Altium non couverte (`Version 6.0` → refus qui cite la 5.x),
+  `.SchDoc` passé au lecteur de symboles (renvoyé vers le lecteur de feuilles), version KiCad
+  inconnue (`20990101`), liste racine qui n'est pas `kicad_symbol_lib`, `extends` dont la base
+  manque, nom de symbole > 31 caractères (limite d'un stockage MS-CFB).
+- **Suite complète verte** sous `xvfb-run` : **880 cas · 876 verts · 4 sautés · 26 576 assertions ·
+  0 échec** (base LIB-4 : 868/864/4/26 429 ; +12 cas, +139 assertions, +8 assertions de registre
+  pour les quatre commandes).
+
+**Décisions prises sans Lex** (toutes mesurées, aucune ne change une fonctionnalité demandée) :
+
+1. **Le type électrique a huit valeurs, pas six.** `open_collector` et `open_emitter` existent dans
+   les deux formats et dans le corpus ; les replier sur `output` aurait rendu le round-trip « type
+   électrique identique » faux pour 16 broches du corpus.
+2. **Les clés de propriétés se lisent en majuscules.** Altium n'est pas constant d'un writer à
+   l'autre (`COMPCOUNT` en 5.0, `CompCount` en 5.3) ; une lecture sensible à la casse répond « pas
+   de COMPCOUNT » sur une bibliothèque saine — mesuré sur le fichier de référence.
+3. **Une taille de texte non représentable est légalisée PUIS nommée.** Un `SIZE_n` est un entier
+   de 1/100 pouce × 0,875 : 0,900 mm devient 0,889 mm, et le rapport le dit. L'alternative (refuser)
+   aurait rejeté nos propres symboles de `share/symbols`.
+4. **Le pont n'invente pas de géométrie.** Ce que le bloc ne peut pas porter (rectangle → polygone,
+   arc elliptique, Bézier, tarte, rectangle arrondi) est approché **et nommé** ; le round-trip par
+   le format, lui, reste exact.
+5. **Les flux annexes ne sont pas réécrits.** `PinPackageLength`, `PinTextData`, etc. sont lus,
+   comptés, listés — le `.vkd` ne les recrée pas ; Altium les dérive.
+
+**Pièges consignés** (pour la prochaine passerelle binaire) : l'en-tête `u32` à drapeau de format
+(16 Mo au lieu de 38 octets) ; les clés de propriétés à casse variable ; `altium_monkey` importé
+depuis `/tmp` casse sur `bisect` (le dossier du script est dans `sys.path`) ; `QString::arg` n'a pas
+de `%s` ; un texte n'a **ni** largeur de trait **ni** taille propre dans `.SchLib` (FONTID + table).
+
+Commit : `51c0e9c` sur `bigb/schlib-reader`, fusionné dans `main`.
+
+---
+
 ## 2026-12-01 — LIB-4 : la seconde passerelle, `.kicad_mod` lu ET écrit (carte `t_7a563ae5`) ✅
 
 **Mandat.** La décision du 2026-12-01 (« le modèle est natif, Altium et KiCad sont des passerelles
