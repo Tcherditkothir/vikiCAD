@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **`PCB3D` — the whole board in 3D: substrate + placed components (LIB-8, card `t_7b7fd867`).** Lex's
+  second point ("tout comme l'ensemble du board pour générer un rendu 3D") had no command behind it: the
+  `.PcbDoc` reader **skipped `Board6` by name**, so neither the contour nor the thickness existed in the
+  model. `PCB3D [<file.step>] [THICK <mm>] [CLEAR] [JSON]` composes the board — the substrate extruded
+  from the document's **own** outline (`Board6`: one `u32`-length record of `|KEY=VALUE|` properties
+  whose nested polygon carries `KINDn`/`VXn`/`VYn` in mil, and `CXn`/`CYn`/`Rn`/`SAn`/`EAn` for a rounded
+  corner) with the thickness the **layer stack** states (`V9_STACK_LAYER<n>_*`; S5M0PCBA1 = 1.4 + 12.6 +
+  1.4 + 2 × 0.4 mil = **0.411480 mm**, S5M0PCBB1 = **1.601440 mm**) — plus one body per placed component
+  whose footprint states a 3D model. It is a **VIEW**: the composed solids live in a throwaway document,
+  the session document's digest is captured before and after and the command refuses to report `ok` if it
+  moved (`882dc44f…c5d0906` unchanged, measured outside the session and inside the window). An arc in the
+  outline is flattened to 16 segments only after its centre/radius/angles are checked against its two
+  ends, else **refused by name**; a board stating no stack falls back to 1.600 mm **by name**. The
+  **bottom side is turned over** and the turn is *measured*: `LED_1655` sits three times on S5M0PCBA1
+  (D7 top at 180°, D8/D9 bottom at 90°) and, de-rotated into the footprint frame, the bottom pads are the
+  top ones with **Y negated** — a half-turn about X (`pcb/Placement3d.{h,cpp}`, now the ONE composition
+  `FOOTPRINT3D` uses too). Everything is counted and named, never dropped: placed / no footprint in the
+  library / no 3D model / unreadable (with designator lists), bodies that would run **into** the board
+  (depth in mm) or float above it (gap in mm), substrate volume measured by OCCT **and** area × thickness.
+  **The extruded copper (tracks, vias, pours) is OUT of this card**, named as level 2 for a child card.
+  Proofs: `scripts/pcb3d-proof.sh` (35 checks, CLI + GUI) — outline 90.000 × 50.000 mm against the copper
+  measured another way (90.0877 × 50.0254 mm, gap +0.0877/+0.0254 mm: copper overhangs the edge), ISO
+  capture 153 432 off-background pixels, BOTTOM capture showing only the two bottom LEDs, `CLEAR` leaving
+  5 094 pixels (cube + axes), STEP export re-read as 29 solids, and `gui-smoke.sh` 552 checks ALL GREEN.
+  Suite 907 → 917 cases / +185 assertions, 0 failed.
+
 - **`pcb.plated` — a bare hole is not a plated one (LIB-9, card `t_1fe55f00`).** Two real
   UltraLibrarian archives state a mounting hole with **no copper ring**: Altium writes `plated = 0`
   (0.800 mm pad, 1.600 mm drill; 0.650/1.300 for the other), KiCad writes `np_thru_hole` — the same

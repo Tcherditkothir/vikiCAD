@@ -4,6 +4,97 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-8 : le board en 3D — substrat extrudé + composants placés, le cuivre nommé hors carte (carte `t_7b7fd867`) ✅
+
+**Mandat.** Second point soulevé par Lex le 2026-12-01 : « tout comme l'ensemble du board pour générer
+un rendu 3D ». Mesuré avant d'écrire : aucune commande ne construisait un board — `EXTRUDE`,
+`MESH2SOLID`, `MOVE3D`, `ROTATE3D` sont de la 3D mécanique, `occview` affiche des formes OCCT, `StepIo`
+exporte. Et le lecteur `.PcbDoc` **sautait `Board6` par son nom** (« les pours de Regions6 délimitent le
+board ») : ni contour ni épaisseur n'existaient dans le modèle.
+
+**Livré.**
+
+- **`Board6` est lu** (`core/io/altium/Board6Io.{h,cpp}`) : un record `u32 longueur` + propriétés
+  `|CLÉ=VALEUR|`, dont l'objet polygone imbriqué porte les sommets (`KINDn`/`VXn`/`VYn` en mil) et, pour
+  un coin arrondi, centre/rayon/angles (`CXn`/`CYn`/`Rn`/`SAn`/`EAn`). Le même flux énonce l'**empilage**
+  (`V9_STACK_LAYER<n>_{COPTHICK,DIELHEIGHT,DIELMATERIAL,DIELTYPE}`, l'ancien writer en `LAYER_V8_<n>_*`).
+  Un arc n'est aplati (16 segments, la convention du lecteur) qu'après vérification que son centre est à
+  `R` de ses deux extrémités et que `SAn`/`EAn` tombent sur leurs angles ; sinon **refus nommé**.
+- **Le board est porté par le document** comme objet de design `pcb_board` (`version/outline/stack`),
+  journalisé (`Change::Kind::Design`) et persisté dans le `.vkd` : un `.vkd` déplacé garde son contour et
+  son épaisseur. Aucune entité ajoutée — dessiner un contour ferait bouger tous les digests.
+- **`pcb/Placement3d.{h,cpp}`** : la composition 3D en UN endroit — `M_fp = T(offset)·Rz·Ry·Rx·S` et
+  `M_board = T(origine)·Rz(rotation)` et, **face inférieure**, `·Rx(180°)`. `Footprint3d.cpp` l'emploie
+  désormais (le `M4` dupliqué disparaît) : la limite que LIB-5 nommait (« la convention du miroir n'est
+  pas mesurée ») est **mesurée et appliquée** — voir ci-dessous.
+- **`pcb/Board3d.{h,cpp}`** : le substrat (face du contour à `z = 0`, extrudée vers le bas par
+  l'épaisseur) + un corps par composant placé, chacun `SolidEntity` tagué `pcb.body3d`/`pcb.comp`/
+  `pcb.side`, dans un **document jetable** ; mesures (aire, boîte, volume OCCT **et** aire × épaisseur),
+  comptes et listes, corps qui entrent dans le board ou flottent (mm), export STEP optionnel.
+- **`PCB3D [<fichier.step>] [THICK <mm>] [CLEAR] [JSON]`** (`cmd/CommandsPcb3d.cpp`) : compose et
+  affiche ; capture le **digest avant/après** et refuse de dire `ok` si le document a bougé.
+- **La vue** : `cmd/Pcb3dView.h` (crochet, nul en headless) implémenté par la fenêtre et
+  `OcctViewWidget` — l'assemblage est un **overlay** (matériau mat : une face vue de face sortait blanche
+  avec le matériau OCCT par défaut, mesuré sur la première capture), re-affiché après chaque
+  `refreshFrom`, retiré par `PCB3D CLEAR`. Un nouveau document jette l'overlay.
+- **`scripts/pcb3d-proof.sh`** (35 vérifications, CLI **et** fenêtre), `tests/test_pcb3d.cpp` (9 cas),
+  `docs/AGENT.md` (§ LIB-8), `CHANGELOG.md`.
+
+**Preuves mesurées** (`S5M0PCBA1.PcbDoc`, sha256 `54c49d8b…0e9` inchangé, bibliothèque du harnais :
+`R_0603` 1.6×0.8×0.5 mm et `LED_1655` 1.0×2.0×0.6 mm, deux STEP fabriqués par le binaire lui-même).
+
+- **Contour** : `Board6` → 13 sommets dont le 13ᵉ referme le 12ᵉ ⇒ **12**, 0 arc, layer `TOP`,
+  **90.000 × 50.000 mm**, aire **3756.000 mm²** (le T étagé : 90×24 + 86×6 + 54×20 — pas sa boîte).
+  `S5M0PCBB1` (second board du kit) porte **4 arcs** (19 segments + 4 × 16 + fermeture = **82 sommets**),
+  tous acceptés par le contrôle centre/rayon/angles (mesuré : centre à R des deux extrémités à 1e-4 mm,
+  angles à 1e-3°) et il compose : **98.000 × 53.000 mm**, aire 4806.960 mm², épaisseur **1.601440 mm**
+  (une carte 1.6 mm réelle, noyau FR-4 de 1.51 mm — l'autre référence est une carte fine de 0.41 mm).
+- **Épaisseur** : empilage du fichier = 1.4 mil cuivre + 12.6 mil FR-4 + 1.4 mil cuivre + 2 × 0.4 mil
+  résine = **16.2 mil = 0.411480 mm**, ventilé couche par couche dans la sortie.
+- **Substrat** : volume OCCT **1545.5191 mm³** = aire × épaisseur **1545.5191 mm³** (accord à 1e-6
+  relatif), `z [−0.411480, 0]`.
+- **Deux mesures du board, et l'écart** : contour **90.000 × 50.000** ; cuivre (pastilles + pistes +
+  arcs + vias + régions) **90.0877 × 50.0254** ⇒ **+0.0877 / +0.0254 mm** — le cuivre déborde l'arête
+  (une piste de 0.0254 mm posée SUR le contour dépasse de sa demi-largeur). La boîte de l'assemblage est
+  **90.0000 × 50.0000 mm** : elle suit le contour, pas le cuivre.
+- **Composants** : 49 — **28 placés** (25 `R_0603` + 3 `LED_1655`), **21 sans empreinte dans la
+  bibliothèque** (nommés : `VREG_5V, U-A2-Accel, PicKit, VREG-3V3, C8, C3, C102, D10, L_AVG, L_AVD,
+  PIC24F, to_BB1, MH1..MH6, TOF_AVG/AVD/AVC`), 0 sans modèle (le harnais n'en fournit qu'avec modèle),
+  0 illisible, **4 sur la face inférieure** (`L_AVG, L_AVD, D9, D8`), **0 corps entrant dans le board**.
+  Assemblage : `x [85,175] y [10,60] z [−0.600, +0.600]` = 90.0000 × 50.0000 × 1.2000 mm.
+- **Le retournement est mesuré sur le board, pas supposé** : `LED_1655` y est trois fois — D7 dessus
+  (180°), D8 et D9 dessous (90°). Dé-rotées dans le repère de l'empreinte, les quatre pastilles du
+  dessous sont celles du dessus avec **Y nié** (pastille 1 : (−2.45,+1.60) → (−2.45,−1.60)), soit un
+  **demi-tour autour de X** ; D8 et D9 donnent le même repère (donc ce n'est pas un accident de pièce).
+  L'assertion vit dans `test_pcb3d.cpp` (elle relit les pastilles du document) et se voit dans la capture
+  BOTTOM : seuls D8 et D9 dépassent sous le board.
+- **Digest** : `882dc44fda37…c5d0906` avant = après, calculé **hors session** (`query --digest` sur le
+  `.vkd`) et **dans la fenêtre** (IPC `query digest`), y compris après `PCB3D CLEAR`.
+- **STEP** : `519360` octets, **29 solides** relus (substrat + 28 corps), union
+  `x [85.000,175.000] y [10.000,60.000] z [−0.600,+0.600]`.
+- **La vue** : capture ISO = **153 432** pixels hors fond (board vert + corps gris, 323 teintes) ;
+  capture BOTTOM = **342 754** ; après `PCB3D CLEAR`, **5 094** (cube de vue + axes seuls) — la vue
+  s'ajoute et se retire, le document ne bouge pas.
+- **Suite** : base `origin/main` (`c80c45c`, sans affichage) **907 cas / 898 verts / 9 sautés /
+  26 814 assertions** → avec cette carte **917 / 908 / 9 / 26 999** (+10 cas, +185 assertions, 0 échec).
+  `scripts/gui-smoke.sh` : **552 vérifications, ALL GREEN**. `build/debug` et `build/release`
+  reconstruits ; `scripts/pcb3d-proof.sh --target release` : **35/35**.
+
+**Limites nommées.**
+
+- **Le cuivre extrudé (pistes, vias, plans) est HORS CARTE** : c'est le niveau 2, à ouvrir en carte fille
+  quand le niveau 1 est mesuré. Rien n'est bâclé ici.
+- Un `.vkd` importé **avant** LIB-8 ne porte pas `pcb_board` : `PCB3D` le **refuse par son nom**
+  (« re-import the .PcbDoc ») plutôt que d'inventer un rectangle.
+- Un board dont `Board6` énonce un arc incohérent (centre/rayon/angles qui ne tombent pas sur ses
+  extrémités) voit son contour **refusé**, pas approximé.
+- La bibliothèque du harnais est **synthétique** (deux empreintes aux noms du board) : aucune
+  bibliothèque vendeur ne fournit les empreintes de S5M0PCBA1 sur cette machine, et le compte « 21 sans
+  empreinte » le dit. Les corps sont donc des boîtes — c'est le **lien** empreinte → modèle → placement
+  qui est prouvé, pas la fidélité d'un modèle vendeur.
+- `V3d_View::Dump` écrit un **PPM** quelle que soit l'extension : le harnais convertit en PNG (le
+  fichier de preuve est bien l'image qu'on ouvre) et le nomme.
+
 ## 2026-12-01 — LIB-9 : un trou nu n'est pas un trou plaqué — `pcb.plated` dans le modèle et dans `FOOTCHECK` (carte `t_1fe55f00`) ✅
 
 **Mandat.** LIB-7 avait mesuré le fait sur deux vraies archives UltraLibrarian et l'avait nommé sans le
