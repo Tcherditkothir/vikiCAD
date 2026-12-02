@@ -15,6 +15,7 @@
 #include <AIS_RubberBand.hxx>
 #include <AIS_SelectionScheme.hxx>
 #include <AIS_Shape.hxx>
+#include <Graphic3d_NameOfMaterial.hxx>
 #include <AIS_Trihedron.hxx>
 #include <AIS_ViewCube.hxx>
 #include <Aspect_Window.hxx>
@@ -257,7 +258,70 @@ void OcctViewWidget::refreshFrom(const Document& doc)
         m_animAis.clear();
         displayAnimParts();
     }
+    // LIB-8 — the composed board (PCB3D) is not a document entity either: the
+    // RemoveAll above dropped it too, and the user's view must not lose the
+    // board because the document refreshed underneath it.
+    if (m_pcb3dDoc)
+        displayPcb3d();
     m_view->Redraw();
+}
+
+// --------------------------------------------------------------- PCB3D (LIB-8)
+//
+// The composed board is a VIEW: the solids live in `m_pcb3dDoc` (owned here,
+// never the session document) and are displayed as ordinary AIS shapes with the
+// colours the composition wrote on them (board green, parts grey). They are not
+// pickable: a click must keep selecting the DOCUMENT's objects, and a view that
+// answered picks would make the parts look editable when they are not.
+void OcctViewWidget::displayPcb3d()
+{
+    if (m_context.IsNull() || m_view.IsNull() || !m_pcb3dDoc)
+        return;
+    m_pcb3dAis.clear();
+    for (const EntityId id : m_pcb3dDoc->drawOrder()) {
+        const auto* solid = dynamic_cast<const SolidEntity*>(m_pcb3dDoc->entity(id));
+        if (!solid || solid->shape().IsNull())
+            continue;
+        Handle(AIS_Shape) ais = new AIS_Shape(solid->shape());
+        const uint32_t rgb = m_pcb3dDoc->resolveColor(*solid);
+        ais->SetColor(Quantity_Color(((rgb >> 16) & 0xFF) / 255.0,
+                                     ((rgb >> 8) & 0xFF) / 255.0,
+                                     (rgb & 0xFF) / 255.0, Quantity_TOC_RGB));
+        // A MATTE material, on purpose: the default OCCT material has a strong
+        // specular term, and a board seen head-on (TOP/BOTTOM) came out pure
+        // white instead of its colour — measured on the first capture. The
+        // composed board is read for its SHAPE and its colours, so the highlight
+        // is dropped here and nowhere else (document solids keep the app's look).
+        ais->SetMaterial(Graphic3d_NameOfMaterial_Plastified);
+        m_context->Display(ais, AIS_Shaded, 0, false);
+        m_pcb3dAis.push_back(ais);
+    }
+    m_view->Redraw();
+}
+
+bool OcctViewWidget::showPcb3d(std::unique_ptr<Document> assembly, const QString& caption)
+{
+    initViewer();
+    if (m_view.IsNull())
+        return false; // no OpenGL/X11 in this session — the caller says so
+    m_pcb3dDoc = std::move(assembly);
+    m_pcb3dCaption = caption;
+    displayPcb3d();
+    m_keepPickHighlight = false;
+    return true;
+}
+
+void OcctViewWidget::clearPcb3d()
+{
+    if (m_context.IsNull())
+        return;
+    for (const Handle(AIS_InteractiveObject)& ais : m_pcb3dAis)
+        m_context->Remove(ais, false);
+    m_pcb3dAis.clear();
+    m_pcb3dDoc.reset();
+    m_pcb3dCaption.clear();
+    if (!m_view.IsNull())
+        m_view->Redraw();
 }
 
 void OcctViewWidget::syncHighlight()

@@ -27,11 +27,12 @@
 //     the position and rotation the document's Components6 table states for
 //     every component whose PATTERN names this footprint.
 //
-// WHAT IT IS NOT: a renderer (materials, board substrate and the 3D view of a
-// whole board are the next card), a mesher, or a second geometry model — a body
-// is an ordinary `SolidEntity`, the same object EXTRUDE and STEP import produce,
-// tagged `pcb.body3d` + `pcb.comp` so it belongs to its component and can be
-// replaced without touching anything else.
+// WHAT IT IS NOT: a renderer (materials and the board substrate belong to
+// PCB3D, card LIB-8, which composes the whole board from these same placements),
+// a mesher, or a second geometry model — a body is an ordinary `SolidEntity`,
+// the same object EXTRUDE and STEP import produce, tagged `pcb.body3d` +
+// `pcb.comp` so it belongs to its component and can be replaced without touching
+// anything else.
 //
 // "NO MODEL" IS A NORMAL ANSWER. Most libraries state none: a footprint without
 // a 3D body stays a usable footprint (FOOTPRINT pours it, FOOTLIB lists it), and
@@ -72,7 +73,7 @@ struct FootprintBodyPlacement {
     int altiumLayer = 0;     // 1 top, 32 bottom (0 = the table states none)
     int solids = 0;          // model solids placed for this component
     FootprintModelBox worldBox; // the placed body's box, board frame
-    bool mirrored = false;   // a bottom-side part: see the note in the report
+    bool mirrored = false;   // bottom side: the measured half-turn about X was applied
 };
 
 struct FootprintModelReport {

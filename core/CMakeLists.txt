@@ -73,6 +73,7 @@ add_library(vikicore STATIC
     cmd/CommandsPcbEco.cpp
     cmd/CommandsPcbPadStack.cpp
     cmd/CommandsFootprint.cpp
+    cmd/CommandsPcb3d.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
     sch/Hierarchy.cpp
@@ -111,6 +112,8 @@ add_library(vikicore STATIC
     pcb/Gloss.cpp
     pcb/FootprintLib.cpp
     pcb/Footprint3d.cpp
+    pcb/Placement3d.cpp
+    pcb/Board3d.cpp
     pcb/Footcheck.cpp
     query/Query.cpp
     query/Mask.cpp
@@ -155,6 +158,7 @@ add_library(vikicore STATIC
     io/ComponentLibrary.cpp
     io/altium/Cfb.cpp
     io/altium/CfbWriter.cpp
+    io/altium/Board6Io.cpp
     io/altium/PcbLibIo.cpp
     io/altium/PcbLibBlock.cpp
     io/altium/PcbLibWriter.cpp

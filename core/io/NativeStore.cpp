@@ -259,6 +259,14 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
         putMeta("pcb_components",
                 QString::fromUtf8(
                     QJsonDocument(doc.pcbComponents()).toJson(QJsonDocument::Compact)));
+    // LIB-8 — the board itself: the outline ring a 3D substrate is extruded
+    // from and the layer stack that gives it a thickness. Travels with the
+    // drawing so PCB3D works on a board that no longer has its .PcbDoc beside
+    // it (a .vkd moved to another machine), which is the whole point of
+    // persisting it.
+    if (doc.hasPcbBoard())
+        putMeta("pcb_board",
+                QString::fromUtf8(QJsonDocument(doc.pcbBoard()).toJson(QJsonDocument::Compact)));
     // The .PcbDoc this board was imported from: provenance for EXPORTPCBDOC,
     // which has to rewrite the container the document came out of.
     if (doc.hasPcbSource())
@@ -520,6 +528,10 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
                     doc->setPcbComponents(jd.object());
+            } else if (key == QLatin1String("pcb_board")) {
+                const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
+                if (jd.isObject())
+                    doc->setPcbBoard(jd.object());
             } else if (key == QLatin1String("sheet_info")) {
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())

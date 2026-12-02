@@ -174,6 +174,10 @@ void registerFootprintCommands(CommandProcessor& processor);
 // LIB-7 — IMPORTLIB: a real component archive (UltraLibrarian/SnapEDA style
 // .zip or folder) in — inventory, source choice, native entry, FOOTCHECK.
 void registerImportLibCommands(CommandProcessor& processor);
+// LIB-8 — PCB3D: the board in 3D — substrate extruded from the document's own
+// outline (Board6) plus the placed component bodies (pcb/Board3d.h). A view:
+// the document is never written.
+void registerPcb3dCommand(CommandProcessor& processor);
 void registerFeatEditCommands(CommandProcessor& processor);
 void registerSubShapeOpCommands(CommandProcessor& processor);
 

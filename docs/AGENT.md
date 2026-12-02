@@ -1583,6 +1583,88 @@ $ vikicad-cli new --exec "IMPORTLIB /home/lex/computer/importlib-ref/stm32 /tmp/
 - Le lecteur `.PcbLib` lit les **tailles dessinées** de la pastille (dessus) ; le contrôle perçage
   compare à `min(w,h)`. Sur les trous de fixation ci-dessus, l'écart Altium/KiCad porte sur ce nombre.
 
+### LIB-8 — `PCB3D` : le board en 3D — substrat extrudé + composants placés
+
+`PCB3D` compose le board **tel qu'il est** : le substrat extrudé depuis **son propre contour**, plus
+chaque composant placé à sa position/rotation/couche avec le modèle 3D de son empreinte (LIB-5). C'est
+une **vue, pas une mutation** : rien n'entre dans le document, et la commande capture le digest avant
+et après — si le document a bougé, elle refuse de dire `ok` et le dit (« that is a bug »).
+
+```sh
+PCB3D                                   # composer et afficher dans la vue 3D
+PCB3D /tmp/board.step                   # composer ET écrire l'assemblage en STEP
+PCB3D THICK 1.6                         # épaisseur imposée (l'empilage est cité à côté)
+PCB3D CLEAR                             # retirer la vue (le document n'a jamais été touché)
+PCB3D JSON                              # le jumeau machine, une ligne
+```
+
+**D'où viennent les deux faits qui décident tout** (et que le lecteur ignorait) :
+
+- **Le contour** — le flux `Board6` du `.PcbDoc`, sauté jusqu'ici par le lecteur (« les pours de
+  Regions6 délimitent le board »). Un seul record `u32 longueur` + propriétés `|CLÉ=VALEUR|`, dont
+  l'objet polygone imbriqué porte `KINDn`/`VXn`/`VYn` (mil) et, pour un coin arrondi,
+  `CXn`/`CYn`/`Rn`/`SAn`/`EAn`. Sur S5M0PCBA1 : 13 sommets dont le 13ᵉ referme le 12ᵉ → **12**, tous
+  des segments, **90.000 × 50.000 mm**, aire **3756.000 mm²** (le T étagé, pas sa boîte). S5M0PCBB1
+  porte **4 arcs** : chacun est aplati en 16 segments (la convention du lecteur pour un arc dessiné)
+  *après* vérification que son centre est à `R` de ses deux extrémités et que `SAn`/`EAn` tombent sur
+  leurs angles — sinon il est **refusé par son nom**, jamais dessiné d'après une supposition ; la carte
+  compose alors en **98.000 × 53.000 mm**, **82 sommets**, épaisseur **1.601440 mm** (un vrai 1.6 mm).
+  Le contour est porté par le document comme objet de design (`pcb_board`, journalisé) et **pas** comme
+  entités : dessiner un contour ajouterait des objets au board et ferait bouger tous les digests,
+  alors qu'un substrat est une vue d'un contour que le fichier possède déjà.
+- **L'épaisseur** — l'empilage que le même flux énonce (`V9_STACK_LAYER<n>_COPTHICK/DIELHEIGHT`).
+  S5M0PCBA1 : 1.4 mil cuivre + 12.6 mil FR-4 + 1.4 mil cuivre + deux fois 0.4 mil de résine de soudure
+  = **16.2 mil = 0.411480 mm**, ventilé couche par couche dans la sortie. Un board sans empilage tombe
+  sur **1.600 mm**, nommé comme défaut ; `THICK` l'emporte et l'écart est cité.
+
+**Repère** : `z = 0` est la face **supérieure** (le plan que la vue 2D dessine) — le substrat occupe
+`z ∈ [−t, 0]`, un corps de dessus se pose sur `z = 0`, un corps de dessous pend en dessous.
+
+**La face inférieure est un demi-tour, et il est mesuré.** `LED_1655` est posé trois fois sur
+S5M0PCBA1 : D7 dessus à 180°, D8 et D9 dessous à 90°. Dé-rotées dans le repère de l'empreinte, les
+pastilles du dessous sont celles du dessus avec **Y nié** (pastille 1 : `(−2.45, +1.60)` →
+`(−2.45, −1.60)`, idem pour les quatre), c'est-à-dire une rotation de **180° autour de X** : la pièce
+est **retournée**, pas réfléchie. Le corps suit : `T(origine) · Rz(rotation) · Rx(180°)` —
+`pcb/Placement3d.h`, la **même** composition que `FOOTPRINT3D` emploie désormais (LIB-5 l'annonçait
+comme non mesurée ; elle l'est). C'est ce qui se voit dans la capture BOTTOM : seuls D8 et D9
+dépassent sous le board.
+
+**Ce qui est compté et nommé**, jamais omis : composants **placés / sans empreinte dans la
+bibliothèque / sans modèle 3D / illisibles**, chacun avec sa liste de désignateurs ; les corps qui
+**entreraient dans le board** (profondeur en mm) et ceux qui **flottent** (jeu en mm) ; la boîte de
+l'assemblage, celle du substrat, l'aire du contour, le volume mesuré par OCCT **et** aire × épaisseur.
+
+**Le cuivre extrudé (pistes, vias, plans) est HORS CARTE**, nommé comme tel : c'est le niveau 2, à
+ouvrir en carte fille quand le niveau 1 est mesuré — pas bâclé dans celle-ci.
+
+Sortie réelle (S5M0PCBA1, bibliothèque du harnais : deux empreintes aux noms du board, chacune avec un
+STEP fabriqué par le binaire) :
+
+```
+PCB3D: board 90.000 x 50.000 mm — outline of 12 vertex/vertices (0 arc) on layer 'TOP', area 3756.000 mm2 — pcb_board (from Board6)
+  thickness 0.411480 mm — the board's own stack (5 physical layer(s))
+    Top Solder — solder-resist 0.010160 mm (Solder Resist)
+    Top Layer — copper 0.035560 mm
+    Dielectric 1 — core 0.320040 mm (FR-4)
+    Bottom Layer — copper 0.035560 mm
+    Bottom Solder — solder-resist 0.010160 mm (Solder Resist)
+  substrate: volume 1545.5191 mm3 (area x thickness = 1545.5191 mm3) — z [-0.411480, 0.000000] mm
+  components: 49 — 28 placed, 21 without footprint, 0 without 3D model, 0 unreadable; 4 on the bottom side
+    no footprint in the library for: VREG_5V, U-A2-Accel, PicKit, …, TOF_AVC
+    bottom side (turned over about X, as their pads say): L_AVG, L_AVD, D9, D8
+  assembly bbox: x [85.0000, 175.0000] y [10.0000, 60.0000] z [-0.6000, 0.6000] = 90.0000 x 50.0000 x 1.2000 mm
+  STEP written: /tmp/pcb3d-release/board.step (519360 byte(s))
+  no 3D view in this front end (headless): the composition is measured and exported, not displayed
+  document digest 882dc44fda37dbfa657b39761d92d6976a55a8aafab9736771b58dea1c5d0906 — unchanged (a view, not a mutation)
+```
+
+Le harnais (`scripts/pcb3d-proof.sh`, 35 vérifications, GUI comprise) mesure en plus : la boîte de
+l'assemblage **contre deux autres mesures du même board** (contour `90.000 × 50.000`, cuivre
+`90.0877 × 50.0254` — écart `+0.0877 / +0.0254 mm`, le cuivre débordant l'arête), la capture ISO
+(**153 432** pixels hors fond), le retournement (capture BOTTOM) et `PCB3D CLEAR` (le board quitte la
+vue : **5 094** pixels restants, cube + axes seuls), le tout avec le digest identique **dans la
+fenêtre**.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

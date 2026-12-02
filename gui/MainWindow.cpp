@@ -1325,6 +1325,41 @@ void MainWindow::setView3D(bool on)
         toggle3D(on);
 }
 
+// LIB-8 — PCB3D's display half. The composed board (substrate + placed bodies)
+// is a VIEW: the command hands over a throwaway document, this window puts the
+// 3D pane in front and lets the OCCT widget own the model. Nothing is written
+// on the session document, which is why the command can assert its digest did
+// not move.
+bool MainWindow::showPcb3d(std::unique_ptr<Document> assembly, const QString& caption)
+{
+    if (!m_doc || !assembly)
+        return false;
+    // The 3D pane is built on first use, inside toggle3D: create it before
+    // handing the model over so the widget can answer for its scene.
+    if (!m_occtView)
+        setView3D(true);
+    if (!m_occtView)
+        return false;
+    if (!m_occtView->showPcb3d(std::move(assembly), caption))
+        return false;
+    setView3D(true); // frame it on screen (idempotent)
+    m_occtView->fitView();
+    if (!caption.isEmpty())
+        m_commandBar->appendHistory(caption);
+    return true;
+}
+
+void MainWindow::clearPcb3d()
+{
+    if (m_occtView)
+        m_occtView->clearPcb3d();
+}
+
+bool MainWindow::hasPcb3d() const
+{
+    return m_occtView && m_occtView->hasPcb3d();
+}
+
 bool MainWindow::documentIsSolidsOnly() const
 {
     if (!m_doc)
@@ -2779,6 +2814,12 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     m_doc->markLoaded();
     m_ctx = std::make_unique<CommandContext>(*m_doc, m_selection, m_canvas);
     m_ctx->setClipboard(&systemClipboardHook());
+    // LIB-8 — PCB3D shows its composed board through this window (the 3D pane).
+    m_ctx->setPcb3d(this);
+    // A composed board belongs to the document it came from: a new document
+    // drops the overlay rather than leaving the previous board on screen.
+    if (m_occtView)
+        m_occtView->clearPcb3d();
     // E5: the commands express the link, the window shows it (see LinkBridge).
     if (!m_linkBridge)
         m_linkBridge = std::make_unique<LinkBridge>(this);
