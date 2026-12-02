@@ -328,6 +328,27 @@ public:
     void setPcbComponents(const QJsonObject& c);
     bool hasPcbComponents() const { return !m_pcbComponents.isEmpty(); }
 
+    // --- THE BOARD ITSELF (card LIB-8): the contour a 3D body is extruded
+    // from, and the layer stack that gives it a thickness. Read from the
+    // .PcbDoc's `Board6` stream (io/altium/Board6Io.h) and persisted in the .vkd
+    // as the "pcb_board" meta object:
+    //
+    //   {"version":1,
+    //    "outline":{"source":"Board6","layer":"TOP","vertices":[[x,y],...],
+    //               "area":4500.0,"bbox":[x0,y0,x1,y1],"segments":12,"arcs":0},
+    //    "stack":{"source":"V9_STACK","thickness":0.41148,
+    //             "layers":[{"name":"Top Layer","kind":"copper","height":0.03556,
+    //                        "material":""}, ...]}}
+    //
+    // The vertices are the ring as it will be extruded (mm, closed, the first
+    // point not repeated). A board imported before this key existed simply has
+    // none, and PCB3D says so by name instead of inventing a substrate.
+    // Journaled like the component table (Change::Kind::Design, slot
+    // "pcb_board") — it is design data, not provenance.
+    const QJsonObject& pcbBoard() const { return m_pcbBoard; }
+    void setPcbBoard(const QJsonObject& b);
+    bool hasPcbBoard() const { return !m_pcbBoard.isEmpty(); }
+
     // --- the sheet's TITLE BLOCK (S3.4): title, revision, date, author, sheet
     // n/N and the page size. The field values are the truth; sch/TitleBlock
     // projects them into frame and box entities. Persisted in the .vkd as the
@@ -422,6 +443,7 @@ private:
     ParamTable m_params;
     QJsonObject m_pcbDesign; // net classes + design rules of an imported board
     QJsonObject m_pcbComponents; // Components6: designator -> footprint/layer/origin
+    QJsonObject m_pcbBoard;      // Board6: the outline ring + the layer stack (LIB-8)
     QString m_pcbSource; // the .PcbDoc this board was imported from (EXPORTPCBDOC's default)
     SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)
     QJsonObject m_savedQueries; // named filters carried by the .vkd (M4)

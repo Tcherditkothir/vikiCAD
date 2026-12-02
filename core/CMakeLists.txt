@@ -155,6 +155,7 @@ add_library(vikicore STATIC
     io/ComponentLibrary.cpp
     io/altium/Cfb.cpp
     io/altium/CfbWriter.cpp
+    io/altium/Board6Io.cpp
     io/altium/PcbLibIo.cpp
     io/altium/PcbLibBlock.cpp
     io/altium/PcbLibWriter.cpp

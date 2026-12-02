@@ -16,6 +16,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "io/PcbDocPadStack.h"
+#include "io/altium/Board6Io.h"
 #include "io/altium/Cfb.h"
 #include "pcb/LayerTable.h"
 #include "pcb/PadStack.h"
@@ -230,6 +231,9 @@ private:
     void vias(const QByteArray& data);
     void fills(const QByteArray& data);
     void regions(const QByteArray& data);
+    // LIB-8 — `Board6`: the board's own contour and layer stack. Not a drawing
+    // record: it writes NO entity, it fills the "pcb_board" design object.
+    void board(const QByteArray& data);
 
     Document* m_doc = nullptr;
     PcbDocImportResult* m_res = nullptr;
@@ -1252,7 +1256,77 @@ void Reader::regions(const QByteArray& data)
             m_res->stats.polygonsFiled += 1;
 }
 
-// ------------------------------------------------------------------ entry points
+// LIB-8 — `Board6`: THE BOARD, not a drawing. Two facts a 3D substrate needs
+// live only here (the pours of Regions6 delimit the copper, not the board): the
+// CONTOUR, and the layer STACK that gives it a thickness.
+//
+// Read into the document's "pcb_board" design object, not into entities: an
+// outline is not artwork — drawing it would put a new object on the board (and
+// change every digest that counts entities), while a substrate is a VIEW of a
+// contour the file already owns. Nothing here touches the drawing.
+void Reader::board(const QByteArray& data)
+{
+    if (data.isEmpty()) {
+        warn(QStringLiteral("Board6: the stream is empty — this board states no outline, and "
+                            "PCB3D will refuse rather than invent a contour"));
+        return;
+    }
+    const altium::Board6Info info = altium::readBoard6(data);
+    for (const QString& w : info.warnings)
+        warn(w);
+
+    QJsonObject board;
+    board.insert(QStringLiteral("version"), 1);
+
+    if (info.outline.ok) {
+        QJsonArray verts;
+        for (const Vec2d& v : info.outline.vertices)
+            verts.append(QJsonArray{v.x, v.y});
+        QJsonObject outline{
+            {QStringLiteral("source"), QStringLiteral("Board6")},
+            {QStringLiteral("layer"), info.outline.layer},
+            {QStringLiteral("vertices"), verts},
+            {QStringLiteral("vertexCount"), int(info.outline.vertices.size())},
+            {QStringLiteral("segments"), info.outline.segments},
+            {QStringLiteral("arcs"), info.outline.arcs},
+            {QStringLiteral("area"), info.outline.areaMm2},
+            {QStringLiteral("bbox"),
+             QJsonArray{info.outline.xMin, info.outline.yMin, info.outline.xMax,
+                        info.outline.yMax}},
+        };
+        board.insert(QStringLiteral("outline"), outline);
+        m_res->stats.boardOutlineVertices = int(info.outline.vertices.size());
+        m_res->stats.boardOutlineArcs = info.outline.arcs;
+    } else {
+        warn(QStringLiteral("Board6: no outline carried — %1").arg(info.outline.error));
+    }
+
+    // The stack is kept even when the outline is not: it is what tells a
+    // thickness, and a report must be able to quote it.
+    QJsonArray layers;
+    for (const altium::BoardStackLayer& l : info.stack) {
+        layers.append(QJsonObject{
+            {QStringLiteral("name"), l.name},
+            {QStringLiteral("kind"), l.kind},
+            {QStringLiteral("height"), l.heightMm},
+            {QStringLiteral("material"), l.material},
+        });
+    }
+    if (!info.stack.empty()) {
+        board.insert(QStringLiteral("stack"),
+                     QJsonObject{{QStringLiteral("source"), info.stackSource},
+                                 {QStringLiteral("thickness"), info.stackThicknessMm},
+                                 {QStringLiteral("layers"), layers}});
+        m_res->stats.boardStackLayers = int(info.stack.size());
+        m_res->stats.boardThicknessMm = info.stackThicknessMm;
+    } else {
+        warn(QStringLiteral("Board6: the board states no layer thickness — a substrate has no "
+                            "height of its own to use (PCB3D falls back to its stated default)"));
+    }
+    if (board.contains(QStringLiteral("outline")) || board.contains(QStringLiteral("stack")))
+        m_doc->setPcbBoard(board);
+}
+
 
 bool Reader::run(const altium::Cfb& cfb)
 {
@@ -1278,6 +1352,9 @@ bool Reader::run(const altium::Cfb& cfb)
     vias(cfb.stream(QStringLiteral("Vias6/Data")));
     fills(cfb.stream(QStringLiteral("Fills6/Data")));
     regions(cfb.stream(QStringLiteral("Regions6/Data")));
+    // LIB-8 — the board's own contour + stack. Read after the drawing so a
+    // warning it appends is not lost, and never as entities.
+    board(cfb.stream(QStringLiteral("Board6/Data")));
 
     m_res->stats.copperObjects = m_res->stats.tracksWithNet + m_res->stats.arcsWithNet
                                  + m_res->stats.viasWithNet + m_res->stats.fillsWithNet

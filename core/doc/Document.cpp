@@ -264,6 +264,7 @@ void Document::markLoaded()
 namespace {
 constexpr const char* kPcbDesignKey = "pcb_design";
 constexpr const char* kPcbComponentsKey = "pcb_components";
+constexpr const char* kPcbBoardKey = "pcb_board";
 } // namespace
 
 void Document::setPcbDesign(const QJsonObject& d)
@@ -298,6 +299,25 @@ void Document::setPcbComponents(const QJsonObject& c)
         m_openTransaction->changes.push_back(std::move(change));
     }
     m_pcbComponents = c;
+}
+
+// LIB-8 — the board's own contour and stack. Same shape as the two design
+// objects above: one blob, one Change::Design slot, so editing it (a future
+// outline edit) is one UNDO and a save carries it.
+void Document::setPcbBoard(const QJsonObject& b)
+{
+    if (b == m_pcbBoard)
+        return;
+    if (m_openTransaction) {
+        Change change;
+        change.kind = Change::Kind::Design;
+        change.id = 0;
+        change.metaKey = QString::fromLatin1(kPcbBoardKey);
+        change.before = m_pcbBoard;
+        change.after = b;
+        m_openTransaction->changes.push_back(std::move(change));
+    }
+    m_pcbBoard = b;
 }
 
 void Document::applyInverse(const Change& change)
@@ -335,6 +355,8 @@ void Document::applyInverse(const Change& change)
             m_pcbDesign = change.before;
         else if (change.metaKey == QLatin1String(kPcbComponentsKey))
             m_pcbComponents = change.before;
+        else if (change.metaKey == QLatin1String(kPcbBoardKey))
+            m_pcbBoard = change.before;
         break;
     }
     }
@@ -376,6 +398,8 @@ void Document::applyForward(const Change& change)
             m_pcbDesign = change.after;
         else if (change.metaKey == QLatin1String(kPcbComponentsKey))
             m_pcbComponents = change.after;
+        else if (change.metaKey == QLatin1String(kPcbBoardKey))
+            m_pcbBoard = change.after;
         break;
     }
     }
