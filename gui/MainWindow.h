@@ -1,15 +1,18 @@
 #pragma once
 
 #include <memory>
+#include <set>
 #include <vector>
 
 #include <QMainWindow>
+#include <QJsonArray>
 
 #include "PreferencesDialog.h" // MousePrefs
 #include "cmd/CommandProcessor.h"
 #include "cmd/Pcb3dView.h"
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
+#include "geom/Vec2d.h"
 
 class QLabel;
 class QLineEdit;
@@ -17,6 +20,7 @@ class QPushButton;
 class QShortcut;
 class QSplitter;
 class QStackedWidget;
+class QTabBar;
 class QTabWidget;
 class QTimer;
 class QToolBar;
@@ -56,7 +60,12 @@ public:
     // per file; anything else opens one file at a time. `interactive` = show
     // failure dialogs (File>Open only — IPC and the command line log to the
     // command bar). false = refused or failed.
-    bool openPaths(const QStringList& paths, bool interactive = false);
+    // `mode` = NewTab for every "open another document" channel (File > Open,
+    // the IPC open/tab open verbs, the imports) and ReplaceActive for the drop
+    // gesture, whose delivered contract is "this file replaces what is open".
+    enum class OpenMode { NewTab, ReplaceActive };
+    bool openPaths(const QStringList& paths, bool interactive = false,
+                   OpenMode mode = OpenMode::NewTab);
 
 protected:
     // t_59a9787d — Lex: « le drag-drop en sch… ça marche juste pas ». Qt was
@@ -91,12 +100,14 @@ private:
     // Load any supported drawing by extension (.vkd/.dxf/.dwg/.step); a
     // DIRECTORY is opened as a Gerber kit. On failure, shows a dialog when
     // interactive, else logs to the command bar.
-    bool loadFile(const QString& path, bool interactive);
+    bool loadFile(const QString& path, bool interactive, OpenMode mode = OpenMode::NewTab);
     // Gerber kit import (directory or single fab file) into a fresh document.
-    bool loadGerberKit(const QString& path, bool interactive);
+    bool loadGerberKit(const QString& path, bool interactive,
+                       OpenMode mode = OpenMode::NewTab);
     // The same for an explicit multi-file selection (openFileAny(list)): one
     // layer per selected Gerber/Excellon file, single undo step.
-    bool loadGerberKitFiles(const QStringList& paths, bool interactive);
+    bool loadGerberKitFiles(const QStringList& paths, bool interactive,
+                            OpenMode mode = OpenMode::NewTab);
     // Importer warnings from the last loadFile() call (e.g. "valid but
     // empty" fab files) — surfaced in the IPC "open" reply, mirroring the
     // CLI "import" JSON. Cleared on every loadFile().
@@ -148,7 +159,85 @@ private:
     // processor + the "never enter a half-broken sketch mode" bail-out.
     bool openAutoSketch(const QString& name);
     void editEntity(EntityId id); // double-click editor (text)
+    // Adopts `doc` as the ACTIVE tab's document (the tab replaces its content:
+    // the drop gesture's "this file replaces what is open", behind the guard).
+    // A window with no tab (startup, or the last tab just closed) opens one.
     void adoptDocument(std::unique_ptr<Document> doc);
+
+    // ----------------------------------------- t_f8cdf536 — document tabs
+    // ONE open document and the session state that belongs to it. The ACTIVE
+    // tab's state is checked out into m_doc / m_selection / m_ctx / m_processor /
+    // m_savedStateId / m_docSourcePath — the names the rest of this file has
+    // always read, so the 162 references did not move; every other tab keeps its
+    // own snapshot parked here, plus the framing it left. Switching tabs = park
+    // the active one, restore the target, re-run the wiring adoptDocument() did.
+    struct DocumentTab {
+        std::unique_ptr<Document> doc;
+        SelectionSet sel;
+        std::unique_ptr<CommandContext> ctx;
+        std::unique_ptr<CommandProcessor> proc;
+        quint64 savedStateId = 0;
+        QString sourcePath;
+        Vec2d cameraCenter;
+        double cameraScale = 0.0;
+        bool cameraMirrored = false;
+        bool cameraValid = false; // framed at least once (a fresh tab has no camera)
+    };
+    std::vector<std::unique_ptr<DocumentTab>> m_tabs; // index == tab index
+    int m_activeTab = -1;
+    // Documents whose change listener is already installed. A listener cannot
+    // be removed from Document, so it is installed ONCE per Document object —
+    // an entry is erased when the window destroys that document (adoption of a
+    // replacement, or a tab close), never later.
+    std::set<const Document*> m_watchedDocs;
+    // A QTabBar, not a QTabWidget: the documents SHARE one canvas / one OCCT
+    // stack (that is what keeps the panels and the 162 references single), so
+    // there is no per-document page widget to hand a QTabWidget. The bar above
+    // the stack is the same surface with the same signals (currentChanged,
+    // tabCloseRequested); see docs/DEVLOG.md.
+    QTabBar* m_docTabBar = nullptr;
+    // Open a NEW tab (File > Open, the IPC `open`/`tab open`, imports). The
+    // active tab keeps its document; nothing is discarded, so no guard.
+    int openDocumentTab(std::unique_ptr<Document> doc, const QString& sourcePath);
+    // Park the checked-out session into its slot / restore a slot's session.
+    void parkActiveTab();
+    void pullTabState(int index);
+    // Switch tabs: cancel a running command on the outgoing document, park it,
+    // restore the target, wire it, restore its framing (or frame a fresh one).
+    void activateTab(int index);
+    // Close ONE tab behind the same guard File > Open uses. interactive=false
+    // never prompts: a modified tab is REFUSED and the reason is named.
+    bool closeTab(int index, bool interactive);
+    // Titles, the active index, and the bar's visibility (one document = no
+    // navigation to do; the bar appears with the second document, which also
+    // keeps every existing single-document capture at its validated geometry).
+    void updateTabBar();
+    // The change listener is installed ONCE per document: adoption may happen
+    // twice (leave a tab, come back) and a second listener would do the work
+    // twice and keep firing for a parked document.
+    void watchDocument(Document* doc);
+    // Per-tab accessors: the ACTIVE tab's state lives in the member fields, the
+    // others in their slot — ONE place that knows the difference.
+    Document* tabDocument(int index) const;
+    QString tabSourcePath(int index) const;
+    quint64 tabSavedStateId(int index) const;
+    bool tabModified(int index) const;
+    QString tabCaption(int index) const;
+    QJsonArray tabsJson() const; // `query ui` -> tabs:[{index,active,path,title,modified,mode}]
+    // A keymap "window" row (doc.tab.next/prev/close): the table owns the chord,
+    // this runs the effect. Installed by installWindowShortcuts().
+    void installWindowShortcuts();
+    void runWindowAction(const QString& action);
+    // The shared wiring body: canvas, OCCT view, the seven panels, the mask,
+    // the change listener, the chrome (title, chip, prompt). Never calls
+    // markLoaded() — a tab that comes back is not a fresh read.
+    void installActiveSession();
+    // The fresh-document tail: framing (zoomExtents), link/sketch resets, the
+    // 3D jump for a solids-only drawing.
+    void frameActiveDocument();
+    // Closing the WINDOW asks EVERY tab, not just the visible one.
+    bool confirmCloseAllTabs();
+    QString m_lastTabError; // why the last IPC `tab close` refused, verbatim
     void refreshPromptAndMessages();
     void updateSketchStatus(); // status-bar label for the open sketch
     void updateWindowTitle();

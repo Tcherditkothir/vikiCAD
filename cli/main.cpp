@@ -820,7 +820,7 @@ int cmdConnect(const QStringList& args)
                          QStringLiteral("connect needs a method: ping|exec|query|open|"
                                         "save|screenshot|view3d|viewdir|pick3d|"
                                         "export|insertstep|sketchface|anim|companion|pick2d|"
-                                        "nets|drc|boardsetup|ruleinspector|drop"));
+                                        "nets|drc|boardsetup|ruleinspector|drop|tab"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -896,6 +896,18 @@ int cmdConnect(const QStringList& args)
         for (int i = 1; i < rest.size(); ++i)
             paths.append(rest[i]);
         params[QStringLiteral("paths")] = paths;
+    }
+    // t_f8cdf536 — `connect tab list|open FILE|activate N|close [N]` : the
+    // DOCUMENT tabs without a mouse. `activate` answers with the selection and
+    // the camera the tab came back with, so a restore is measurable.
+    else if (method == QLatin1String("tab")) {
+        if (rest.size() > 1)
+            params[QStringLiteral("action")] = rest[1];
+        if (rest.size() > 2 && rest[1] == QLatin1String("open"))
+            params[QStringLiteral("path")] = rest[2];
+        if (rest.size() > 2 && (rest[1] == QLatin1String("activate") ||
+                                rest[1] == QLatin1String("close")))
+            params[QStringLiteral("index")] = rest[2].toInt();
     }
     else if ((method == QLatin1String("open") || method == QLatin1String("save") ||
               method == QLatin1String("screenshot") ||

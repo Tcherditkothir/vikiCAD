@@ -38,6 +38,8 @@
 #include <QHBoxLayout>
 #include <QInputDialog>
 #include <QTabWidget>
+#include <QTabBar>
+#include <QLayout>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QTimer>
@@ -168,6 +170,39 @@ MainWindow::MainWindow()
     m_canvas = new CanvasWidget(this);
     m_viewStack = new QStackedWidget(this);
     m_viewStack->addWidget(m_canvas);
+    // t_f8cdf536 — the DOCUMENT TABS, above the pane stack. Lex: « je ne peux
+    // pas ouvrir deux fichiers en même temps ». ONE bar for the window: every
+    // document shares this canvas (that is what keeps the panels and the 162
+    // m_doc references single), so a tab switches WHAT the stack shows instead
+    // of owning a widget — a QTabWidget needs one page widget per tab, which a
+    // shared canvas cannot give. Same signals, same surface. Hidden while a
+    // single document is open: there is nothing to navigate between, and every
+    // existing single-document capture keeps the geometry it was validated at.
+    m_docTabBar = new QTabBar(this);
+    m_docTabBar->setObjectName(QStringLiteral("docTabBar"));
+    m_docTabBar->setDocumentMode(true);
+    m_docTabBar->setExpanding(false);
+    m_docTabBar->setMovable(false);
+    m_docTabBar->setTabsClosable(true);
+    m_docTabBar->setElideMode(Qt::ElideMiddle);
+    m_docTabBar->setUsesScrollButtons(true);
+    m_docTabBar->setVisible(false);
+    m_docTabBar->setToolTip(
+        QStringLiteral("Documents ouverts — Ctrl+Tab / Ctrl+Shift+Tab pour passer "
+                       "d'un onglet à l'autre, Ctrl+F4 pour fermer (combinaisons "
+                       "Altium, table core/cmd/Keymap.cpp)"));
+    connect(m_docTabBar, &QTabBar::currentChanged, this, [this](int index) {
+        if (index >= 0 && index != m_activeTab)
+            activateTab(index);
+    });
+    connect(m_docTabBar, &QTabBar::tabCloseRequested, this,
+            [this](int index) { closeTab(index, /*interactive=*/true); });
+    auto* viewHost = new QWidget(this);
+    auto* viewLayout = new QVBoxLayout(viewHost);
+    viewLayout->setContentsMargins(0, 0, 0, 0);
+    viewLayout->setSpacing(0);
+    viewLayout->addWidget(m_docTabBar);
+    viewLayout->addWidget(m_viewStack, 1);
     // The OCCT view (a native window) is created lazily on the first 3D
     // toggle so no native subsurface exists during plain 2D work.
     // E5: the central area is a splitter so the OTHER side of the link (the
@@ -176,7 +211,7 @@ MainWindow::MainWindow()
     m_split = new QSplitter(Qt::Horizontal, this);
     m_split->setObjectName(QStringLiteral("linkSplit"));
     m_split->setChildrenCollapsible(false);
-    m_split->addWidget(m_viewStack);
+    m_split->addWidget(viewHost);
     setCentralWidget(m_split);
 
     m_commandBar = new CommandBar(this);
@@ -1008,6 +1043,9 @@ MainWindow::MainWindow()
             [this] { m_canvas->setFocus(Qt::OtherFocusReason); });
 
     adoptDocument(std::make_unique<Document>());
+    // t_f8cdf536 — the tab shortcuts come from the keymap table (Ctrl+Tab,
+    // Shift+Ctrl+Tab, Ctrl+F4), installed once on the window.
+    installWindowShortcuts();
 
     // JSON-RPC server for agents (vikicad-cli connect ...).
     m_rpc = new RpcServer(
@@ -1774,6 +1812,21 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                 {QStringLiteral("label"), currentModeLabel()},
                 {QStringLiteral("companion"), companion},
             };
+            // t_f8cdf536 — the DOCUMENT tabs: what each one holds, which one is
+            // active, and the chords the window installed for them (read FROM
+            // the keymap table, so a rebind shows up here too).
+            result[QStringLiteral("tabs")] = tabsJson();
+            result[QStringLiteral("activeTab")] = m_activeTab;
+            // The bar appears with the SECOND document (see updateTabBar): a
+            // harness asserts the surface exists instead of reading pixels.
+            result[QStringLiteral("tabBarVisible")] =
+                m_docTabBar && m_docTabBar->isVisible();
+            QJsonObject tabKeys;
+            for (const char* action : {"doc.tab.next", "doc.tab.prev", "doc.tab.close"}) {
+                const KeyBinding* b = Keymap::active().find(QLatin1String(action));
+                tabKeys.insert(QLatin1String(action), b ? b->chord : QString());
+            }
+            result[QStringLiteral("tabKeys")] = tabKeys;
         }
         return result;
     }
@@ -1836,6 +1889,62 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             reply[QStringLiteral("warnings")] =
                 QJsonArray::fromStringList(m_openWarnings);
         return reply;
+    }
+    if (method == QLatin1String("tab")) {
+        // t_f8cdf536 — the document tabs, driven headlessly (the same surface
+        // `query ui` publishes): open a second document, switch to it and back,
+        // close one. `activate` answers with the selection and the camera the
+        // tab came back with, so a restore is a MEASURED claim and not a guess.
+        const QString action = params.value(QStringLiteral("action")).toString();
+        const auto tabReply = [this](bool ok) {
+            QJsonObject reply{{QStringLiteral("ok"), ok},
+                              {QStringLiteral("active"), m_activeTab},
+                              {QStringLiteral("tabs"), tabsJson()}};
+            return reply;
+        };
+        if (action.isEmpty() || action == QLatin1String("list"))
+            return tabReply(true);
+        if (action == QLatin1String("open")) {
+            const QString path = params.value(QStringLiteral("path")).toString();
+            if (path.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("tab open needs a path")}};
+            if (!openPaths({path}, /*interactive=*/false))
+                return {{QStringLiteral("error"),
+                         m_lastOpenError.isEmpty()
+                             ? QStringLiteral("could not open %1").arg(path)
+                             : m_lastOpenError}};
+            return tabReply(true);
+        }
+        if (action == QLatin1String("activate")) {
+            const int index = params.value(QStringLiteral("index")).toInt(-1);
+            if (index < 0 || index >= int(m_tabs.size()))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("no tab %1 (the window holds %2)")
+                             .arg(index < 0 ? 0 : index + 1)
+                             .arg(m_tabs.size())}};
+            activateTab(index);
+            QJsonObject reply = tabReply(true);
+            QJsonArray selection;
+            for (const EntityId id : m_selection.ids())
+                selection.append(qint64(id));
+            reply[QStringLiteral("selection")] = selection;
+            reply[QStringLiteral("view")] = m_canvas->viewMapJson();
+            return reply;
+        }
+        if (action == QLatin1String("close")) {
+            const int index = params.contains(QStringLiteral("index"))
+                                  ? params.value(QStringLiteral("index")).toInt()
+                                  : m_activeTab;
+            if (!closeTab(index, /*interactive=*/false))
+                return {{QStringLiteral("error"),
+                         m_lastTabError.isEmpty()
+                             ? QStringLiteral("could not close tab %1").arg(index + 1)
+                             : m_lastTabError}};
+            return tabReply(true);
+        }
+        return {{QStringLiteral("error"),
+                 QStringLiteral("unknown tab action: %1 (open, close, activate, list)")
+                     .arg(action)}};
     }
     if (method == QLatin1String("save")) {
         QString path = params[QStringLiteral("path")].toString();
@@ -2951,40 +3060,59 @@ QJsonObject MainWindow::linkJson() const
 }
 
 
-void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
+// ------------------------------------------------ t_f8cdf536 — document tabs
+//
+// ONE window, MANY documents. Lex: « je ne peux pas ouvrir deux fichiers en
+// même temps (un schéma et son PCB associé par exemple) ». The design that keeps
+// this small: `m_doc` / `m_selection` / `m_ctx` / `m_processor` /
+// `m_savedStateId` / `m_docSourcePath` stay THE ACTIVE DOCUMENT's state, so the
+// 160-odd references in this file did not move; every other tab parks its own
+// copy of that state (plus the framing it left) in a DocumentTab. Switching is
+// park → pull → re-run the wiring adoption already did.
+
+void MainWindow::watchDocument(Document* doc)
 {
-    m_selection.clear();
-    m_doc = std::move(doc);
-    // READING IS NOT AN EDIT (card t_f8ea33cf). An importer builds its document
-    // inside a transaction ("Import PcbDoc"), so a board opened here used to
-    // arrive with one journal step — and the practitioner's first Ctrl+Z after
-    // File>Open blanked the board instead of undoing their own gesture. Adoption
-    // is the moment the read document becomes the session document, so this is
-    // where the load's journal is dropped (the same rule openFileAny() applies to
-    // every other channel). File>Import keeps its single undoable step.
-    m_doc->markLoaded();
-    m_ctx = std::make_unique<CommandContext>(*m_doc, m_selection, m_canvas);
-    m_ctx->setClipboard(&systemClipboardHook());
-    // LIB-8 — PCB3D shows its composed board through this window (the 3D pane).
-    m_ctx->setPcb3d(this);
-    // A composed board belongs to the document it came from: a new document
-    // drops the overlay rather than leaving the previous board on screen.
+    if (!doc || m_watchedDocs.count(doc))
+        return;
+    m_watchedDocs.insert(doc);
+    // `doc` is captured so a PARKED document's changes never repaint panels
+    // that are showing another document.
+    doc->addChangeListener([this, doc] {
+        if (doc != m_doc.get())
+            return;
+        m_docDirty3d = true; // the 3D scene needs a real rebuild on next sync
+        m_layerPanel->refresh();
+        m_assemblyPanel->refresh();
+        m_boardSetupPanel->refresh();
+        m_ruleInspectorPanel->refresh();
+        // M10: the tree follows the document (its index takes the delta path).
+        m_netPanel->refresh();
+        updateSketchStatus(); // sketch open/close/rename fires this too
+        updateWindowTitle();  // the "*" tracks every commit/undo/redo (and the tab's)
+    });
+}
+
+void MainWindow::installActiveSession()
+{
+    if (!m_doc || !m_ctx || !m_processor)
+        return;
+    // LIB-8 — PCB3D shows a composed board through this window (the 3D pane);
+    // that board belongs to the document it came from, so it is dropped here.
     if (m_occtView)
         m_occtView->clearPcb3d();
     // E5: the commands express the link, the window shows it (see LinkBridge).
     if (!m_linkBridge)
         m_linkBridge = std::make_unique<LinkBridge>(this);
     m_ctx->setLink(m_linkBridge.get());
-    m_processor = std::make_unique<CommandProcessor>(*m_ctx);
-    registerBuiltinCommands(*m_processor);
+    m_ctx->setClipboard(&systemClipboardHook());
+    m_ctx->setPcb3d(this);
     m_commandBar->setCompletions(m_processor->completionEntries());
     m_canvas->attach(m_doc.get(), m_processor.get(), &m_selection);
     // M4: the canvas paints the query mask, which lives in the CommandContext
-    // (session state). Re-pointed on every document adoption for the same
-    // reason the selection is.
+    // (session state). Re-pointed on every adoption for the same reason the
+    // selection is.
     m_canvas->setMask(&m_ctx->mask());
-    // E2 — a new document starts with no filter, no mask and no hover readout:
-    // the entry describes THIS drawing, never the previous one.
+    // E2 — the filter entry describes THIS drawing, never the previous one.
     if (m_filterEdit)
         m_filterEdit->clear();
     refreshMaskLabel();
@@ -2998,38 +3126,34 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     m_drcPanel->attach(m_doc.get(), m_ctx.get());
     m_propsPanel->attach(m_doc.get(), &m_selection);
     m_assemblyPanel->attach(m_doc.get(), &m_selection);
-    m_doc->addChangeListener([this] {
-        m_docDirty3d = true; // the 3D scene needs a real rebuild on next sync
-        m_layerPanel->refresh();
-        m_assemblyPanel->refresh();
-        m_boardSetupPanel->refresh();
-        m_ruleInspectorPanel->refresh();
-        // M10: the tree follows the document (its index takes the delta path).
-        m_netPanel->refresh();
-        updateSketchStatus(); // sketch open/close/rename fires this too
-        updateWindowTitle();  // the "*" tracks every commit/undo/redo
-    });
-    // The adopted state IS the on-disk state (fresh doc, or a loaded .vkd).
-    // Import paths override with markNeverSaved() right after adoption.
-    m_savedStateId = m_doc->stateId();
+    watchDocument(m_doc.get());
+    m_docDirty3d = true;
     updateSketchStatus();
+    updateUnitsButton();
+    refreshLinkBadges();
+    refreshModeChip(); // the chip, then the title (through updateWindowTitle)
+    refreshPromptAndMessages();
+    updateTabBar();
+}
+
+void MainWindow::frameActiveDocument()
+{
+    // A document that has just been read has no framing yet: it is fitted.
     m_canvas->clearSketchReference();
+    m_canvas->setSketchIsolation(false);
     m_canvas->setMirroredX(false); // BOARDVIEW BOTTOM mirror is per-document view state
-    m_doc->clearExtraSnapPoints();
+    if (m_doc)
+        m_doc->clearExtraSnapPoints();
     m_canvas->zoomExtents();
+    if (m_ctx)
+        m_ctx->crossSelection().clear();
+    m_linkNet.clear();
     // E5: a new document can be the same side as the open companion (open a
     // board while a board is pinned beside it). The link is between a sheet and
     // a board, so the pane is dropped rather than left lying about the other side.
-    if (m_companionDoc && pcb::sideOf(*m_companionDoc) == pcb::sideOf(*m_doc))
+    if (m_companionDoc && m_doc && pcb::sideOf(*m_companionDoc) == pcb::sideOf(*m_doc))
         closeCompanion();
-    m_ctx->crossSelection().clear();
-    m_linkNet.clear();
     refreshLinkBadges();
-    updateWindowTitle();
-    updateUnitsButton();
-    refreshModeChip();
-    refreshPromptAndMessages();
-
     // A solids-only drawing (e.g. an imported STEP) is meaningless in the 2D
     // view — it shows only footprint placeholders. Jump straight to 3D.
     if (documentIsSolidsOnly()) {
@@ -3040,6 +3164,360 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     } else if (m_3dButton && m_3dButton->isChecked()) {
         setView3D(false); // returning to a 2D drawing
     }
+    if (m_activeTab >= 0 && m_activeTab < int(m_tabs.size()))
+        m_tabs[size_t(m_activeTab)]->cameraValid = true;
+}
+
+void MainWindow::parkActiveTab()
+{
+    if (m_activeTab < 0 || m_activeTab >= int(m_tabs.size()) || !m_doc)
+        return;
+    DocumentTab& tab = *m_tabs[size_t(m_activeTab)];
+    tab.doc = std::move(m_doc);
+    tab.sel = m_selection; // snapshot: the parked ctx keeps pointing at m_selection
+    tab.ctx = std::move(m_ctx);
+    tab.proc = std::move(m_processor);
+    tab.savedStateId = m_savedStateId;
+    tab.sourcePath = m_docSourcePath;
+    if (m_canvas) {
+        tab.cameraCenter = m_canvas->cameraCenter();
+        tab.cameraScale = m_canvas->cameraScale();
+        tab.cameraMirrored = m_canvas->mirroredX();
+        tab.cameraValid = true;
+    }
+    m_selection.clear();
+    m_savedStateId = 0;
+    m_docSourcePath.clear();
+}
+
+void MainWindow::pullTabState(int index)
+{
+    m_activeTab = index;
+    DocumentTab& tab = *m_tabs[size_t(index)];
+    m_doc = std::move(tab.doc);
+    m_selection = std::move(tab.sel);
+    m_ctx = std::move(tab.ctx);
+    m_processor = std::move(tab.proc);
+    m_savedStateId = tab.savedStateId;
+    m_docSourcePath = tab.sourcePath;
+    tab.savedStateId = 0;
+    tab.sourcePath.clear();
+}
+
+int MainWindow::openDocumentTab(std::unique_ptr<Document> doc, const QString& sourcePath)
+{
+    if (!doc)
+        return -1;
+    parkActiveTab(); // the outgoing document keeps its own path and framing
+    auto tab = std::make_unique<DocumentTab>();
+    tab->doc = std::move(doc);
+    tab->sourcePath = sourcePath;
+    tab->savedStateId = tab->doc->stateId();
+    m_tabs.push_back(std::move(tab));
+    const int index = int(m_tabs.size()) - 1;
+    pullTabState(index);
+    // READING IS NOT AN EDIT (card t_f8ea33cf). An importer builds its document
+    // inside a transaction ("Import PcbDoc"), so a board opened here used to
+    // arrive with one journal step — and the practitioner's first Ctrl+Z after
+    // File>Open blanked the board instead of undoing their own gesture. Adoption
+    // is the moment the read document becomes the session document, so this is
+    // where the load's journal is dropped (the same rule openFileAny() applies to
+    // every other channel). File>Import keeps its single undoable step.
+    m_doc->markLoaded();
+    // The adopted state IS the on-disk state (fresh doc, or a loaded .vkd).
+    // Import paths override with markNeverSaved() right after adoption.
+    m_savedStateId = m_doc->stateId();
+    m_ctx = std::make_unique<CommandContext>(*m_doc, m_selection, m_canvas);
+    m_processor = std::make_unique<CommandProcessor>(*m_ctx);
+    registerBuiltinCommands(*m_processor);
+    installActiveSession();
+    frameActiveDocument();
+    updateTabBar();
+    updateWindowTitle();
+    m_commandBar->appendHistory(
+        QStringLiteral("tab: %1 ouvert — %2").arg(index + 1).arg(tabCaption(index)));
+    return index;
+}
+
+void MainWindow::activateTab(int index)
+{
+    if (index < 0 || index >= int(m_tabs.size()))
+        return;
+    if (index == m_activeTab) {
+        updateTabBar();
+        return;
+    }
+    // A running command belongs to the document being LEFT: it is cancelled and
+    // said so, instead of staying half-open behind an invisible tab.
+    if (m_processor && m_processor->hasActiveCommand()) {
+        m_processor->cancelActive();
+        m_commandBar->appendHistory(
+            QStringLiteral("! the running command was cancelled by the tab switch"));
+    }
+    parkActiveTab();
+    pullTabState(index);
+    installActiveSession();
+    const DocumentTab& tab = *m_tabs[size_t(index)];
+    if (tab.cameraValid) {
+        // The tab gets back the framing it left — the whole point of parking
+        // the camera instead of re-fitting on every switch.
+        m_canvas->setCamera(tab.cameraCenter, tab.cameraScale);
+        m_canvas->setMirroredX(tab.cameraMirrored);
+        m_canvas->clearSketchReference();
+        m_canvas->setSketchIsolation(false);
+        if (documentIsSolidsOnly())
+            setView3D(true);
+        else if (m_3dButton && m_3dButton->isChecked())
+            setView3D(false);
+    } else {
+        frameActiveDocument();
+    }
+    updateTabBar();
+    updateWindowTitle();
+    m_commandBar->appendHistory(
+        QStringLiteral("tab: %1 actif — %2").arg(index + 1).arg(tabCaption(index)));
+}
+
+bool MainWindow::closeTab(int index, bool interactive)
+{
+    m_lastTabError.clear();
+    if (index < 0 || index >= int(m_tabs.size())) {
+        m_lastTabError = QStringLiteral("no tab %1 (the window holds %2)")
+                             .arg(index + 1)
+                             .arg(m_tabs.size());
+        return false;
+    }
+    // A background tab is judged on ITS OWN screen: raise it first, so the
+    // document a prompt names is the document the reader can see.
+    if (index != m_activeTab)
+        activateTab(index);
+    if (interactive) {
+        if (!maybeSaveBeforeDiscard())
+            return false;
+    } else if (isDocumentModified()) {
+        // The IPC face never opens a dialog: it REFUSES and names the document.
+        m_lastTabError = QStringLiteral("tab %1 (%2) has unsaved changes")
+                             .arg(index + 1)
+                             .arg(tabCaption(index));
+        m_commandBar->appendHistory(QStringLiteral("! tab close: %1").arg(m_lastTabError));
+        return false;
+    }
+    const QString closedCaption = tabCaption(index);
+    {
+        const QSignalBlocker blocker(m_docTabBar);
+        // Destroy the checked-out session with its slot, in dependency order
+        // (processor → context → document): nothing may paint a dead document.
+        m_processor.reset();
+        m_ctx.reset();
+        m_watchedDocs.erase(m_doc.get());
+        m_doc.reset();
+        m_selection.clear();
+        m_savedStateId = 0;
+        m_docSourcePath.clear();
+        m_tabs.erase(m_tabs.begin() + index);
+        m_activeTab = -1;
+        if (m_tabs.empty()) {
+            // A window with no document is not a state the rest of this file
+            // supports (File > New, the sketch flows, the chip): the last tab
+            // closes onto a fresh empty one.
+            adoptDocument(std::make_unique<Document>());
+        } else {
+            activateTab(qMin(index, int(m_tabs.size()) - 1));
+        }
+    }
+    updateTabBar();
+    updateWindowTitle();
+    m_commandBar->appendHistory(QStringLiteral("tab: closed %1").arg(closedCaption));
+    return true;
+}
+
+void MainWindow::updateTabBar()
+{
+    if (!m_docTabBar)
+        return;
+    const QSignalBlocker blocker(m_docTabBar);
+    const int want = int(m_tabs.size());
+    while (m_docTabBar->count() > want)
+        m_docTabBar->removeTab(m_docTabBar->count() - 1);
+    while (m_docTabBar->count() < want)
+        m_docTabBar->addTab(QString());
+    for (int i = 0; i < want; ++i) {
+        QString text = tabCaption(i);
+        if (tabModified(i))
+            text += QStringLiteral(" *");
+        m_docTabBar->setTabText(i, text);
+        const QString source = tabSourcePath(i);
+        m_docTabBar->setTabToolTip(i, source.isEmpty() ? QStringLiteral("untitled") : source);
+    }
+    if (m_activeTab >= 0 && m_activeTab < want)
+        m_docTabBar->setCurrentIndex(m_activeTab);
+    // ONE document = nothing to navigate between. The bar appears with the
+    // second document, which is also what keeps every single-document capture
+    // (gerber reference diffs) at the geometry it was validated at.
+    m_docTabBar->setVisible(want > 1);
+    // The bar takes height from the canvas: apply the new geometry BEFORE a
+    // fresh framing reads size(), or zoomExtents fits a canvas about to shrink.
+    if (QWidget* host = m_docTabBar->parentWidget())
+        if (QLayout* layout = host->layout())
+            layout->activate();
+}
+
+Document* MainWindow::tabDocument(int index) const
+{
+    if (index < 0 || index >= int(m_tabs.size()))
+        return nullptr;
+    return index == m_activeTab ? m_doc.get() : m_tabs[size_t(index)]->doc.get();
+}
+
+QString MainWindow::tabSourcePath(int index) const
+{
+    if (index < 0 || index >= int(m_tabs.size()))
+        return {};
+    return index == m_activeTab ? m_docSourcePath : m_tabs[size_t(index)]->sourcePath;
+}
+
+quint64 MainWindow::tabSavedStateId(int index) const
+{
+    if (index < 0 || index >= int(m_tabs.size()))
+        return 0;
+    return index == m_activeTab ? m_savedStateId : m_tabs[size_t(index)]->savedStateId;
+}
+
+bool MainWindow::tabModified(int index) const
+{
+    const Document* doc = tabDocument(index);
+    return doc && doc->stateId() != tabSavedStateId(index);
+}
+
+QString MainWindow::tabCaption(int index) const
+{
+    const Document* doc = tabDocument(index);
+    QString source = tabSourcePath(index);
+    if (source.isEmpty() && doc)
+        source = doc->filePath();
+    QString name = source.isEmpty() ? QString() : QFileInfo(source).fileName();
+    if (name.isEmpty())
+        name = QStringLiteral("untitled");
+    return name;
+}
+
+QJsonArray MainWindow::tabsJson() const
+{
+    QJsonArray out;
+    for (int i = 0; i < int(m_tabs.size()); ++i) {
+        const Document* doc = tabDocument(i);
+        out.append(QJsonObject{
+            {QStringLiteral("index"), i},
+            {QStringLiteral("active"), i == m_activeTab},
+            {QStringLiteral("path"), tabSourcePath(i)},
+            {QStringLiteral("title"), tabCaption(i)},
+            {QStringLiteral("modified"), tabModified(i)},
+            {QStringLiteral("mode"),
+             doc ? QLatin1String(pcb::modeDocKey(pcb::sideOf(*doc))) : QString()},
+        });
+    }
+    return out;
+}
+
+void MainWindow::installWindowShortcuts()
+{
+    // The chords come from the keymap TABLE (core/cmd/Keymap.cpp): rebinding
+    // doc.tab.next in ~/.config/VikiCAD/keymap.json moves this shortcut with it.
+    for (const KeyBinding& b : Keymap::active().bindings()) {
+        if (b.installedBy != QLatin1String("window") || b.chord.isEmpty())
+            continue;
+        auto* shortcut = new QShortcut(QKeySequence(b.chord), this);
+        shortcut->setContext(Qt::ApplicationShortcut);
+        const QString action = b.action;
+        connect(shortcut, &QShortcut::activated, this,
+                [this, action] { runWindowAction(action); });
+    }
+}
+
+void MainWindow::runWindowAction(const QString& action)
+{
+    const int count = int(m_tabs.size());
+    if (count == 0)
+        return;
+    if (action == QLatin1String("doc.tab.next")) {
+        activateTab((m_activeTab + 1) % count);
+        return;
+    }
+    if (action == QLatin1String("doc.tab.prev")) {
+        activateTab((m_activeTab - 1 + count) % count);
+        return;
+    }
+    if (action == QLatin1String("doc.tab.close")) {
+        closeTab(m_activeTab, /*interactive=*/true);
+        return;
+    }
+    m_commandBar->appendHistory(
+        QStringLiteral("! unknown window action: %1").arg(action));
+}
+
+bool MainWindow::confirmCloseAllTabs()
+{
+    QStringList modified;
+    for (int i = 0; i < int(m_tabs.size()); ++i)
+        if (tabModified(i))
+            modified << tabCaption(i);
+    if (modified.isEmpty())
+        return true;
+    const auto choice = QMessageBox::warning(
+        this, QStringLiteral("Unsaved changes"),
+        QStringLiteral("%1 document(s) have unsaved changes:\n\n%2\n\n"
+                       "Save them before closing?")
+            .arg(modified.size())
+            .arg(modified.join(QStringLiteral("\n"))),
+        QMessageBox::Save | QMessageBox::Discard | QMessageBox::Cancel,
+        QMessageBox::Save);
+    if (choice == QMessageBox::Cancel)
+        return false;
+    if (choice == QMessageBox::Discard)
+        return true;
+    // Save each one in turn; a cancelled Save As (an untitled document) keeps
+    // the window open instead of discarding what could not be written.
+    for (int i = 0; i < int(m_tabs.size()); ++i) {
+        if (!tabModified(i))
+            continue;
+        if (i != m_activeTab)
+            activateTab(i);
+        saveFile();
+        if (isDocumentModified())
+            return false;
+    }
+    return true;
+}
+
+void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
+{
+    if (!doc)
+        return;
+    if (m_activeTab < 0 || m_activeTab >= int(m_tabs.size())) {
+        // Startup, or the first document after a close: a document always
+        // lives in a tab.
+        openDocumentTab(std::move(doc), m_docSourcePath);
+        return;
+    }
+    // The ACTIVE tab takes this document (the drop gesture's "replace what is
+    // open", already behind the unsaved-changes guard): the previous document
+    // and its session go, in dependency order.
+    m_processor.reset();
+    m_ctx.reset();
+    m_watchedDocs.erase(m_doc.get());
+    m_doc.reset();
+    m_selection.clear();
+    m_doc = std::move(doc);
+    m_doc->markLoaded();
+    m_savedStateId = m_doc->stateId();
+    m_ctx = std::make_unique<CommandContext>(*m_doc, m_selection, m_canvas);
+    m_processor = std::make_unique<CommandProcessor>(*m_ctx);
+    registerBuiltinCommands(*m_processor);
+    m_tabs[size_t(m_activeTab)]->cameraValid = false; // the framing was the old document's
+    installActiveSession();
+    frameActiveDocument();
+    updateTabBar();
+    updateWindowTitle();
 }
 
 void MainWindow::onCommandEntered(const QString& line)
@@ -3408,6 +3886,8 @@ void MainWindow::updateWindowTitle()
                        .arg(currentModeLabel(), file,
                             isDocumentModified() ? QStringLiteral(" *")
                                                  : QString()));
+    // The tab's title carries the same "*": one place computes both (t_f8cdf536).
+    updateTabBar();
 }
 
 void MainWindow::updateUnitsButton()
@@ -3429,14 +3909,22 @@ void MainWindow::toggleUnits()
                                                                : QStringLiteral("millimeters")));
 }
 
-bool MainWindow::loadFile(const QString& path, bool interactive)
+bool MainWindow::loadFile(const QString& path, bool interactive, OpenMode mode)
 {
     m_openWarnings.clear();
     m_lastOpenError.clear();
-    const QString previousSource = m_docSourcePath;
-    m_docSourcePath = path; // a named board must not be captioned "untitled"
+    // t_f8cdf536 — WHICH TAB the document lands in. NewTab (File > Open, the
+    // IPC verbs, the imports) keeps the document that is open; ReplaceActive is
+    // the drop gesture's delivered contract.
+    const auto handOff = [&](std::unique_ptr<Document> doc) {
+        if (mode == OpenMode::NewTab) {
+            openDocumentTab(std::move(doc), path);
+            return;
+        }
+        m_docSourcePath = path; // a named board must not be captioned "untitled"
+        adoptDocument(std::move(doc));
+    };
     const auto reportError = [&](const QString& msg) {
-        m_docSourcePath = previousSource; // the failed load left the old document
         m_lastOpenError = msg;
         if (interactive)
             QMessageBox::warning(this, QStringLiteral("Open failed"), msg);
@@ -3451,14 +3939,14 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
     // A directory is a Gerber kit (fab outputs, one layer per file) — this is
     // also the headless path (IPC "open"), so gui-smoke can exercise kits.
     if (QFileInfo(path).isDir())
-        return loadGerberKit(path, interactive);
+        return loadGerberKit(path, interactive, mode);
 
     if (ends(".vkd")) {
         QString error;
         auto doc = NativeStore::load(path, error);
         if (!doc)
             return reportError(error);
-        adoptDocument(std::move(doc));
+        handOff(std::move(doc));
         return true;
     }
 #ifdef VIKICAD_HAS_DXF
@@ -3466,7 +3954,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         DxfImportResult r = ends(".dwg") ? importDwg(path) : importDxf(path);
         if (!r.ok)
             return reportError(r.error);
-        adoptDocument(std::move(r.document));
+        handOff(std::move(r.document));
         markNeverSaved();
         QString msg = QStringLiteral("Imported %1 entities from %2")
                           .arg(r.imported)
@@ -3495,7 +3983,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
             if (auto* s = dynamic_cast<SolidEntity*>(doc->entity(id)))
                 if (s->component.isEmpty())
                     s->component = comp;
-        adoptDocument(std::move(doc));
+        handOff(std::move(doc));
         markNeverSaved();
         QString msg = QStringLiteral("Imported %1 solids from %2 (%3 notes)")
                           .arg(r.solids).arg(path).arg(r.notes);
@@ -3518,7 +4006,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
             if (auto* s = dynamic_cast<SolidEntity*>(doc->entity(id)))
                 if (s->component.isEmpty())
                     s->component = comp;
-        adoptDocument(std::move(doc));
+        handOff(std::move(doc));
         markNeverSaved();
         m_commandBar->appendHistory(
             QStringLiteral("Imported %1 shape(s) from IGES %2 — surface models "
@@ -3539,7 +4027,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         for (const EntityId id : doc->drawOrder())
             if (auto* s = dynamic_cast<SolidEntity*>(doc->entity(id)))
                 s->component = comp;
-        adoptDocument(std::move(doc));
+        handOff(std::move(doc));
         markNeverSaved();
         m_commandBar->appendHistory(
             QStringLiteral("Imported a %1-triangle mesh from %2 — MESH2SOLID "
@@ -3558,7 +4046,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         EagleImportResult r = importEagle(path);
         if (!r.ok)
             return reportError(r.error);
-        adoptDocument(std::move(r.document));
+        handOff(std::move(r.document));
         markNeverSaved();
         QString msg = QStringLiteral("Imported %1 entities from EAGLE %2 %3")
                           .arg(r.imported)
@@ -3582,7 +4070,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         PcbDocImportResult r = importPcbDoc(path);
         if (!r.ok)
             return reportError(r.error);
-        adoptDocument(std::move(r.document));
+        handOff(std::move(r.document));
         markNeverSaved();
         QString msg = QStringLiteral("Imported Altium board %1: %2 net(s), %3 component(s), "
                                      "%4 pad(s)")
@@ -3608,7 +4096,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive)
         SchDocImportResult r = importSchDoc(path);
         if (!r.ok)
             return reportError(r.error);
-        adoptDocument(std::move(r.document));
+        handOff(std::move(r.document));
         markNeverSaved();
         QString msg = QStringLiteral("Imported Altium schematic %1: %2 entities, "
                                      "%3 component(s), %4 pin(s)")
@@ -3745,7 +4233,7 @@ bool MainWindow::dropPaths(const QStringList& paths, bool interactive)
     // line use, so the three channels cannot drift apart.
     if (interactive ? !maybeSaveBeforeDiscard() : isDocumentModified())
         return cannotDiscard();
-    if (!openPaths(paths, /*interactive=*/false)) {
+    if (!openPaths(paths, /*interactive=*/false, OpenMode::ReplaceActive)) {
         return refuse(m_lastOpenError.isEmpty()
                           ? QStringLiteral("impossible d'ouvrir %1 fichier(s)").arg(paths.size())
                           : m_lastOpenError);
@@ -3757,27 +4245,30 @@ bool MainWindow::dropPaths(const QStringList& paths, bool interactive)
     return true;
 }
 
-bool MainWindow::openPaths(const QStringList& paths, bool interactive)
+bool MainWindow::openPaths(const QStringList& paths, bool interactive, OpenMode mode)
 {
     if (paths.isEmpty())
         return false;
     if (paths.size() == 1)
-        return loadFile(paths.first(), interactive);
-    return loadGerberKitFiles(paths, interactive);
+        return loadFile(paths.first(), interactive, mode);
+    return loadGerberKitFiles(paths, interactive, mode);
 }
 
 void MainWindow::newFile()
 {
-    if (!maybeSaveBeforeDiscard())
-        return;
-    m_docSourcePath.clear();
-    adoptDocument(std::make_unique<Document>());
+    // t_f8cdf536 — a NEW document opens a TAB: nothing is discarded, so the
+    // unsaved-changes guard has nothing to guard (the open document keeps its
+    // tab). Ctrl+N used to replace the document; that is the defect this card
+    // removes.
+    openDocumentTab(std::make_unique<Document>(), QString());
 }
 
 void MainWindow::openFile()
 {
-    if (!maybeSaveBeforeDiscard())
-        return;
+    // t_f8cdf536 — File > Open ADDS A TAB; the open document keeps its own
+    // (that was Lex's request). Nothing is discarded, so there is no guard to
+    // pass here — the guard lives where a document actually leaves (tab close,
+    // window close, the drop gesture).
     // A dialog is a SHELL: it only picks paths. Which importer runs, whether
     // one file or a whole fab selection, and every refusal decision live in
     // openPaths() — the SAME entry point the CLI (`open A B`) and the IPC
@@ -3808,8 +4299,7 @@ void MainWindow::openFile()
 void MainWindow::importDxfFile()
 {
 #ifdef VIKICAD_HAS_DXF
-    if (!maybeSaveBeforeDiscard())
-        return;
+    // An import is a NEW document: it opens its own tab, nothing is discarded.
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("Import DXF/DWG"), {},
         QStringLiteral("CAD drawings (*.dxf *.dwg);;All files (*)"));
@@ -3822,7 +4312,7 @@ void MainWindow::importDxfFile()
         QMessageBox::warning(this, QStringLiteral("Import failed"), r.error);
         return;
     }
-    adoptDocument(std::move(r.document));
+    openDocumentTab(std::move(r.document), path);
     markNeverSaved();
     QString msg = QStringLiteral("Imported %1 entities from %2").arg(r.imported).arg(path);
     if (r.skipped > 0)
@@ -3835,8 +4325,7 @@ void MainWindow::importDxfFile()
 
 void MainWindow::importEagleFile()
 {
-    if (!maybeSaveBeforeDiscard())
-        return;
+    // An import is a NEW document: it opens its own tab, nothing is discarded.
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("Import EAGLE board/schematic"), {},
         QStringLiteral("EAGLE 6+ XML (*.brd *.sch *.lbr);;All files (*)"));
@@ -3847,7 +4336,7 @@ void MainWindow::importEagleFile()
         QMessageBox::warning(this, QStringLiteral("Import failed"), r.error);
         return;
     }
-    adoptDocument(std::move(r.document));
+    openDocumentTab(std::move(r.document), path);
     markNeverSaved();
     QString msg = QStringLiteral("Imported %1 entities from EAGLE %2 %3")
                       .arg(r.imported)
@@ -3864,8 +4353,7 @@ void MainWindow::importEagleFile()
 
 void MainWindow::openGerberKit()
 {
-    if (!maybeSaveBeforeDiscard())
-        return;
+    // A kit is a NEW document (one layer per file): it opens its own tab.
     const QString dir = QFileDialog::getExistingDirectory(
         this, QStringLiteral("Open Gerber kit (fabrication output directory)"));
     if (dir.isEmpty())
@@ -3873,7 +4361,7 @@ void MainWindow::openGerberKit()
     loadGerberKit(dir, /*interactive=*/true);
 }
 
-bool MainWindow::loadGerberKit(const QString& path, bool interactive)
+bool MainWindow::loadGerberKit(const QString& path, bool interactive, OpenMode mode)
 {
     auto doc = std::make_unique<Document>();
     const GerberKitResult r = importGerberKit(*doc, path);
@@ -3887,7 +4375,12 @@ bool MainWindow::loadGerberKit(const QString& path, bool interactive)
     }
     // The kit was imported as ONE transaction into the fresh document, so a
     // single Ctrl+Z after adoption restores an empty drawing.
-    adoptDocument(std::move(doc));
+    if (mode == OpenMode::NewTab) {
+        openDocumentTab(std::move(doc), path);
+    } else {
+        m_docSourcePath = path;
+        adoptDocument(std::move(doc));
+    }
     markNeverSaved();
     m_commandBar->appendHistory(
         QStringLiteral("Gerber kit: %1 file(s) -> %2 layer(s), %3 entities from %4")
@@ -3907,7 +4400,7 @@ bool MainWindow::loadGerberKit(const QString& path, bool interactive)
     return true;
 }
 
-bool MainWindow::loadGerberKitFiles(const QStringList& paths, bool interactive)
+bool MainWindow::loadGerberKitFiles(const QStringList& paths, bool interactive, OpenMode mode)
 {
     // One dispatch for every channel: openFileAny(list) refuses non-fab
     // members BY NAME before touching the current document, then imports the
@@ -3926,7 +4419,25 @@ bool MainWindow::loadGerberKitFiles(const QStringList& paths, bool interactive)
             m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
         return false;
     }
-    adoptDocument(std::move(r.document));
+    if (mode == OpenMode::NewTab) {
+        QString source = paths.first();
+        if (paths.size() > 1) {
+            // A fab SELECTION is one kit: name the tab after the directory they
+            // came from, like a kit opened by directory (never after one layer).
+            const QFileInfo first(paths.first());
+            bool sameDir = true;
+            for (const QString& p : paths)
+                if (QFileInfo(p).absolutePath() != first.absolutePath()) {
+                    sameDir = false;
+                    break;
+                }
+            if (sameDir)
+                source = first.absolutePath();
+        }
+        openDocumentTab(std::move(r.document), source);
+    } else {
+        adoptDocument(std::move(r.document));
+    }
     markNeverSaved();
     for (const QString& m : r.messages) // File>Open parity lines, one per fact
         m_commandBar->appendHistory(m);
@@ -3982,7 +4493,9 @@ bool MainWindow::maybeSaveBeforeDiscard()
 
 void MainWindow::closeEvent(QCloseEvent* event)
 {
-    if (maybeSaveBeforeDiscard())
+    // t_f8cdf536 — a window close must not discard a document that merely is
+    // not the one in front: EVERY tab is asked, in one prompt, before closing.
+    if (confirmCloseAllTabs())
         event->accept();
     else
         event->ignore();
