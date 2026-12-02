@@ -12,6 +12,7 @@
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
 #include "pcb/FootprintLib.h"
+#include "pcb/LayerTable.h"
 #include "pcb/PadStack.h"
 
 namespace viki {
@@ -181,17 +182,32 @@ PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
     meta[QStringLiteral("height_mm")] = fp.heightMm;
     meta[QStringLiteral("description")] = fp.description;
     meta[QStringLiteral("reference_layer")] = fp.referenceLayer();
-    Vec2d lo, hi;
-    if (fp.courtyard(lo, hi)) {
+    const PcbLibCourtyard court = fp.courtyardRect();
+    if (court.found) {
         // The MIN corner too (card LIB-6): a footprint control has to know
         // WHERE the rectangle is, and an imported courtyard is often not
         // centred on the anchor (a KiCad pin header's origin sits on pad 1).
-        meta[QStringLiteral("courtyard")] = QJsonObject{
-            {QStringLiteral("x"), lo.x},
-            {QStringLiteral("y"), lo.y},
-            {QStringLiteral("w"), hi.x - lo.x},
-            {QStringLiteral("h"), hi.y - lo.y},
+        // And WHERE IT WAS READ (card LIB-10): the format has no courtyard
+        // field, so the layer is a vendor's convention — Altium's own libraries
+        // draw it on Mechanical 15, UltraLibrarian on Mechanical 16. A reader
+        // that does not name the layer hides that difference from every report
+        // downstream, and `rejected_layer` says which one it did not use.
+        QJsonObject rect{
+            {QStringLiteral("x"), court.min.x},
+            {QStringLiteral("y"), court.min.y},
+            {QStringLiteral("w"), court.max.x - court.min.x},
+            {QStringLiteral("h"), court.max.y - court.min.y},
+            {QStringLiteral("layer"), pcb::pcbLayerField(court.layer)},
         };
+        if (court.rejectedLayer > 0) {
+            rect.insert(QStringLiteral("rejected_layer"),
+                        pcb::pcbLayerField(court.rejectedLayer));
+            res.notes << QStringLiteral("the courtyard is read on %1: the rectangle on %2 "
+                                        "does not contain the pads")
+                             .arg(pcb::pcbLayerField(court.layer),
+                                  pcb::pcbLayerField(court.rejectedLayer));
+        }
+        meta[QStringLiteral("courtyard")] = rect;
     }
     // THE 3D REFERENCE (card LIB-5): a path plus a placement, exactly what the
     // record states. Altium keeps MODEL.2D.X/Y as the in-plane offset and DZ as

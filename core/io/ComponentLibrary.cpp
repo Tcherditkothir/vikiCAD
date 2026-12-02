@@ -260,7 +260,14 @@ QJsonObject footprintIndexEntry(const QString& file, const QString& statedFile,
         {QStringLiteral("height_mm"), meta.heightMm},
         {QStringLiteral("courtyard"),
          QJsonObject{{QStringLiteral("w"), meta.courtyardW},
-                     {QStringLiteral("h"), meta.courtyardH}}},
+                     {QStringLiteral("h"), meta.courtyardH},
+                     // LIB-10: WHERE the rectangle was read. The Altium format
+                     // states no courtyard field, so the layer is a vendor
+                     // convention and the index must carry it too — FOOTLIB
+                     // answers from here, not from the block. Empty = the block
+                     // states none (a `.vkd` written before this card).
+                     {QStringLiteral("layer"), meta.courtyardLayer},
+                     {QStringLiteral("rejected_layer"), meta.courtyardRejectedLayer}}},
         {QStringLiteral("reference_layer"), meta.referenceLayer},
         {QStringLiteral("symbol"), symbolName},
         {QStringLiteral("model3d"), model3dName},

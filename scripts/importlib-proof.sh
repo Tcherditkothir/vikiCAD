@@ -210,6 +210,60 @@ expect "the re-imported footprint still names its bare hole" \
 refuse "the round trip does not turn the bare hole into a ring" "hole      FAIL"
 expect "and the re-imported footprint passes the control" "ACCEPTED"
 
+# ------------------------------- 8. THE COURTYARD IS READ, NOT ASSUMED (LIB-10)
+say ""
+say "== 8. the courtyard's layer — read where the vendor drew it, and NAMED"
+# The Altium format has NO courtyard field: the rectangle is drawn on a
+# mechanical layer, and the layer is the vendor's choice. Measured on these real
+# packages: UltraLibrarian draws the BODY on Mechanical 15 and the COURTYARD on
+# Mechanical 16 (its 15 is exactly the KiCad twin's F.Fab, its 16 exactly
+# F.CrtYd), while Altium's OWN LDL1117S50R_ draws the courtyard on 15. A reader
+# that assumes 15 reads a body and refuses a part the vendor drew validly.
+run_import "$REF/stm32" "$WORK/court-stm32" "CLEARANCE 0.15"
+expect "the QFP courtyard is read on Mechanical 16" \
+    "courtyard pass Mechanical 16, x[-11.725,11.725] y[-11.725,11.725]"
+expect "and the layer it did NOT use is named" \
+    "read on Mechanical 16 (Mechanical 15 does not contain the pads)"
+refuse "no QFP pad is reported outside the courtyard any more" "outside the courtyard"
+
+run_import "$REF/div" "$WORK/court-div" "CLEARANCE 0.15"
+expect "the 524265E courtyard is read on Mechanical 16" \
+    "courtyard pass Mechanical 16, x[-22.550,22.550] y[-4.800,4.800]"
+refuse "no 524265E pad is reported outside the courtyard any more" "outside the courtyard"
+
+run_import "$REF/b2b" "$WORK/court-b2b" "CLEARANCE 0.15"
+expect "the B2B package keeps its courtyard on Mechanical 15" \
+    "courtyard pass Mechanical 15, x[-4.950,2.450] y[-2.350,3.400] (7.400 x 5.750 mm)"
+refuse "a courtyard that contains the pads is not swapped for 16" "read on Mechanical 16"
+
+# THE LAYER SURVIVES A ROUND TRIP through our own Altium writer: a courtyard is
+# geometry, so it is written as the tracks it is — on the layer it was drawn on —
+# and re-reading applies the same rule to the same drawing.
+VIKICAD_FOOTPRINTS="$WORK/court-stm32" "$CLI" new \
+    --exec "EXPORTPCBLIB $WORK/court-rt-out QFP50P2200X2200X160-144N" > "$WORK/last.json" 2>&1
+mkdir -p "$WORK/court-rt"
+cp "$WORK"/court-rt-out/*.PcbLib "$WORK/court-rt/"
+run_import "$WORK/court-rt" "$WORK/court-rt-lib" "CLEARANCE 0.15"
+expect "the written .PcbLib keeps the courtyard on Mechanical 16" \
+    "courtyard pass Mechanical 16, x[-11.725,11.725]"
+
+# THE OTHER CONVENTION, on a real Altium library: 15 IS the courtyard there, so
+# no fallback may fire. Absent on a machine without the vault mount.
+INTLIB="${VIKICAD_INTLIB:-/mnt/ssd120/LSB/_3_Ressources/25-PCB_Desing/Library_and_schematic/ALTIUM/Composantes_Telecharges/LDL1117S50R_.IntLib}"
+if [ -f "$INTLIB" ]; then
+    "$CLI" new --exec "IMPORTPCBLIB $INTLIB $WORK/court-intlib" > "$WORK/last.json" 2>&1
+    msgs "$WORK/last.json" > "$WORK/last.txt"
+    expect "the real Altium IntLib is written" "1 footprint(s) written"
+    VIKICAD_FOOTPRINTS="$WORK/court-intlib" "$CLI" new \
+        --exec "FOOTCHECK SOT230P700X180-4N CLEARANCE 0.15" > "$WORK/last.json" 2>&1
+    msgs "$WORK/last.json" > "$WORK/last.txt"
+    expect "its courtyard stays on Mechanical 15 (Altium's own convention)" \
+        "courtyard pass Mechanical 15, x[-4.255,4.255] y[-3.500,3.500]"
+    expect "and the footprint is ACCEPTED" "ACCEPTED"
+else
+    say "  (skipped: LDL1117S50R_.IntLib is not on this machine)"
+fi
+
 say ""
 say "== summary"
 if [ "$FAIL" -eq 0 ]; then

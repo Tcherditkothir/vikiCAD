@@ -380,6 +380,20 @@ void checkHole(const FootprintDefinition& def, const FootcheckOptions& options, 
         c.summary += QStringLiteral("; ") + bareNote;
 }
 
+// LIB-10: the courtyard's layer as a human reads it. "MECH15"/"MECH16" are the
+// project's compact fields for Altium's Mechanical 15/16 — the two layers a real
+// vendor draws a courtyard (or a body) on; a KiCad courtyard states its own name
+// (F.CrtYd/B.CrtYd) and is reported as it is. An older bag states no layer, and
+// then no report pretends to know which one was read.
+QString courtyardLayerLabel(const QString& field)
+{
+    if (field == QLatin1String("MECH15"))
+        return QStringLiteral("Mechanical 15");
+    if (field == QLatin1String("MECH16"))
+        return QStringLiteral("Mechanical 16");
+    return field;
+}
+
 void checkCourtyard(const FootprintDefinition& def, FootcheckCheck& c)
 {
     c.id = FootcheckId::Courtyard;
@@ -434,10 +448,23 @@ void checkCourtyard(const FootprintDefinition& def, FootcheckCheck& c)
     const double y0 = stated ? def.entry.courtyardY : -h / 2.0;
     const double x1 = x0 + w;
     const double y1 = y0 + h;
-    const QString where =
+    const QString rectangle =
         stated ? QStringLiteral("x[%1,%2] y[%3,%4] (%5 x %6 mm)")
                      .arg(num(x0), num(x1), num(y0), num(y1), num(w), num(h))
                : QStringLiteral("%1 x %2 mm (assumed centred on the anchor)").arg(num(w), num(h));
+    // WHICH LAYER it was read from (card LIB-10). The format states no courtyard
+    // flag, so "the rectangle" alone hides a real difference between vendors:
+    // Altium's own libraries draw it on Mechanical 15, UltraLibrarian on 16.
+    const QString layer = courtyardLayerLabel(def.entry.courtyardLayer);
+    const QString where = layer.isEmpty() ? rectangle
+                                          : QStringLiteral("%1, %2").arg(layer, rectangle);
+    // A fallback is named too: the control says which rectangle it did NOT use,
+    // so a vendor whose Mechanical 15 really is too small cannot be silenced.
+    const QString swapped =
+        def.entry.courtyardRejectedLayer.isEmpty()
+            ? QString()
+            : QStringLiteral("; read on %1 (%2 does not contain the pads)")
+                  .arg(layer, courtyardLayerLabel(def.entry.courtyardRejectedLayer));
 
     if (def.pads.empty()) {
         c.verdict = FootcheckVerdict::NotJudged;
@@ -487,16 +514,17 @@ void checkCourtyard(const FootprintDefinition& def, FootcheckCheck& c)
 
     if (c.failures == 0) {
         c.verdict = FootcheckVerdict::Pass;
-        c.summary = QStringLiteral("%1 contains all %2 pad(s); tightest margin %3 mm")
+        c.summary = QStringLiteral("%1 contains all %2 pad(s); tightest margin %3 mm%4")
                         .arg(where)
                         .arg(c.measured)
-                        .arg(num(tightest));
+                        .arg(num(tightest))
+                        .arg(swapped);
     } else {
         c.verdict = FootcheckVerdict::Fail;
-        c.summary = QStringLiteral("%1 of %2 pad(s) outside the courtyard %3")
+        c.summary = QStringLiteral("%1 of %2 pad(s) outside the courtyard %3%4")
                         .arg(c.failures)
                         .arg(c.measured)
-                        .arg(where);
+                        .arg(where, swapped);
     }
 }
 
