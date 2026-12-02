@@ -87,6 +87,13 @@ PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
         }
         e->setExtraValue(QStringLiteral("pcb.pad"), p.designator);
         tagLayerAndRole(*e, p.layer, "pad");
+        // THE DRILL (card LIB-6). The document model draws the pad's outline and
+        // has no hole of its own, so the drill rides beside it as `pcb.hole` (mm,
+        // the numeric accessor FootprintLib::readBlockPads uses). Without it a
+        // control cannot refuse a pad narrower than its own hole, and the writer
+        // would export a through-hole pad as a surface one.
+        if (p.holeSize > 0.0)
+            e->setExtraValue(QLatin1String(pcb::kPadHoleKey), p.holeSize);
         block.entities.push_back(std::move(e));
         ++res.pads;
         if (p.holeSize > 0.0) {
@@ -95,10 +102,11 @@ PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
         }
     }
     if (throughPads > 0)
-        res.notes << QStringLiteral("%1 through-hole pad(s), largest hole %2 mm: the document model "
-                                    "states a pad's OUTLINE, so the drill is not carried here")
+        res.notes << QStringLiteral("%1 through-hole pad(s), largest hole %2 mm: carried as the pad "
+                                    "tag '%3' (mm) — the drawn entity is still only the outline")
                          .arg(throughPads)
-                         .arg(largestHole, 0, 'f', 3);
+                         .arg(largestHole, 0, 'f', 3)
+                         .arg(QLatin1String(pcb::kPadHoleKey));
 
     // -------------------------------------------------------------- contours
     for (const PcbLibTrack& t : fp.tracks)
@@ -167,7 +175,12 @@ PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
     meta[QStringLiteral("reference_layer")] = fp.referenceLayer();
     Vec2d lo, hi;
     if (fp.courtyard(lo, hi)) {
+        // The MIN corner too (card LIB-6): a footprint control has to know
+        // WHERE the rectangle is, and an imported courtyard is often not
+        // centred on the anchor (a KiCad pin header's origin sits on pad 1).
         meta[QStringLiteral("courtyard")] = QJsonObject{
+            {QStringLiteral("x"), lo.x},
+            {QStringLiteral("y"), lo.y},
             {QStringLiteral("w"), hi.x - lo.x},
             {QStringLiteral("h"), hi.y - lo.y},
         };

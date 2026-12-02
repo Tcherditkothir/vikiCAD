@@ -26,6 +26,7 @@ namespace viki {
 namespace pcb {
 
 const char* const kBlockMetaKey = "footprint";
+const char* const kPadHoleKey = "pcb.hole";
 
 namespace {
 
@@ -141,8 +142,17 @@ bool footprintMeta(const QJsonObject& blockMeta, FootprintEntry& out, QString* e
     out.model3d = o.value(QStringLiteral("model3d")).toString();
     out.referenceLayer = o.value(QStringLiteral("reference_layer")).toInt(0);
     if (const QJsonValue c = o.value(QStringLiteral("courtyard")); c.isObject()) {
-        out.courtyardW = c.toObject().value(QStringLiteral("w")).toDouble();
-        out.courtyardH = c.toObject().value(QStringLiteral("h")).toDouble();
+        const QJsonObject cy = c.toObject();
+        out.courtyardW = cy.value(QStringLiteral("w")).toDouble();
+        out.courtyardH = cy.value(QStringLiteral("h")).toDouble();
+        // LIB-6: the MIN corner, when the block states it. An older bag says
+        // w/h only, and `courtyardOrigin` stays false so a reader can say
+        // "assumed centred" instead of pretending it knows.
+        if (cy.contains(QStringLiteral("x")) && cy.contains(QStringLiteral("y"))) {
+            out.courtyardX = cy.value(QStringLiteral("x")).toDouble();
+            out.courtyardY = cy.value(QStringLiteral("y")).toDouble();
+            out.courtyardOrigin = true;
+        }
     }
     // The 3D model is OPTIONAL: a bag that states none reads as "no model", not
     // as an error (most libraries have none, and a footprint without a body is
@@ -297,6 +307,13 @@ std::vector<FootprintPad> readBlockPads(const BlockDef& def)
         pad.shape = frame.shape;
         pad.size = frame.size;
         pad.layer = frame.altiumLayer;
+        // A DRILL is stated on the pad itself and is read with the NUMERIC
+        // accessor: `toString()` on a number renders "", and a hole read as ""
+        // would be a hole read as none (the mistake pcb/PadStack.h and the DRC
+        // already paid for). 0 = the source states none.
+        const QJsonValue hole = e->extra().value(QLatin1String(kPadHoleKey));
+        if (hole.isDouble())
+            pad.holeMm = hole.toDouble();
         pads.push_back(std::move(pad));
     }
     std::stable_sort(pads.begin(), pads.end(), [](const FootprintPad& a, const FootprintPad& b) {
@@ -351,8 +368,14 @@ FootprintLibrary scanFootprintLibrary(const QStringList& roots)
                     e.symbol = o.value(QStringLiteral("symbol")).toString();
                     e.model3d = o.value(QStringLiteral("model3d")).toString();
                     if (const QJsonValue c = o.value(QStringLiteral("courtyard")); c.isObject()) {
-                        e.courtyardW = c.toObject().value(QStringLiteral("w")).toDouble();
-                        e.courtyardH = c.toObject().value(QStringLiteral("h")).toDouble();
+                        const QJsonObject cy = c.toObject();
+                        e.courtyardW = cy.value(QStringLiteral("w")).toDouble();
+                        e.courtyardH = cy.value(QStringLiteral("h")).toDouble();
+                        if (cy.contains(QStringLiteral("x")) && cy.contains(QStringLiteral("y"))) {
+                            e.courtyardX = cy.value(QStringLiteral("x")).toDouble();
+                            e.courtyardY = cy.value(QStringLiteral("y")).toDouble();
+                            e.courtyardOrigin = true;
+                        }
                     }
                     for (const QJsonValue& t : o.value(QStringLiteral("tags")).toArray())
                         e.tags << t.toString();
@@ -456,6 +479,11 @@ FootprintDefinition loadFootprint(const FootprintEntry& entry)
         if (def.entry.courtyardW <= 0.0) {
             def.entry.courtyardW = fromBlock.courtyardW;
             def.entry.courtyardH = fromBlock.courtyardH;
+        }
+        if (!def.entry.courtyardOrigin && fromBlock.courtyardOrigin) {
+            def.entry.courtyardX = fromBlock.courtyardX;
+            def.entry.courtyardY = fromBlock.courtyardY;
+            def.entry.courtyardOrigin = true;
         }
         if (def.entry.prefix.isEmpty())
             def.entry.prefix = fromBlock.prefix;

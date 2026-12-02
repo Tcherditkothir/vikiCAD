@@ -110,6 +110,7 @@ add_library(vikicore STATIC
     pcb/Gloss.cpp
     pcb/FootprintLib.cpp
     pcb/Footprint3d.cpp
+    pcb/Footcheck.cpp
     query/Query.cpp
     query/Mask.cpp
     cmd/CommandsQuery.cpp

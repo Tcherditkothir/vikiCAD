@@ -135,11 +135,20 @@ KicadModBlockResult buildKicadModBlock(const KicadModFootprint& fp, BlockDef& bl
         }
         e->setExtraValue(QStringLiteral("pcb.pad"), p.number);
         tagLayerAndRole(*e, layer, "pad");
+        // THE DRILL (card LIB-6): a `.kicad_mod` STATES it, and the document
+        // model has no hole of its own — so it rides beside the drawn outline as
+        // `pcb.hole` (mm). An oval drill is carried by its WIDER axis: the value
+        // is the one a "does it fit inside the copper" control must not exceed.
+        double drill = 0.0;
+        if (p.hasDrill())
+            drill = std::max(p.drillX, p.drillY);
+        if (drill > 0.0)
+            e->setExtraValue(QLatin1String(pcb::kPadHoleKey), drill);
         block.entities.push_back(std::move(e));
         ++res.pads;
         if (p.hasDrill()) {
             ++throughPads;
-            largestHole = std::max(largestHole, std::max(p.drillX, p.drillY));
+            largestHole = std::max(largestHole, drill);
         }
     }
     if (res.squarishPads > 0) {
@@ -149,10 +158,11 @@ KicadModBlockResult buildKicadModBlock(const KicadModFootprint& fp, BlockDef& bl
                          .arg(res.squarishPads);
     }
     if (throughPads > 0) {
-        res.notes << QStringLiteral("%1 through-hole pad(s), largest drill %2 mm: the document "
-                                    "model states a pad's OUTLINE, so the drill is not carried here")
+        res.notes << QStringLiteral("%1 through-hole pad(s), largest drill %2 mm: carried as the pad "
+                                    "tag '%3' (mm) — the drawn entity is still only the outline")
                          .arg(throughPads)
-                         .arg(largestHole, 0, 'f', 3);
+                         .arg(largestHole, 0, 'f', 3)
+                         .arg(QLatin1String(pcb::kPadHoleKey));
     }
 
     // -------------------------------------------------------------- graphics
@@ -287,7 +297,12 @@ KicadModBlockResult buildKicadModBlock(const KicadModFootprint& fp, BlockDef& bl
     meta[QStringLiteral("reference_layer")] = fp.referenceLayer();
     Vec2d lo, hi;
     if (fp.courtyard(lo, hi)) {
+        // The MIN corner too (card LIB-6): a footprint control has to know
+        // WHERE the rectangle is, and an imported courtyard is often not
+        // centred on the anchor (a KiCad pin header's origin sits on pad 1).
         meta[QStringLiteral("courtyard")] = QJsonObject{
+            {QStringLiteral("x"), lo.x},
+            {QStringLiteral("y"), lo.y},
             {QStringLiteral("w"), hi.x - lo.x},
             {QStringLiteral("h"), hi.y - lo.y},
         };

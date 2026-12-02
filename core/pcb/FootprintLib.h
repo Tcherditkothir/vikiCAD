@@ -54,6 +54,17 @@ namespace pcb {
 // another kind may carry its own keys beside it.
 extern const char* const kBlockMetaKey; // "footprint"
 
+// The entity tag that carries a pad's DRILL, in millimetres, on the pad
+// entity itself (card LIB-6). The document model draws a pad's OUTLINE and has
+// no hole of its own, so the drill travels beside it — one extra key on the
+// same entity, persisted by the .vkd like every other tag, absent on a
+// surface-mount pad. Both bridges write it when the source states one (Altium
+// `pad.holeSize`, KiCad `(drill …)`, the wider axis of an oval drill), and
+// `FootprintPad::holeMm` is where a caller reads it. Nothing else in the
+// repository reads it: the DRC still measures pad boundaries and does not model
+// holes, exactly as pcb/Drc.h says.
+extern const char* const kPadHoleKey; // "pcb.hole"
+
 struct FootprintEntry; // the per-library entry, defined below: the model helpers
                        // below take one and must be declared before it exists.
 
@@ -121,6 +132,10 @@ struct FootprintPad {
     PadShape shape = PadShape::Rect;
     PadSize size;              // full extent, mm
     int layer = 1;             // Altium layer code (1 top, 32 bottom, 74 every copper)
+    // THE DRILL (card LIB-6): `pcb.hole`, in millimetres, 0 for a pad the source
+    // states as surface-mount. Carried because a library that cannot see its own
+    // holes cannot refuse a pad narrower than its drill — see Footcheck.h.
+    double holeMm = 0.0;
 };
 
 // One entry of the footprint library.
@@ -132,6 +147,16 @@ struct FootprintEntry {
     double heightMm = 0.0;
     double courtyardW = 0.0;   // 0 = the block states no courtyard
     double courtyardH = 0.0;
+    // WHERE that rectangle SITS in the footprint frame (card LIB-6): the MIN
+    // corner. `courtyardOrigin` says whether the block states it — a `.vkd`
+    // written before LIB-6, and the shipped R_0603/SOT23, say only w/h and are
+    // read as centred on the anchor. A containment control must be able to tell
+    // "the courtyard is here" from "the courtyard is assumed centred", because
+    // an imported footprint's courtyard is often NOT centred (a KiCad pin
+    // header's origin sits on pad 1, not in the middle of the rectangle).
+    double courtyardX = 0.0;
+    double courtyardY = 0.0;
+    bool courtyardOrigin = false;
     int referenceLayer = 0;    // Altium copper layer the part is drawn for
     QString symbol;            // TRIO: the symbol, by canonical name
     QString model3d;           // TRIO: the 3D model, by canonical name
