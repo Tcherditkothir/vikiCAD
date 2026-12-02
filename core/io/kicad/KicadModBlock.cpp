@@ -312,6 +312,12 @@ KicadModBlockResult buildKicadModBlock(const KicadModFootprint& fp, BlockDef& bl
             {QStringLiteral("y"), lo.y},
             {QStringLiteral("w"), hi.x - lo.x},
             {QStringLiteral("h"), hi.y - lo.y},
+            // KiCad is the one format that STATES its courtyard (card LIB-10):
+            // the layer IS the statement, so the bag names it. This reader folds
+            // F.CrtYd and B.CrtYd onto one code, so the name follows the
+            // footprint's copper side rather than guessing which one was drawn.
+            {QStringLiteral("layer"), fp.referenceLayer() == 32 ? QStringLiteral("B.CrtYd")
+                                                                : QStringLiteral("F.CrtYd")},
         };
     }
     block.meta[QString::fromLatin1(pcb::kBlockMetaKey)] = meta;

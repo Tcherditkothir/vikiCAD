@@ -1117,6 +1117,11 @@ layer 'PCB_Cu_Top': 2d=5 polyline=5 · layer 'PCB_Overlay_Top': 2d=12 polyline=1
   (mm), courtyard, couche de référence, préfixe, tags, et les deux noms du **trio**. Le `.vkd`
   est donc la source de vérité ; `share/footprints/index.json` en est DÉRIVÉ et porte le lien
   qui n'existait nulle part : `symbol ↔ footprint ↔ model3d`, par nom canonique.
+- **Le courtyard porte sa couche** (`courtyard.layer`, carte LIB-10) : le format Altium n'énonce
+  aucun champ courtyard, la couche est donc une convention de vendeur — `MECH15` chez Altium
+  lui-même, `MECH16` chez UltraLibrarian, `F.CrtYd`/`B.CrtYd` chez KiCad — et un rapport qui ne la
+  nomme pas cache la différence. `courtyard.rejected_layer` nomme la couche qu'un repli n'a pas
+  utilisée (voir LIB-6 ci-dessous) ; un bloc antérieur ne les énonce pas.
 - La bibliothèque est **générée**, pas écrite à la main :
   `cmake --build build/debug --target footprintc && ./build/debug/tools/footprintc share/footprints`.
   L'outil relit chaque `.vkd` qu'il vient d'écrire pour bâtir l'index — un index qui
@@ -1447,6 +1452,22 @@ jamais un échec partiel :
   d'un `PinHeader_1x02` est sur la pastille 1 — mesuré), et un contrôle qui suppose le centre refuse
   une bonne empreinte. Tolérance de mesure `kFootcheckToleranceMm` = 1 nm (le courtyard de `SOT23`
   fait *exactement* l'emprise de ses pastilles : marge 0,000).
+- **De quelle couche vient le rectangle** (carte LIB-10) : le format Altium n'énonce aucun champ
+  courtyard — la couche est une convention de vendeur, donc elle se **lit**, elle ne se suppose
+  pas. `Mechanical 15` est retenue quand son rectangle contient les pastilles (la convention
+  d'Altium lui-même : le vrai `LDL1117S50R_.IntLib` y met son courtyard, son corps étant sur 69) ;
+  sinon `Mechanical 16` quand c'est là que le vendeur l'a dessiné (UltraLibrarian : **corps** sur
+  15, **courtyard** sur 16 — 3 paquets réels sur 3, où la 15 est exactement le `F.Fab` du jumeau
+  KiCad et la 16 exactement son `F.CrtYd`). Le rapport **nomme la couche retenue**
+  (`courtyard pass Mechanical 16, x[…]`) et, quand un repli a eu lieu, celle qu'il n'a **pas**
+  utilisée (`read on Mechanical 16 (Mechanical 15 does not contain the pads)`) : un vendeur dont
+  la 15 serait réellement trop petite n'est donc pas réduit au silence, et un rectangle qui
+  contient les pastilles n'est jamais remplacé. Le nom voyage dans le bloc (`courtyard.layer` /
+  `courtyard.rejected_layer`), dans `FOOTLIB` et dans le rapport ; un bloc antérieur à la carte ne
+  l'énonce pas et le rapport ne prétend alors rien. Mesuré : `QFP50P2200X2200X160-144N`
+  `FAIL 144 of 144` → `pass Mechanical 16` (marge 0,250), `524265E` `FAIL 10 of 12` → `pass
+  Mechanical 16` (marge 1,000), `B2BXHAMLFSN` et `SOT230P700X180-4N` restent sur 15 (marges 0,525
+  et 0,250).
 - **pad1** — la pastille `1` présente **exactement une fois**. Zéro et deux sont deux échecs, nommés
   avec le compte et la liste des désignateurs.
 - **height** — la hauteur déclarée contre l'étendue Z du corps 3D, quand l'empreinte énonce un modèle

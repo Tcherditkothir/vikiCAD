@@ -803,19 +803,66 @@ std::vector<PcbLibLayerExtent> PcbLibFootprint::layerExtents() const
     return out;
 }
 
+PcbLibCourtyard PcbLibFootprint::courtyardRect() const
+{
+    // WHICH LAYER. Mechanical 15 (code 71) is Altium's own template and the real
+    // `LDL1117S50R_.IntLib` puts its courtyard there; UltraLibrarian draws the
+    // BODY there and the COURTYARD on Mechanical 16 (code 72). The format states
+    // no courtyard flag, so the discriminating question is the one a courtyard
+    // exists to answer: does the rectangle CONTAIN the pads? A body never does
+    // when its pads stick out (a QFP's pads reach ±11.476 mm, its body ±10.000).
+    constexpr int kMechanical15 = 71;
+    constexpr int kMechanical16 = 72;
+
+    const auto extentOf = [this](int layer, Extent& e) {
+        addDrawn(*this, e, layer);
+        return !e.first;
+    };
+    Extent e15, e16;
+    const bool has15 = extentOf(kMechanical15, e15);
+    const bool has16 = extentOf(kMechanical16, e16);
+
+    Vec2d padLo, padHi;
+    const bool hasPads = padBounds(padLo, padHi);
+    // No pads: there is nothing a rectangle could fail to contain, so the first
+    // drawn candidate answers and the priority is the Altium default.
+    const auto contains = [hasPads, &padLo, &padHi](const Extent& e) {
+        if (!hasPads)
+            return true;
+        return padLo.x >= e.min.x && padHi.x <= e.max.x && padLo.y >= e.min.y
+            && padHi.y <= e.max.y;
+    };
+
+    PcbLibCourtyard out;
+    const auto take = [&out](int layer, const Extent& e, int rejected) {
+        out.found = true;
+        out.layer = layer;
+        out.min = e.min;
+        out.max = e.max;
+        out.rejectedLayer = rejected;
+        return out;
+    };
+    if (has15 && contains(e15))
+        return take(kMechanical15, e15, 0);
+    if (has16 && contains(e16))
+        return take(kMechanical16, e16, has15 ? kMechanical15 : 0);
+    // Neither rectangle contains the pads, or only one is drawn. The Altium
+    // default is the one reported, so the containment control FAILS on it and
+    // names a rectangle the vendor really drew, instead of on a layer we chose.
+    if (has15)
+        return take(kMechanical15, e15, 0);
+    if (has16)
+        return take(kMechanical16, e16, 0);
+    return out;
+}
+
 bool PcbLibFootprint::courtyard(Vec2d& min, Vec2d& max) const
 {
-    // Altium's own default template draws the courtyard on Mechanical 15, which
-    // the record states as layer code 71. The FORMAT has no courtyard flag: this
-    // is that convention, applied by name, and it answers false rather than
-    // inventing an extent when the footprint draws nothing there.
-    constexpr int kMechanical15 = 71;
-    Extent e;
-    addDrawn(*this, e, kMechanical15);
-    if (e.first)
+    const PcbLibCourtyard c = courtyardRect();
+    if (!c.found)
         return false;
-    min = e.min;
-    max = e.max;
+    min = c.min;
+    max = c.max;
     return true;
 }
 

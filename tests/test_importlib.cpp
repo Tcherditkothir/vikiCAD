@@ -545,6 +545,12 @@ TEST_CASE("importlib: a KiCad-only package writes a native entry both readers re
     REQUIRE_FALSE(indexEntry.isEmpty());
     CHECK(indexEntry.value(QStringLiteral("pads")).toArray().size() == 4);
     CHECK(indexEntry.value(QStringLiteral("model_present")).toBool());
+    // LIB-10: WHERE the courtyard was read travels through the index. KiCad is
+    // the one format that STATES it — on a layer — and FOOTLIB answers from this
+    // index, not from the block, so the layer must be here.
+    const QJsonObject court = indexEntry.value(QStringLiteral("courtyard")).toObject();
+    CHECK(court.value(QStringLiteral("layer")).toString() == QStringLiteral("F.CrtYd"));
+    CHECK(court.value(QStringLiteral("rejected_layer")).toString().isEmpty());
     const QJsonObject trio{
         {QStringLiteral("component"), written.name},
         {QStringLiteral("symbol"), QStringLiteral("TEST-SYM")},
@@ -566,6 +572,7 @@ TEST_CASE("importlib: a KiCad-only package writes a native entry both readers re
     CHECK(entry->model.path == model.path);
     CHECK(entry->symbol == QStringLiteral("TEST-SYM"));
     CHECK(entry->model3d == QStringLiteral("TEST-SOT"));
+    CHECK(entry->courtyardLayer == QStringLiteral("F.CrtYd"));
 
     // The index on disk states the trio, and a SECOND component merged into the
     // same folder does not erase the first.

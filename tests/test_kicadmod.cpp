@@ -180,6 +180,21 @@ TEST_CASE("kicad_mod: a modern footprint reads field by field, in the document's
     CHECK(lo.y == Approx(-1.5).margin(1e-9));
     CHECK(hi.y == Approx(1.5).margin(1e-9));
 
+    // LIB-10: and the layer is NAMED in the bag. KiCad is the one format that
+    // states a courtyard — ON A LAYER — while an Altium library leaves the layer
+    // to the vendor's convention, so the two paths must be tellable apart.
+    {
+        BlockDef block;
+        const KicadModBlockResult made = buildKicadModBlock(fp, block);
+        INFO(made.error.toStdString());
+        REQUIRE(made.ok);
+        pcb::FootprintEntry entry;
+        QString metaError;
+        REQUIRE(pcb::footprintMeta(block.meta, entry, &metaError));
+        CHECK(entry.courtyardLayer == QStringLiteral("F.CrtYd"));
+        CHECK(entry.courtyardRejectedLayer.isEmpty());
+    }
+
     // Texts: the reference and the value, with their font.
     REQUIRE(fp.texts.size() == 2);
     CHECK(fp.texts[0].kind == QStringLiteral("reference"));
