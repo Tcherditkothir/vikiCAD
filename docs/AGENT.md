@@ -1465,6 +1465,92 @@ jamais un échec partiel :
   `pad1`, `height`), pastilles dans l'ordre de la bibliothèque (désignateur, numérique d'abord),
   paires en boucle imbriquée, échecs dans l'ordre de mesure. Deux exécutions → mêmes lignes.
 
+### LIB-7 — `IMPORTLIB` : une archive de composant réelle (UltraLibrarian / SnapEDA) entre dans la bibliothèque
+
+C'est le cas d'usage qui justifie tout le chantier LIB. UltraLibrarian et SnapEDA ne livrent pas un
+fichier : ils livrent **une archive ZIP multi-format** pour UN composant — Altium (`.PcbLib`,
+`.SchLib`), KiCad (`.kicad_mod`, `.kicad_sym`), EAGLE, PADS, CADSTAR, Autodesk — plus un **STEP** et un
+**PDF**. Jusqu'ici, un utilisateur qui téléchargeait un composant n'avait aucun chemin pour l'ouvrir.
+
+```sh
+IMPORTLIB <archive.zip|dossier>                        # inventaire SEUL : rien n'est écrit
+IMPORTLIB <archive.zip|dossier> <bibliothèque>         # inventaire, choix, import, contrôle
+IMPORTLIB <archive.zip|dossier> <bibliothèque> TOL 0.02        # tolérance de comparaison (mm)
+IMPORTLIB <archive.zip|dossier> <bibliothèque> CLEARANCE 0.15  # seuil de FOOTCHECK (mm)
+IMPORTLIB <archive.zip|dossier> <bibliothèque> MARGIN 0.05 HEIGHTTOL 0.1
+```
+
+```
+$ vikicad-cli new --exec "IMPORTLIB /home/lex/computer/importlib-ref/stm32 /tmp/lib7/stm32 CLEARANCE 0.15"
+  source: /home/lex/computer/importlib-ref/stm32 — folder, 6 file(s), 8903836 byte(s)
+  formats: pcblib 1 (Altium footprint library (.PcbLib)) · schlib 1 (Altium symbol library (.SchLib)) · kicad_mod 1 (KiCad footprint (.kicad_mod)) · kicad_sym 1 (KiCad symbol library (.kicad_sym)) · step 1 (STEP 3D model (.step/.stp)) · pdf 1 (PDF document (.pdf))
+  pcblib: 'Altium/QFP50P2200X2200X160-144N.PcbLib' (148992 byte(s))
+  step: '3D/STM32H723ZGT6.stp' (6830674 byte(s))
+  priority: Altium .PcbLib/.IntLib first, KiCad .kicad_mod second (…)
+  source chosen: Altium footprint library (.PcbLib) — 1 footprint(s), 144 pad(s)
+  twin: KiCad footprint (.kicad_mod) — 1 footprint(s); both formats are read and compared
+  compare 'QFP50P2200X2200X160-144N' (pcblib) vs 'QFP50P2200X2200X160-144N' (kicad_mod): 144 pad(s) vs 144, 144 designator(s) shared
+    max centre delta 0.0000 mm, max size delta 0.0000 mm (tolerance 0.010 mm) — agree
+  symbol 'STM32H723ZGT6': 144 pin(s), states footprint 'QFP50P2200X2200X160-144N'
+  3D body for 'QFP50P2200X2200X160-144N': 'QFP50P…_STM32H723ZGT6.stp' (6830674 byte(s)) — the archive's only STEP (the footprint states none)
+  wrote QFP50P2200X2200X160-144N.vkd — 158 entity/ies, 144 pad(s), 3D reference '../3d/…'
+  wrote STM32H723ZGT6.vkd — 149 entity/ies, 144 pin(s), digest 9184502e94d4
+  entry 'QFP50P2200X2200X160-144N': footprint yes, symbol yes, 3D model yes, datasheet in the package — complete
+  trio: footprint 'QFP50P2200X2200X160-144N' <-> symbol 'STM32H723ZGT6' (…)
+  FOOTCHECK … 1 passed, 3 failed … — REFUSED
+```
+
+**Les quatre étapes, dans cet ordre, et chacune dit ce qu'elle a trouvé avant que la suivante agisse.**
+
+1. **L'inventaire** — formats présents avec leurs comptes, fichiers retenus avec leur taille, STEP et
+   PDF nommés, et ce qui est présent mais NON lu par ce build (`.mod` KiCad 5, EAGLE) **compté et
+   nommé**. Un `.zip` est reconnu à sa signature (`PK\x03\x04`), pas à son extension, décompressé
+   (stored + deflate, **CRC32 vérifié**), et refusé par son nom s'il est chiffré, multi-disque, ZIP64
+   ou si une entrée sort du dossier (`..`, chemin absolu, lettre de lecteur). `.lib` n'est **pas**
+   classé : CADSTAR, PADS et KiCad 5 s'en servent tous.
+2. **Le choix, par une priorité écrite** — **Altium `.PcbLib` d'abord** (puis `.IntLib`, un conteneur
+   qui en tient une), **KiCad `.kicad_mod` ensuite** ; pour les symboles, `.SchLib` puis `.kicad_sym`.
+   Quand **les deux** formats d'empreinte sont là, les deux sont lus et **comparés** : nombre de
+   pastilles, désignateurs, position et **étendue** de chaque pastille (l'étendue, pas les deux nombres
+   bruts : une pastille ovale verticale est portée tournée de 90°, et comparer la paire brute
+   fabriquerait un faux écart de 1,25 mm). Désaccord → `DISAGREE`, la pastille la plus divergente est
+   nommée avec ses deux tailles, et **l'Altium garde l'entrée** (la priorité est écrite, pas devinée :
+   le vendeur génère l'Altium d'abord, le KiCad en est une traduction).
+3. **L'entrée native** — `<bibliothèque>/footprints/<NOM>.vkd`, `<bibliothèque>/symbols/<NOM>.vkd`,
+   `<bibliothèque>/3d/<fichier>`, et `<bibliothèque>/index.json` (**fusionné**, jamais réécrit à
+   l'aveugle : les composants déjà là restent). Chaque `index.json` est **dérivé** des `.vkd` qu'on
+   vient d'écrire, et chaque document est **relu** (compte de pastilles, référence 3D, digest de la
+   table de broches) avant que la commande dise qu'elle a écrit. Les sous-dossiers sont une nécessité :
+   les deux lecteurs de bibliothèque chargent **tous** les `*.vkd` d'une racine, donc à plat chacun
+   lirait les blocs de l'autre et avertirait sur eux. La référence 3D est **relative au `.vkd`**, d'où
+   `../3d/<fichier>`.
+   Le **corps 3D** est lié par une règle nommée : (1) la référence que la source énonce **et** le
+   fichier est dans l'archive → lié ; (2) le corps a voyagé DANS la bibliothèque (`.IntLib`) →
+   gonflé et écrit ; (3) la source énonce un modèle que l'archive n'a pas, et l'archive ne porte
+   **qu'un** STEP → lié par convention, et le rapport dit que le nom ne correspondait pas ; (4) la
+   source n'énonce rien et l'archive ne porte qu'un STEP → même convention, dite ; (5) sinon **aucun**
+   modèle, avec la raison (plusieurs STEP et rien d'énoncé = on ne choisit pas à la place du vendeur).
+   Une entrée que l'archive ne peut pas compléter est **nommée INCOMPLÈTE** (`symbol NO`, `3D model
+   NO`), jamais complétée par invention.
+4. **Le contrôle** — `FOOTCHECK` tourne sur ce qui vient d'être importé, avec le seuil de clearance
+   résolu par la **même chaîne** que la commande `FOOTCHECK` (règle de la carte ouverte → défaut
+   Altium 10 mil cité comme un défaut). Un échec est **rapporté**, jamais corrigé d'office.
+
+**Limites nommées, mesurées sur de vraies archives :**
+
+- **Le caractère non-plaqué d'un trou n'est porté par rien.** Sur deux archives réelles
+  (`524265-E` et `B2B-XH-AM_LF__SN_`), la pastille de trou de fixation est un **trou nu** : Altium
+  l'énonce `0,800 mm` (ou `0,650`) avec un perçage de `1,600` (resp. `1,300`), KiCad l'énonce
+  `1,600` avec le même perçage. Le contrôle perçage voit donc « trou plus large que le cuivre » et
+  refuse — à juste titre selon le modèle actuel, qui ne distingue pas un trou plaqué d'un trou nu.
+  C'est la comparaison des deux formats qui a rendu le fait visible.
+- **Une hauteur que le fichier n'énonce pas ne peut pas être confrontée** : un `.kicad_mod` n'a pas de
+  champ hauteur (LIB-4), donc une empreinte importée depuis KiCad déclare `0,000 mm` et le contrôle
+  `height` refuse dès qu'un STEP est lié. C'est le contrat de LIB-6, pas une correction à faire ici :
+  la hauteur mesurée est dans le rapport.
+- Le lecteur `.PcbLib` lit les **tailles dessinées** de la pastille (dessus) ; le contrôle perçage
+  compare à `min(w,h)`. Sur les trous de fixation ci-dessus, l'écart Altium/KiCad porte sur ce nombre.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

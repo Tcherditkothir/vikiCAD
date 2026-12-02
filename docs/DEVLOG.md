@@ -4,6 +4,123 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-7 : `IMPORTLIB`, une vraie archive de composant entre dans la bibliothèque (carte `t_5e1cd85e`) ✅
+
+**Mandat.** Le cas d'usage réel, celui qui justifie tout le chantier LIB : UltraLibrarian et SnapEDA ne
+livrent pas un fichier mais **une archive ZIP multi-format** pour UN composant (Altium, KiCad, EAGLE,
+PADS, CADSTAR…), plus un STEP et un PDF. Un utilisateur qui téléchargeait un composant n'avait aucun
+chemin pour l'ouvrir. `IMPORTLIB <archive.zip|dossier> [<bibliothèque>]` fait l'inventaire, **choisit**
+la source selon une priorité écrite, **compare** les formats quand les deux sont là, produit l'entrée
+native (empreinte + symbole + 3D, liés dans l'index du trio) et passe `FOOTCHECK` dessus.
+
+**Livré.**
+
+- `core/io/ZipArchive.{h,cpp}` — la porte ZIP : répertoire central, **stored + deflate**, **CRC32
+  vérifié** (une archive abîmée est refusée par son nom, pas servie en octets), refus nommés du ZIP64,
+  du multi-disque et du chiffrement, et refus d'une entrée qui sortirait du dossier d'extraction (`..`,
+  chemin absolu, lettre de lecteur).
+- `core/io/ComponentArchive.{h,cpp}` — l'inventaire par format (extension → format, ce qui n'est pas
+  classé est **compté**), le **plan** (priorité Altium → KiCad, symbole `.SchLib` → `.kicad_sym`, STEP,
+  PDF, et les absences nommées), la lecture des sources par les ponts existants (`PcbLibBlock`,
+  `KicadModBlock`, `SymbolBridge`), et la **comparaison** de deux empreintes par **désignateur** —
+  nombre, position, et **étendue** de chaque pastille (l'étendue, pas la paire brute : une pastille
+  ovale verticale est portée tournée de 90°, et comparer la paire brute fabriquait un faux écart de
+  1,25 mm sur deux pastilles identiques — mesuré sur la fixture avant correction).
+- `core/io/ComponentLibrary.{h,cpp}` — l'écriture de l'entrée : `<bibliothèque>/footprints/<N>.vkd`,
+  `<bibliothèque>/symbols/<N>.vkd`, `<bibliothèque>/3d/<fichier>`, `<bibliothèque>/index.json`
+  **fusionné** (les composants déjà présents restent) et **dérivé des `.vkd` relus**. Les sous-dossiers
+  sont une nécessité, pas un goût : chaque lecteur de bibliothèque charge **tous** les `*.vkd` de sa
+  racine, donc à plat chacun avertirait sur les blocs de l'autre. La référence 3D est relative au
+  `.vkd`, d'où `../3d/<fichier>`.
+- `core/cmd/CommandsImportLib.cpp` — `IMPORTLIB` dans le `CommandProcessor` unique (CLI, IPC, GUI) avec
+  `TOL`, `CLEARANCE`, `MARGIN`, `HEIGHTTOL` ; `docs/AGENT.md` porte la grammaire et les limites.
+- Un correctif de lecture trouvé par la carte : `scanFootprintLibrary` **ne lisait pas** l'objet
+  `model` d'une entrée d'index (il le recevait de `footprintc` et le jetait), donc une bibliothèque
+  indexée répondait « pas de modèle » là où son bloc en portait un. Il le lit maintenant, par le même
+  `footprintModelFromMeta` que le bloc.
+- `scripts/importlib-proof.sh` — la preuve reproductible : inventaire, choix, comparaison (accord **et**
+  désaccord), entrée complète, entrée incomplète nommée, ZIP réel, refus nommé, FOOTCHECK ; plus la
+  résolution du trio **de l'extérieur** par `FOOTLIB` et `SYMBLIB` sur le dossier écrit.
+
+**Où sont les composants, et pourquoi ceux-là.** Les deux vendeurs demandent un compte pour
+télécharger : mesuré le 2026-12-01, `https://app.ultralibrarian.com/Search?queryText=LM358` redirige
+vers `sso.ultralibrarian.com`, et `https://www.snapeda.com/api/v1/parts/search?q=LM358` répond
+`{"hits": 0, "error": "not logged in"}` (la page d'un composant rend 403 à `curl`, 200 avec l'agent
+d'un navigateur mais sans lien de téléchargement anonyme). Les composants viennent donc de dépôts
+publics qui **versionnent la sortie des vendeurs**, épinglés par commit, et chaque fichier est cité par
+son URL exacte et son sha256 ; les deux archives SamacSys sont de **vraies archives vendeur** déjà
+présentes dans le coffre de Lex (téléchargées en 2018-2019 depuis componentsearchengine.com, compte
+requis — pas d'URL publique, le sha256 fait foi).
+
+| Composant | Source (URL exacte) | Fichiers / sha256 |
+|---|---|---|
+| STM32H723ZGT6 (UltraLibrarian) | `https://github.com/OpenVVVF/Hardware` @ `14a6a1a3`, dossier `PartsLib/Lib/LIB_STM32H723ZGT6/STM32H723ZGT6/` | `Altium/QFP50P2200X2200X160-144N.PcbLib` `c45392f7…c466c244` · `Altium/STM32H723ZGT6.SchLib` `05d376fb…9657099b` · `KiCad/QFP50P2200X2200X160-144N.kicad_mod` `c878d6f8…f28d9acbb` · `KiCad/STM32H723ZGT6.kicad_sym` `c4c1faf3…111ff5eb` · `3D/STM32H723ZGT6.stp` `fe8f6ea7…68d010c9` · `How_To_Use_Models.pdf` `1d99f3b2…67d018b7` |
+| 524265-E (UltraLibrarian, formats **divergents**) | même dépôt, même commit, `…/LIB_524265-E/524265-E/` | `Altium/524265E.PcbLib` `88afabf5…7de6370` · `Altium/524265-E.SchLib` `e53d1e90…76694814` · `KiCad/524265E.kicad_mod` `b74414c5…f557cf89` · `KiCad/524265-E.kicad_sym` `660c7716…d546d4b0a4` · `3D/524265-E.stp` `dd19238e…8115d3ce8` |
+| SM02B-SRSS-TB (SnapEDA, **sans `.PcbLib`**) | `https://github.com/49bitcat/nileswan` @ `290e4cc8963fd199b38e9deb83bb4a97b4bcecac`, `legacy/pcb/snapeda/` | `footprints/SM02B-SRSS-TB_LF__SN_.kicad_mod` `92f827b0…d678e26a` · `models/SM02B-SRSS-TB_LF__SN_.step` `7cd9aa29…32c334b3` |
+| BH1680FVC-TR (SamacSys, **ZIP réel**) | coffre Lex : `/mnt/ssd120/LSB/_3_Ressources/25-PCB_Desing/Library_and_schematic/ALTIUM/SAMSEC/LIB_BH1680FVC-TR.zip` | `c2b9279c…43aa8f0` (63 fichiers : KiCad `.kicad_mod`, EAGLE, PADS, PDF — **aucun** `.PcbLib`) |
+| TCA9534APWR (SamacSys, **ZIP réel sans source d'empreinte**) | même dossier, `LIB_TCA9534APWR.zip` | `a8831c44…0983f7db` (64 fichiers : EAGLE, PADS, CADSTAR, STEP/STL/WRL, PDF — ni Altium ni KiCad) |
+
+**Preuves mesurées (BigB, 2026-12-01).**
+
+- **STM32H723ZGT6** : inventaire 6 fichiers / 8 903 836 octets, formats `pcblib · schlib · kicad_mod ·
+  kicad_sym · step · pdf` ; Altium choisi, **144 pastilles** ; le jumeau KiCad est lu et comparé —
+  **144 vs 144, 144 désignateurs communs, écart max de centre 0,0000 mm, d'étendue 0,0000 mm → agree**
+  (les deux formats du vendeur disent la même géométrie) ; symbole **144 broches** ; STEP de
+  6 830 674 octets lié par convention (l'empreinte Altium n'énonce aucun modèle) ; entrée **complete** ;
+  trio résolu **de l'extérieur** (`FOOTLIB` rend `symbol=STM32H723ZGT6`, `SYMBLIB` rend
+  `footprint=QFP50P2200X2200X160-144N`).
+- **524265-E — le cas divergent réel** : 12 pastilles des deux côtés, **`DISAGREE`**, pastille `11` :
+  **0,800 × 0,800 mm (pcblib) contre 1,600 × 1,600 mm (kicad_mod)**, centres à 0,000 mm — un vrai
+  désaccord du vendeur, nommé et non corrigé ; l'Altium garde l'entrée (la priorité est écrite).
+  L'autre cas de la campagne de mesure (14 composants à deux formats, voir plus bas) : `B2B-XH` pastille
+  `MH1` **0,650 vs 1,300 mm**.
+- **SM02B (SnapEDA)** : KiCad seul — **aucun `.PcbLib`**, et c'est **nommé** dans le rapport, pas
+  glissé en silence ; 4 pastilles ; la référence 3D que le fichier énonce
+  (`${KIPRJMOD}/snapeda/models/…`) est **liée au STEP livré** avec cette provenance ; entrée
+  **INCOMPLETE** (`symbol NO`), datasheet absente nommée.
+- **BH1680FVC-TR (vrai ZIP)** : 63 fichiers inventoriés, KiCad choisi (5 pastilles, `WSOF-5`), document
+  natif écrit, `INCOMPLETE` (`symbol NO`, `3D model NO`).
+- **TCA9534APWR (vrai ZIP, aucune source d'empreinte)** : `REFUSED — the package carries no footprint
+  source this build reads (…) ; nothing was written`, avec la liste des formats qu'il contient ;
+  **rien n'est écrit** (pas d'`index.json`).
+- **Campagne de mesure** : 14 composants UltraLibrarian à deux formats comparés ; **12 `agree`** à
+  0,0000 mm, **2 `DISAGREE`** (524265-E, B2B-XH-AM) — la comparaison n'est donc pas un tampon.
+- **FOOTCHECK sur ce qui a été importé** (seuil `CLEARANCE 0.15`) : STM32H723ZGT6 → **10 296 paires
+  mesurées, plus petit écart 0,200 mm**, courtyard refusé (le rectangle Mechanical 15 du vendeur fait
+  **20,000 × 20,000 mm** alors que ses pastilles atteignent **±11,476 mm**), hauteur refusée (aucune
+  hauteur déclarée contre un corps qui mesure **1,600 mm**) ; 524265-E → perçage refusé sur 2 trous de
+  fixation (pastille 0,800 < perçage 1,600) ; SM02B → courtyard refusé sur 2 des 4 pastilles (le
+  rectangle s'arrête à `y = 2,000 mm`, les pastilles atteignent `2,750 mm`).
+- Suite complète sous `xvfb-run` : **904 cas / 900 verts / 4 sautés / 27 032 assertions / 0 échec**
+  (base LIB-6 : 894 / 890 / 4 / 26 877 → **+10 cas, +155 assertions**, dont 10 cas `[importlib]`).
+- `scripts/importlib-proof.sh` : **toutes les vérifications PASS** (inventaire, choix, accord,
+  désaccord, entrée complète, incomplète nommée, ZIP réel, refus nommé sans écriture, trio résolu par
+  `FOOTLIB`/`SYMBLIB`, FOOTCHECK).
+
+**Ce que la carte a trouvé et n'a PAS corrigé (nommé, pour une carte fille).**
+
+- **Le caractère non-plaqué d'un trou n'est porté par rien.** `PcbLibPad::plated` est lu par le lecteur
+  `.PcbLib` puis **jeté** par le pont, et le contrôle perçage ne connaît que « le trou tient dans le
+  cuivre ». Sur deux archives réelles, la pastille de trou de fixation est un **trou nu** : Altium
+  l'énonce `0,800 mm` avec un perçage de `1,600` (resp. `0,650` / `1,300`), KiCad l'énonce `1,600` avec
+  le même perçage — les deux disent « pas d'anneau de cuivre », et `FOOTCHECK` refuse l'Altium à juste
+  titre **selon le modèle actuel**. La comparaison des deux formats est ce qui a rendu le fait visible.
+- **Le courtyard du STM32H723ZGT6** : 20,000 × 20,000 mm sur Mechanical 15 pour des pastilles à
+  ±11,476 mm. Soit le vendeur y a dessiné le corps au lieu du courtyard, soit notre dérivation
+  (Mechanical 15, LIB-6) attrape le mauvais rectangle. Non tranché ici : `FOOTCHECK` le rapporte.
+- **Le lecteur `.PcbLib` lit les tailles dessinées « dessus »** de la pastille (`topSize`) ; le pont
+  les porte telles quelles. C'est cohérent pour les pastilles simples (les 4 pastilles traversantes du
+  connecteur 22-04-1041 s'accordent à 0,0000 mm avec KiCad) mais l'écart sur les trous de fixation
+  ci-dessus porte exactement sur ce nombre : à confronter à un lecteur Altium indépendant.
+
+**Limites nommées.** Une hauteur qu'un `.kicad_mod` n'énonce pas (le format n'a pas de champ) reste
+`0,000 mm` : le contrôle `height` refuse dès qu'un STEP est lié — c'est le contrat de LIB-6, et la
+hauteur mesurée est dans le rapport. Plusieurs STEP et aucune référence énoncée = **aucun** modèle lié
+(on ne choisit pas à la place du vendeur). `.mod`/`.lib` KiCad 5 et le contenu EAGLE sont **comptés et
+nommés** mais non lus. Un `.zip` de plus de 4 Gio ou chiffré est refusé par son nom (ZIP64 non lu).
+
+---
+
 ## 2026-12-01 — LIB-6 : `FOOTCHECK` — valider une empreinte avant usage (carte `t_337ef45f`) ✅
 
 **Mandat.** Une bibliothèque qui n'applique aucune règle à ses propres empreintes fabrique des cartes

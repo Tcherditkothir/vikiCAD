@@ -80,6 +80,7 @@ add_executable(vikicad-tests
     test_kicadmod.cpp
     test_footprint3d.cpp
     test_footcheck.cpp
+    test_importlib.cpp
     test_schlib.cpp
     test_pcb_netlist.cpp
     test_pcb_netindex.cpp

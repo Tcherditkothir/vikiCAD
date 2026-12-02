@@ -86,6 +86,7 @@ add_library(vikicore STATIC
     cmd/CommandsWiring.cpp
     cmd/CommandsSymbol.cpp
     cmd/CommandsSymbolGateways.cpp
+    cmd/CommandsImportLib.cpp
     cmd/CommandsSchProps.cpp
     pcb/Connectivity.cpp
     pcb/Ratsnest.cpp
@@ -149,6 +150,9 @@ add_library(vikicore STATIC
     io/PcbDocIo.cpp
     io/PcbDocPadStack.cpp
     io/PcbDocWriter.cpp
+    io/ZipArchive.cpp
+    io/ComponentArchive.cpp
+    io/ComponentLibrary.cpp
     io/altium/Cfb.cpp
     io/altium/CfbWriter.cpp
     io/altium/PcbLibIo.cpp
