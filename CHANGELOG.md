@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **The courtyard is READ off the layer the vendor drew it on, and the report names it (LIB-10, card
+  `t_d6156248`).** The Altium format has no courtyard field: the rectangle is artwork on a
+  mechanical layer, and which layer is a vendor convention. Measured on four real libraries:
+  Altium's own `LDL1117S50R_.IntLib` draws its courtyard on **Mechanical 15** with the body on 69,
+  while UltraLibrarian draws the **body** on 15 and the **courtyard** on **Mechanical 16** — and
+  there Mechanical 15 is exactly the KiCad twin's `F.Fab` and 16 exactly its `F.CrtYd` (centerline
+  extents; the earlier "20.10 / 23.50" numbers had the stroke width added). Reading 15 alone made
+  `FOOTCHECK` refuse two good packages for standing outside their own body. `PcbLibFootprint::
+  courtyardRect()` now reads both: Mechanical 15 wins when its rectangle contains the pads,
+  Mechanical 16 answers when 15 is drawn but the pads fall outside it, `rejectedLayer` names the
+  layer that fallback did not use, and when neither contains them the Altium default (15) is
+  reported — so the control fails on a rectangle the vendor really drew, never on a layer this
+  reader picked. Where it was read travels: `courtyard.layer` / `courtyard.rejected_layer` in the
+  block and `index.json`, `F.CrtYd`/`B.CrtYd` from the KiCad bridge (the one format that STATES its
+  courtyard), `FootprintEntry::courtyardLayer` / `courtyardRejectedLayer`, `FOOTLIB` JSON, and
+  `FOOTCHECK`'s summary (`courtyard pass Mechanical 16, x[…] … ; read on Mechanical 16 (Mechanical
+  15 does not contain the pads)`). Measured: `QFP50P2200X2200X160-144N` `FAIL 144 of 144` → `pass
+  Mechanical 16` (margin 0.250 mm), `524265E` `FAIL 10 of 12` → `pass Mechanical 16` (margin 1.000
+  mm), `B2BXHAMLFSN` and `SOT230P700X180-4N` keep Mechanical 15 (margins 0.525 / 0.250 mm) and no
+  longer hide it. `scripts/importlib-proof.sh` section 8 pins all four, the named fallback, the
+  never-swapped rectangle and the round trip (59 PASS / 0 FAIL, ALL CHECKS PASSED). Suite: 910
+  cases / 901 passed / 9 skipped / 26 907 assertions. Named limits: a vendor
+  drawing something else on Mechanical 16 would be read as a courtyard (the report says which layer
+  and which margin, but cannot guess), and a `.vkd` written before this card states no layer, so no
+  layer is claimed for it.
+
 - **`pcb.plated` — a bare hole is not a plated one (LIB-9, card `t_1fe55f00`).** Two real
   UltraLibrarian archives state a mounting hole with **no copper ring**: Altium writes `plated = 0`
   (0.800 mm pad, 1.600 mm drill; 0.650/1.300 for the other), KiCad writes `np_thru_hole` — the same
