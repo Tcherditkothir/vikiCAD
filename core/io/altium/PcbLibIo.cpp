@@ -897,6 +897,23 @@ QString pt(const Vec2d& p) { return num(p.x, 6) + QLatin1Char(',') + num(p.y, 6)
 
 } // namespace
 
+bool inflatePcbLibModelBody(const PcbLibModel& model, QByteArray& out, QString* error)
+{
+    if (!model.streamCompressed) {
+        out = model.body;
+        return true;
+    }
+    QByteArray plain;
+    QString why;
+    if (!inflateAt(model.body, 0, plain, why)) {
+        if (error)
+            *error = QStringLiteral("the 3D body '%1' does not inflate: %2").arg(model.name, why);
+        return false;
+    }
+    out = plain;
+    return true;
+}
+
 QStringList pcbLibFootprintDigestLines(const PcbLibFootprint& fp)
 {
     // Lengths to 1 nm (6 decimals of a millimetre), angles to 1e-4 degree: the

@@ -298,13 +298,39 @@ KicadModBlockResult buildKicadModBlock(const KicadModFootprint& fp, BlockDef& bl
         res.notes << QStringLiteral("the file states no height (the format has no height field, "
                                     "and no Height property is present): the block states 0");
     }
+    // THE 3D REFERENCE (card LIB-5). KiCad states a PATH plus a placement —
+    // never geometry — and its path is usually relative to a KiCad variable
+    // (`${KICAD9_3DMODEL_DIR}`), which is carried VERBATIM: resolving a variable
+    // this build does not have would point at a file that is not the model.
     if (!fp.models.empty()) {
-        QStringList refs;
-        for (const KicadModModel& m : fp.models)
-            refs << m.path;
-        res.notes << QStringLiteral("3D model stated by the file, carried as a REFERENCE only "
-                                    "(no geometry, and no native field yet — card LIB-5): %1")
-                         .arg(refs.join(QLatin1Char(' ')));
+        const KicadModModel& m = fp.models.front();
+        pcb::FootprintModelRef ref;
+        ref.path = m.path;
+        ref.scaleX = m.scaleX;
+        ref.scaleY = m.scaleY;
+        ref.scaleZ = m.scaleZ;
+        ref.offsetX = m.offsetX;
+        ref.offsetY = m.offsetY;
+        ref.offsetZ = m.offsetZ;
+        ref.rotateX = m.rotateX;
+        ref.rotateY = m.rotateY;
+        ref.rotateZ = m.rotateZ;
+        ref.source = QStringLiteral("kicad_mod");
+        meta[QStringLiteral("model")] = pcb::footprintModelMeta(ref);
+        block.meta[QString::fromLatin1(pcb::kBlockMetaKey)] = meta;
+        res.notes << QStringLiteral("3D model stated by the file as a REFERENCE (path + "
+                                    "placement, never geometry), carried in the block's "
+                                    "metadata: %1")
+                         .arg(m.path);
+        if (fp.models.size() > 1) {
+            QStringList rest;
+            for (size_t k = 1; k < fp.models.size(); ++k)
+                rest << fp.models[k].path;
+            res.notes << QStringLiteral("%1 3D models are stated; the native reference carries "
+                                        "the first one and names the rest: %2")
+                             .arg(fp.models.size())
+                             .arg(rest.join(QLatin1Char(' ')));
+        }
     }
     if (block.entities.empty()) {
         res.error = QStringLiteral("footprint '%1' states nothing a block could carry: no pad, no "

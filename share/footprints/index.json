@@ -8,7 +8,9 @@
             "description": "Resistor 0603, two pads on a 1.65 mm pitch",
             "file": "R_0603.vkd",
             "height_mm": 0.5,
+            "model": null,
             "model3d": "R_0603_3D",
+            "model_present": false,
             "name": "R_0603",
             "pads": [
                 {
@@ -55,7 +57,9 @@
             "description": "SOT-23, three leads on a 0.95 mm pitch (two on one side, one on the other)",
             "file": "SOT23.vkd",
             "height_mm": 1.1,
+            "model": null,
             "model3d": "SOT23_3D",
+            "model_present": false,
             "name": "SOT23",
             "pads": [
                 {

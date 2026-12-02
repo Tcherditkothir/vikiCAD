@@ -4,6 +4,107 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-5 : le corps 3D d'une empreinte — lire la référence, la porter, charger et placer (carte `t_86a5916b`) ✅
+
+**Mandat.** Point soulevé par Lex le 2026-12-01 : « les composantes nécessitent aussi un body 3D…
+tout comme l'ensemble du board pour générer un rendu 3D ». Mesuré : `StepIo`/`StlIo`/`ObjIo` et le
+module 3D existaient, mais **rien ne reliait une empreinte à un modèle 3D** — et aucun des deux
+formats d'empreinte ne porte de géométrie : ils portent une **référence** (un chemin) et un
+**placement**. Le livrable est le LIEN, pas le rendu du board (carte suivante).
+
+**Livré.**
+
+- `pcb/FootprintModelRef` (`core/pcb/FootprintLib.h`) — la forme natale UNIQUE de la référence :
+  `path`, `scale`, `offset`, `rotation`, plus la provenance Altium (`rotation2d`, `model_type`,
+  `checksum`, `id`, `embedded`). Persistée dans `BlockDef::meta["footprint"]["model"]`, écrite et
+  relue par `footprintModelMeta`/`footprintModelFromMeta` (un seul écrivain, un seul lecteur) ;
+  **distincte** de `model3d`, qui est le NOM canonique du trio. Un bloc sans modèle n'écrit pas la
+  clé — un `.vkd` antérieur s'ouvre comme avant.
+- Les **quatre ponts** la portent : `PcbLibBlock` et `KicadModBlock` à l'entrée, `PcbLibWriter` et
+  `KicadModWriter` à la sortie. Altium n'a pas d'échelle (1/1/1, pas une invention), `MODEL.2D.X/Y`
+  + `DZ` deviennent l'offset, `ROTX/Y/Z` la rotation ; KiCad donne les trois triples tels quels.
+- `IMPORTPCBLIB <f.PcbLib|f.IntLib> [dossier|<out.vkd>]` — le sens Altium→natif qui **manquait**
+  (LIB-3 n'avait que la sortie, et l'ECO ne versait qu'une pièce). Un `.vkd` par empreinte, relu
+  avant de dire qu'il a réussi ; le **corps zlib embarqué est gonflé** vers
+  `dossier/3d/<empreinte>_<modèle>` (ou copié depuis le `.STEP` posé à côté de l'`.IntLib`) pour que
+  la référence résolve. `inflatePcbLibModelBody` garde la trame zlib dans un seul fichier.
+- `FOOTPRINT3D <empreinte> [MEASURE] [JSON] [TOL <mm>]` (`core/pcb/Footprint3d.{h,cpp}`) : charge le
+  STEP, applique `M = T(offset) · Rz · Ry · Rx · S` dans le repère de l'empreinte, mesure la boîte
+  englobante en mm, **confronte la hauteur** déclarée à l'étendue Z (tolérance écrite
+  `kModelHeightToleranceMm` = 0,25 mm, citée et réglable), et place un `SolidEntity` par solide du
+  modèle à la position/rotation de **chaque** composant dont le PATTERN Components6 nomme
+  l'empreinte. Les corps sont tagués `pcb.body3d` + `pcb.comp` et **pas** `pcb.role` : le cuivre
+  (Connectivity, DRC, NetIndex, Gerber) ne les voit pas. Poser deux fois **remplace**, dans une
+  seule transaction.
+- `FOOTLIB JSON` publie `model` (l'objet complet), `model_resolved` et `model_present` — `null` et
+  `false` quand l'empreinte n'énonce rien ; `share/footprints/index.json` est **régénéré** par
+  `footprintc` avec les deux clés (4 lignes, les `.vkd` sortent identiques).
+- `tests/test_footprint3d.cpp` — 7 cas / 109 assertions.
+
+**Preuves (BigB, 2026-12-01).** Sur la vraie bibliothèque `LDL1117S50R_.IntLib`
+(sha256 `7299eeea…c55`) :
+
+```
+$ vikicad-cli new --exec "IMPORTPCBLIB …/LDL1117S50R_.IntLib /tmp/lib5"
+IMPORTPCBLIB: … — 1 footprint(s), 4 pad(s), 1 model(s), 1 inflated stream(s)
+  SOT230P700X180-4N: 3D body 'step_temp.STEP' -> 3d/SOT230P700X180-4N_step_temp.STEP (162298 byte(s))
+  SOT230P700X180-4N.vkd: 20 entity/ies, 4 pad(s) — re-read identical, 3D reference '3d/…'
+$ VIKICAD_FOOTPRINTS=/tmp/lib5 vikicad-cli new --exec "FOOTPRINT3D SOT230P700X180-4N"
+FOOTPRINT3D SOT230P700X180-4N: model '3d/SOT230P700X180-4N_step_temp.STEP' (pcblib) — 162298 byte(s), 6 solid(s)
+  bbox (footprint frame) x[-3.499,3.499] y[-3.250,3.250] z[-0.000,1.800] = 6.998 x 6.500 x 1.800 mm
+  height: declared 1.800 mm, model 1.800 mm, delta 0.000 mm (tolerance 0.250 mm) — within tolerance
+```
+
+- **Le corps est bien celui du vendeur** : 162 298 octets gonflés, commençant par `ISO-10303-21`
+  (vérifié dans le test) ; **6 solides** ; boîte `6.998 × 6.500 × 1.800 mm` dans le repère de
+  l'empreinte (rotation X 90° appliquée) ; la hauteur déclarée par Altium (`HEIGHT=70.8661mil` =
+  1,799999 mm) et la hauteur mesurée du STEP **coïncident à 1,26 µm** — l'écart est donc nul, pas
+  « dans la tolérance par hasard ».
+- **Placement réel** : `S5M0PCBA1.PcbDoc` + `FOOTPRINT SOT230P700X180-4N 100,50 90 NONE U99` puis
+  `FOOTPRINT3D` → `placed U99 at (100.000,50.000) rot 90.00 deg layer 1 — 6 solid(s), world bbox
+  6.500 x 6.998 x 1.800 mm` (les deux dimensions échangées par la rotation, exactement). Deuxième
+  passe : `6 replaced`, la carte garde 1546 entités ; `UNDO` ×2 → 0 corps et le compte de départ
+  (asserté par le test).
+- **Boîte attendue calculée à la main** (test) : boîte 2×3×1, échelle 2, rotZ 90, offset (10,20) →
+  `x[4,10] y[20,24] z[0,2]` mesuré à 1e-6.
+- **Refus nommés** : fichier absent → `REFUSED — the model file '…' (from the reference '…') does not
+  exist` ; `${KIPRJMOD}/…` du vrai `.kicad_mod` SnapEDA → `REFUSED — … states a variable, and this
+  build resolves no variable path` ; `R_0603` → `no model` sur `Step::done` (l'empreinte reste
+  versable : `FOOTPRINT R_0603` et `FOOTLIB` inchangés).
+- **Gateway dans les deux sens** : `EXPORTKICADMOD` réémet le bloc `(model "${KIPRJMOD}/…"
+  (offset …) (scale …) (rotate …))` et son fixed point d'octets passe ; `EXPORTPCBLIB` écrit le
+  modèle en `EMBED=FALSE` (nom + GUID + rotation, corps hors du fichier), l'écrivain vérifie son fixed
+  point, et `IMPORTPCBLIB` relu retrouve `rot 90/0/0`, le même GUID et le même nom.
+- **Suite complète verte** : **887 cas · 883 verts · 4 sautés · 26 689 assertions · 0 échec**, rc=0
+  (base 880/876/4/26 576 : +7 cas, +113 assertions — 109 du fichier de test, +4 du registre de
+  commandes). Les 4 sautés sont les kits absents, comme avant. `build/release` reconstruit (rc=0) et
+  le binaire **release** rend la même boîte que le debug.
+
+**Décisions et limites, nommées.**
+
+- L'ordre de composition est **celui des deux formats** : échelle, puis rotation (X d'abord :
+  `Rz·Ry·Rx`), puis offset. C'est l'ordre du viewer KiCad, et la boîte mesurée et le solide placé
+  passent par la MÊME matrice — ils ne peuvent pas se contredire.
+- Un composant **côté bas** est posé avec son origine et sa rotation mais **sans le miroir** : la
+  convention n'est pas mesurée ici, et le rapport le dit à chaque fois plutôt que de l'inventer (la
+  carte de rendu la tranchera).
+- `MODEL.2D.ROTATION` d'Altium est porté en provenance et **pas composé** dans le placement (ROTZ est
+  ce que le viewer 3D applique) ; non nul, il est nommé dans le rapport.
+- Une référence qui énonce une variable KiCad est portée **verbatim** et refusée au chargement : un
+  chemin deviné n'est pas le modèle.
+- `.PcbLib` n'a pas de champ chemin : l'export réduit le chemin au **nom** du fichier (nommé dans les
+  notes) et écrit `EMBED=FALSE` ; les octets du corps ne sont pas dans le bloc.
+- Plusieurs modèles sur une empreinte : le natif en porte **un** et nomme les autres.
+
+**Fichiers.** `core/pcb/FootprintLib.{h,cpp}`, `core/pcb/Footprint3d.{h,cpp}` (nouveau),
+`core/io/altium/PcbLibBlock.cpp`, `core/io/altium/PcbLibWriter.cpp`, `core/io/altium/PcbLibIo.{h,cpp}`,
+`core/io/kicad/KicadModBlock.cpp`, `core/io/kicad/KicadModWriter.cpp`,
+`core/cmd/CommandsFootprint.cpp`, `core/CMakeLists.txt`, `tests/test_footprint3d.cpp` (nouveau),
+`tests/CMakeLists.txt`, `tools/footprints-gen.cpp`, `share/footprints/index.json`, `docs/AGENT.md`,
+`CHANGELOG.md`.
+
+---
+
 ## 2026-12-01 — LIB-4b : la bibliothèque de SYMBOLES, `.SchLib` et `.kicad_sym` lus ET écrits (carte `t_14e71310`) ✅
 
 **Mandat.** Trou identifié en écrivant le plan, pas dans l'inventaire initial : la décision de Lex

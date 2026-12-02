@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+- **The 3D body of a footprint: the reference, the STEP, the placement (LIB-5, card `t_86a5916b`).**
+  Neither footprint format stores geometry — both store a **reference** (a path) plus a placement,
+  and nothing in the repository linked the two. `pcb/FootprintLib.h` gains `FootprintModelRef`
+  (`path`, `scale`, `offset`, `rotation`, plus Altium's `rotation2d`/`model_type`/`checksum`/`id`
+  as provenance), carried in `BlockDef::meta["footprint"]["model"]` — distinct from `model3d`, which
+  is the TRIO's canonical NAME — and read back by `pcb::footprintModelMeta`/
+  `footprintModelFromMeta` (one writer, one reader, so a bridge cannot drift). Both forward bridges
+  fill it (`PcbLibBlock`, `KicadModBlock`) and both inverse bridges write it back out
+  (`PcbLibWriter`, `KicadModWriter`), so the gateway carries the third leg in both directions.
+  `IMPORTPCBLIB <f.PcbLib|f.IntLib> [folder|<out.vkd>]` is the Altium way IN that was missing — one
+  native `.vkd` per footprint, re-read before the command says it worked — and it **inflates the
+  embedded zlib STEP body** into `<folder>/3d/<footprint>_<model>` (or copies an external model that
+  sits beside the source library) so the reference resolves. `FOOTPRINT3D <name> [MEASURE] [JSON]
+  [TOL <mm>]` loads the referenced STEP, applies the footprint's own `T(offset)·Rz·Ry·Rx·S`, measures
+  its bounding box in the footprint frame, confronts its height to the footprint's declared height
+  against a WRITTEN tolerance (signalled beyond it, never corrected) and places one body solid per
+  model solid at every board component whose Components6 PATTERN names the footprint (bodies tag
+  `pcb.body3d`+`pcb.comp`, no `pcb.role` so copper consumers never see them; placing twice replaces,
+  one UNDO takes it back). "No model" is an ANSWER (`stated:false`), not a failure — and
+  `FOOTLIB JSON` publishes `model`/`model_resolved`/`model_present` so the index says it too.
+  Measured on the real `LDL1117S50R_.IntLib`: 162 298 bytes of STEP inflated, 6 solids, footprint-frame
+  box **6.998 × 6.500 × 1.800 mm** and the vendor's declared 1.800 mm matched to 0.000 mm. Named
+  limits: a bottom-side part is placed without the flip (the convention is not measured), Altium's
+  planar `MODEL.2D.ROTATION` is carried but not composed, and a `.PcbLib` export states the model as
+  a NAME with `EMBED=FALSE`. Suite: 887 cases / 883 passed / 4 skipped / 26 689 assertions.
+
 - **The symbol library gateway: `.SchLib` and `.kicad_sym`, read AND written (LIB-4b, card
   `t_14e71310`).** The component trio was missing its schematic half. `core/io/altium/SchLibIo.{h,cpp}`
   reads and writes Altium symbol libraries — MS-CFB container, one storage per symbol, the
