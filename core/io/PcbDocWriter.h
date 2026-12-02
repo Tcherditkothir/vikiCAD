@@ -30,8 +30,10 @@
 //
 //  2. EDITS ARE WRITTEN. For the record kinds whose fields are invertible, the
 //     record is patched in place from the document: a track's layer/net/ends/
-//     width, a via's net/position/diameter/layer range, a pad's POSITION and its
-//     NET INDEX, a text's position/height/rotation/string, a component's X/Y
+//     width, a via's net/position/diameter/layer range/drill (Vias6 +25), a pad's
+//     POSITION, its NET INDEX and its DRILL (Pads6 sub-record 5 +45 — card
+//     LIB-12, the same bytes the reader takes the hole from), a text's
+//     position/height/rotation/string, a component's X/Y
 //     ORIGIN and rotation, a design rule's parameters, scope, priority and flag,
 //     and a net class's MEMBERSHIP (the M0…Mn keys, rebuilt in place in front of
 //     the '|SELECTED=' anchor the stream itself writes). A moved part moves its

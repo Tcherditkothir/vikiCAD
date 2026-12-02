@@ -56,6 +56,10 @@
 //
 // Entity tags written by this importer:
 //   pad     pcb.role="pad"      pcb.comp=<designator> pcb.pad=<pad designator>
+//           pcb.drill=<mm> when the record states a hole (LIB-12; absent = SMD)
+//   via     pcb.role="via"      pcb.via_layers=<start>-<end> pcb.drill=<mm>
+//           (LIB-12: Pads6 sub-record 5 +45 and Vias6 +25, the offsets the block
+//           above `Reader::pads` measures and the kit's own .DRR confirms)
 //   copper  pcb.role="track" | "arc" | "via" | "fill" | "region"
 //   text    pcb.role="designator" | "comment" | "text"  pcb.text=<the same word>
 //           pcb.comp=<designator, when the record names a component>
@@ -76,11 +80,13 @@
 // outline. All 23 arcs of S5M0PCBA1 are of that kind.
 //
 // Limitations, each declared in warnings rather than silently dropped: arcs are
-// drawn as polylines (16 segments), pad holes are not drawn, pad rotation is
-// applied to the top-layer shape only, a mirrored text keeps its position,
+// drawn as polylines (16 segments), pad rotation is applied to the top-layer
+// shape only, a mirrored text keeps its position,
 // rotation and height but the mirroring itself is not represented (TextEntity has
 // no mirror flag), and the board OUTLINE stream (Board6) is not read — the copper
-// pours in Regions6 already delimit the board.
+// pours in Regions6 already delimit the board. (Pads' and vias' DRILL used to be
+// on this list; LIB-12 ports it — as a round diameter, which is what both
+// reference boards state.)
 //
 // PADS6 PER-LAYER SIZES (M9, io/PcbDocPadStack.h). The sub-record 6 table IS read
 // and IS applied since M9: a pad whose record states another copper size on a
@@ -105,6 +111,16 @@ struct PcbDocStats {
     int components = 0;     // Components6 records
     int pads = 0;
     int padsWithoutNet = 0; // net code 0xFFFF
+    // LIB-12 — THE DRILL, ported into the model. `padsWithDrill` counts the pads
+    // whose Pads6 sub-record 5 states a hole (+45, mm) — S5M0PCBA1 69 of 202,
+    // S5M0PCBB1 52 of 223; the others are the surface-mount pads and state 0.
+    // `viasWithDrill` counts the vias whose Vias6 record states one (+25) — 113 of
+    // 113 and 278 of 278. The diameter goes on the entity as `pcb.drill` (mm), the
+    // key PCB3D's copper already cuts with, so the volume it reports stops being
+    // an upper bound. The counts match each kit's own NC-drill report (`.DRR`),
+    // tool by tool — see the block above `Reader::pads` in io/PcbDocIo.cpp.
+    int padsWithDrill = 0;
+    int viasWithDrill = 0;
     // M9 — the per-layer table (Pads6 sub-record 6, see io/PcbDocPadStack.h).
     // `padInnerTables` counts the records that carried the 29-layer table at all
     // (52 on S5M0PCBA1), `padStacks` those whose table said something the drawn

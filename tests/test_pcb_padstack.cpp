@@ -5,6 +5,8 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
+#include <QMap>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QVector>
@@ -668,8 +670,41 @@ TEST_CASE("pad stack: S5M0PCBA1 does not move — same digest, same DRC", "[pads
     // no entity was added or removed — the entity count above and every DRC
     // counter below are exactly what they were. Measured on 2026-11-30:
     // 2b0e26e6… → 882dc44f…, entityCount 1519 → 1519.
+    //
+    // LIB-12 moved it ONCE MORE, still by TAGS ONLY: the drill is now ported, so
+    // 69 pads and 113 vias carry `pcb.drill` (mm) and that is one more key on 182
+    // entities. No geometry moved, no entity was added or removed — the counts
+    // below are untouched and the writer writes the same hole bytes back (the
+    // round-trip case in test_pcbdoc_write.cpp says so). Measured on 2026-12-02:
+    // 882dc44f… → 9e7a4b0c….
     CHECK(queryjson::documentDigest(*imp.document)
-          == QLatin1String("882dc44fda37dbfa657b39761d92d6976a55a8aafab9736771b58dea1c5d0906"));
+          == QLatin1String("9e7a4b0c75f8c88e4208aac577f05aefb47c6cc40c0934ad4a0f7fb30a0fda37"));
+    // LIB-12: the drill, counted from the file: 69 of the 202 pads state a hole
+    // (the other 133 are the surface-mount ones) and all 113 vias do. The
+    // per-tool histogram is the kit's own NC-drill report, tool for tool —
+    // 0.3 mm x64, 0.3048 x49, 0.7 x4, 0.78 x36, 0.9 x18, 1.02 x3, 2.3 x4,
+    // 2.4 x2 (NPTH), 4.5 x2 = the .DRR's "Totals 182".
+    CHECK(imp.stats.padsWithDrill == 69);
+    CHECK(imp.stats.viasWithDrill == 113);
+    {
+        QMap<int, int> tools; // hole diameter in file units -> count
+        int drilled = 0;
+        for (const EntityId id : imp.document->drawOrder()) {
+            const Entity* e = imp.document->entity(id);
+            const QJsonValue d = e->extra().value(QStringLiteral("pcb.drill"));
+            if (!d.isDouble())
+                continue;
+            ++drilled;
+            const double mm = d.toDouble();
+            REQUIRE(mm > 0.0);
+            tools[int(std::llround(mm / (0.0254 * 1e-4)))] += 1;
+        }
+        CHECK(drilled == 182);
+        CHECK(tools.size() == 9);
+        CHECK(tools.value(118110) == 64);  // 0.3 mm
+        CHECK(tools.value(120000) == 49);  // 0.3048 mm
+        CHECK(tools.value(1771654) == 2);  // 4.5 mm
+    }
     // What the pads state about their mask openings, measured on this board: 132
     // pads carry a paste opening (114 top + 18 bottom), 202 a solder-mask opening
     // (115 top + 18 bottom + 69 through pads), and ONE pad cancels its paste

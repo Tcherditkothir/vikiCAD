@@ -909,6 +909,45 @@ void Reader::rules(const QByteArray& data)
     m_res->stats.ruleKinds = m_rules.kindCounts();
 }
 
+// ---------------------------------------------------------------- the drill
+//
+// LIB-12 (t_f3ee8c9f). The hole of a pad and of a via IS in the file, and until
+// this card the reader walked past it — so PCB3D extruded pads and vias SOLID and
+// its copper was an upper bound wherever a hole is. Two offsets, MEASURED and not
+// supposed:
+//
+//   Pads6 sub-record 5, +45   hole diameter, i32 in 1/10 000 mil (2.54e-5 mm).
+//                             Cross-read with KiCad 9's altium_parser_pcb.cpp
+//                             (APAD6: topsize +21, midsize +29, botsize +37,
+//                             holesize +45, topshape +49, direction +52).
+//   Vias6  sub-record 1, +25  the same unit. KiCad's AVIA6 reads position +13,
+//                             diameter +21, holesize +25, layer_start +29,
+//                             layer_end +30 — the only 4 free bytes between the
+//                             diameter and the two layer bytes, exactly as the
+//                             record's own size says.
+//
+// AND THE FILE PRINTS THE ANSWER ITSELF: `S5M0PCBA1.DRR` / `S5M0PCBB1.DRR`, the
+// NC-drill report of the same board, tabulates every tool and its hole count.
+// The histogram read at those offsets matches it TOOL BY TOOL, on BOTH boards
+// (2026-12-02):
+//   S5M0PCBA1  0.3×64  0.3048×49  0.7×4  0.78×36  0.9×18  1.02×3  2.3×4
+//              2.4×2 (NPTH)  4.5×2  = 182 holes = 69 drilled pads + 113 vias
+//   S5M0PCBB1  0.3×58  0.3048×220  1.0×4  1.02×30  1.5×6  2.0×4  2.3×4
+//              3.0×4 (NPTH)          = 330 holes = 52 drilled pads + 278 vias
+// and the .DRR's own "Totals" line says 182 and 330. The ASCII `.TXT` next to it
+// lists fewer hits (176 / 281) — it drops coincident drill hits; the report is
+// the table that agrees with the document, object for object.
+//
+// WHAT IS WRITTEN AND WHERE. The diameter goes on the entity as `pcb.drill` (mm),
+// the key `pcb/Copper3d.cpp` already cuts with (it honours it on a pad and on a
+// via alike, subtracting pi r^2 x the object's z-span). A pad that states 0 (an
+// SMD pad) and a via that states 0 carry NO key: "no hole" is the absence of a
+// statement, not a zero-length drill.
+//
+// WHAT IS NOT PORTED, and said out loud: the hole is taken as its DIAMETER. A
+// SLOTTED hole (its shape lives in Pads6 sub-record 6, which this reader only
+// opens for the per-layer size table) would be a stadium, not a circle; both
+// reference boards state Round holes only — their .DRR says so per tool.
 void Reader::pads(const QByteArray& data)
 {
     int off = 0;
@@ -949,6 +988,9 @@ void Reader::pads(const QByteArray& data)
         const int comp = rd16(sub5, 7);
         const Vec2d pos = pointMm(sub5, 13);
         const Vec2d topSize{s32(sub5, 21) * kUnitMm, s32(sub5, 25) * kUnitMm};
+        // The hole, at the offset the comment above measures (+45, between
+        // `botsize` +37 and `topshape` +49). 0 = an SMD pad: no statement.
+        const double drill = double(s32(sub5, 45)) * kUnitMm;
         const int shape = uchar(sub5.at(49));
         const double rotation = sub5.size() >= 60 ? f64(sub5, 52) * M_PI / 180.0 : 0.0;
 
@@ -976,6 +1018,13 @@ void Reader::pads(const QByteArray& data)
 
         const EntityId padId =
             addPad(pos, topSize, rotation, shape, layer, net, comp, padName, table.stack);
+        // LIB-12: the hole the record states, in mm, on the pad itself. A pad
+        // that states none carries no key — see "the drill" above.
+        if (drill > 0.0) {
+            if (Entity* e = m_doc->entity(padId))
+                e->setExtraValue(QStringLiteral("pcb.drill"), drill);
+            m_res->stats.padsWithDrill += 1;
+        }
         // t_20b36d33: the pad also CARRIES its paste and solder-mask openings —
         // Altium derives them, the file states the modes and the expansions.
         attachMaskOpenings(padId, topSize, layer, designatorOf(comp), padName, sub5);
@@ -1014,6 +1063,14 @@ void Reader::pads(const QByteArray& data)
                             "state (mode = rule, no matching MaskExpansion rule in Rules6) — the "
                             "expansion is taken as 0 and the opening is the pad's own size")
                  .arg(m_res->stats.maskRuleMisses));
+    // LIB-12: the drill, said out loud once. The count is the pads the FILE
+    // states a hole for; the others are SMD pads, which is not a gap.
+    if (m_res->stats.padsWithDrill > 0)
+        warn(QStringLiteral("Pads6: %1 pad(s) state a drill (sub-record 5, +45) — written on the pad "
+                            "as `pcb.drill` (mm) and CUT by PCB3D's copper; the %2 pad(s) that state "
+                            "none are the surface-mount ones")
+                 .arg(m_res->stats.padsWithDrill)
+                 .arg(m_res->stats.pads - m_res->stats.padsWithDrill));
 }
 
 void Reader::tracks(const QByteArray& data)
@@ -1094,6 +1151,9 @@ void Reader::vias(const QByteArray& data)
         const int net = rd16(sub, 3);
         const Vec2d pos = pointMm(sub, 13);
         const double diameter = s32(sub, 21) * kUnitMm;
+        // LIB-12: the hole, at the offset the block above measures (+25, between
+        // the diameter at +21 and the start layer at +29).
+        const double drill = double(s32(sub, 25)) * kUnitMm;
         const int startLayer = uchar(sub.at(29));
         const int endLayer = uchar(sub.at(30));
         m_res->stats.vias += 1;
@@ -1106,12 +1166,27 @@ void Reader::vias(const QByteArray& data)
         const int layer = isCopper(startLayer) ? startLayer : 1;
         auto c = std::make_unique<CircleEntity>(pos, std::max(diameter, 0.05) / 2.0);
         const EntityId id = add(std::move(c), layer, "via", net);
-        if (Entity* e = m_doc->entity(id))
+        if (Entity* e = m_doc->entity(id)) {
             e->setExtraValue(QStringLiteral("pcb.via_layers"),
                              QStringLiteral("%1-%2").arg(startLayer).arg(endLayer));
+            if (drill > 0.0) {
+                e->setExtraValue(QStringLiteral("pcb.drill"), drill);
+                m_res->stats.viasWithDrill += 1;
+            }
+        }
         if (net != kNoNet)
             noteBounds(pos);
     }
+    // LIB-12: the drill of a via, said out loud once, with the count that states
+    // none (a via the file gives no hole is a solid barrel, not a silent gap).
+    if (m_res->stats.viasWithDrill > 0)
+        warn(QStringLiteral("Vias6: %1 via(s) state a drill (sub-record 1, +25) — written on the via "
+                            "as `pcb.drill` (mm) and CUT by PCB3D's copper, barrel included")
+                 .arg(m_res->stats.viasWithDrill));
+    if (m_res->stats.vias > m_res->stats.viasWithDrill)
+        warn(QStringLiteral("Vias6: %1 via(s) state a 0 hole — they carry no `pcb.drill` and are "
+                            "extruded SOLID, which is what the file says")
+                 .arg(m_res->stats.vias - m_res->stats.viasWithDrill));
 }
 
 void Reader::fills(const QByteArray& data)

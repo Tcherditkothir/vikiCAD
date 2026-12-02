@@ -300,14 +300,35 @@ LAYERS="$(cu "len(d['copper']['layerRows'])")"
 assert_eq "cuivre : couches extrudées" "2" "$LAYERS"
 assert_eq "cuivre : objets vus (pistes, arcs, pastilles, vias, fills, régions)" "1147" \
     "$(cu "d['copper']['objects']")"
-assert_eq "cuivre : objets extrudés" "741" "$(cu "d['copper']['extruded']")"
-assert_eq "cuivre : solides ajoutés" "741" "$(cu "d['copper']['solids']")"
+assert_eq "cuivre : objets extrudés (741 - 2 percés à fond)" "739" "$(cu "d['copper']['extruded']")"
+assert_eq "cuivre : solides ajoutés" "739" "$(cu "d['copper']['solids']")"
 assert_eq "cuivre : refusés (un refus doit être nommé, pas compté en silence)" "0" \
     "$(cu "d['copper']['refused']")"
 assert_eq "cuivre : dessins sur couches non cuivre, nommés" "406" \
     "$(cu "d['copper']['notOnCopper']")"
 assert_eq "cuivre : évidements de pour appliqués" "274" "$(cu "d['copper']['cutOuts']")"
 assert_eq "cuivre : évidements orphelins" "0" "$(cu "d['copper']['orphanHoles']")"
+# LIB-12 : le perçage est DANS le document, et il est soustrait (barillets ET films).
+assert_eq "cuivre : objets qui énoncent un perçage (69 pastilles + 113 vias)" "182" \
+    "$(cu "d['copper']['holesKnown']")"
+assert_num "cuivre : Σ π r² × portée retirés des barillets" 47.4003 \
+    "$(cu "d['copper']['drillVolume']")" 1e-3
+# 2 pastilles (les NPTH 2.4 mm de to_BB1) ont un perçage aussi large que leur
+# cuivre : rien ne reste, aucun solide n'est ajouté — comptées, nommées, et leur
+# couche les compte toujours (le Gerber les flashe : le contrôle ci-dessous).
+assert_eq "cuivre : pastilles dont le perçage EST le cuivre (aucun solide)" "2" \
+    "$(cu "d['copper']['consumedByDrill']")"
+for pair in "0:TOP:98.2187:3434.5440:122.1324" "1:BOTTOM:98.2187:3399.7966:120.8968"; do
+    IFS=':' read -r idx tok darea uarea uvol <<<"$pair"
+    assert_eq "cuivre $tok : objets percés" "182" \
+        "$(cu "d['copper']['layerRows'][$idx]['drilled']")"
+    assert_num "cuivre $tok : Σ π r² des trous de la couche" "$darea" \
+        "$(cu "d['copper']['layerRows'][$idx]['drillArea']")" 1e-3
+    assert_num "cuivre $tok : aire APRÈS perçage" "$uarea" \
+        "$(cu "d['copper']['layerRows'][$idx]['unionArea']")" 0.01
+    assert_num "cuivre $tok : volume APRÈS perçage" "$uvol" \
+        "$(cu "d['copper']['layerRows'][$idx]['unionVolume']")" 1e-3
+done
 assert_eq "cuivre : digest du document inchangé" "$DIGEST_FILE" "$(cu "d['digest']")"
 assert_eq "cuivre : arithmétique par objet (aucun écart nommé)" "0" \
     "$(cu "sum(1 for w in d['copper']['warnings'] if 'prism measures' in w)")"
@@ -339,22 +360,38 @@ assert_eq "cuivre BOTTOM : posé sous la face inférieure" "True" \
     "$(cu "d['copper']['layerRows'][1]['posed']")"
 
 # ---- les volumes : l'union mesure le cuivre, la somme des objets sa borne haute
-assert_num "cuivre TOP : volume (union des profils)" 125.0841 \
+assert_num "cuivre TOP : volume (union des profils, perçage retiré)" 122.1324 \
     "$(cu "d['copper']['layerRows'][0]['unionVolume']")" 1e-3
-assert_num "cuivre BOTTOM : volume (union des profils)" 123.9347 \
+assert_num "cuivre BOTTOM : volume (union des profils, perçage retiré)" 120.8968 \
     "$(cu "d['copper']['layerRows'][1]['unionVolume']")" 1e-3
-assert_num "cuivre TOP : aire de cuivre" 3517.551 \
+assert_num "cuivre TOP : aire de cuivre" 3434.5440 \
     "$(cu "d['copper']['layerRows'][0]['unionArea']")" 0.01
-assert_num "cuivre BOTTOM : aire de cuivre" 3485.229 \
+assert_num "cuivre BOTTOM : aire de cuivre" 3399.7966 \
     "$(cu "d['copper']['layerRows'][1]['unionArea']")" 0.01
 assert_eq "cuivre : union <= somme des objets (les recouvrements sont retirés)" "True" \
     "$(cu "d['copper']['overlapVolume'] > 0 and d['copper']['unionVolume'] < d['copper']['grossVolume']")"
 assert_num "cuivre : volume = aire x épaisseur, par couche" 0.0 \
     "$(cu "abs(d['copper']['layerRows'][0]['unionVolume'] - d['copper']['layerRows'][0]['unionArea'] * d['copper']['layerRows'][0]['thickness']) + abs(d['copper']['layerRows'][1]['unionVolume'] - d['copper']['layerRows'][1]['unionArea'] * d['copper']['layerRows'][1]['thickness'])")" 1e-9
-assert_num "cuivre : solides mesurés (les traversants remplissent l'épaisseur)" 341.497 \
-    "$(cu "d['copper']['solidVolume']")" 0.01
+assert_num "cuivre : solides mesurés (les traversants remplissent l'épaisseur, perçage ôté)" \
+    294.0966 "$(cu "d['copper']['solidVolume']")" 0.01
 assert_eq "cuivre : les solides pèsent plus que les films (les barillets)" "True" \
     "$(cu "d['copper']['solidVolume'] > d['copper']['unionVolume']")"
+
+# ---- le CONTRÔLE INDÉPENDANT du perçage : le rapport NC du kit (.DRR)
+# Le rapport de perçage du board tabule chaque outil et son nombre de trous. Le
+# modèle doit énoncer le même total (182 sur S5M0PCBA1), sinon le perçage porté
+# n'est pas celui que le kit usinera.
+if [ -d "$GERBERS" ]; then
+    DRR="$(ls "$GERBERS"/*.DRR 2>/dev/null | head -1)"
+    if [ -n "$DRR" ]; then
+        DRR_TOTAL="$(grep -o 'Totals[[:space:]]*[0-9]*' "$DRR" | grep -o '[0-9]*' | head -1)"
+        record PASS "rapport NC du kit : $(basename "$DRR")" "Totals ${DRR_TOTAL:-?}"
+        assert_eq "cuivre : objets percés = \"Totals\" du .DRR" "${DRR_TOTAL:-0}" \
+            "$(cu "d['copper']['holesKnown']")"
+    else
+        record PASS "rapport NC du kit : comparaison SAUTÉE (aucun .DRR)" "$GERBERS"
+    fi
+fi
 
 # ---- le CONTRÔLE INDÉPENDANT : les flashes du Gerber de référence
 # Le .GTL/.GBL d'Altium portent un flash (D03) par ouverture de pastille ou de
@@ -400,7 +437,7 @@ CJ2="$(jget "$J_STEP_CU" "[m for m in d['result']['messages'] if m.startswith('{
 assert_eq "cuivre : STEP écrit" "True" "$(jget "$CJ2" "d['exported']")"
 [ -s "$OUT/board-copper.step" ] || die step-cuivre "aucun STEP de cuivre écrit"
 STEP_CU_READ="$("$CLI" open "$OUT/board-copper.step" --exec "DESCRIBE" 2>>"$LOG")"
-assert_eq "cuivre : STEP relu — 1 substrat + 28 corps + 741 solides de cuivre" "770" \
+assert_eq "cuivre : STEP relu — 1 substrat + 28 corps + 739 solides de cuivre" "768" \
     "$(jget "$STEP_CU_READ" "d['result'].get('solids')")"
 NAMES="$(grep -o 'CU_\(TOP\|BOTTOM\)/[A-Z]*' "$OUT/board-copper.step" | sort -u | tr '\n' ' ')"
 case "$NAMES" in

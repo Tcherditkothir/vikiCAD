@@ -7,6 +7,8 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonValue>
+#include <QMap>
 #include <QTemporaryDir>
 
 #include "doc/Annotations.h"
@@ -1560,4 +1562,253 @@ TEST_CASE("pcbdoc write on S5M0PCBA1: a deleted pour is refused by name, nothing
     CHECK(w.error.contains(QLatin1String("no fill for it")));
     CHECK(w.error.contains(QLatin1String("REFUSED")));
     CHECK_FALSE(QFileInfo::exists(out));
+}
+
+// ---------------------------------------------------------------------------
+// LIB-12 — the DRILL (card t_f3ee8c9f)
+//
+// The reader ports the hole of a pad (Pads6 sub-record 5, +45) and of a via
+// (Vias6 record, +25) as `pcb.drill` in mm. Two things have to hold on the way
+// back out: an untouched board must carry the very bytes it came from, and a hole
+// the document states must be WRITTEN — a `.PcbDoc -> .vkd -> .PcbDoc` that
+// loses a drill is a regression, not a rounding.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The hole diameters the document states, in file units (1/10 000 mil) -> count.
+QMap<qint32, int> drillHistogram(const Document& doc)
+{
+    QMap<qint32, int> hist;
+    for (const EntityId id : doc.drawOrder()) {
+        const QJsonValue d = doc.entity(id)->extra().value(QStringLiteral("pcb.drill"));
+        if (d.isDouble() && d.toDouble() > 0.0)
+            hist[qint32(std::llround(d.toDouble() / (0.0254 * 1e-4)))] += 1;
+    }
+    return hist;
+}
+
+int drillTotal(const QMap<qint32, int>& hist)
+{
+    int n = 0;
+    for (auto it = hist.constBegin(); it != hist.constEnd(); ++it)
+        n += it.value();
+    return n;
+}
+
+} // namespace
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: the DRILL survives the round trip, and an edited hole is "
+          "written",
+          "[pcb][a2][board][lib12]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("drill-carried.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    REQUIRE(first.document);
+    CHECK(first.stats.padsWithDrill == 69);  // of 202; the other 133 are SMD
+    CHECK(first.stats.viasWithDrill == 113); // all of them
+    const QMap<qint32, int> holesBefore = drillHistogram(*first.document);
+    CHECK(drillTotal(holesBefore) == 182); // the kit's .DRR "Totals 182"
+    CHECK(holesBefore.size() == 9);        // 9 tools, 2.4 mm and 3 mm NPTH included
+    const QString before = queryjson::documentDigest(*first.document);
+
+    // 1. NOTHING EDITED: no record rewritten, every stream byte-identical, and the
+    //    file read back states the same 182 holes.
+    {
+        const PcbDocWriteResult w = exportPcbDoc(*first.document, src, out);
+        INFO(w.error.toStdString());
+        REQUIRE(w.ok);
+        CHECK(w.recordsUpdated == 0);
+        CHECK(w.streamsIdentical == w.streams);
+        CHECK(w.recordsCreated == 0);
+        CHECK(w.recordsDeleted == 0);
+    }
+    const PcbDocImportResult carried = importPcbDoc(out);
+    INFO(carried.error.toStdString());
+    REQUIRE(carried.ok);
+    CHECK(drillHistogram(*carried.document) == holesBefore);
+    CHECK(queryjson::documentDigest(*carried.document) == before);
+
+    // 2. ONE HOLE EDITED ON EACH KIND: a via 0.3048 -> 0.5 mm and a pad
+    //    0.78 -> 0.8 mm. The writer patches Vias6 +25 and Pads6 +45; the file
+    //    reads the new diameters back and every other hole is where it was.
+    const QString out2 = dir.filePath(QStringLiteral("drill-edited.PcbDoc"));
+    PcbDocImportResult edit = importPcbDoc(src);
+    REQUIRE(edit.ok);
+    Document& doc = *edit.document;
+    const qint32 viaFrom = 120000; // 0.3048 mm
+    const qint32 padFrom = 307087; // 0.78 mm
+    const double viaTo = 0.5;      // 196850 units, off the tool grid by design
+    const double padTo = 0.8;      // 314961 units
+    bool viaSeen = false, padSeen = false;
+    {
+        TransactionScope tx(doc, QStringLiteral("drill"));
+        for (const EntityId id : doc.drawOrder()) {
+            Entity* e = doc.entity(id);
+            if (!e)
+                continue;
+            const QJsonValue d = e->extra().value(QStringLiteral("pcb.drill"));
+            if (!d.isDouble())
+                continue;
+            const qint32 units = qint32(std::llround(d.toDouble() / (0.0254 * 1e-4)));
+            const QString role = e->extra().value(QStringLiteral("pcb.role")).toString();
+            if (!viaSeen && role == QLatin1String("via") && units == viaFrom) {
+                e->setExtraValue(QStringLiteral("pcb.drill"), viaTo);
+                viaSeen = true;
+            } else if (!padSeen && role == QLatin1String("pad") && units == padFrom) {
+                e->setExtraValue(QStringLiteral("pcb.drill"), padTo);
+                padSeen = true;
+            }
+            if (viaSeen && padSeen)
+                break;
+        }
+        tx.commit();
+    }
+    REQUIRE(viaSeen);
+    REQUIRE(padSeen);
+
+    const PcbDocWriteResult w2 = exportPcbDoc(doc, src, out2);
+    INFO(w2.error.toStdString());
+    REQUIRE(w2.ok);
+    CHECK(w2.recordsUpdated == 2); // one pad record, one via record
+    CHECK(w2.streamsIdentical == w2.streams - 2);
+
+    const PcbDocImportResult edited = importPcbDoc(out2);
+    INFO(edited.error.toStdString());
+    REQUIRE(edited.ok);
+    const QMap<qint32, int> holesAfter = drillHistogram(*edited.document);
+    CHECK(drillTotal(holesAfter) == 182); // a hole CHANGED, none was lost
+    CHECK(holesAfter.value(viaFrom) == holesBefore.value(viaFrom) - 1);
+    CHECK(holesAfter.value(padFrom) == holesBefore.value(padFrom) - 1);
+    CHECK(holesAfter.value(qint32(std::llround(viaTo / (0.0254 * 1e-4)))) == 1);
+    CHECK(holesAfter.value(qint32(std::llround(padTo / (0.0254 * 1e-4)))) == 1);
+    // The two new tools are the ONLY difference: 9 tools became 11.
+    CHECK(holesAfter.size() == holesBefore.size() + 2);
+}
+
+TEST_CASE("pcbdoc write on S5M0PCBA1: a drill the DOCUMENT does not know is CARRIED, not erased",
+          "[pcb][a2][board][lib12]")
+{
+    // The other direction of the same rule: a .vkd imported before LIB-12 states no
+    // `pcb.drill`, and exporting it must NOT punch the holes out of the file. The
+    // record's bytes are carried as they are — and the export NAMES each object it
+    // happened on, so the disagreement is visible instead of silent.
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("drill-unknown.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+    int dropped = 0;
+    {
+        TransactionScope tx(doc, QStringLiteral("forget the drill"));
+        for (const EntityId id : doc.drawOrder()) {
+            Entity* e = doc.entity(id);
+            if (e && e->extra().contains(QStringLiteral("pcb.drill"))) {
+                e->removeExtraValue(QStringLiteral("pcb.drill"));
+                ++dropped;
+            }
+        }
+        tx.commit();
+    }
+    REQUIRE(dropped == 182);
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsUpdated == 0); // nothing written: the bytes are the file's own
+    CHECK(w.streamsIdentical == w.streams);
+    // …and every carried hole is SAID.
+    CHECK(w.named.join(QLatin1Char('\n')).contains(QLatin1String("the bytes are CARRIED")));
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    CHECK(second.stats.padsWithDrill == 69);
+    CHECK(second.stats.viasWithDrill == 113);
+}
+
+TEST_CASE("pcbdoc write: a via the editor ADDS states the drill it receives, not its donor's",
+          "[pcb][a2][board][lib12]")
+{
+    const QString src = pcbRef("S5M0PCBA1");
+    if (!QFileInfo::exists(src))
+        SKIP("S5M0PCBA1.PcbDoc is not on this machine (~/computer/pcbdoc-ref)");
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString out = dir.filePath(QStringLiteral("drill-added.PcbDoc"));
+
+    PcbDocImportResult first = importPcbDoc(src);
+    REQUIRE(first.ok);
+    Document& doc = *first.document;
+
+    // A new via on a free spot, on an existing net, with a drill that NO record of
+    // this board states (0.4572 mm = 180 000 units, on the format's grid so the
+    // file can hold it exactly). Its record is a CLONE of a donor via — the donor's
+    // hole is 0.3 or 0.3048 mm — so this is the case where the donor's bytes would
+    // be a lie if the writer did not overwrite them.
+    const Vec2d at{grid(20000000), grid(12000000)}; // 50.8 mm, 30.48 mm
+    const double drill = grid(180000);
+    LayerId viaLayer = LayerId(-1);
+    QString net;
+    for (const EntityId id : doc.drawOrder()) {
+        const Entity* e = doc.entity(id);
+        if (e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("via"))
+            continue;
+        viaLayer = e->layerId();
+        net = e->extra().value(QStringLiteral("pcb.net")).toString();
+        if (!net.isEmpty())
+            break;
+    }
+    REQUIRE(viaLayer != LayerId(-1));
+    REQUIRE_FALSE(net.isEmpty());
+    {
+        TransactionScope tx(doc, QStringLiteral("add via"));
+        auto c = std::make_unique<CircleEntity>(at, grid(400000) / 2.0);
+        c->setLayerId(viaLayer);
+        c->setExtraValue(QStringLiteral("pcb.role"), QStringLiteral("via"));
+        c->setExtraValue(QStringLiteral("pcb.layer"), 1);
+        c->setExtraValue(QStringLiteral("pcb.net"), net);
+        c->setExtraValue(QStringLiteral("pcb.via_layers"), QStringLiteral("1-32"));
+        c->setExtraValue(QStringLiteral("pcb.drill"), drill);
+        doc.addEntity(std::move(c));
+        tx.commit();
+    }
+
+    const PcbDocWriteResult w = exportPcbDoc(doc, src, out);
+    INFO(w.error.toStdString());
+    REQUIRE(w.ok);
+    CHECK(w.recordsCreated == 1);
+
+    const PcbDocImportResult second = importPcbDoc(out);
+    INFO(second.error.toStdString());
+    REQUIRE(second.ok);
+    bool found = false;
+    for (const EntityId id : second.document->drawOrder()) {
+        const Entity* e = second.document->entity(id);
+        if (e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("via"))
+            continue;
+        const auto* c = dynamic_cast<const CircleEntity*>(e);
+        if (!c || std::abs(c->center().x - at.x) > 1e-9 || std::abs(c->center().y - at.y) > 1e-9)
+            continue;
+        found = true;
+        CHECK(c->radius() == Catch::Approx(grid(400000) / 2.0).margin(1e-9));
+        CHECK(e->extra().value(QStringLiteral("pcb.via_layers")).toString()
+              == QLatin1String("1-32"));
+        CHECK(e->extra().value(QStringLiteral("pcb.drill")).toDouble()
+              == Catch::Approx(drill).margin(1e-9));
+    }
+    CHECK(found);
+    CHECK(second.stats.viasWithDrill == first.stats.viasWithDrill + 1);
 }

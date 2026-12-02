@@ -235,6 +235,10 @@ public:
                              .arg(l.vias)
                              .arg(l.fills)
                              .arg(l.regions));
+                if (l.drilled > 0)
+                    ctx.info(QStringLiteral("      %1 object(s) drilled — the film lost %2 mm2")
+                                 .arg(l.drilled)
+                                 .arg(l.drillAreaMm2, 0, 'f', 4));
                 ctx.info(QStringLiteral("      %1, copper %2 mm thick")
                              .arg(l.frame.placement)
                              .arg(l.frame.thicknessMm, 0, 'f', 6));
@@ -377,6 +381,10 @@ public:
                     {QStringLiteral("cutOuts"), c.cutOuts},
                     {QStringLiteral("orphanHoles"), c.orphanHoles},
                     {QStringLiteral("holesKnown"), c.holesKnown},
+                    {QStringLiteral("drillVolume"), c.drillVolumeMm3},
+                    {QStringLiteral("consumedByDrill"), c.consumedByDrill},
+                    {QStringLiteral("consumedDetail"),
+                     QJsonArray::fromStringList(c.consumedDetail)},
                     {QStringLiteral("layers"), c.layers},
                     {QStringLiteral("thicknessSource"), c.stack.thicknessSource},
                     {QStringLiteral("topThickness"), c.stack.topThicknessMm},
@@ -421,6 +429,8 @@ public:
                         {QStringLiteral("fills"), l.fills},
                         {QStringLiteral("regions"), l.regions},
                         {QStringLiteral("cutOuts"), l.cutOuts},
+                        {QStringLiteral("drilled"), l.drilled},
+                        {QStringLiteral("drillArea"), l.drillAreaMm2},
                         {QStringLiteral("withoutNet"), l.withoutNet},
                         {QStringLiteral("grossVolume"), l.grossVolumeMm3},
                         {QStringLiteral("unionArea"), l.unionAreaMm2},
