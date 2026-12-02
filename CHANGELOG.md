@@ -23,7 +23,9 @@
   smoothed. **Two pads** (the 2.4 mm NPTH of `to_BB1`, drawn 2.4 mm round) state a hole as wide as their
   copper: nothing is left of them, so no solid is added (**739** instead of 741), they are counted and
   named, and their layer still counts them — the Gerber flashes them too, so the independent 297 / 200
-  check holds. S5M0PCBB1 follows: 330 holes, 193.8000 mm³ of barrels, films **154.3769 / 148.8471 mm³**.
+  check holds. S5M0PCBB1 follows: 330 holes, 193.8000 mm³ of barrels, films **154.3769 / 148.8471 mm³**,
+  **888** solids (4 NPTH 3.0 mm pads consumed by their own hole) and its own Gerber flashes match:
+  140 + 278 = **418** `.GTL`, 135 + 278 = **413** `.GBL`.
   **The import digest moves by tags only**: `882dc44f…c5d0906` → **`9e7a4b0c…a0fda37`** (182 entities gain
   one key; entity count 1519 and every DRC counter unchanged) — the pin in `test_pcb_padstack.cpp` is
   **updated**, not removed, and the older `882dc44f…` citations are marked as the values of their day.
