@@ -209,6 +209,30 @@ KeyBinding owned(const char* action, const char* label, const char* chord, const
     return b;
 }
 
+// A combination the WINDOW installs (the 2D/3D pane switch belongs to the
+// window: no document command can move a pane). It still LIVES HERE, because
+// this table is the one place a combination is written — the window reads the
+// chord back instead of hard-coding its own. `altium` is what the Altium page
+// prints, which is not always the chord (see the view.3d note).
+KeyBinding windowKey(const char* action, const char* label, const char* chord,
+                     const char* group, const char* altium, const char* note = nullptr)
+{
+    KeyBinding b = row(action, label, chord, "", KeyScope::Global, group, altium, kUrlKeys, note);
+    b.installedBy = QStringLiteral("mainwindow");
+    return b;
+}
+
+// An écart OUTSIDE the routing gesture: same contract as gap(), but it belongs
+// to its own menu bucket (a view-mode gap has no business in the Route menu).
+KeyBinding groupGap(const char* action, const char* label, const char* altium,
+                    const char* group, const char* note)
+{
+    KeyBinding b = row(action, label, "", "", KeyScope::Global, group, altium, kUrlKeys, note);
+    b.status = KeyStatus::Gap;
+    b.chord.clear();
+    return b;
+}
+
 } // namespace
 
 Keymap Keymap::builtin()
@@ -230,6 +254,41 @@ Keymap Keymap::builtin()
     add(owned("editor.copy", "Copy", "Ctrl+C", "COPYCLIP", "Edit"));
     add(owned("editor.paste", "Paste", "Ctrl+V", "PASTECLIP", "Edit"));
     add(owned("editor.delete", "Delete selection", "Delete", "ERASE", "Edit"));
+
+    // ------------------------------------------------ view mode: 2D / 3D (mode chip)
+    // Lex, 2026-12-02: "je ne vois pas comment savoir dans quel mode je suis, ni
+    // comment naviguer d'un à l'autre". The four combinations below are read from
+    // the PCB Editor shortcut table, section "Viewing the Board" (fetched
+    // 2026-12-02): `2` = 2D layout mode, `3` = 3D layout mode, `Ctrl+Alt+2` /
+    // `Ctrl+Alt+3` = the same modes, keeping the location and orientation.
+    //
+    // WHAT IS NOT BOUND, AND WHY (rule 3: a gap is a row, not a silence).
+    // Altium's bare `3` cannot live here: inside the routing gesture `3` is the
+    // width-source cycle (pcb.route.width.mode, measured and implemented), and
+    // this table has ONE chord namespace — two rows on one chord lose it for
+    // both (the Ctrl+Z lesson). The 3D mode therefore keeps the DOCUMENTED
+    // Ctrl+Alt+3 (plus the mode chip and View ▸ 3D), and the bare key is a named
+    // gap instead of a silent absence.
+    add(windowKey("view.2d", "Switch to the 2D layout view", "2", "View", "2",
+                  "Altium's bare key. Installed on the window, so it fires from the canvas, "
+                  "the 3D pane and the docks — but a text field (command bar, filter, "
+                  "properties) keeps the digit, so typing is never stolen"));
+    add(windowKey("view.2d.keep", "Switch to 2D, keeping the view", "Ctrl+Alt+2", "View",
+                  "Ctrl+Alt+2",
+                  "Altium switches to 2D and keeps the board's location and orientation; "
+                  "vikiCAD's 2D canvas keeps its own camera, so the switch is already the "
+                  "one Altium documents"));
+    add(windowKey("view.3d", "Switch to the 3D layout view", "Ctrl+Alt+3", "View",
+                  "Ctrl+Alt+3",
+                  "Altium also prints the bare '3'; it is a declared gap here because during "
+                  "the routing gesture '3' is the width-source cycle (pcb.route.width.mode) — "
+                  "see view.3d.plain"));
+    add(groupGap("view.3d.plain", "Switch to the 3D layout view (bare 3)", "3", "View",
+                 "Altium's bare '3' is taken TWICE over: inside PCBROUTE it cycles the "
+                 "width source (pcb.route.width.mode, implemented), and the keymap has one "
+                 "chord namespace where two actions on one combination fire NEITHER. The 3D "
+                 "mode stays reachable by Ctrl+Alt+3, the mode chip and View ▸ 3D"));
+
 
     // ------------------------------------------------ PCB: global
     add(row("pcb.route.start", "Start interactive routing", "Ctrl+W", "PCBROUTE",

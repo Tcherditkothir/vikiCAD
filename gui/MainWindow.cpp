@@ -329,33 +329,38 @@ MainWindow::MainWindow()
     viewMenu0->addAction(commandDock->toggleViewAction());
     viewMenu0->addSeparator();
     // E5 — the link Lex asked for: open the other side BESIDE this document.
-    viewMenu0->addAction(QStringLiteral("Open the &other side of the link..."), this, [this] {
-        const QString side = m_doc && pcb::sideOf(*m_doc) == pcb::DocSide::Sheet
-                                 ? QStringLiteral("board (*.PcbDoc *.brd)")
-                                 : QStringLiteral("schematic (*.SchDoc *.sch *.vkd)");
-        const QString path = QFileDialog::getOpenFileName(
-            this, QStringLiteral("Open the other side beside this document"), {},
-            QStringLiteral("%1;;All files (*)").arg(side));
-        if (path.isEmpty())
-            return;
-        QString error;
-        if (!openCompanion(path, error)) {
-            m_commandBar->appendHistory(QStringLiteral("! companion: %1").arg(error));
-            QMessageBox::warning(this, QStringLiteral("Companion view"), error);
-            return;
+    // t_dbb9537f: the same routine is on the mode chip's menu — one surface for
+    // the gesture, so the chip can never drift from the menu.
+    viewMenu0->addAction(QStringLiteral("Open the &other side of the link..."), this,
+                         &MainWindow::openCompanionDialog);
+    viewMenu0->addAction(QStringLiteral("&Close the companion view"), this,
+                         &MainWindow::closeCompanionFromUi);
+
+    // t_dbb9537f — the 2D/3D rows, read from the keymap TABLE (cmd/Keymap.cpp):
+    // rebind `view.3d` in ~/.config/VikiCAD/keymap.json and this menu moves with
+    // it. A declared gap is listed disabled with the reason in its tooltip —
+    // Altium's `3` is one (during routing `3` is the width source).
+    viewMenu0->addSeparator();
+    for (const KeyBinding& b : Keymap::active().bindings()) {
+        if (b.group != QLatin1String("View"))
+            continue;
+        if (b.status == KeyStatus::Gap) {
+            QAction* act = viewMenu0->addAction(
+                QStringLiteral("%1\t%2").arg(b.label, b.altiumChord));
+            act->setEnabled(false);
+            act->setToolTip(b.note);
+            continue;
         }
-        m_commandBar->appendHistory(
-            QStringLiteral("companion: %1 — click a symbol, a wire, a label or a pad to cross-select")
-                .arg(QFileInfo(path).fileName()));
-    });
-    viewMenu0->addAction(QStringLiteral("&Close the companion view"), this, [this] {
-        if (!m_companionCanvas) {
-            m_commandBar->appendHistory(QStringLiteral("companion: nothing is open"));
-            return;
-        }
-        closeCompanion();
-        m_commandBar->appendHistory(QStringLiteral("companion: closed"));
-    });
+        if (b.chord.isEmpty())
+            continue;
+        QAction* act = viewMenu0->addAction(b.label);
+        act->setShortcut(QKeySequence(b.chord));
+        act->setShortcutContext(Qt::ApplicationShortcut);
+        act->setToolTip(b.note);
+        const bool on = b.action != QLatin1String("view.2d")
+                        && b.action != QLatin1String("view.2d.keep");
+        connect(act, &QAction::triggered, this, [this, on] { setView3D(on); });
+    }
     auto* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
     fileMenu->addAction(QStringLiteral("&New"), QKeySequence::New, this, &MainWindow::newFile);
     fileMenu->addAction(QStringLiteral("&Open..."), QKeySequence::Open, this,
@@ -501,6 +506,11 @@ MainWindow::MainWindow()
         QMenu* gaps = routeMenu->addMenu(QStringLiteral("Altium has them, vikiCAD does not"));
         for (const KeyBinding& b : Keymap::active().bindings()) {
             if (b.status != KeyStatus::Gap)
+                continue;
+            // Only the ROUTING écarts here: this menu is the Route menu, and the
+            // view-mode gap (Altium's bare `3`) is listed — disabled — in the
+            // View menu where it belongs (t_dbb9537f).
+            if (b.group != QLatin1String("Route"))
                 continue;
             QAction* act =
                 gaps->addAction(QStringLiteral("%1\t%2").arg(b.label, b.altiumChord));
@@ -753,6 +763,25 @@ MainWindow::MainWindow()
     m_sketchLabel->setVisible(false);
     statusBar()->addPermanentWidget(m_sketchLabel);
 
+    // t_dbb9537f — WHICH mode am I in, and how do I get to the other one. The
+    // chip sits before the drafting toggles because it answers a question about
+    // the whole window, not about the next click. Its text is modeLabel() (the
+    // same function the title and `query ui` read) and its menu is the
+    // navigation hub: this was the card's real defect — the companion pane
+    // existed but was reachable only through View ▸ Open the other side….
+    m_modeChip = new QToolButton(this);
+    m_modeChip->setObjectName(QStringLiteral("modeChip"));
+    m_modeChip->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_modeChip->setPopupMode(QToolButton::InstantPopup);
+    m_modeChip->setToolTip(QStringLiteral(
+        "Mode courant — cliquer pour changer de vue (2D / 3D) et pour ouvrir "
+        "l'autre côté du lien schéma ↔ PCB"));
+    m_modeMenu = new QMenu(m_modeChip);
+    m_modeMenu->setObjectName(QStringLiteral("modeMenu"));
+    connect(m_modeMenu, &QMenu::aboutToShow, this, &MainWindow::rebuildModeMenu);
+    m_modeChip->setMenu(m_modeMenu);
+    statusBar()->addPermanentWidget(m_modeChip);
+
     const auto makeToggle = [this](const QString& text, bool checked,
                                    const std::function<void(bool)>& fn) {
         auto* btn = new QToolButton(this);
@@ -966,6 +995,7 @@ MainWindow::MainWindow()
 
     loadShortcuts();
     loadMousePrefs();
+    refreshModeChip(); // no document yet: the chip reads "AUCUN DOCUMENT" and is disabled
     m_commandBar->focusInput();
 }
 
@@ -1315,6 +1345,8 @@ void MainWindow::toggle3D(bool on)
         m_viewStack->setCurrentWidget(m_canvas);
         m_canvas->markDocumentDirty();
     }
+    // t_dbb9537f — the chip and the title follow the PANE, from this single exit.
+    refreshModeChip();
 }
 
 void MainWindow::setView3D(bool on)
@@ -1661,6 +1693,26 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // agree by comparing primaryDigest and companionDigest, which are
             // computed from the entities each canvas actually holds.
             result[QStringLiteral("link")] = linkJson();
+            // t_dbb9537f — WHICH mode the window is in: the chip's own text, the
+            // machine name a harness asserts on (`doc` never a translated label),
+            // and the companion pane the chip navigates to. A reader that cannot
+            // see the status bar asks this instead.
+            QJsonObject companion{
+                {QStringLiteral("open"), m_companionDoc != nullptr},
+                {QStringLiteral("side"),
+                 m_companionDoc
+                     ? QLatin1String(pcb::sideName(pcb::sideOf(*m_companionDoc)))
+                     : QString()},
+                {QStringLiteral("path"), m_companionPath},
+            };
+            result[QStringLiteral("mode")] = QJsonObject{
+                {QStringLiteral("doc"),
+                 m_doc ? QLatin1String(pcb::modeDocKey(pcb::sideOf(*m_doc))) : QString()},
+                {QStringLiteral("view"),
+                 is3dView() ? QStringLiteral("3d") : QStringLiteral("2d")},
+                {QStringLiteral("label"), currentModeLabel()},
+                {QStringLiteral("companion"), companion},
+            };
         }
         return result;
     }
@@ -2317,6 +2369,7 @@ bool MainWindow::openCompanion(const QString& path, QString& error)
     m_linkNet.clear();
     m_split->setSizes({width() / 2, width() / 2});
     refreshLinkBadges();
+    refreshModeChip(); // the chip's menu names both files while the link is open
     return true;
 }
 
@@ -2335,6 +2388,7 @@ void MainWindow::closeCompanion()
         m_companionCanvas = nullptr;
     }
     refreshLinkBadges();
+    refreshModeChip();
 }
 
 void MainWindow::applyCrossSelection(const QStringList& refs)
@@ -2606,9 +2660,11 @@ void MainWindow::refreshLinkBadges()
     const pcb::DocSide side = pcb::sideOf(*m_doc);
     const QString here = m_docSourcePath.isEmpty() ? docBaseName()
                                                    : QFileInfo(m_docSourcePath).fileName();
+    // t_dbb9537f — the caption names the mode with the SAME word the chip and the
+    // title use. It used to say "PCB" for anything that was not a sheet, so a
+    // .dxf drawing introduced itself as a board.
     QString title = QStringLiteral("%1 — %2")
-                        .arg(QString(side == pcb::DocSide::Sheet ? QStringLiteral("SCHÉMA")
-                                                                : QStringLiteral("PCB")),
+                        .arg(pcb::modeLabel(side, false),
                              here.isEmpty() ? QStringLiteral("untitled") : here);
 
     QString detail;
@@ -2681,8 +2737,7 @@ void MainWindow::refreshLinkBadges()
                                       : QFileInfo(m_companionPath).fileName();
         QString otherTitle =
             QStringLiteral("%1 — %2")
-                .arg(QString(other == pcb::DocSide::Sheet ? QStringLiteral("SCHÉMA")
-                                                          : QStringLiteral("PCB")),
+                .arg(pcb::modeLabel(other, false),
                      otherFile.isEmpty() ? QStringLiteral("companion") : otherFile);
         QString otherDetail;
         bool otherWarn = false;
@@ -2876,6 +2931,7 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
     refreshLinkBadges();
     updateWindowTitle();
     updateUnitsButton();
+    refreshModeChip();
     refreshPromptAndMessages();
 
     // A solids-only drawing (e.g. an imported STEP) is meaningless in the 2D
@@ -3090,12 +3146,158 @@ void MainWindow::updateSketchStatus()
     }
 }
 
+// t_dbb9537f — the mode chip: WHAT the window is showing, and the one place
+// that navigates between the panes. The label is a pure core function
+// (pcb/CrossSelect::modeLabel) so the chip, the window title and `query ui`
+// cannot disagree; the 3D side is read from the PANE STACK, not from the
+// button's check state, because the pane is what the reader sees.
+bool MainWindow::is3dView() const
+{
+    return m_occtView && m_viewStack && m_viewStack->currentWidget() == m_occtView;
+}
+
+QString MainWindow::currentModeLabel() const
+{
+    if (!m_doc)
+        return QStringLiteral("AUCUN DOCUMENT");
+    return pcb::modeLabel(pcb::sideOf(*m_doc), is3dView());
+}
+
+// "La planche a des solides" (the card's words): the 3D pane can show the
+// document's own solids, or a composed PCB3D board. A sheet has neither, and a
+// drawing with only lines has nothing to extrude — the entry is then disabled
+// with the reason in its tooltip instead of switching to an empty black pane.
+bool MainWindow::has3dContent() const
+{
+    if (!m_doc)
+        return false;
+    if (hasPcb3d())
+        return true;
+    for (const EntityId id : m_doc->drawOrder()) {
+        const Entity* e = m_doc->entity(id);
+        if (e && QLatin1String(e->typeName()) == QLatin1String("solid"))
+            return true;
+    }
+    return false;
+}
+
+void MainWindow::refreshModeChip()
+{
+    if (!m_modeChip)
+        return;
+    m_modeChip->setText(currentModeLabel());
+    m_modeChip->setEnabled(m_doc != nullptr);
+    m_modeChip->setToolTip(
+        m_doc ? QStringLiteral("Mode courant : %1 — cliquer pour changer de vue (2D / 3D) "
+                               "et pour ouvrir l'autre côté du lien schéma ↔ PCB")
+                    .arg(currentModeLabel())
+              : QStringLiteral("Aucun document — File ▸ Open"));
+    // The title carries the same word, so a mode change is a title change; one
+    // call site instead of two that can drift.
+    updateWindowTitle();
+}
+
+void MainWindow::rebuildModeMenu()
+{
+    if (!m_modeMenu)
+        return;
+    m_modeMenu->clear();
+    const bool is3d = is3dView();
+    const bool has3d = has3dContent();
+    const bool hasDoc = m_doc != nullptr;
+
+    QAction* act2d = m_modeMenu->addAction(QStringLiteral("&2D — dessin / schéma / PCB"));
+    act2d->setCheckable(true);
+    act2d->setChecked(!is3d);
+    act2d->setEnabled(hasDoc);
+    act2d->setToolTip(QStringLiteral("Le canevas 2D (touche 2, ou Ctrl+Alt+2)"));
+    connect(act2d, &QAction::triggered, this, [this] { setView3D(false); });
+
+    QAction* act3d = m_modeMenu->addAction(QStringLiteral("&3D"));
+    act3d->setCheckable(true);
+    act3d->setChecked(is3d);
+    // Enabled when there is something to show — or when the pane is already up
+    // (so the reader can always come back from a scene that went empty).
+    act3d->setEnabled(has3d || is3d);
+    act3d->setToolTip(has3d
+                          ? QStringLiteral("Le panneau 3D (Ctrl+Alt+3 ; Altium's bare 3 est "
+                                           "pris par le routage) — PCB3D pour extruder la planche")
+                          : QStringLiteral("Ce document n'a rien de 3D à montrer : aucun solide, "
+                                           "et ce n'est pas une planche (PCB3D)"));
+    connect(act3d, &QAction::triggered, this, [this] { setView3D(true); });
+
+    m_modeMenu->addSeparator();
+    QAction* open = m_modeMenu->addAction(QStringLiteral("Ouvrir l'autre côté du lien…"));
+    open->setEnabled(hasDoc);
+    connect(open, &QAction::triggered, this, &MainWindow::openCompanionDialog);
+
+    QAction* close = m_modeMenu->addAction(QStringLiteral("Fermer le panneau compagnon"));
+    close->setEnabled(m_companionCanvas != nullptr);
+    connect(close, &QAction::triggered, this, &MainWindow::closeCompanionFromUi);
+
+    // Both files, by name, while the link is open: the chip is the navigation
+    // hub, so it has to say what it is navigating BETWEEN.
+    if (m_companionDoc) {
+        m_modeMenu->addSeparator();
+        const QString hereFile = m_docSourcePath.isEmpty() ? docBaseName()
+                                                          : QFileInfo(m_docSourcePath).fileName();
+        const QString otherFile = m_companionPath.isEmpty()
+                                      ? QStringLiteral("compagnon")
+                                      : QFileInfo(m_companionPath).fileName();
+        const QString names =
+            QStringLiteral("%1 — %2   ↔   %3 — %4")
+                .arg(pcb::modeLabel(pcb::sideOf(*m_doc), false), hereFile,
+                     pcb::modeLabel(pcb::sideOf(*m_companionDoc), false), otherFile);
+        QAction* both = m_modeMenu->addAction(names);
+        both->setEnabled(false);
+    }
+}
+
+// The ONE routine behind View ▸ "Open the other side…" and the mode chip's menu.
+void MainWindow::openCompanionDialog()
+{
+    const QString side = m_doc && pcb::sideOf(*m_doc) == pcb::DocSide::Sheet
+                             ? QStringLiteral("board (*.PcbDoc *.brd)")
+                             : QStringLiteral("schematic (*.SchDoc *.sch *.vkd)");
+    const QString path = QFileDialog::getOpenFileName(
+        this, QStringLiteral("Open the other side beside this document"), {},
+        QStringLiteral("%1;;All files (*)").arg(side));
+    if (path.isEmpty())
+        return;
+    QString error;
+    if (!openCompanion(path, error)) {
+        m_commandBar->appendHistory(QStringLiteral("! companion: %1").arg(error));
+        QMessageBox::warning(this, QStringLiteral("Companion view"), error);
+        return;
+    }
+    m_commandBar->appendHistory(
+        QStringLiteral("companion: %1 — click a symbol, a wire, a label or a pad to cross-select")
+            .arg(QFileInfo(path).fileName()));
+}
+
+void MainWindow::closeCompanionFromUi()
+{
+    if (!m_companionCanvas) {
+        m_commandBar->appendHistory(QStringLiteral("companion: nothing is open"));
+        return;
+    }
+    closeCompanion();
+    m_commandBar->appendHistory(QStringLiteral("companion: closed"));
+}
+
 void MainWindow::updateWindowTitle()
 {
+    // t_dbb9537f — the title NAMES the mode (Lex: "I can't tell which mode I am
+    // in"). Version is gone from the title on purpose: it answered a question
+    // nobody asks while drawing; the mode is the one a reader needs.
+    if (!m_doc) {
+        setWindowTitle(QStringLiteral("VikiCAD"));
+        return;
+    }
     const QString file = m_doc->filePath().isEmpty() ? QStringLiteral("untitled")
-                                                     : m_doc->filePath();
-    setWindowTitle(QStringLiteral("VikiCAD %1 — %2%3")
-                       .arg(QLatin1String(versionString()), file,
+                                                     : QFileInfo(m_doc->filePath()).fileName();
+    setWindowTitle(QStringLiteral("VikiCAD — %1 — %2%3")
+                       .arg(currentModeLabel(), file,
                             isDocumentModified() ? QStringLiteral(" *")
                                                  : QString()));
 }

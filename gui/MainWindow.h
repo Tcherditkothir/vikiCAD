@@ -206,6 +206,25 @@ private:
     bool m_sketchFrom3d = false; // face sketch: Finish returns to 3D
     QToolButton* m_unitsBtn = nullptr;
     QToolButton* m_3dButton = nullptr;
+    // t_dbb9537f — the mode chip. Lex: "je ne vois pas comment savoir dans quel
+    // mode je suis (2D, schéma, PCB, 3D), ni comment naviguer d'un à l'autre".
+    // The chip NAMES the mode (core/pcb/CrossSelect::modeLabel, the same pure
+    // function the window title and `query ui` read) and its menu is the
+    // navigation hub: 2D / 3D / the companion side / closing it.
+    QToolButton* m_modeChip = nullptr;
+    QMenu* m_modeMenu = nullptr;
+    bool is3dView() const;    // the PANE on screen, not the button's state
+    void refreshModeChip();   // text + 3D availability, from the document and the pane
+    void rebuildModeMenu();   // on aboutToShow: the two panes, the link, the two files
+    QString currentModeLabel() const;
+    // Can the 3D pane show anything? A board always has something to extrude
+    // (substrate + copper, PCB3D); a drawing needs an actual solid entity; a
+    // sheet has neither. Named as the card asks: "the board has solids".
+    bool has3dContent() const;
+    // View ▸ "Open the other side of the link…" — ONE routine behind both the
+    // menu entry and the mode chip's menu (the card's discoverability point).
+    void openCompanionDialog();
+    void closeCompanionFromUi();
     QTabWidget* m_toolTabs = nullptr; // Draw/…/Solids/Views tool tab strip
     int m_viewsTabIndex = -1;         // Views tab: enabled in 3D mode only
     RpcServer* m_rpc = nullptr;

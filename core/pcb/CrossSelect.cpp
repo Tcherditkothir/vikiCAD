@@ -144,6 +144,39 @@ const char* sideName(DocSide side)
     }
 }
 
+QString modeLabel(DocSide side, bool is3d)
+{
+    // The side's own word first, then the pane. A drawing is neither a sheet nor
+    // a board — calling it "PCB" (what the canvas caption used to do for
+    // anything that was not a sheet) is the kind of label that makes a reader
+    // distrust the whole readout.
+    QString base;
+    switch (side) {
+    case DocSide::Sheet:
+        base = QStringLiteral("SCHÉMA");
+        break;
+    case DocSide::Board:
+        base = QStringLiteral("PCB");
+        break;
+    default:
+        base = QStringLiteral("DESSIN");
+        break;
+    }
+    return is3d ? QStringLiteral("3D — %1").arg(base) : base;
+}
+
+const char* modeDocKey(DocSide side)
+{
+    switch (side) {
+    case DocSide::Sheet:
+        return "schematic";
+    case DocSide::Board:
+        return "pcb";
+    default:
+        return "drawing";
+    }
+}
+
 QString componentOfEntity(const Document& doc, EntityId id)
 {
     const Entity* e = doc.entity(id);
