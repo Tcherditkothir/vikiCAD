@@ -58,11 +58,13 @@ dans `gui/MainWindow.cpp`, toutes les écritures passant déjà par `adoptDocume
   Ctrl+Shift+Tab réellement tapés** (`QTest::keyClick`) qui changent d'onglet.
 - **Preuves** : build rc=0 ; suite **928 cas · 919 verts · 9 sautés · 27 563 assertions · 0 échec**
   (`+18` assertions = les 3 nouvelles lignes de keymap, chacune vérifiée) ; `ctest` GUI **2/2** ;
-  `scripts/gui-smoke.sh` **561/561 ALL GREEN** ; `scripts/gui-tabs-proof.sh` (nouveau, xvfb) **15/15** sur
+  `scripts/gui-smoke.sh` **561/561 ALL GREEN** ; `scripts/gerber-ref-diff.sh` **ALL GREEN (32 couches)** —
+  la géométrie mono-document est intacte ; `scripts/gui-tabs-proof.sh` (nouveau, xvfb) **15/15** sur
   la **vraie paire** S5M0PCBA1 (`board.vkd` + `S5M0PCBA1.SchDoc`) : 2 onglets, modes pcb/schematic,
   aller-retour cadrage `7.802285113 | 136.437636700 | 33.056050728` identique, fermeture refusée
   « unsaved changes », barre masquée à un document ; capture `/tmp/tabs-proof/two-tabs.png`
   (sha256 `3089ec47a69da6739c075e3d7a74f9654f921eb2d750cf9079c5fe5735ddae91`).
+  **Fusion** : `7fb8c75` (branche `bigb/gui-tabs`) → `main` = **`3246d78`** (`merge --no-ff`), poussé.
 
 **Pièges mesurés.**
 
