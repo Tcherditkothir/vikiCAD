@@ -1435,7 +1435,10 @@ jamais un échec partiel :
 - **hole** — un perçage doit tenir dans son cuivre : échec dès que `trou > diamètre de pastille −
   marge`, le diamètre étant le plus grand cercle contenu dans la pastille dessinée (`min(w,h)`) et la
   marge valant 0 par défaut (`MARGIN <mm>` pour exiger un anneau). Une pastille plus petite que son
-  trou est une **erreur**, pas un avertissement.
+  trou est une **erreur**, pas un avertissement. Un trou **non plaqué** (LIB-9, `pcb.plated = "0"`)
+  échappe à cette règle : un trou de fixation nu n'a pas d'anneau de cuivre, donc il n'y a rien à
+  juger — le contrôle le **nomme** (`2 non-plated hole(s) '11', '12': no annular ring is expected`) et,
+  si tous les trous sont nus, rend `n/a`, jamais `pass`. Un trou plaqué reste refusé comme avant.
 - **courtyard** — présent (`w > 0` et `h > 0`) et **contenant toutes les pastilles**. **Où** il se
   trouve vient du coin min que le bloc énonce (`x`,`y`,`w`,`h`) quand il le porte — les deux ponts
   d'import l'écrivent depuis LIB-6 ; un bloc qui n'énonce que `w`/`h` (les deux empreintes livrées, et
@@ -1461,6 +1464,14 @@ jamais un échec partiel :
   trou ovale — `FootprintPad::holeMm` le relit, et l'export `.PcbLib` le réécrit, sans quoi un
   traversant sortirait en pastille de surface. Rien d'autre ne lit ce tag : le DRC mesure toujours
   des frontières et ne modélise pas les trous.
+- **Le plaqué est porté par le modèle** (LIB-9) : tag `pcb.plated` (`"1"`/`"0"`) sur la même entité,
+  écrit par les deux ponts depuis leur propre vocabulaire — Altium `plated` (0 sur une pastille de
+  surface, et c'est ce que le fichier dit), KiCad `np_thru_hole` (seul type qui énonce « pas
+  d'anneau » ; `thru_hole`, `smd` et `connect` sont plaqués). `FootprintPad::plated` le relit,
+  **absent = plaqué** (tout `.vkd` antérieur), et `PcbLibWriter` le réécrit — sans quoi un export
+  Altium rendrait le trou nu plaqué, donc sans cuivre autour. Mesuré sur deux vraies archives
+  UltraLibrarian : `524265-E` pastilles 11/12 (`plated 0`, 0,800 mm de pastille, 1,600 mm de trou),
+  `B2B-XH-AM_LF__SN_` `MH1` (`plated 0`, 0,650/1,300 mm).
 - **Reproductible par construction** : ordre des contrôles fixe (`clearance`, `hole`, `courtyard`,
   `pad1`, `height`), pastilles dans l'ordre de la bibliothèque (désignateur, numérique d'abord),
   paires en boucle imbriquée, échecs dans l'ordre de mesure. Deux exécutions → mêmes lignes.

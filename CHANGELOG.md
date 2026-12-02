@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **`pcb.plated` — a bare hole is not a plated one (LIB-9, card `t_1fe55f00`).** Two real
+  UltraLibrarian archives state a mounting hole with **no copper ring**: Altium writes `plated = 0`
+  (0.800 mm pad, 1.600 mm drill; 0.650/1.300 for the other), KiCad writes `np_thru_hole` — the same
+  fact in two vocabularies — and `FOOTCHECK` refused both footprints for having no annular ring,
+  which is what a control must not do to a good footprint. The fact now lives in the model: a
+  `pcb.plated` tag (`"1"`/`"0"`) on the pad entity, written by **both** import bridges from their own
+  vocabulary (Altium `plated`; KiCad `np_thru_hole`, every other kind being plated), read by
+  `FootprintPad::plated` (**absent = plated**, so every earlier `.vkd` reads unchanged), and written
+  back by `PcbLibWriter` — without it an Altium export would turn the bare hole into a pad with
+  copper it does not have. `FOOTCHECK`'s `hole` check names the two kinds: a plated hole is judged
+  (and refused) exactly as before, a non-plated one is named
+  (`2 non-plated hole(s) '11', '12': no annular ring is expected`) and, when every hole is bare,
+  reports `n/a` — never `pass`. Measured on the two real packages (`524265E`: `hole n/a`, was
+  `FAIL 2 of 2`; `B2BXHAMLFSN`: `hole pass …; 1 non-plated hole(s) 'MH1'`, was `FAIL 1 of 3`), plus a
+  full native → `.PcbLib` → native round trip where the flag survives (`scripts/importlib-proof.sh`,
+  section 7, ALL CHECKS PASSED). Suite: 907 cases / 898 passed / 9 skipped / 26 814 assertions.
+  Found and NOT fixed, named for a decision: UltraLibrarian draws the **body** on Mechanical 15 and
+  the **courtyard** on Mechanical 16 (3/3 measured packages, exact match to the KiCad twins' `F.Fab`
+  and `F.CrtYd`), while our courtyard rule reads Mechanical 15 — child card `t_d6156248`.
+
 - **`IMPORTLIB` — a real component archive in, end to end (LIB-7, card `t_5e1cd85e`).** What
   justifies the whole LIB chantier: UltraLibrarian and SnapEDA deliver ONE component as a multi-format
   ZIP (Altium, KiCad, EAGLE, PADS, CADSTAR…), a STEP and a PDF — and a user who downloaded one had no
