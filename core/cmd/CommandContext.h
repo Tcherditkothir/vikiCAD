@@ -14,6 +14,8 @@
 
 namespace viki {
 
+class Pcb3dView; // cmd/Pcb3dView.h — PCB3D's display half (LIB-8)
+
 // View operations a command may request; null hooks are no-ops (headless).
 class ViewHook {
 public:
@@ -116,6 +118,11 @@ public:
     // E5 — the companion view (see LinkHook). Null headless.
     LinkHook* link() { return m_link; }
     void setLink(LinkHook* hook) { m_link = hook; }
+
+    // LIB-8 — PCB3D's display half. Null headless: the command composes and
+    // measures, the view is simply absent.
+    Pcb3dView* pcb3d() { return m_pcb3d; }
+    void setPcb3d(Pcb3dView* hook) { m_pcb3d = hook; }
 
     // M4 — the filter's session state: the MASK (dimmed + non-editable, shared
     // with the canvas so what the query did is what the user sees) and the
@@ -224,6 +231,7 @@ private:
     ViewHook* m_view;
     ClipboardHook* m_clipboard = nullptr;
     LinkHook* m_link = nullptr;
+    Pcb3dView* m_pcb3d = nullptr; // LIB-8: PCB3D's display half (null headless)
     PrimitiveList m_overlay;
     Vec2d m_lastPoint;
     Vec2d m_pointerHint;

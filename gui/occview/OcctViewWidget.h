@@ -15,6 +15,8 @@
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
 
+#include "cmd/Pcb3dView.h"
+
 class QAction;
 class QMenu;
 
@@ -38,7 +40,7 @@ struct AnimPartDisplay {
 // plane, the cursor position on it feeds the command's pointer hint and ghost
 // preview (red = material removed, blue = added), and a click supplies the
 // point — plus the face's owning solid if the command then asks for one.
-class OcctViewWidget : public QWidget {
+class OcctViewWidget : public QWidget, public Pcb3dView {
     Q_OBJECT
 public:
     explicit OcctViewWidget(QWidget* parent = nullptr);
@@ -71,6 +73,16 @@ public:
     // Dump the 3D framebuffer to an image file (QWidget::grab can't capture
     // OCCT's native GL window). Used by the screenshot IPC in 3D mode.
     bool dumpToFile(const QString& path);
+
+    // --- PCB3D's display half (LIB-8, cmd/Pcb3dView.h) -----------------------
+    // The composed board is a VIEW: it lives in a throwaway document the widget
+    // owns, never in the session's document (whose digest must not move). It is
+    // re-displayed after every refreshFrom, so a scene rebuild does not eat it.
+    bool showPcb3d(std::unique_ptr<Document> assembly, const QString& caption) override;
+    void clearPcb3d() override;
+    bool hasPcb3d() const override { return bool(m_pcb3dDoc); }
+    // The line the composition asked to show beside the model (empty = none).
+    const QString& pcb3dCaption() const { return m_pcb3dCaption; }
 
     // --- Animation overlay (Timeline panel) ---------------------------------
     // The animated avatar/mechanism is NOT a document entity: it rides on
@@ -205,6 +217,13 @@ private:
     // Map each displayed shape back to its document entity, and remember the
     // last picked face + its owning solid (for Push/Pull).
     std::vector<std::pair<Handle(AIS_InteractiveObject), EntityId>> m_shapes;
+    // LIB-8 — the composed board (PCB3D): a view overlay, never an entity.
+    // `m_pcb3dDoc` owns the solids; `m_pcb3dAis` is what is displayed, and it is
+    // rebuilt from the document after every refreshFrom (RemoveAll drops it).
+    std::unique_ptr<Document> m_pcb3dDoc;
+    std::vector<Handle(AIS_InteractiveObject)> m_pcb3dAis;
+    QString m_pcb3dCaption;
+    void displayPcb3d();
     TopoDS_Shape m_pickedFace;
     EntityId m_pickedSolid = kInvalidEntityId;
     std::vector<TopoDS_Shape> m_pickedFaces; // Ctrl-accumulated, one solid

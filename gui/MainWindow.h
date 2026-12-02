@@ -7,6 +7,7 @@
 
 #include "PreferencesDialog.h" // MousePrefs
 #include "cmd/CommandProcessor.h"
+#include "cmd/Pcb3dView.h"
 #include "doc/Document.h"
 #include "doc/SelectionSet.h"
 
@@ -36,11 +37,18 @@ class AssemblyPanel;
 class TimelinePanel;
 class RpcServer;
 
-class MainWindow : public QMainWindow {
+class MainWindow : public QMainWindow, public Pcb3dView {
     Q_OBJECT
 public:
     MainWindow();
     ~MainWindow() override;
+
+    // LIB-8 — PCB3D's display half (cmd/Pcb3dView.h): the composed board is a
+    // VIEW, so it never touches the document; this window switches to the 3D
+    // pane, hands the throwaway assembly to the OCCT widget and frames it.
+    bool showPcb3d(std::unique_ptr<Document> assembly, const QString& caption) override;
+    void clearPcb3d() override;
+    bool hasPcb3d() const override;
 
     // Opens any supported file (used for command-line / desktop launch).
     // ONE entry point for every path count: several Gerber/Excellon files
