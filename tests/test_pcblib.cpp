@@ -16,6 +16,7 @@
 #include "io/altium/PcbLibBlock.h"
 #include "io/altium/PcbLibIo.h"
 #include "io/altium/PcbLibWriter.h"
+#include "pcb/FootprintLib.h"
 
 #include "AltiumLibFixture.h"
 
@@ -336,6 +337,137 @@ TEST_CASE("PcbLib: the generated fixture reads back pad for pad, relative positi
     // A stream walked to its exact end and a Header that agrees with the walk:
     // no framing warning may be raised on a fixture this test wrote itself.
     CHECK(lib.warnings.isEmpty());
+}
+
+// LIB-9 — A BARE HOLE IS A FACT OF THE SOURCE, NOT A DEFECT.
+//
+// The two real UltraLibrarian packages (DEVLOG LIB-9) state a mounting hole with
+// `plated = 0` in Altium and `np_thru_hole` in KiCad: the same fact, "no annular
+// ring", in two vocabularies. This case follows that fact through EVERY door the
+// model has — reader -> block tag `pcb.plated` -> FootprintPad -> .PcbLib writer
+// -> reader — because a flag that stops at any one of them is a flag the control
+// below will not see.
+TEST_CASE("PcbLib: a bare hole keeps its plated flag through the block bridge and back into the "
+          "file",
+          "[pcblib][writer]")
+{
+    // 1. THE READER. Pad '1' is a plated through-hole (1.6 mm pad, 0.8 mm drill);
+    //    pad 'MH1' is the measured 524265-E shape: a 0.8 mm pad carrying a 1.6 mm
+    //    drill, flagged 0. The numbers are the vendor's, not invented.
+    const QString name = QStringLiteral("BARE-TEST");
+    QByteArray data;
+    QByteArray nameRec;
+    nameRec.append(char(0x11));
+    nameRec.append(name.toLatin1());
+    put32(data, nameRec.size());
+    data += nameRec;
+    data += padRecord("1", Vec2d{-1.27, 0.0}, Vec2d{1.6, 1.6}, 1, 1, 0.8, true);
+    data += padRecord("MH1", Vec2d{1.27, 0.0}, Vec2d{0.8, 0.8}, 1, 1, 1.6, false);
+    QByteArray header;
+    put32(header, 2);
+    std::vector<altium::CfbStreamBytes> streams;
+    streams.push_back({QStringLiteral("FileHeader"),
+                       QByteArray("PCB 6.0 Binary Library File")});
+    streams.push_back({QStringLiteral("Library/Header"), QByteArray(4, '\0')});
+    streams.push_back({QStringLiteral("Library/Data"),
+                       propRecord("|KIND=Protel_Advanced_PCB_Library|VERSION=3.00|")});
+    streams.push_back({name + QStringLiteral("/Header"), header});
+    streams.push_back({name + QStringLiteral("/Data"), data});
+    streams.push_back({name + QStringLiteral("/Parameters"),
+                       propRecord("|PATTERN=BARE-TEST|HEIGHT=1.6mm|DESCRIPTION=bare hole|")});
+    QByteArray bytes;
+    QString error;
+    REQUIRE(altium::writeCfb(streams, bytes, error));
+
+    const PcbLibLibrary lib = readPcbLibBytes(bytes, QStringLiteral("bare.PcbLib"));
+    INFO(lib.error.toStdString());
+    REQUIRE(lib.ok);
+    const PcbLibFootprint* fp = lib.find(name);
+    REQUIRE(fp != nullptr);
+    REQUIRE(fp->padCount() == 2);
+    const auto padByName = [](const PcbLibFootprint& f, const char* d) -> const PcbLibPad* {
+        for (const PcbLibPad& p : f.pads)
+            if (p.designator == QString::fromLatin1(d))
+                return &p;
+        return nullptr;
+    };
+    const double tol = 2.6e-6;
+    REQUIRE(padByName(*fp, "1") != nullptr);
+    REQUIRE(padByName(*fp, "MH1") != nullptr);
+    CHECK(padByName(*fp, "1")->plated);
+    CHECK(padByName(*fp, "1")->holeSize == Catch::Approx(0.8).margin(tol));
+    CHECK_FALSE(padByName(*fp, "MH1")->plated);
+    CHECK(padByName(*fp, "MH1")->holeSize == Catch::Approx(1.6).margin(tol));
+
+    // 2. THE BRIDGE: the flag reaches the pad entity as `pcb.plated` "1"/"0",
+    //    beside the drill it already carried.
+    BlockDef block;
+    const PcbLibBlockResult forward = buildPcbLibBlock(*fp, block);
+    INFO(forward.error.toStdString());
+    REQUIRE(forward.ok);
+    QString mh1Plated;
+    QString p1Plated;
+    bool sawHoleOnMh1 = false;
+    for (const auto& e : block.entities) {
+        if (e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("pad"))
+            continue;
+        const QString d = e->extra().value(QStringLiteral("pcb.pad")).toString();
+        if (d == QLatin1String("MH1")) {
+            mh1Plated = e->extra().value(QLatin1String(pcb::kPadPlatedKey)).toString();
+            sawHoleOnMh1 = e->extra().value(QLatin1String(pcb::kPadHoleKey)).toDouble()
+                           == Catch::Approx(1.6).margin(tol);
+        } else if (d == QLatin1String("1")) {
+            p1Plated = e->extra().value(QLatin1String(pcb::kPadPlatedKey)).toString();
+        }
+    }
+    CHECK(mh1Plated == QStringLiteral("0"));
+    CHECK(p1Plated == QStringLiteral("1"));
+    CHECK(sawHoleOnMh1);
+
+    // 3. THE MODEL: what a control reads. An ABSENT tag means plated, so the
+    //    default is checked too — a `.vkd` written before this card.
+    const std::vector<pcb::FootprintPad> pads = pcb::readBlockPads(block);
+    REQUIRE(pads.size() == 2);
+    bool sawMh1 = false;
+    bool saw1 = false;
+    for (const pcb::FootprintPad& p : pads) {
+        if (p.designator == QLatin1String("MH1")) {
+            sawMh1 = true;
+            CHECK_FALSE(p.plated);
+            CHECK(p.holeMm == Catch::Approx(1.6).margin(tol));
+        } else if (p.designator == QLatin1String("1")) {
+            saw1 = true;
+            CHECK(p.plated);
+        }
+    }
+    CHECK(sawMh1);
+    CHECK(saw1);
+    CHECK(pcb::padPlatedFromTag(QJsonValue(), true));                       // absent = plated
+    CHECK_FALSE(pcb::padPlatedFromTag(QJsonValue(QStringLiteral("0")), true));
+    CHECK_FALSE(pcb::padPlatedFromTag(QJsonValue(false), true));
+    CHECK(pcb::padPlatedFromTag(QJsonValue(0.0), false) == false);
+    CHECK(pcb::padPlatedFromTag(QJsonValue(QStringLiteral("1")), false));
+
+    // 4. THE WRITER, in both directions: exporting the block states the flag in
+    //    the file, and the file read back still says plated 0 for the bare hole.
+    const PcbLibBlockExport exported = pcbLibFootprintFromBlock(block);
+    INFO(exported.error.toStdString());
+    REQUIRE(exported.ok);
+    REQUIRE(exported.footprint.pads.size() == 2);
+    QByteArray written;
+    REQUIRE(writePcbLibBytes({exported.footprint}, written, error));
+    const PcbLibLibrary lib2 = readPcbLibBytes(written, QStringLiteral("written.PcbLib"));
+    INFO(lib2.error.toStdString());
+    REQUIRE(lib2.ok);
+    const PcbLibFootprint* back = lib2.find(name);
+    REQUIRE(back != nullptr);
+    REQUIRE(padByName(*back, "MH1") != nullptr);
+    CHECK_FALSE(padByName(*back, "MH1")->plated);
+    CHECK(padByName(*back, "MH1")->holeSize == Catch::Approx(1.6).margin(tol));
+    CHECK(padByName(*back, "1")->plated);
+    // The whole footprint, not just the flag: the digest covers every stated
+    // field, the plated byte included.
+    CHECK(pcbLibFootprintDigest(*back) == pcbLibFootprintDigest(*fp));
 }
 
 TEST_CASE("PcbLib: an .IntLib is one prefix byte plus zlib in front of the same library",

@@ -471,6 +471,63 @@ TEST_CASE("kicad_mod: the block bridge names what the document cannot hold", "[k
     CHECK(tr.error.contains(QLatin1String("trapezoid")));
 }
 
+// LIB-9 — THE KiCad VOCABULARY OF A BARE HOLE. `np_thru_hole` is the pad that
+// carries no copper ring: the same fact Altium states with `plated = 0`, and the
+// one the measured B2B-XH-AM archive (pad MH1) and 524265-E (pads 11/12) state.
+TEST_CASE("kicad_mod: np_thru_hole becomes pcb.plated \"0\" in the native block", "[kicadmod]")
+{
+    const char* const bare = R"((footprint "BARE-MOD"
+  (version 20221018) (generator pcbnew)
+  (layer "F.Cu")
+  (attr through_hole)
+  (pad "1" thru_hole rect (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask"))
+  (pad "MH1" np_thru_hole circle (at 2.54 0) (size 1.3 1.3) (drill 1.3)
+    (layers "*.Cu" "*.Mask"))
+))";
+    const KicadModFootprint fp = readKicadModText(QString::fromUtf8(bare),
+                                                  QStringLiteral("bare.kicad_mod"));
+    INFO(fp.error.toStdString());
+    REQUIRE(fp.ok);
+    REQUIRE(fp.padCount() == 2);
+    const KicadModPad* mh1 = padByNumber(fp, QStringLiteral("MH1"));
+    REQUIRE(mh1 != nullptr);
+    CHECK(mh1->kind == KicadPadKind::NpThroughHole);
+
+    BlockDef block;
+    const KicadModBlockResult r = buildKicadModBlock(fp, block);
+    INFO(r.error.toStdString());
+    REQUIRE(r.ok);
+
+    // The tag both bridges write, from each one's own vocabulary.
+    QString mh1Tag;
+    QString p1Tag;
+    for (const auto& e : block.entities) {
+        if (e->extra().value(QStringLiteral("pcb.role")).toString() != QLatin1String("pad"))
+            continue;
+        const QString d = e->extra().value(QStringLiteral("pcb.pad")).toString();
+        const QString tag = e->extra().value(QLatin1String(pcb::kPadPlatedKey)).toString();
+        if (d == QLatin1String("MH1"))
+            mh1Tag = tag;
+        else if (d == QLatin1String("1"))
+            p1Tag = tag;
+    }
+    CHECK(mh1Tag == QStringLiteral("0"));
+    CHECK(p1Tag == QStringLiteral("1"));
+
+    // And the model a control reads: the bare hole is not plated, the other is.
+    const std::vector<pcb::FootprintPad> pads = pcb::readBlockPads(block);
+    REQUIRE(pads.size() == 2);
+    for (const pcb::FootprintPad& p : pads) {
+        if (p.designator == QLatin1String("MH1")) {
+            CHECK_FALSE(p.plated);
+            CHECK(p.holeMm == Approx(1.3).margin(1e-9));
+        } else if (p.designator == QLatin1String("1")) {
+            CHECK(p.plated);
+            CHECK(p.holeMm == Approx(0.8).margin(1e-9));
+        }
+    }
+}
+
 TEST_CASE("kicad_mod: a real SnapEDA footprint reads pad for pad", "[kicadmod][ref]")
 {
     const QString path = QDir(QString::fromLatin1(kSnapedaDir))

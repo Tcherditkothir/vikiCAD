@@ -812,6 +812,7 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
     int bulged = 0;
     int platedPads = 0;
     int drilledPads = 0;
+    int barePads = 0;
 
     for (const auto& up : block.entities) {
         const Entity& e = *up;
@@ -842,11 +843,21 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
             // keeps a through-hole footprint from being exported as a surface
             // one. A block that states no drill exports hole 0, as before.
             p.holeSize = e.extra().value(QLatin1String(pcb::kPadHoleKey)).toDouble();
-            p.plated = true; // the library's own flag for a pad
-            if (p.holeSize > 0.0)
+            // THE PLATED FLAG (card LIB-9). The block carries it as `pcb.plated`
+            // ("1"/"0"); an ABSENT tag means plated, so a library written before
+            // this card exports exactly as it did. A bare hole (a mounting hole
+            // with no copper ring) that was imported from Altium or from KiCad's
+            // `np_thru_hole` is written back with its flag, not as a plated pad
+            // whose copper the reader would then find missing.
+            p.plated = pcb::padPlatedFromTag(e.extra().value(QLatin1String(pcb::kPadPlatedKey)),
+                                             true);
+            if (p.holeSize > 0.0) {
                 ++drilledPads;
-            else
+                if (!p.plated)
+                    ++barePads;
+            } else {
                 ++platedPads;
+            }
             fp.pads.push_back(p);
             continue;
         }
@@ -1058,6 +1069,10 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
     if (drilledPads > 0)
         res.notes << QStringLiteral("%1 pad(s) are written with the drill their block states "
                                     "(%2)").arg(drilledPads).arg(QLatin1String(pcb::kPadHoleKey));
+    if (barePads > 0)
+        res.notes << QStringLiteral("%1 drilled pad(s) are written NON-PLATED (%2 = \"0\"): a bare "
+                                    "hole, with no copper ring to draw")
+                         .arg(barePads).arg(QLatin1String(pcb::kPadPlatedKey));
 
     if (fp.pads.empty() && fp.tracks.empty() && fp.arcs.empty() && fp.fills.empty()
         && fp.regions.empty() && fp.texts.empty()) {

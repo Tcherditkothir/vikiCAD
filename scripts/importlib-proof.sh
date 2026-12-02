@@ -76,7 +76,7 @@ refuse() { # refuse <label> <pattern>
 }
 
 say "== reference packages"
-for p in stm32 div sm02b; do
+for p in stm32 div sm02b b2b; do
     [ -d "$REF/$p" ] && say "  $p/  (folder package)" || bad "missing package $REF/$p"
 done
 ls "$REF"/samacsys/*.zip >/dev/null 2>&1 && say "  samacsys/  ($(ls "$REF"/samacsys/*.zip | wc -l) vendor .zip archive(s))" \
@@ -176,6 +176,39 @@ run_import "$REF/stm32" "$WORK/stm32b" "CLEARANCE 0.15"
 expect "a footprint control ran on the imported footprint" "FOOTCHECK QFP50P2200X2200X160-144N"
 expect "the clearance threshold is the one stated on the line" "CLEARANCE 0.1500 mm from the command line"
 expect "the verdict is reported with counters" "check(s):"
+
+# ------------------------------------------ 7. A BARE HOLE IS NOT A BAD RING
+say ""
+say "== 7. non-plated holes (LIB-9) — a bare hole has no annular ring to judge"
+# The two real packages whose mounting holes are NOT plated. Before LIB-9 the
+# control refused them for having no ring around a hole wider than its copper —
+# a good footprint refused by a control that could not read the fact.
+run_import "$REF/div" "$WORK/div" "CLEARANCE 0.15"
+expect "the two bare mounting holes are named, not refused" \
+    "hole      n/a  2 non-plated hole(s) '11', '12': no annular ring is expected"
+refuse "no through-hole pad is judged against a ring it does not have" "hole      FAIL"
+
+run_import "$REF/b2b" "$WORK/b2b" "CLEARANCE 0.15"
+expect "the bare hole of the B2B package is named" \
+    "1 non-plated hole(s) 'MH1': no annular ring is expected"
+expect "the two PLATED through-holes of the same package are still judged" \
+    "2 through-hole pad(s): every hole fits inside its pad"
+refuse "and no hole is refused as a ring" "hole      FAIL"
+
+# THE ROUND TRIP: native -> Altium -> native. If the writer dropped `pcb.plated`,
+# the re-imported footprint would state a PLATED pad whose copper is missing and
+# the hole check would refuse it; it must not.
+VIKICAD_FOOTPRINTS="$WORK/b2b" "$CLI" new --exec "EXPORTPCBLIB $WORK/b2b-out B2BXHAMLFSN" \
+    > "$WORK/last.json" 2>&1
+msgs "$WORK/last.json" > "$WORK/last.txt"
+expect "the export states the bare hole in the file it writes" "written NON-PLATED"
+mkdir -p "$WORK/b2b-rt"
+cp "$WORK"/b2b-out/*.PcbLib "$WORK/b2b-rt/"
+run_import "$WORK/b2b-rt" "$WORK/b2b-rt-lib" "CLEARANCE 0.15"
+expect "the re-imported footprint still names its bare hole" \
+    "1 non-plated hole(s) 'MH1': no annular ring is expected"
+refuse "the round trip does not turn the bare hole into a ring" "hole      FAIL"
+expect "and the re-imported footprint passes the control" "ACCEPTED"
 
 say ""
 say "== summary"

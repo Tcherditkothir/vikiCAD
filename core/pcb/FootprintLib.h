@@ -4,6 +4,7 @@
 #include <vector>
 
 #include <QJsonObject>
+#include <QJsonValue>
 #include <QString>
 #include <QStringList>
 
@@ -64,6 +65,22 @@ extern const char* const kBlockMetaKey; // "footprint"
 // repository reads it: the DRC still measures pad boundaries and does not model
 // holes, exactly as pcb/Drc.h says.
 extern const char* const kPadHoleKey; // "pcb.hole"
+
+// The entity tag that carries a pad's PLATED state (card LIB-9), `"1"` or
+// `"0"`, on the pad entity itself. Both formats state it in their own
+// vocabulary — Altium writes a `plated` flag on every pad, KiCad writes
+// `np_thru_hole` for the pad that carries no copper ring — and both bridges
+// write it here. ABSENT MEANS PLATED: that is the truth for every pad with no
+// hole, and the assumption a `.vkd` written before this card was built on, so
+// an old library reads exactly as it did. A bare hole is not a bad annular
+// ring: it has none, and `pcb/Footcheck` says so instead of refusing it.
+extern const char* const kPadPlatedKey; // "pcb.plated"
+
+// `pcb.plated` as the model reads it. Both bridges write "1"/"0"; this also
+// accepts a bool or a number, so a hand-written block is read rather than
+// mis-read (the tag-as-string trap the drill already paid for). `fallback` is
+// what an ABSENT tag means.
+bool padPlatedFromTag(const QJsonValue& value, bool fallback = true);
 
 struct FootprintEntry; // the per-library entry, defined below: the model helpers
                        // below take one and must be declared before it exists.
@@ -136,6 +153,11 @@ struct FootprintPad {
     // states as surface-mount. Carried because a library that cannot see its own
     // holes cannot refuse a pad narrower than its drill — see Footcheck.h.
     double holeMm = 0.0;
+    // THE PLATED STATE (card LIB-9): `pcb.plated`, true when the source states
+    // nothing. A NON-PLATED hole (`false`) is a mounting hole with no copper
+    // ring — the two real UltraLibrarian archives state exactly that — so a
+    // control must NOT refuse it for having no annular ring.
+    bool plated = true;
 };
 
 // One entry of the footprint library.
