@@ -60,7 +60,9 @@ recoupements concordants, et c'est ce qui fait la preuve :
 182 trous). L'union ne perd pas 98.2187 mais **83.0067 / 85.4325 mm²** : le reste des disques tombe là
 où un autre objet ferme déjà le cuivre — c'est la fusion qui tranche, et l'écart est cité plutôt que
 lissé. Second board (S5M0PCBB1) : **330** trous, `drillVolume` 193.8000 mm³, films **157.5724 →
-154.3769** et **152.0665 → 148.8471 mm³**, 892 solides (aucun objet consommé).
+154.3769** et **152.0665 → 148.8471 mm³**, **888** solides (4 pastilles NPTH 3.0 mm de `U1_ESP32-V1`
+sont consommées par leur perçage, comptées et nommées) — et son propre Gerber tombe juste : 140 + 278 =
+**418** flashes `.GTL`, 135 + 278 = **413** `.GBL`.
 
 **Conséquence assumée : le digest d'import bouge.** `882dc44f…c5d0906` → **`9e7a4b0c…a0fda37`**, par
 **tags seulement** : 182 entités gagnent la clé `pcb.drill`, la géométrie et le nombre d'entités (1519)

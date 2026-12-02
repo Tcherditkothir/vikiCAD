@@ -1748,7 +1748,8 @@ aucun), **0 refusé**, **406** dessins sur couches non cuivre nommés, **274** �
   `.GTL`, **200** dans `.GBL` — tombe **exactement** sur les pastilles + vias du modèle par couche
   (184 + 113 = 297 ; 87 + 113 = 200). Deux mesures du même fait, l'une sur le fichier de fabrication,
   l'autre sur le modèle.
-- **Second board** (`S5M0PCBB1`, 1.601440 mm, 4 arcs de contour) : 1341 objets, **892 solides**, 449
+- **Second board** (`S5M0PCBB1`, 1.601440 mm, 4 arcs de contour) : 1341 objets, **888 solides** (4
+  pastilles NPTH 3.0 mm consommées par leur perçage), 449
   dessins nommés, 4 arcs de cuivre **par couche**, **330** objets percés, films **154.3769 / 148.8471 mm³**
   (157.5724 / 152.0665 avant le perçage), boîte `98.0254 × 53.0254`, `z ∈ [−1.6370, +0.0356]`, STEP de
   45 MB relu.
@@ -1799,6 +1800,11 @@ des nombres de LIB-11 : films **125.0841 → 122.1324** (TOP) et **123.9347 → 
 ferme déjà le cuivre, et c'est la fusion qui tranche, pas l'arithmétique. **2 pastilles** (les NPTH 2.4 mm
 de `to_BB1`) ont un perçage aussi large que leur cuivre : aucun solide n'est ajouté, elles sont comptées
 et nommées, et leur couche continue de les compter — le Gerber les flashe aussi, donc 297 / 200 tient.
+
+Le **second board** suit : **330** trous, `drillVolume` **193.8000 mm³**, films **157.5724 → 154.3769** et
+**152.0665 → 148.8471 mm³**, **888** solides (4 pastilles NPTH 3,0 mm de `U1_ESP32-V1` consommées par leur
+perçage) — et son propre Gerber tombe juste : 140 + 278 = **418** flashes `.GTL`, 135 + 278 = **413**
+`.GBL`.
 
 **Conséquence assumée : le digest d'import bouge.** `882dc44f…c5d0906` → **`9e7a4b0c…a0fda37`**, par
 **tags seulement** : 182 entités gagnent la clé `pcb.drill` ; la géométrie, le nombre d'entités (1519) et
