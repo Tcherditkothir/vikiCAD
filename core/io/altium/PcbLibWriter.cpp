@@ -7,6 +7,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QSet>
 #include <QVector>
 
@@ -1000,6 +1001,32 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
     if (pcb::footprintMeta(block.meta, meta, &metaError)) {
         fp.heightMm = meta.heightMm;
         fp.description = meta.description;
+        // THE 3D REFERENCE back out (card LIB-5): a .PcbLib states the model as
+        // a NAME (there is no path field) plus the placement fields, so the
+        // native path is reduced to its file name here — named in a note, never
+        // silently. The BODY's bytes are not in the .vkd (a reference is not a
+        // file), so the written record states EMBED=FALSE: the model travels
+        // beside the library, which is what a non-embedded Altium model is.
+        if (meta.model.stated()) {
+            PcbLibModel m;
+            m.name = QFileInfo(meta.model.path).fileName();
+            m.id = meta.model.id;
+            m.embedded = false;
+            m.checksum = meta.model.checksum;
+            m.offset2d = Vec2d{meta.model.offsetX, meta.model.offsetY};
+            m.rotation2d = meta.model.rotate2d;
+            m.rotX = meta.model.rotateX;
+            m.rotY = meta.model.rotateY;
+            m.rotZ = meta.model.rotateZ;
+            m.dz = meta.model.offsetZ;
+            m.modelType = meta.model.modelType;
+            fp.models.push_back(m);
+            res.notes << QStringLiteral("the 3D model is written as the REFERENCE '%1' with "
+                                        "EMBED=FALSE: a .PcbLib states a name, not a path, and "
+                                        "the body's bytes live beside the library, not in the "
+                                        "block")
+                             .arg(m.name);
+        }
     } else {
         res.notes << QStringLiteral("the block states no footprint metadata (%1): the height is "
                                     "written 0 and the description empty").arg(metaError);

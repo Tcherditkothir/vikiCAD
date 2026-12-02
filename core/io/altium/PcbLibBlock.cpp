@@ -172,14 +172,47 @@ PcbLibBlockResult buildPcbLibBlock(const PcbLibFootprint& fp, BlockDef& block)
             {QStringLiteral("h"), hi.y - lo.y},
         };
     }
+    // THE 3D REFERENCE (card LIB-5): a path plus a placement, exactly what the
+    // record states. Altium keeps MODEL.2D.X/Y as the in-plane offset and DZ as
+    // the vertical one, ROTX/ROTY/ROTZ as the model's rotation, and has no
+    // scale at all — the native reference therefore states 1/1/1, not a guess.
+    if (!fp.models.empty()) {
+        const PcbLibModel& m = fp.models.front();
+        pcb::FootprintModelRef ref;
+        ref.path = m.name;
+        ref.offsetX = m.offset2d.x;
+        ref.offsetY = m.offset2d.y;
+        ref.offsetZ = m.dz;
+        ref.rotateX = m.rotX;
+        ref.rotateY = m.rotY;
+        ref.rotateZ = m.rotZ;
+        ref.rotate2d = m.rotation2d;
+        ref.modelType = m.modelType;
+        ref.checksum = m.checksum;
+        ref.source = QStringLiteral("pcblib");
+        ref.id = m.id;
+        ref.embedded = m.embedded;
+        meta[QStringLiteral("model")] = pcb::footprintModelMeta(ref);
+        if (fp.models.size() > 1)
+            res.notes << QStringLiteral("%1 3D models are stated; the native reference carries "
+                                        "the first one ('%2') and names the rest: %3")
+                             .arg(fp.models.size())
+                             .arg(m.name, [&fp] {
+                                 QStringList rest;
+                                 for (size_t k = 1; k < fp.models.size(); ++k)
+                                     rest << fp.models[k].name;
+                                 return rest.join(QLatin1Char(' '));
+                             }());
+    }
     block.meta[QString::fromLatin1(pcb::kBlockMetaKey)] = meta;
 
     if (!fp.models.empty()) {
         QStringList refs;
         for (const PcbLibModel& m : fp.models)
             refs << QStringLiteral("%1{%2}").arg(m.name, m.id);
-        res.notes << QStringLiteral("3D body stated by the library, carried as a REFERENCE only "
-                                    "(no geometry): %1")
+        res.notes << QStringLiteral("3D body stated by the library as a REFERENCE (path + "
+                                    "placement, never geometry), carried in the block's "
+                                    "metadata: %1")
                          .arg(refs.join(QLatin1Char(' ')));
     }
     if (block.entities.empty()) {

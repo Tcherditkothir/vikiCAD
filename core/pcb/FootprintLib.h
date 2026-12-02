@@ -54,6 +54,63 @@ namespace pcb {
 // another kind may carry its own keys beside it.
 extern const char* const kBlockMetaKey; // "footprint"
 
+struct FootprintEntry; // the per-library entry, defined below: the model helpers
+                       // below take one and must be declared before it exists.
+
+// THE 3D MODEL A FOOTPRINT REFERENCES (card LIB-5). Both formats state a model
+// as a PATH plus a PLACEMENT, never as geometry: Altium keeps MODEL.NAME + a
+// GUID (+ an embedded zlib STEP stream when the body travelled with the
+// library), KiCad keeps `(model "path" (offset …) (scale …) (rotate …))`.
+// This struct is the ONE native shape of that reference, and it is what the
+// block's metadata bag carries under `footprint.model`:
+//
+//   {"path": "3d/R_0603.step", "scale": [1,1,1], "offset": [0,0,0],
+//    "rotation": [0,0,0], "source": "kicad_mod", "id": "", "embedded": false}
+//
+// The placement is composed the way BOTH formats state it — scale, then
+// rotation (Rz · Ry · Rx, i.e. X first), then offset — and it is applied to the
+// model in the FOOTPRINT'S frame. `source` is provenance only ("pcblib",
+// "kicad_mod", "" when a native file states none), and `id` is Altium's
+// MODELID when the source has one.
+struct FootprintModelRef {
+    QString path;            // as the source states it; relative = to the .vkd's folder
+    double scaleX = 1.0, scaleY = 1.0, scaleZ = 1.0;
+    double offsetX = 0.0, offsetY = 0.0, offsetZ = 0.0; // mm
+    double rotateX = 0.0, rotateY = 0.0, rotateZ = 0.0; // degrees
+    QString source;          // "pcblib" | "kicad_mod" | "" (not stated)
+    QString id;              // Altium MODELID
+    // PROVENANCE the Altium record states beside the placement, carried so a
+    // round trip can state it again — NOT composed into the transform:
+    //   rotate2d  MODEL.2D.ROTATION, a planar rotation Altium keeps next to
+    //             ROTZ; a non-zero value is NAMED in the FOOTPRINT3D report
+    //             instead of being folded in on a guess;
+    //   modelType MODEL.MODELTYPE, checksum MODEL.CHECKSUM.
+    double rotate2d = 0.0;
+    int modelType = 0;
+    quint32 checksum = 0;
+    // The source library CARRIED the body (Altium EMBED) and the import wrote
+    // it beside the .vkd: the path is then a file this repository produced, not
+    // a pointer into a vendor's installation.
+    bool embedded = false;
+
+    bool stated() const { return !path.trimmed().isEmpty(); }
+};
+
+// The `footprint.model` object as it is STORED, and back. One writer, one
+// reader: a bridge never builds the bag itself, so the two cannot drift.
+QJsonObject footprintModelMeta(const FootprintModelRef& m);
+bool footprintModelFromMeta(const QJsonObject& footprintBag, FootprintModelRef& out);
+
+// Where the referenced file is, resolved against the footprint's own folder
+// (an absolute path is taken as it is). False with a NAMED reason when the
+// reference is empty, states a `${VARIABLE}` this build resolves none of, or
+// when the footprint has no file of its own. `out` is absolute when true.
+bool resolveFootprintModel(const FootprintEntry& entry, QString& out, QString* error);
+
+// One human line, for FOOTLIB / FOOTPRINT3D: "step_temp.STEP (pcblib, offset
+// 0.000,0.000,0.000 mm, rot 90/0/0 deg, scale 1/1/1) — file present".
+QString footprintModelText(const FootprintEntry& entry);
+
 // One pad of a footprint, in the footprint's own frame (mm, origin = anchor).
 // Recovered from the drawn entity by pcb::padFrame — the same reader the DRC
 // and the per-layer commands use — never from a private copy of the numbers.
@@ -78,6 +135,12 @@ struct FootprintEntry {
     int referenceLayer = 0;    // Altium copper layer the part is drawn for
     QString symbol;            // TRIO: the symbol, by canonical name
     QString model3d;           // TRIO: the 3D model, by canonical name
+    // THE 3D MODEL'S FILE REFERENCE — the third leg's actual content (card
+    // LIB-5): a path plus a placement. Distinct from `model3d`, which is the
+    // TRIO's canonical NAME of the model; a footprint can be linked in the trio
+    // and still state no file (and the other way round). `stated()` is the test
+    // a caller must use, so "no model" is never confused with "path ''".
+    FootprintModelRef model;
     QStringList tags;
 };
 

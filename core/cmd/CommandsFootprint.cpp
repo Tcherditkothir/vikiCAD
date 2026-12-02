@@ -1,6 +1,7 @@
 #include "CommandProcessor.h"
 
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -8,10 +9,13 @@
 #include <QStringList>
 
 #include "io/NativeStore.h"
+#include "io/altium/PcbLibBlock.h"
+#include "io/altium/PcbLibIo.h"
 #include "io/altium/PcbLibWriter.h"
 #include "io/kicad/KicadModBlock.h"
 #include "io/kicad/KicadModIo.h"
 #include "io/kicad/KicadModWriter.h"
+#include "pcb/Footprint3d.h"
 #include "pcb/FootprintLib.h"
 #include "pcb/LayerTable.h"
 
@@ -35,6 +39,21 @@
 //                                          library (all of them when no name
 //                                          is given)
 //   EXPORTPCBLIB <folder> [name ...]       one `<NAME>.PcbLib` per footprint
+//
+//   IMPORTPCBLIB <f.PcbLib|f.IntLib> [dossier|<out.vkd>]
+//                                          the Altium library IN (card LIB-5):
+//                                          one native .vkd per footprint, and
+//                                          the embedded 3D body inflated into
+//                                          `<dossier>/3d/` so the reference
+//                                          resolves
+//
+//   FOOTPRINT3D <empreinte> [MEASURE] [JSON] [TOL <mm>]
+//                                          the 3D body of a footprint: load the
+//                                          STEP it references, place it with the
+//                                          footprint's scale/offset/rotation,
+//                                          confront its height to the declared
+//                                          one, and put a body on every board
+//                                          component whose PATTERN names it
 //
 //   IMPORTKICADMOD <f.kicad_mod> [out.vkd]  read the KiCad gateway IN: the
 //                                          footprint, its pads/lines/arcs/polygons
@@ -60,6 +79,27 @@ namespace {
 QString coord(const Vec2d& p)
 {
     return QStringLiteral("(%1,%2)").arg(p.x, 0, 'f', 3).arg(p.y, 0, 'f', 3);
+}
+
+// A footprint's name as a FILE name: a library document is `<stem>.vkd`, and a
+// name with a slash or a space in it would either leave the folder or make an
+// ambiguous file. Everything outside [A-Za-z0-9._-] becomes '_' — the same rule
+// the symbol gateway applies (io::symbolFileStem), stated here for the board
+// half so the two do not have to share a header for four lines.
+QString fileStem(const QString& name)
+{
+    QString out;
+    out.reserve(name.size());
+    for (const QChar c : name) {
+        if (c.isLetterOrNumber() || c == QLatin1Char('.') || c == QLatin1Char('_')
+            || c == QLatin1Char('-'))
+            out.append(c);
+        else
+            out.append(QLatin1Char('_'));
+    }
+    if (out.isEmpty())
+        out = QStringLiteral("footprint");
+    return out;
 }
 
 class FootprintCommand : public Command {
@@ -241,6 +281,18 @@ public:
                 // library adds to the repository.
                 o.insert(QStringLiteral("symbol"), e.symbol);
                 o.insert(QStringLiteral("model3d"), e.model3d);
+                // THE 3D MODEL'S FILE REFERENCE (card LIB-5). `model` is null
+                // when the footprint states none — which is the common case and
+                // must be readable as such, not as an empty object — and
+                // `model_present` says whether the file it names is on disk.
+                QString resolved;
+                const bool resolves = pcb::resolveFootprintModel(e, resolved, nullptr);
+                o.insert(QStringLiteral("model"),
+                         e.model.stated() ? pcb::footprintModelMeta(e.model)
+                                          : QJsonValue(QJsonValue::Null));
+                o.insert(QStringLiteral("model_resolved"), resolves ? resolved : QString());
+                o.insert(QStringLiteral("model_present"),
+                         resolves && QFileInfo::exists(resolved));
                 QJsonArray tags;
                 for (const QString& t : e.tags)
                     tags.append(t);
@@ -719,6 +771,465 @@ public:
     }
 };
 
+// ---------------------------------------------------------------------------
+// IMPORTPCBLIB — THE ALTIUM FOOTPRINT LIBRARY IN, and the 3D body with it.
+//
+// The pair LIB-3 opened (native → .PcbLib) had no way back for a footprint
+// LIBRARY: the only Altium entry was the ECO's one-off pour. This is the twin of
+// IMPORTSCHLIB for the board half — one native `.vkd` per footprint, written into
+// a folder and RE-READ before the command says it worked.
+//
+// AND THE 3D BODY TRAVELS (card LIB-5). Altium states a model as a NAME plus a
+// placement and, when the body came with the library, a zlib STEP stream beside
+// the model table. A native block can hold a REFERENCE, not a vendor binary, so
+// the body is written where the reference can point — `<folder>/3d/<footprint>_
+// <model>` — inflated from the stream, or copied from beside the source library
+// when the record states an external model. A model this import cannot put on
+// disk is NAMED; a path that resolves to nothing is never written in silence.
+class ImportPcbLibCommand : public Command {
+public:
+    const char* name() const override { return "IMPORTPCBLIB"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("Altium footprint library (.PcbLib or .IntLib), then "
+                                         "optionally the folder to write native .vkd documents "
+                                         "into:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QStringList parts;
+        if (v.kind == InputValue::Kind::Text)
+            parts = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+        if (parts.isEmpty()) {
+            ctx.info(QStringLiteral("IMPORTPCBLIB: no file — IMPORTPCBLIB <f.PcbLib|f.IntLib> "
+                                    "[dossier|<out.vkd>]"));
+            return Step::cancelled();
+        }
+        const QString file = parts.takeFirst();
+        const QString out = parts.isEmpty() ? QString() : parts.takeFirst();
+        // A folder is what a library is; a .vkd name means "the first footprint
+        // only", the same convenience IMPORTSCHLIB offers for a symbol.
+        const bool singleFile = out.endsWith(QLatin1String(".vkd"), Qt::CaseInsensitive);
+
+        const PcbLibLibrary lib = readPcbLib(file);
+        if (!lib.ok) {
+            ctx.info(QStringLiteral("IMPORTPCBLIB: REFUSED — %1").arg(lib.error));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("IMPORTPCBLIB: %1 — %2 footprint(s), %3 pad(s), %4 model(s), "
+                                "%5 inflated stream(s)")
+                     .arg(file)
+                     .arg(lib.footprints.size())
+                     .arg(lib.stats.pads)
+                     .arg(lib.stats.models)
+                     .arg(lib.stats.inflatedStreams));
+        for (const QString& w : lib.warnings)
+            ctx.info(QStringLiteral("  warning: %1").arg(w));
+
+        if (out.isEmpty()) {
+            // Report only: what the library STATES, model reference included —
+            // the answer to "does this file carry a body?".
+            for (const PcbLibFootprint& fp : lib.footprints) {
+                ctx.info(QStringLiteral("  %1: %2 pad(s), %3 track(s), %4 model(s)")
+                             .arg(fp.name)
+                             .arg(fp.padCount())
+                             .arg(fp.tracks.size())
+                             .arg(fp.models.size()));
+                for (const PcbLibModel& m : fp.models)
+                    ctx.info(QStringLiteral("    model '%1' %2 — id %3, rot %4/%5/%6 deg, dz %7 mm, "
+                                            "offset %8,%9 mm, %10 byte(s)%11")
+                                 .arg(m.name)
+                                 .arg(m.embedded ? QStringLiteral("EMBEDDED in the library")
+                                                 : QStringLiteral("external reference"))
+                                 .arg(m.id)
+                                 .arg(m.rotX, 0, 'f', 2)
+                                 .arg(m.rotY, 0, 'f', 2)
+                                 .arg(m.rotZ, 0, 'f', 2)
+                                 .arg(m.dz, 0, 'f', 3)
+                                 .arg(m.offset2d.x, 0, 'f', 3)
+                                 .arg(m.offset2d.y, 0, 'f', 3)
+                                 .arg(m.streamBytes)
+                                 .arg(m.streamCompressed ? QStringLiteral(" (zlib)")
+                                                         : QString()));
+            }
+            ctx.info(QStringLiteral("IMPORTPCBLIB: no destination — nothing was written"));
+            return Step::done();
+        }
+
+        const QString folder = singleFile ? QFileInfo(out).absolutePath() : out;
+        if (!QDir().mkpath(folder)) {
+            ctx.info(QStringLiteral("IMPORTPCBLIB: cannot create the folder %1").arg(folder));
+            return Step::cancelled();
+        }
+        const QString modelsFolder = QDir(folder).filePath(QStringLiteral("3d"));
+
+        int written = 0;
+        for (const PcbLibFootprint& fp : lib.footprints) {
+            if (singleFile && written > 0) {
+                ctx.info(QStringLiteral("IMPORTPCBLIB: one .vkd holds one footprint — name a "
+                                        "folder to write the %1 footprints of this library")
+                             .arg(lib.footprints.size()));
+                return Step::cancelled();
+            }
+            BlockDef block;
+            const PcbLibBlockResult built = buildPcbLibBlock(fp, block);
+            for (const QString& note : built.notes)
+                ctx.info(QStringLiteral("  %1: note: %2").arg(fp.name, note));
+            if (!built.ok) {
+                ctx.info(QStringLiteral("IMPORTPCBLIB: REFUSED — %1").arg(built.error));
+                return Step::cancelled();
+            }
+
+            // ------------------------------------------------ the 3D body
+            QString modelRef;      // what the .vkd will state
+            bool modelOnDisk = false;
+            if (!fp.models.empty()) {
+                const PcbLibModel& m = fp.models.front();
+                const QString leaf = fileStem(fp.name + QLatin1Char('_')
+                                             + QFileInfo(m.name).fileName());
+                QByteArray bytes;
+                QString bodyError;
+                if (!m.body.isEmpty()) {
+                    if (!inflatePcbLibModelBody(m, bytes, &bodyError)) {
+                        ctx.info(QStringLiteral("IMPORTPCBLIB: REFUSED — %1").arg(bodyError));
+                        return Step::cancelled();
+                    }
+                } else {
+                    // Not embedded: the body, if it exists, sits BESIDE the
+                    // source library (how UltraLibrarian ships a .STEP next to an
+                    // .IntLib). Copying it makes the reference resolvable; not
+                    // finding it is NAMED, not papered over.
+                    const QString beside =
+                        QFileInfo(file).absoluteDir().filePath(QFileInfo(m.name).fileName());
+                    QFile source(beside);
+                    if (QFileInfo::exists(beside) && source.open(QIODevice::ReadOnly))
+                        bytes = source.readAll();
+                }
+                if (!bytes.isEmpty()) {
+                    if (!QDir().mkpath(modelsFolder)) {
+                        ctx.info(QStringLiteral("IMPORTPCBLIB: cannot create the folder %1")
+                                     .arg(modelsFolder));
+                        return Step::cancelled();
+                    }
+                    const QString target = QDir(modelsFolder).filePath(leaf);
+                    QFile outFile(target);
+                    if (!outFile.open(QIODevice::WriteOnly)) {
+                        ctx.info(QStringLiteral("IMPORTPCBLIB: cannot write %1").arg(target));
+                        return Step::cancelled();
+                    }
+                    outFile.write(bytes);
+                    outFile.close();
+                    modelRef = QStringLiteral("3d/%1").arg(leaf);
+                    modelOnDisk = true;
+                    ctx.info(QStringLiteral("  %1: 3D body '%2' -> %3 (%4 byte(s))")
+                                 .arg(fp.name, m.name, modelRef)
+                                 .arg(bytes.size()));
+                } else {
+                    modelRef = m.name;
+                    ctx.info(QStringLiteral("  %1: 3D model '%2' is a reference by NAME and no "
+                                            "body travelled with the library — the .vkd states "
+                                            "it, and it resolves only once that file sits beside "
+                                            "the document")
+                                 .arg(fp.name, m.name));
+                }
+                QJsonObject bag = block.meta.value(QLatin1String(pcb::kBlockMetaKey)).toObject();
+                pcb::FootprintModelRef ref;
+                pcb::footprintModelFromMeta(bag, ref);
+                ref.path = modelRef;
+                ref.embedded = modelOnDisk;
+                bag[QStringLiteral("model")] = pcb::footprintModelMeta(ref);
+                block.meta[QString::fromLatin1(pcb::kBlockMetaKey)] = bag;
+            }
+
+            // ------------------------------------------------ the document
+            const QString outPath = QDir(folder).filePath(fileStem(fp.name) + QStringLiteral(".vkd"));
+            Document doc;
+            BlockDef* def = doc.createBlock(block.name, block.basePoint);
+            def->entities = std::move(block.entities);
+            def->meta = block.meta;
+            QString saveError;
+            if (!NativeStore::save(doc, outPath, saveError)) {
+                ctx.info(QStringLiteral("IMPORTPCBLIB: cannot write %1: %2").arg(outPath, saveError));
+                return Step::cancelled();
+            }
+            // Re-read BEFORE saying it worked: the pads and the model reference
+            // are what the pour and FOOTPRINT3D will read.
+            std::unique_ptr<Document> back = NativeStore::load(outPath, saveError);
+            const BlockDef* reread = back ? back->blockByName(fp.name) : nullptr;
+            if (!reread) {
+                ctx.info(QStringLiteral("IMPORTPCBLIB: %1 does not read back with a block '%2' (%3)")
+                             .arg(outPath, fp.name, saveError));
+                return Step::cancelled();
+            }
+            const std::vector<pcb::FootprintPad> padsBack = pcb::readBlockPads(*reread);
+            if (int(padsBack.size()) != fp.padCount()) {
+                ctx.info(QStringLiteral("IMPORTPCBLIB: %1 reads back %2 pad(s) where the library "
+                                        "states %3")
+                             .arg(outPath)
+                             .arg(padsBack.size())
+                             .arg(fp.padCount()));
+                return Step::cancelled();
+            }
+            pcb::FootprintEntry check;
+            QString metaError;
+            const bool metaOk = pcb::footprintMeta(reread->meta, check, &metaError);
+            if (!modelRef.isEmpty()
+                && (!metaOk || check.model.path != modelRef || check.model.embedded != modelOnDisk)) {
+                ctx.info(QStringLiteral("IMPORTPCBLIB: %1 does not carry the 3D reference back "
+                                        "(stated '%2', read '%3'%4)")
+                             .arg(outPath, modelRef, check.model.path)
+                             .arg(metaOk ? QString() : QStringLiteral("; %1").arg(metaError)));
+                return Step::cancelled();
+            }
+            ctx.info(QStringLiteral("  %1: %2 entity/ies, %3 pad(s) — re-read identical%4")
+                         .arg(QFileInfo(outPath).fileName())
+                         .arg(reread->entities.size())
+                         .arg(padsBack.size())
+                         .arg(modelRef.isEmpty()
+                                  ? QString()
+                                  : QStringLiteral(", 3D reference '%1'").arg(modelRef)));
+            ++written;
+        }
+        ctx.info(QStringLiteral("IMPORTPCBLIB: %1 footprint(s) written to %2")
+                     .arg(written)
+                     .arg(folder));
+        return Step::done();
+    }
+};
+
+// ---------------------------------------------------------------------------
+// FOOTPRINT3D — THE 3D BODY OF A FOOTPRINT, loaded, measured and placed.
+//
+//   FOOTPRINT3D <empreinte>              load, measure, place on this board
+//   FOOTPRINT3D <empreinte> MEASURE      the same load and measure, document untouched
+//   FOOTPRINT3D <empreinte> TOL <mm>     the height tolerance the verdict uses
+//   FOOTPRINT3D <empreinte> JSON         the machine twin of the lines above
+//
+// The model is read where its reference says (a `.vkd`'s own folder), placed with
+// the footprint's scale/offset/rotation, and — when the open document carries a
+// Components6 row whose PATTERN names this footprint — one body solid per model
+// solid at that component's origin and rotation. Placing TWICE replaces: the
+// `pcb.body3d` solids of the same component go first, inside one transaction, so
+// one UNDO takes the whole operation back.
+class Footprint3dCommand : public Command {
+public:
+    const char* name() const override { return "FOOTPRINT3D"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("Footprint name (FOOTLIB lists them), then MEASURE "
+                                         "[JSON] [TOL <mm>]:"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QStringList args;
+        if (v.kind == InputValue::Kind::Text)
+            args = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        QString name;
+        bool measureOnly = false;
+        bool json = false;
+        double tolerance = pcb::kModelHeightToleranceMm;
+        for (int i = 0; i < args.size(); ++i) {
+            const QString& a = args[i];
+            if (a.compare(QLatin1String("JSON"), Qt::CaseInsensitive) == 0) {
+                json = true;
+            } else if (a.compare(QLatin1String("MEASURE"), Qt::CaseInsensitive) == 0) {
+                measureOnly = true;
+            } else if (a.compare(QLatin1String("TOL"), Qt::CaseInsensitive) == 0 && i + 1 < args.size()) {
+                bool ok = false;
+                const double t = args[++i].toDouble(&ok);
+                if (!ok || t < 0.0) {
+                    ctx.info(QStringLiteral("FOOTPRINT3D: TOL takes a millimetre value (got '%1')")
+                                 .arg(args[i]));
+                    return Step::cancelled();
+                }
+                tolerance = t;
+            } else if (name.isEmpty()) {
+                name = a;
+            } else {
+                ctx.info(QStringLiteral("FOOTPRINT3D: unexpected '%1' — FOOTPRINT3D <empreinte> "
+                                        "[MEASURE] [JSON] [TOL <mm>]").arg(a));
+                return Step::cancelled();
+            }
+        }
+        if (name.isEmpty()) {
+            ctx.info(QStringLiteral("FOOTPRINT3D: no footprint name — FOOTPRINT3D <empreinte> "
+                                    "[MEASURE] [JSON] [TOL <mm>]"));
+            return Step::cancelled();
+        }
+
+        const pcb::FootprintLibrary lib = pcb::scanFootprintLibrary();
+        const pcb::FootprintEntry* entry = pcb::findFootprint(lib, name);
+        if (!entry) {
+            ctx.info(QStringLiteral("FOOTPRINT3D: no footprint '%1' (%2 footprints in the "
+                                    "library)").arg(name).arg(lib.entries.size()));
+            return Step::cancelled();
+        }
+        const pcb::FootprintDefinition def = pcb::loadFootprint(*entry);
+        if (!def.ok) {
+            ctx.info(QStringLiteral("FOOTPRINT3D: %1").arg(def.error));
+            return Step::cancelled();
+        }
+
+        const pcb::FootprintModelReport r =
+            pcb::loadFootprintModel(measureOnly ? nullptr : &ctx.doc(), *entry, tolerance);
+
+        const auto boxJson = [](const pcb::FootprintModelBox& b) {
+            QJsonObject o;
+            o.insert(QStringLiteral("valid"), b.valid);
+            o.insert(QStringLiteral("x"), QJsonArray{b.xMin, b.xMax});
+            o.insert(QStringLiteral("y"), QJsonArray{b.yMin, b.yMax});
+            o.insert(QStringLiteral("z"), QJsonArray{b.zMin, b.zMax});
+            o.insert(QStringLiteral("w"), b.width());
+            o.insert(QStringLiteral("d"), b.depth());
+            o.insert(QStringLiteral("h"), b.height());
+            return o;
+        };
+
+        if (!r.stated) {
+            // NO MODEL IS AN ANSWER, not a failure (card LIB-5, deliverable 5).
+            ctx.info(QStringLiteral("FOOTPRINT3D %1: no model — %2").arg(entry->name, r.error));
+            if (json) {
+                QJsonObject o;
+                o.insert(QStringLiteral("command"), QStringLiteral("FOOTPRINT3D"));
+                o.insert(QStringLiteral("footprint"), entry->name);
+                o.insert(QStringLiteral("stated"), false);
+                o.insert(QStringLiteral("ok"), false);
+                o.insert(QStringLiteral("placed"), false);
+                o.insert(QStringLiteral("error"), r.error);
+                ctx.info(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+            }
+            return Step::done();
+        }
+        if (!r.ok) {
+            ctx.info(QStringLiteral("FOOTPRINT3D %1: REFUSED — %2").arg(entry->name, r.error));
+            if (json) {
+                QJsonObject o;
+                o.insert(QStringLiteral("command"), QStringLiteral("FOOTPRINT3D"));
+                o.insert(QStringLiteral("footprint"), entry->name);
+                o.insert(QStringLiteral("stated"), true);
+                o.insert(QStringLiteral("ok"), false);
+                o.insert(QStringLiteral("path"), r.path);
+                o.insert(QStringLiteral("resolved"), r.resolvedPath);
+                o.insert(QStringLiteral("error"), r.error);
+                ctx.info(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+            }
+            return Step::cancelled();
+        }
+
+        // ------------------------------------------------------------ lines
+        ctx.info(QStringLiteral("FOOTPRINT3D %1: model '%2' (%3) — %4 byte(s), %5 solid(s)")
+                     .arg(entry->name)
+                     .arg(r.path)
+                     .arg(entry->model.source.isEmpty() ? QStringLiteral("source unstated")
+                                                        : entry->model.source)
+                     .arg(r.bytes)
+                     .arg(r.solids));
+        ctx.info(QStringLiteral("  resolved %1").arg(r.resolvedPath));
+        ctx.info(QStringLiteral("  bbox (footprint frame) x[%1,%2] y[%3,%4] z[%5,%6] = %7 x %8 x %9 mm")
+                     .arg(r.modelBox.xMin, 0, 'f', 3)
+                     .arg(r.modelBox.xMax, 0, 'f', 3)
+                     .arg(r.modelBox.yMin, 0, 'f', 3)
+                     .arg(r.modelBox.yMax, 0, 'f', 3)
+                     .arg(r.modelBox.zMin, 0, 'f', 3)
+                     .arg(r.modelBox.zMax, 0, 'f', 3)
+                     .arg(r.modelBox.width(), 0, 'f', 3)
+                     .arg(r.modelBox.depth(), 0, 'f', 3)
+                     .arg(r.modelBox.height(), 0, 'f', 3));
+        if (r.statedHeightMm > 0.0)
+            ctx.info(QStringLiteral("  height: declared %1 mm, model %2 mm, delta %3 mm "
+                                    "(tolerance %4 mm) — %5")
+                         .arg(r.statedHeightMm, 0, 'f', 3)
+                         .arg(r.modelHeightMm, 0, 'f', 3)
+                         .arg(r.heightDeltaMm, 0, 'f', 3)
+                         .arg(r.toleranceMm, 0, 'f', 3)
+                         .arg(r.heightAgrees ? QStringLiteral("within tolerance")
+                                             : QStringLiteral("BEYOND tolerance (signalled)")));
+        else
+            ctx.info(QStringLiteral("  height: the footprint declares none — the model measures "
+                                    "%1 mm and there is nothing to confront it to")
+                         .arg(r.modelHeightMm, 0, 'f', 3));
+        for (const pcb::FootprintBodyPlacement& p : r.placements)
+            ctx.info(QStringLiteral("  placed %1 at (%2,%3) rot %4 deg layer %5 — %6 solid(s), "
+                                    "world bbox %7 x %8 x %9 mm")
+                         .arg(p.designator)
+                         .arg(p.origin.x, 0, 'f', 3)
+                         .arg(p.origin.y, 0, 'f', 3)
+                         .arg(p.rotationDeg, 0, 'f', 2)
+                         .arg(p.altiumLayer)
+                         .arg(p.solids)
+                         .arg(p.worldBox.width(), 0, 'f', 3)
+                         .arg(p.worldBox.depth(), 0, 'f', 3)
+                         .arg(p.worldBox.height(), 0, 'f', 3));
+        if (r.placed)
+            ctx.info(QStringLiteral("  %1 body solid(s) written for %2 component(s), %3 replaced — "
+                                    "one UNDO takes the whole placement back")
+                         .arg(r.entitiesAdded)
+                         .arg(r.placements.size())
+                         .arg(r.entitiesRemoved));
+        else if (measureOnly)
+            ctx.info(QStringLiteral("  MEASURE: the document was not touched"));
+        for (const QString& w : r.warnings)
+            ctx.info(QStringLiteral("  note: %1").arg(w));
+
+        // ------------------------------------------------------------- json
+        if (json) {
+            QJsonObject o;
+            o.insert(QStringLiteral("command"), QStringLiteral("FOOTPRINT3D"));
+            o.insert(QStringLiteral("footprint"), entry->name);
+            o.insert(QStringLiteral("units"), QStringLiteral("mm"));
+            o.insert(QStringLiteral("stated"), true);
+            o.insert(QStringLiteral("ok"), true);
+            o.insert(QStringLiteral("path"), r.path);
+            o.insert(QStringLiteral("resolved"), r.resolvedPath);
+            o.insert(QStringLiteral("bytes"), double(r.bytes));
+            o.insert(QStringLiteral("solids"), r.solids);
+            o.insert(QStringLiteral("box"), boxJson(r.modelBox));
+            o.insert(QStringLiteral("height"),
+                     QJsonObject{{QStringLiteral("stated_mm"), r.statedHeightMm},
+                                 {QStringLiteral("model_mm"), r.modelHeightMm},
+                                 {QStringLiteral("delta_mm"), r.heightDeltaMm},
+                                 {QStringLiteral("tolerance_mm"), r.toleranceMm},
+                                 {QStringLiteral("agrees"), r.heightAgrees}});
+            o.insert(QStringLiteral("placed"), r.placed);
+            o.insert(QStringLiteral("entities_added"), r.entitiesAdded);
+            o.insert(QStringLiteral("entities_removed"), r.entitiesRemoved);
+            QJsonArray places;
+            for (const pcb::FootprintBodyPlacement& p : r.placements) {
+                places.append(QJsonObject{
+                    {QStringLiteral("designator"), p.designator},
+                    {QStringLiteral("origin"), QJsonArray{p.origin.x, p.origin.y}},
+                    {QStringLiteral("rotation"), p.rotationDeg},
+                    {QStringLiteral("layer"), p.altiumLayer},
+                    {QStringLiteral("solids"), p.solids},
+                    {QStringLiteral("box"), boxJson(p.worldBox)},
+                });
+            }
+            o.insert(QStringLiteral("placements"), places);
+            QJsonArray warnings;
+            for (const QString& w : r.warnings)
+                warnings.append(w);
+            o.insert(QStringLiteral("warnings"), warnings);
+            ctx.info(QString::fromUtf8(QJsonDocument(o).toJson(QJsonDocument::Compact)));
+        }
+        return Step::done();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> makeFp()
 {
@@ -734,6 +1245,8 @@ void registerFootprintCommands(CommandProcessor& p)
     p.registerCommand(&makeFp<ExportPcbLibCommand>);
     p.registerCommand(&makeFp<ImportKicadModCommand>);
     p.registerCommand(&makeFp<ExportKicadModCommand>);
+    p.registerCommand(&makeFp<ImportPcbLibCommand>);
+    p.registerCommand(&makeFp<Footprint3dCommand>);
 }
 
 } // namespace viki

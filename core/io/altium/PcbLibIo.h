@@ -285,6 +285,14 @@ QString pcbLibFootprintDigest(const PcbLibFootprint& fp);
 // two hashes that differ.
 QStringList pcbLibFootprintDigestLines(const PcbLibFootprint& fp);
 
+// The 3D body's BYTES, decompressed. A `.PcbLib` keeps an embedded body as a
+// zlib stream (`PcbLibModel::body` with `streamCompressed`); everything that
+// wants a STEP file on disk — the native import, a test — needs the inflated
+// bytes, and doing it here keeps the zlib framing in ONE file. A stream that is
+// not compressed is returned as it is. False with a named reason when the zlib
+// stream is broken: a truncated STEP is worse than no STEP.
+bool inflatePcbLibModelBody(const PcbLibModel& model, QByteArray& out, QString* error);
+
 // Reads a .PcbLib, or an .IntLib (the zlib-compressed PCB libraries it holds).
 // A file that is neither is refused with a named reason.
 PcbLibLibrary readPcbLib(const QString& path);

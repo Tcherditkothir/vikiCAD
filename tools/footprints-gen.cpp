@@ -246,6 +246,16 @@ bool entryFromFile(const QString& path, const QString& blockName, QJsonObject& e
             {QStringLiteral("layer"), p.layer},
         });
     }
+    // LIB-5: is the 3D file the footprint names actually beside its document?
+    // (The reference is relative to the .vkd, exactly as a block reads it.)
+    bool modelPresent = false;
+    if (fp.model.stated()) {
+        pcb::FootprintEntry withFile = fp;
+        withFile.file = path;
+        QString resolved;
+        modelPresent = pcb::resolveFootprintModel(withFile, resolved, nullptr)
+                    && QFileInfo::exists(resolved);
+    }
     entry = QJsonObject{
         {QStringLiteral("name"), fp.name},
         {QStringLiteral("file"), QFileInfo(path).fileName()},
@@ -258,6 +268,12 @@ bool entryFromFile(const QString& path, const QString& blockName, QJsonObject& e
         {QStringLiteral("reference_layer"), fp.referenceLayer},
         {QStringLiteral("symbol"), fp.symbol},
         {QStringLiteral("model3d"), fp.model3d},
+        // LIB-5: the 3D FILE reference (path + placement), the same shape the
+        // .vkd carries, plus the two facts a consumer asks first — is it
+        // stated, and is the file it names on disk.
+        {QStringLiteral("model"), fp.model.stated() ? pcb::footprintModelMeta(fp.model)
+                                                    : QJsonValue(QJsonValue::Null)},
+        {QStringLiteral("model_present"), modelPresent},
         {QStringLiteral("tags"), tags},
         {QStringLiteral("pads"), padArr},
     };

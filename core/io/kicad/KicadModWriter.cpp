@@ -423,6 +423,23 @@ KicadModBlockExport kicadModFootprintFromBlock(const BlockDef& block)
         fp.heightMm = meta.heightMm;
         fp.descr = meta.description;
         fp.layer = meta.referenceLayer == 32 ? 32 : 1;
+        // THE 3D REFERENCE back out (card LIB-5): KiCad states a path plus a
+        // placement, so the native reference is written exactly as it is — no
+        // file name reduction here, unlike Altium (which has no path field).
+        if (meta.model.stated()) {
+            KicadModModel m;
+            m.path = meta.model.path;
+            m.scaleX = meta.model.scaleX;
+            m.scaleY = meta.model.scaleY;
+            m.scaleZ = meta.model.scaleZ;
+            m.offsetX = meta.model.offsetX;
+            m.offsetY = meta.model.offsetY;
+            m.offsetZ = meta.model.offsetZ;
+            m.rotateX = meta.model.rotateX;
+            m.rotateY = meta.model.rotateY;
+            m.rotateZ = meta.model.rotateZ;
+            fp.models.push_back(m);
+        }
     } else {
         fp.layer = 1;
         res.notes << QStringLiteral("the block states no footprint metadata (%1): layer F.Cu, "

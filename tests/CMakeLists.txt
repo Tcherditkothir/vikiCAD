@@ -78,6 +78,7 @@ add_executable(vikicad-tests
     test_pcbdoc_write.cpp
     test_pcblib.cpp
     test_kicadmod.cpp
+    test_footprint3d.cpp
     test_schlib.cpp
     test_pcb_netlist.cpp
     test_pcb_netindex.cpp

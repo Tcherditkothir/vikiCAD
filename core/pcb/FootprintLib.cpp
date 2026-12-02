@@ -144,9 +144,136 @@ bool footprintMeta(const QJsonObject& blockMeta, FootprintEntry& out, QString* e
         out.courtyardW = c.toObject().value(QStringLiteral("w")).toDouble();
         out.courtyardH = c.toObject().value(QStringLiteral("h")).toDouble();
     }
+    // The 3D model is OPTIONAL: a bag that states none reads as "no model", not
+    // as an error (most libraries have none, and a footprint without a body is
+    // a usable footprint).
+    out.model = FootprintModelRef{};
+    footprintModelFromMeta(o, out.model);
     for (const QJsonValue& t : o.value(QStringLiteral("tags")).toArray())
         out.tags << t.toString();
     return true;
+}
+
+// ------------------------------------------------------------- the 3D model
+
+QJsonObject footprintModelMeta(const FootprintModelRef& m)
+{
+    QJsonObject o;
+    o.insert(QStringLiteral("path"), m.path);
+    o.insert(QStringLiteral("scale"), QJsonArray{m.scaleX, m.scaleY, m.scaleZ});
+    o.insert(QStringLiteral("offset"), QJsonArray{m.offsetX, m.offsetY, m.offsetZ});
+    o.insert(QStringLiteral("rotation"), QJsonArray{m.rotateX, m.rotateY, m.rotateZ});
+    o.insert(QStringLiteral("rotation2d"), m.rotate2d);
+    o.insert(QStringLiteral("model_type"), m.modelType);
+    o.insert(QStringLiteral("checksum"), double(m.checksum));
+    o.insert(QStringLiteral("source"), m.source);
+    o.insert(QStringLiteral("id"), m.id);
+    o.insert(QStringLiteral("embedded"), m.embedded);
+    return o;
+}
+
+namespace {
+
+// One xyz triple out of the bag, with the defaults the format states: scale 1,
+// offset 0, rotation 0. A short array keeps whatever components it names.
+void readTriple(const QJsonObject& o, const char* key, double& x, double& y, double& z,
+                double dx, double dy, double dz)
+{
+    x = dx;
+    y = dy;
+    z = dz;
+    const QJsonArray a = o.value(QLatin1String(key)).toArray();
+    if (a.size() > 0 && a.at(0).isDouble())
+        x = a.at(0).toDouble();
+    if (a.size() > 1 && a.at(1).isDouble())
+        y = a.at(1).toDouble();
+    if (a.size() > 2 && a.at(2).isDouble())
+        z = a.at(2).toDouble();
+}
+
+} // namespace
+
+bool footprintModelFromMeta(const QJsonObject& footprintBag, FootprintModelRef& out)
+{
+    const QJsonValue v = footprintBag.value(QStringLiteral("model"));
+    if (!v.isObject())
+        return false;
+    const QJsonObject o = v.toObject();
+    FootprintModelRef m;
+    m.path = o.value(QStringLiteral("path")).toString();
+    readTriple(o, "scale", m.scaleX, m.scaleY, m.scaleZ, 1.0, 1.0, 1.0);
+    readTriple(o, "offset", m.offsetX, m.offsetY, m.offsetZ, 0.0, 0.0, 0.0);
+    readTriple(o, "rotation", m.rotateX, m.rotateY, m.rotateZ, 0.0, 0.0, 0.0);
+    m.rotate2d = o.value(QStringLiteral("rotation2d")).toDouble(0.0);
+    m.modelType = o.value(QStringLiteral("model_type")).toInt(0);
+    m.checksum = quint32(o.value(QStringLiteral("checksum")).toDouble(0.0));
+    m.source = o.value(QStringLiteral("source")).toString();
+    m.id = o.value(QStringLiteral("id")).toString();
+    m.embedded = o.value(QStringLiteral("embedded")).toBool(false);
+    out = m;
+    return m.stated();
+}
+
+bool resolveFootprintModel(const FootprintEntry& entry, QString& out, QString* error)
+{
+    out.clear();
+    if (!entry.model.stated()) {
+        if (error)
+            *error = QStringLiteral("footprint '%1' states no 3D model").arg(entry.name);
+        return false;
+    }
+    const QString path = entry.model.path.trimmed();
+    // KiCad writes `${KICAD9_3DMODEL_DIR}/…` and `${KIPRJMOD}/…`. This build has
+    // no such search paths, and expanding one to a guess would point at a file
+    // that is not the model: refuse by name instead.
+    if (path.contains(QLatin1String("${"))) {
+        if (error)
+            *error = QStringLiteral("the model path '%1' states a variable, and this build "
+                                    "resolves no variable path").arg(path);
+        return false;
+    }
+    if (QFileInfo(path).isAbsolute()) {
+        out = QDir::cleanPath(path);
+        return true;
+    }
+    if (entry.file.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("footprint '%1' names the model '%2' but has no file of its "
+                                    "own to resolve it against").arg(entry.name, path);
+        return false;
+    }
+    out = QDir::cleanPath(QFileInfo(entry.file).absoluteDir().filePath(path));
+    return true;
+}
+
+QString footprintModelText(const FootprintEntry& entry)
+{
+    if (!entry.model.stated())
+        return QStringLiteral("model3d: none (this footprint states no 3D reference)");
+    const FootprintModelRef& m = entry.model;
+    QString target;
+    QString why;
+    const bool resolved = resolveFootprintModel(entry, target, &why);
+    const bool present = resolved && QFileInfo::exists(target);
+    if (!resolved)
+        target = QStringLiteral("(%1)").arg(why);
+    else if (!present)
+        target = QStringLiteral("%1 (file MISSING)").arg(target);
+    return QStringLiteral("model3d: %1 — %2, offset %3,%4,%5 mm, rot %6/%7/%8 deg, scale "
+                          "%9/%10/%11%12 — file: %13")
+        .arg(m.path.isEmpty() ? QStringLiteral("(unnamed)") : m.path,
+             m.source.isEmpty() ? QStringLiteral("source unstated") : m.source)
+        .arg(m.offsetX, 0, 'f', 3)
+        .arg(m.offsetY, 0, 'f', 3)
+        .arg(m.offsetZ, 0, 'f', 3)
+        .arg(m.rotateX, 0, 'f', 2)
+        .arg(m.rotateY, 0, 'f', 2)
+        .arg(m.rotateZ, 0, 'f', 2)
+        .arg(m.scaleX, 0, 'f', 3)
+        .arg(m.scaleY, 0, 'f', 3)
+        .arg(m.scaleZ, 0, 'f', 3)
+        .arg(m.embedded ? QStringLiteral(" · body carried with the source library") : QString())
+        .arg(target);
 }
 
 // ----------------------------------------------------------------- the pads
@@ -608,6 +735,7 @@ QString footprintListText(const FootprintLibrary& lib)
                    .arg(pads)
                    .arg(e.description, QFileInfo(e.file).fileName());
         out << QStringLiteral("  %1").arg(footprintTrioText(e));
+        out << QStringLiteral("  %1").arg(footprintModelText(e));
     }
     for (const QString& w : lib.warnings)
         out << QStringLiteral("warning: %1").arg(w);
@@ -628,6 +756,7 @@ QString footprintInfoText(const FootprintDefinition& def)
                                          : QStringLiteral("?"),
                     e.prefix.isEmpty() ? QStringLiteral("-") : e.prefix);
     out << footprintTrioText(e);
+    out << footprintModelText(e);
     out << QStringLiteral("entities=%1 pads=%2").arg(def.entities).arg(def.pads.size());
     for (const FootprintPad& p : def.pads)
         out << QStringLiteral("  pad %1 at %2 size=%3x%4 shape=%5 layer=%6 rot=%7")
