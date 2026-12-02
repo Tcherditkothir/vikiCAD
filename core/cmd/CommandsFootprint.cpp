@@ -15,9 +15,13 @@
 #include "io/kicad/KicadModBlock.h"
 #include "io/kicad/KicadModIo.h"
 #include "io/kicad/KicadModWriter.h"
+#include "pcb/ClearanceMatrix.h"
+#include "pcb/Footcheck.h"
 #include "pcb/Footprint3d.h"
 #include "pcb/FootprintLib.h"
 #include "pcb/LayerTable.h"
+#include "pcb/NetClass.h"
+#include "pcb/RuleSets.h"
 
 // LIB-1 — FOOTPRINT (pour a library footprint onto a board) and FOOTLIB (list /
 // inspect the footprint library). The exact mirror of SYMBOL / SYMBLIB
@@ -54,6 +58,20 @@
 //                                          confront its height to the declared
 //                                          one, and put a body on every board
 //                                          component whose PATTERN names it
+//
+//   FOOTCHECK [<empreinte>] [CLEARANCE <mm>] [MARGIN <mm>] [TOL <mm>]
+//                                          VALIDATE before use (card LIB-6):
+//                                          clearance between pads, drill inside
+//                                          its copper, courtyard present and
+//                                          containing every pad, pad 1 present
+//                                          once, declared height against the 3D
+//                                          body. No name = the whole library.
+//                                          The clearance is READ, never
+//                                          softened: `CLEARANCE` states it,
+//                                          else the open board's Clearance rule
+//                                          answers through the same chain
+//                                          PCBDRC uses, else the Altium default
+//                                          10 mil is quoted as such.
 //
 //   IMPORTKICADMOD <f.kicad_mod> [out.vkd]  read the KiCad gateway IN: the
 //                                          footprint, its pads/lines/arcs/polygons
@@ -1230,6 +1248,201 @@ public:
     }
 };
 
+// FOOTCHECK — VALIDATE A FOOTPRINT BEFORE IT ENTERS A BOARD (card LIB-6).
+//
+//   FOOTCHECK                     the whole library
+//   FOOTCHECK R_0603              one footprint
+//   FOOTCHECK R_0603 CLEARANCE 0.2   the clearance threshold, stated
+//   FOOTCHECK MARGIN 0.05         the annular-ring margin the drill check uses
+//   FOOTCHECK TOL 0.10            the height tolerance (FOOTPRINT3D's vocabulary)
+//
+// THE THRESHOLD IS READ, NOT SOFTENED. The clearance comes from, in order:
+//   1. `CLEARANCE <mm>` on the line — an explicit decision, quoted as such;
+//   2. the OPEN BOARD's design model, through pcb::requiredClearance — the very
+//      chain PCBDRC resolves (Clearance rule → set priority → matrix) — asked
+//      for the pair `pad`/`pad` on the footprint's reference layer. The rule
+//      that answered is quoted in every line that uses its number;
+//   3. otherwise the Altium default clearance, 10 mil (0.254 mm), quoted as a
+//      DEFAULT so nobody mistakes it for a rule this document stated.
+// A library session has no rules of its own, which is why (3) exists at all —
+// and why the sentence travels with the number.
+class FootcheckCommand : public Command {
+public:
+    const char* name() const override { return "FOOTCHECK"; }
+
+    Step start(CommandContext&) override
+    {
+        return Step::cont(InputKind::Text,
+                          QStringLiteral("FOOTCHECK [<footprint>] [CLEARANCE <mm>] [MARGIN <mm>] "
+                                         "[TOL <mm>] (blank = the whole library):"));
+    }
+
+    Step onInput(CommandContext& ctx, const InputValue& v) override
+    {
+        if (v.kind == InputValue::Kind::Cancel)
+            return Step::cancelled();
+        QStringList args;
+        if (v.kind == InputValue::Kind::Text)
+            args = v.text.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        else if (v.kind != InputValue::Kind::Finish)
+            return Step::cancelled();
+
+        QString name;
+        bool haveClearance = false;
+        double clearanceMm = 0.0;
+        QString clearanceSource;
+        double marginMm = 0.0;
+        double toleranceMm = pcb::kModelHeightToleranceMm;
+
+        for (int i = 0; i < args.size(); ++i) {
+            const QString& a = args.at(i);
+            const bool hasNext = i + 1 < args.size();
+            const auto millimetres = [&](const QString& token, double& out) {
+                bool ok = false;
+                const double mm = token.toDouble(&ok);
+                if (!ok || mm < 0.0)
+                    return false;
+                out = mm;
+                return true;
+            };
+            if (a.compare(QLatin1String("CLEARANCE"), Qt::CaseInsensitive) == 0) {
+                if (!hasNext || !millimetres(args.at(i + 1), clearanceMm)) {
+                    ctx.info(QStringLiteral("FOOTCHECK: CLEARANCE takes a millimetre value (got '%1')")
+                                 .arg(hasNext ? args.at(i + 1) : QString()));
+                    return Step::cancelled();
+                }
+                ++i;
+                haveClearance = true;
+                clearanceSource = QStringLiteral("CLEARANCE %1 mm from the command line")
+                                      .arg(clearanceMm, 0, 'f', 4);
+            } else if (a.compare(QLatin1String("MARGIN"), Qt::CaseInsensitive) == 0) {
+                if (!hasNext || !millimetres(args.at(i + 1), marginMm)) {
+                    ctx.info(QStringLiteral("FOOTCHECK: MARGIN takes a millimetre value (got '%1')")
+                                 .arg(hasNext ? args.at(i + 1) : QString()));
+                    return Step::cancelled();
+                }
+                ++i;
+            } else if (a.compare(QLatin1String("TOL"), Qt::CaseInsensitive) == 0) {
+                if (!hasNext || !millimetres(args.at(i + 1), toleranceMm)) {
+                    ctx.info(QStringLiteral("FOOTCHECK: TOL takes a millimetre value (got '%1')")
+                                 .arg(hasNext ? args.at(i + 1) : QString()));
+                    return Step::cancelled();
+                }
+                ++i;
+            } else if (name.isEmpty()) {
+                name = a;
+            } else {
+                ctx.info(QStringLiteral("FOOTCHECK: unexpected '%1' — FOOTCHECK [<footprint>] "
+                                        "[CLEARANCE <mm>] [MARGIN <mm>] [TOL <mm>]")
+                             .arg(a));
+                return Step::cancelled();
+            }
+        }
+
+        // (2) THE BOARD'S OWN RULES, through the chain PCBDRC uses. A library
+        // has no rules of its own, so this answers only when the open document
+        // is a board that states them.
+        if (!haveClearance) {
+            const QJsonObject design = ctx.doc().pcbDesign();
+            if (!design.isEmpty()) {
+                pcb::NetClassSet classes;
+                pcb::RuleLibrary rules;
+                pcb::ClearanceMatrix matrix;
+                pcb::pcbDesignFromJson(design, classes, rules, matrix);
+                const int layer = 1;
+                const pcb::ClearanceRequirement req = pcb::requiredClearance(
+                    classes, rules, matrix, QStringLiteral("FOOTCHECK.1"), QStringLiteral("pad"),
+                    QStringLiteral("FOOTCHECK.2"), QStringLiteral("pad"), layer);
+                if (req.answered) {
+                    haveClearance = true;
+                    clearanceMm = req.mm;
+                    // The threshold is printed ONCE by the checker, with four
+                    // decimals; the source states only WHERE it came from, so
+                    // the same number is not quoted twice with two roundings.
+                    if (req.rule.isEmpty())
+                        clearanceSource = QStringLiteral("from the clearance matrix (%1)")
+                                              .arg(req.pair);
+                    else if (req.ruleSet.isEmpty())
+                        clearanceSource = QStringLiteral("by rule '%1' (%2)")
+                                              .arg(req.rule, req.pair);
+                    else
+                        clearanceSource = QStringLiteral("by rule '%1' of set '%2' (%3)")
+                                              .arg(req.rule, req.ruleSet, req.pair);
+                }
+            }
+        }
+        // (3) The written default, quoted as a default.
+        if (!haveClearance) {
+            haveClearance = true;
+            clearanceMm = 0.254;
+            clearanceSource = QStringLiteral(
+                "no Clearance rule in this session: the Altium default 10 mil");
+        }
+
+        pcb::FootcheckOptions options;
+        options.haveClearance = haveClearance;
+        options.clearanceMm = clearanceMm;
+        options.clearanceSource = clearanceSource;
+        options.holeMarginMm = marginMm;
+
+        const pcb::FootprintLibrary lib = pcb::scanFootprintLibrary();
+        std::vector<pcb::FootcheckReport> reports;
+
+        const auto inspect = [&](const pcb::FootprintDefinition& def) {
+            pcb::FootcheckModel model;
+            model.toleranceMm = toleranceMm;
+            if (def.ok) {
+                // The model is loaded by the module that owns the STEP reader
+                // (pcb/Footprint3d.h); the checker only receives the measurement.
+                const pcb::FootprintModelReport m =
+                    pcb::loadFootprintModel(nullptr, def.entry, toleranceMm);
+                model.path = m.path;
+                if (m.ok) {
+                    model.state = pcb::FootcheckModel::State::Measured;
+                    model.heightMm = m.modelHeightMm;
+                } else if (m.stated) {
+                    model.state = pcb::FootcheckModel::State::Failed;
+                    model.error = m.error;
+                }
+            }
+            reports.push_back(pcb::checkFootprint(def, options, model));
+        };
+
+        if (!name.isEmpty()) {
+            const pcb::FootprintEntry* e = pcb::findFootprint(lib, name);
+            if (!e) {
+                ctx.info(QStringLiteral("FOOTCHECK: no footprint '%1' (%2 footprints in the "
+                                        "library)").arg(name).arg(lib.entries.size()));
+                return Step::cancelled();
+            }
+            const pcb::FootprintDefinition def = pcb::loadFootprint(*e);
+            if (!def.ok) {
+                ctx.info(QStringLiteral("FOOTCHECK: %1").arg(def.error));
+                return Step::cancelled();
+            }
+            inspect(def);
+        } else {
+            if (lib.entries.empty()) {
+                ctx.info(QStringLiteral("FOOTCHECK: the library holds no footprint (roots: %1)")
+                             .arg(lib.roots.join(QStringLiteral(", "))));
+                return Step::cancelled();
+            }
+            for (const pcb::FootprintEntry& e : lib.entries)
+                inspect(pcb::loadFootprint(e));
+        }
+
+        for (const pcb::FootcheckReport& r : reports) {
+            for (const QString& line : pcb::footcheckToText(r).split(QLatin1Char('\n')))
+                ctx.info(line);
+        }
+        if (reports.size() > 1)
+            ctx.info(pcb::footcheckAggregateText(reports));
+        for (const QString& w : lib.warnings)
+            ctx.info(QStringLiteral("FOOTCHECK: library warning — %1").arg(w));
+        return Step::done();
+    }
+};
+
 template <typename T>
 std::unique_ptr<Command> makeFp()
 {
@@ -1247,6 +1460,7 @@ void registerFootprintCommands(CommandProcessor& p)
     p.registerCommand(&makeFp<ExportKicadModCommand>);
     p.registerCommand(&makeFp<ImportPcbLibCommand>);
     p.registerCommand(&makeFp<Footprint3dCommand>);
+    p.registerCommand(&makeFp<FootcheckCommand>);
 }
 
 } // namespace viki

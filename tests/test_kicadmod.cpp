@@ -455,6 +455,12 @@ TEST_CASE("kicad_mod: the block bridge names what the document cannot hold", "[k
             p3 = &p;
     REQUIRE(p3 != nullptr);
     CHECK(p3->layer == 74); // every copper layer, as the file states
+    // LIB-6: the DRILL is carried (pcb.hole, mm) — the tag a footprint control
+    // reads to refuse a pad narrower than its own hole.
+    CHECK(p3->holeMm == Approx(0.8).margin(1e-9));
+    for (const pcb::FootprintPad& p : pads)
+        if (p.designator != QLatin1String("3"))
+            CHECK(p.holeMm == 0.0);
 
     // A trapezoid pad has no native shape: refused, never squared.
     KicadModFootprint trap = fp;

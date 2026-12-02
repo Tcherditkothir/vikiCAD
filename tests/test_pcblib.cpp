@@ -796,6 +796,10 @@ TEST_CASE("PcbLib writer: the native block bridge exports geometry that reads ba
         CHECK(b.topSize.y == Catch::Approx(a.topSize.y).margin(tol));
         CHECK(b.shape == a.shape); // circle/oval = 1, rect = 2, octagon = 3
         CHECK(b.layer == a.layer);
+        // LIB-6: the drill survives the block, in both directions. Pad 3 is the
+        // through-hole one (0.635 mm); reading the block back must state it, and
+        // exporting the block must state it again instead of a surface pad.
+        CHECK(b.holeSize == Catch::Approx(a.holeSize).margin(tol));
     }
     // The contour, the pin-1 marker circle, the fill, the region and the text.
     REQUIRE(exported.footprint.tracks.size() == 1);

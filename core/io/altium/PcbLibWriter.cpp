@@ -811,6 +811,7 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
     int splitTracks = 0;
     int bulged = 0;
     int platedPads = 0;
+    int drilledPads = 0;
 
     for (const auto& up : block.entities) {
         const Entity& e = *up;
@@ -836,8 +837,16 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
             p.shape = altiumShapeCode(frame.shape);
             p.rotationDeg = frame.rotation * 180.0 / M_PI;
             p.layer = frame.altiumLayer > 0 ? frame.altiumLayer : layer;
-            p.plated = true; // the library's own flag for a pad; a block states no hole
-            ++platedPads;
+            // THE DRILL (card LIB-6). The block carries a pad's drill as
+            // `pcb.hole` when its source stated one; writing it back is what
+            // keeps a through-hole footprint from being exported as a surface
+            // one. A block that states no drill exports hole 0, as before.
+            p.holeSize = e.extra().value(QLatin1String(pcb::kPadHoleKey)).toDouble();
+            p.plated = true; // the library's own flag for a pad
+            if (p.holeSize > 0.0)
+                ++drilledPads;
+            else
+                ++platedPads;
             fp.pads.push_back(p);
             continue;
         }
@@ -1044,7 +1053,11 @@ PcbLibBlockExport pcbLibFootprintFromBlock(const BlockDef& block)
                                     "track per segment").arg(splitTracks);
     if (platedPads > 0)
         res.notes << QStringLiteral("%1 pad(s) are written plated with no hole (the library's flag "
-                                    "for a surface pad; a block states neither)").arg(platedPads);
+                                    "for a surface pad; the block states no drill for them)")
+                         .arg(platedPads);
+    if (drilledPads > 0)
+        res.notes << QStringLiteral("%1 pad(s) are written with the drill their block states "
+                                    "(%2)").arg(drilledPads).arg(QLatin1String(pcb::kPadHoleKey));
 
     if (fp.pads.empty() && fp.tracks.empty() && fp.arcs.empty() && fp.fills.empty()
         && fp.regions.empty() && fp.texts.empty()) {

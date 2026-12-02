@@ -1391,6 +1391,80 @@ FOOTPRINT3D SOT230P700X180-4N: model '3d/SOT230P700X180-4N_step_temp.STEP' (pcbl
   mesurée (écart 0,000) ; `kicad-cli 9.0.8` n'est pas sollicité ici (il ne lit pas de STEP) mais le
   gateway KiCad fait son fixed point d'octets avec le bloc `model` réémis.
 
+### LIB-6 — `FOOTCHECK` : valider une empreinte avant qu'elle entre dans une carte
+
+Une bibliothèque qui n'applique aucune règle à ses propres empreintes fabrique des cartes fausses en
+série : pastilles trop proches, trou plus large que la pastille, courtyard absent, pastille n°1
+manquante ou en double, hauteur déclarée que le corps 3D contredit. `FOOTCHECK` est ce **contrôle**,
+et il tourne sur une empreinte ou sur toute la bibliothèque.
+
+```sh
+FOOTCHECK                              # toute la bibliothèque, une section par empreinte
+FOOTCHECK R_0603                       # une empreinte
+FOOTCHECK R_0603 CLEARANCE 0.2         # le seuil de clearance, ÉNONCÉ
+FOOTCHECK SOT23 MARGIN 0.05            # la marge d'anneau que le contrôle perçage exige
+FOOTCHECK U1 TOL 0.10                  # la tolérance de hauteur (vocabulaire de FOOTPRINT3D)
+```
+
+```
+$ vikicad-cli new --exec "FOOTCHECK R_0603"
+FOOTCHECK R_0603 — 2 pad(s), 5 check(s): 3 passed, 0 failed, 2 not judged — ACCEPTED (2 check(s) not judged)
+  clearance pass 1 pair(s) measured, smallest 0.850 mm between pads '1/2' >= 0.2540 mm (no Clearance rule in this session: the Altium default 10 mil; tolerance 2.54e-05 mm)
+  hole      n/a  no through-hole pad: no drill to compare
+  courtyard pass 3.100 x 1.600 mm (assumed centred on the anchor) contains all 2 pad(s); tightest margin 0.325 mm
+  pad1      pass pad '1' present exactly once
+  height    n/a  no 3D model stated: nothing to compare the declared 0.500 mm with
+$ vikicad-cli open S5M0PCBA1.PcbDoc --exec "FOOTCHECK SOT23"
+FOOTCHECK SOT23 — 3 pad(s), 5 check(s): 3 passed, 0 failed, 2 not judged — ACCEPTED (2 check(s) not judged)
+  clearance pass 3 pair(s) measured, smallest 1.200 mm between pads '1/2' >= 0.1016 mm (by rule 'Clearance' of set 'altium-import' (pad/pad); tolerance 2.54e-05 mm)
+  ...
+```
+
+Les cinq contrôles, chacun avec SON verdict (`pass`, `FAIL`, `n/a`) — un « OK » global ne masque
+jamais un échec partiel :
+
+- **clearance** — chaque paire de pastilles de **nets différents** sur une couche cuivre commune,
+  mesurée bord à bord. Une bibliothèque n'énonce aucun net, donc **chaque pastille est son propre
+  net** : la lecture la plus exigeante. Le seuil est **LU, jamais adouci** : `CLEARANCE <mm>` s'il est
+  énoncé ; sinon le modèle de design de la **carte ouverte** via `pcb::requiredClearance` (la chaîne
+  exacte de `PCBDRC` : règle Clearance → priorité de set → matrice), et la règle qui a répondu est
+  citée ; sinon le **défaut Altium 10 mil** (0,254 mm), cité *comme un défaut*. La comparaison
+  emploie `pcb::kDrcToleranceMm`, la tolérance du DRC du board : un écart que la carte accepterait
+  n'est pas refusé par la bibliothèque. Deux pastilles sur des côtés opposés ne se rencontrent pas et
+  sont comptées comme non comparées, pas comme propres.
+- **hole** — un perçage doit tenir dans son cuivre : échec dès que `trou > diamètre de pastille −
+  marge`, le diamètre étant le plus grand cercle contenu dans la pastille dessinée (`min(w,h)`) et la
+  marge valant 0 par défaut (`MARGIN <mm>` pour exiger un anneau). Une pastille plus petite que son
+  trou est une **erreur**, pas un avertissement.
+- **courtyard** — présent (`w > 0` et `h > 0`) et **contenant toutes les pastilles**. **Où** il se
+  trouve vient du coin min que le bloc énonce (`x`,`y`,`w`,`h`) quand il le porte — les deux ponts
+  d'import l'écrivent depuis LIB-6 ; un bloc qui n'énonce que `w`/`h` (les deux empreintes livrées, et
+  tout `.vkd` antérieur) est lu **centré sur l'ancre**, et le rapport dit lequel des deux il a fait.
+  Ce n'est pas un détail : le courtyard d'une empreinte KiCad n'est presque jamais centré (l'ancre
+  d'un `PinHeader_1x02` est sur la pastille 1 — mesuré), et un contrôle qui suppose le centre refuse
+  une bonne empreinte. Tolérance de mesure `kFootcheckToleranceMm` = 1 nm (le courtyard de `SOT23`
+  fait *exactement* l'emprise de ses pastilles : marge 0,000).
+- **pad1** — la pastille `1` présente **exactement une fois**. Zéro et deux sont deux échecs, nommés
+  avec le compte et la liste des désignateurs.
+- **height** — la hauteur déclarée contre l'étendue Z du corps 3D, quand l'empreinte énonce un modèle
+  qui **résout** (chargé par `pcb/Footprint3d.h`, tolérance de `FOOTPRINT3D` : 0,25 mm, réglable).
+  Un modèle **énoncé qui ne résout pas** est `n/a` **avec sa raison** : la hauteur ne peut pas être
+  confrontée, et le refus d'une mauvaise référence est le métier de `FOOTPRINT3D` (qui la refuse par
+  son nom). En faire un échec refuserait toute bibliothèque KiCad dont les chemins énoncent
+  `${KICAD9_3DMODEL_DIR}` — mesuré sur un `PinHeader_1x02`, qui est une bonne empreinte. Pas de
+  modèle du tout = `n/a` aussi, avec une phrase.
+
+- **Chaque échec nomme l'empreinte, la pastille, la valeur mesurée et le seuil** :
+  `pad '2': hole 0.800 mm > pad 0.500 mm - margin 0.000 mm = 0.500 mm`.
+- **Le perçage est porté par le modèle** (il ne l'était pas) : les deux ponts écrivent `pcb.hole`
+  (mm) sur l'entité pastille — Altium `pad.holeSize`, KiCad `(drill …)`, l'axe le plus large d'un
+  trou ovale — `FootprintPad::holeMm` le relit, et l'export `.PcbLib` le réécrit, sans quoi un
+  traversant sortirait en pastille de surface. Rien d'autre ne lit ce tag : le DRC mesure toujours
+  des frontières et ne modélise pas les trous.
+- **Reproductible par construction** : ordre des contrôles fixe (`clearance`, `hole`, `courtyard`,
+  `pad1`, `height`), pastilles dans l'ordre de la bibliothèque (désignateur, numérique d'abord),
+  paires en boucle imbriquée, échecs dans l'ordre de mesure. Deux exécutions → mêmes lignes.
+
 ### Le journal : une transaction = une commande, un geste = un Ctrl+Z (PCB-B1)
 
 Deux niveaux, et un seul endroit qui décide combien d'étapes existent (`core/doc/Document`) :

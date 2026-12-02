@@ -4,6 +4,82 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-01 — LIB-6 : `FOOTCHECK` — valider une empreinte avant usage (carte `t_337ef45f`) ✅
+
+**Mandat.** Une bibliothèque qui n'applique aucune règle à ses propres empreintes fabrique des cartes
+fausses en série : pastilles trop proches, trou plus large que la pastille, courtyard absent, pastille
+n°1 mal repérée, hauteur déclarée que le corps 3D contredit. Le livrable est un **contrôle**, pas un
+détail de finition : `FOOTCHECK [<empreinte>]` sur une empreinte ou sur toute la bibliothèque.
+
+**Livré.**
+
+- `core/pcb/Footcheck.{h,cpp}` — cinq contrôles **nommés**, chacun avec son verdict (`pass` / `FAIL` /
+  `n/a`), ses compteurs et ses lignes : `clearance`, `hole`, `courtyard`, `pad1`, `height`. Chaque
+  échec nomme l'empreinte, la pastille, la valeur mesurée et le seuil. Aucun « OK » global : les
+  compteurs par verdict sont dans l'en-tête et les `n/a` sont comptés à part.
+- **La clearance est LUE, jamais adoucie** : `CLEARANCE <mm>` explicite, sinon
+  `ctx.doc().pcbDesign()` + `pcb::requiredClearance` — la chaîne exacte de `PCBDRC` (règle Clearance →
+  priorité de set → matrice), citée avec le nom de la règle qui a répondu — sinon le **défaut Altium
+  10 mil (0,254 mm)**, cité *comme un défaut*. La comparaison emploie `pcb::kDrcToleranceMm` : un
+  écart que le DRC du board accepterait n'est pas refusé par la bibliothèque.
+- **Le perçage manquait au modèle** — c'est le fait mesuré de la carte : `PcbLibBlock.cpp` jetait
+  `pad.holeSize` et `KicadModBlock.cpp` jetait `(drill …)` (« the drill is not carried here »). Le
+  contrôle perçage exigeait donc de le porter : `pcb.hole` (mm) sur l'entité pastille dans les deux
+  ponts, `FootprintPad::holeMm` pour le relire, et `PcbLibWriter` (le sens inverse) le réécrit — sans
+  quoi un traversant ressortait en pastille de surface. Rien d'autre ne lit ce tag : le DRC mesure
+  toujours des frontières et ne modélise pas les trous.
+- **Géométrie mesurée, pas approchée** : distances pastille↔pastille par `padGeometry` (le même
+  constructeur que le lecteur `.PcbDoc` et le DRC), segments/cercle et polygones convexes
+  (recouvrement et inclusion détectés, pas seulement le bord le plus proche).
+- **Deux faits trouvés en passant le contrôle sur de VRAIES empreintes**, et corrigés dans le modèle :
+  (1) `74` (« toutes les couches cuivre ») n'est pas une couche cuivre pour `isCopperLayer` — un
+  prédicat qui ne demande que lui met **toutes** les pastilles traversantes hors du cuivre et le
+  contrôle de clearance ne mesure plus rien (mesuré : « 2 pad(s) off the copper layers » sur un
+  `PinHeader_1x02`) ; (2) le bloc ne portait que `w`/`h` de courtyard, **sans origine**, alors que le
+  courtyard d'une empreinte KiCad n'est presque jamais centré sur l'ancre (celle du `PinHeader_1x02`
+  est `y[-4.320,1.770]` pour une ancre sur la pastille 1). Les deux ponts écrivent donc maintenant le
+  **coin min** `x`/`y` avec `w`/`h` ; un bloc qui n'énonce que `w`/`h` — les deux empreintes livrées,
+  et tout `.vkd` antérieur — reste lu centré sur l'ancre, et le rapport **dit** lequel des deux il a
+  fait. Sans ces deux corrections, le contrôle refusait une bonne empreinte : c'est exactement ce
+  qu'un contrôle ne doit pas faire, et c'est la mesure qui l'a dit, pas la relecture.
+- `FOOTCHECK` est dans le `CommandProcessor` unique (CLI, IPC, GUI) avec `CLEARANCE`, `MARGIN` et
+  `TOL` ; `docs/AGENT.md` porte la grammaire et les limites nommées.
+
+**Preuves mesurées.**
+
+- `FOOTCHECK R_0603` : 3 pass / 0 fail / 2 n/a, plus petit écart **0,850 mm** (1,65 − 0,80), courtyard
+  3,100 × 1,600 contenant les 2 pastilles (marge 0,325), pastille 1 une fois ; perçage et hauteur
+  `n/a` (pastilles de surface, pas de modèle 3D).
+- `FOOTCHECK SOT23` : plus petit écart **1,200 mm**, courtyard 2,800 × 2,600 = **exactement** l'emprise
+  des pastilles (marge 0,000 : c'est la tolérance de mesure 1 nm qui tranche).
+- **Le seuil vient bien de la carte** : `vikicad-cli open S5M0PCBA1.PcbDoc --exec "FOOTCHECK SOT23"`
+  → `>= 0.1016 mm (by rule 'Clearance' of set 'altium-import' (pad/pad))` — la règle `GAP=4mil` que
+  `PCBDRC` résout, pas un nombre inventé. `FOOTCHECK R_0603 CLEARANCE 0.9` → **REFUSED** (0,850 <
+  0,900).
+- Fixture fautive : cinq variantes à **un seul** défaut, chacune refusée par **son** contrôle et par
+  lui seul ; une sixième portant les cinq défauts échoue les cinq (test `[footcheck]`, 7 cas /
+  180 assertions). Le perçage est prouvé par un vrai `.vkd` relu (`pcb.hole` → 0,8 mm jugé, puis
+  refusé avec `MARGIN 0.9`).
+- **Empreintes réelles** : `IMPORTKICADMOD PinHeader_1x02_P2.54mm_Vertical.kicad_mod` puis
+  `FOOTCHECK` → 4 pass / 0 fail / 1 n/a (clearance 0,840 mm, perçage 1,000 mm dans 1,700 mm,
+  courtyard `x[-1.770,1.770] y[-4.320,1.770]` marge 0,920) ; `IMPORTPCBLIB LDL1117S50R_.IntLib`
+  puis `FOOTCHECK SOT230P700X180-4N` → 4 pass / 0 fail / 1 n/a, 6 paires, plus petit écart
+  **1,370 mm**, courtyard `x[-4.255,4.255] y[-3.500,3.500]` (8,510 × 7,000 mm, marge 0,250) et
+  **hauteur 1,800 mm confrontée au STEP embarqué** (delta 0,000) — la chaîne LIB-5 complète.
+- Reproductibilité : deux exécutions de la fonction **et** de la commande → mêmes lignes, même ordre.
+- Suite complète sous `xvfb-run` : **894 cas / 890 verts / 4 sautés / 26 857 assertions / 0 échec**
+  (base LIB-5 : 887 / 883 / 4 / 26 689 → +7 cas, +188 assertions = 180 du fichier `[footcheck]`,
+  +6 dans les deux ponts — le perçage relu par `readBlockPads` et par l'export — et +2 du registre
+  d'alias, qui parcourt les commandes).
+
+**Limites nommées.** Un bloc antérieur à cette carte ne porte que `w`/`h` de courtyard : le contrôle
+le suppose alors centré sur l'ancre et **le dit dans la ligne**, au lieu de prétendre le savoir. Un
+modèle 3D énoncé dont le chemin énonce une variable que ce build ne résout pas laisse le contrôle
+`n/a` avec la raison (le refus nommé est celui de `FOOTPRINT3D`). Une empreinte sans pastille
+traverse le contrôle : `pad1` la refuse, `courtyard` et `clearance` répondent `n/a` faute de sujet.
+
+---
+
 ## 2026-12-01 — LIB-5 : le corps 3D d'une empreinte — lire la référence, la porter, charger et placer (carte `t_86a5916b`) ✅
 
 **Mandat.** Point soulevé par Lex le 2026-12-01 : « les composantes nécessitent aussi un body 3D…

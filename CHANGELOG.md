@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **`FOOTCHECK` — validate a footprint before it enters a board (LIB-6, card `t_337ef45f`).** A library
+  that applies no rule to its own footprints manufactures wrong boards in series, so the control is
+  five checks by name, each with its own verdict (`pass`/`FAIL`/`n/a`), its counters and its lines:
+  `clearance` between pads (a library states no nets, so every pad is its own net), `hole` (a drill
+  must fit inside its pad's inscribed circle, `MARGIN <mm>` for a required ring), `courtyard` (present
+  and containing every pad — WHERE it sits comes from the block's min corner when it states one, since
+  an imported courtyard is often NOT centred on the anchor, and a block that states only w/h is read
+  as centred and the report says so), `pad1` (present exactly once; zero and two are both failures)
+  and `height` (declared vs the 3D body's Z extent; a stated model that does not resolve leaves the
+  check `n/a` with its reason, because a `${KICAD9_3DMODEL_DIR}` path is not a footprint defect —
+  `FOOTPRINT3D` is what refuses it by name). The clearance threshold is READ, never softened: `CLEARANCE <mm>`, else the open board's
+  design model through `pcb::requiredClearance` — PCBDRC's own chain, quoted with the rule that
+  answered — else the Altium default 10 mil quoted AS a default; the comparison uses
+  `pcb::kDrcToleranceMm` so a gap the board would accept is never refused. **The drill was not in the
+  model** (`PcbLibBlock` and `KicadModBlock` dropped it: "the drill is not carried here"), so a pad
+  now carries `pcb.hole` (mm) in both bridges, `FootprintPad::holeMm` reads it, and the `.PcbLib`
+  writer writes it back — without that a through-hole part exported as a surface pad. Measured:
+  `R_0603` passes at 0.850 mm, `SOT23` at 1.200 mm with a courtyard exactly its pads' extent (margin
+  0.000 decides the 1 nm measurement tolerance), and on the real `S5M0PCBA1.PcbDoc` the threshold is
+  0.1016 mm "by rule 'Clearance' of set 'altium-import' (pad/pad)". Five single-fault fixtures are
+  each refused by their own check and by it alone; one fixture carrying all five fails all five; two
+  runs print the same lines in the same order. Two real footprints also taught the model two things it
+  had wrong: layer 74 is "every copper layer" but not `isCopperLayer()`, so a through-hole pad used to
+  fall outside the copper and the clearance check measured nothing; and the courtyard needed its
+  origin (`x`/`y` beside `w`/`h`, written by both import bridges) — without it a KiCad
+  `PinHeader_1x02` was refused while being perfectly good. Both now pass:
+  `PinHeader_1x02_P2.54mm_Vertical` 4/0/1 (0.840 mm, courtyard `x[-1.770,1.770] y[-4.320,1.770]`),
+  and the real `SOT230P700X180-4N` from `LDL1117S50R_.IntLib` 4/0/1 with 1.370 mm, courtyard
+  `x[-4.255,4.255] y[-3.500,3.500]` and its declared 1.800 mm confronted to the embedded STEP. Suite:
+  894 cases / 890 passed / 4 skipped / 26 877 assertions.
+
 - **The 3D body of a footprint: the reference, the STEP, the placement (LIB-5, card `t_86a5916b`).**
   Neither footprint format stores geometry — both store a **reference** (a path) plus a placement,
   and nothing in the repository linked the two. `pcb/FootprintLib.h` gains `FootprintModelRef`
