@@ -4,6 +4,34 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-06 — GUI bibliothèque : glisser une entrée du panneau vers le canevas (carte `t_5a6651a6`) ✅
+
+**Mandat.** Suite de LIB-13 : le panneau `LibraryPanel` sait voir et poser par bouton/commande, mais pas glisser une entrée sur le canevas. Lex veut glisser un symbole sur une feuille, une empreinte sur une planche, en produisant **une** commande `SYMBOL`/`FOOTPRINT` au point de dépôt — une transaction, un undo, zéro chemin de mutation en doublon.
+
+**Livré.**
+- `gui/panels/LibraryPanel.{h,cpp}` — `LibraryTreeWidget` (sous-classe de `QTreeWidget`) est la source du glisser : `mimeData()` porte `kind\nname` sous `application/x-vikicad-library` (constante unique dans `core/io/ClipboardIo.h`), et **seules** les lignes symbole/empreinte sont transportées ; une racine ou un modèle 3D ne produisent aucun payload, donc aucun dépôt n'est accepté. Le payload réel est publié dans `query ui.library.lastDrag`.
+- `gui/MainWindow.{h,cpp}` — `dropLibraryAt()` reçoit la position **globale** du relâchement, la convertit en point monde par `CanvasWidget::globalToWorld()` (une seule conversion, partagée), vérifie que la cible est le canevas éditable (jamais le volet compagnon en lecture seule), puis appelle `placeLibraryRow()`. Les trois handlers `dragEnterEvent`/`dragMoveEvent`/`dropEvent` acceptent le MIME bibliothèque sur le canevas avant la route fichier existante — la table d'extensions de `t_59a9787d` reste intacte pour les dépôts de fichiers.
+- **`placeLibraryRow()` est l'unique point où une entrée devient une commande** : bouton Place, dépôt souris et verbe IPC passent par le même `CommandProcessor::submit()` — une transaction, un undo, les mêmes messages que la ligne de commande. Le verbe `drop library KIND NAME X Y` et `query ui.lastDrop` rendent le geste prouvable headless ; `cli/main.cpp` le câble.
+- `gui/canvas/CanvasWidget.h` — `globalToWorld()` : une conversion globale→monde, read-only, partagée par la souris et le verbe.
+
+**Preuves (sorties brutes).**
+- Test GUI `tests/gui/test_library_drag.cpp` : **7/7 PASS** (~978 ms, `offscreen`) — vrais événements `QDragEnter`/`QDrop` postés avec le MIME produit par l'arbre lui-même : **+1 insert exact, 1 UNDO** sur feuille ; **+entités, 1 UNDO** sur planche ; dépôt hors canevas **refusé, 0 écrit** ; `query ui.library.lastDrag = "symbol\nLED"` et `lastDrop` nomment **le même point** que la ligne `SYMBOL` du journal ; verbe IPC `drop library symbol R 30 40` → +1 insert au point nommé, 1 UNDO.
+- Harnais `scripts/library-drag-proof.sh` : **11/11 TOUT VERT** sous `xvfb-run -a env QT_QPA_PLATFORM=xcb`, socket privé + unité systemd par PID. Capture `/tmp/library-drag-proof-final/library-drag-panel.png` (620×464) vérifiée à l'œil : arbre `Symbols(5) C/CONN2/LED/R/REG3`, `Footprints(2) R_0603/SOT23`, `3D models(2) R_0603_3D/SOT23_3D (file missing)`, « Document courant : board · aucune sélection », boutons Placer/FOOTCHECK lisibles.
+- `ctest` debug : **100 % (958 tests, 0 échec, 194,06 s)** ; le nouveau `vikicad-gui-library-drag-tests` 958/958 Passed en 0,96 s.
+- Build debug et **release** rc=0 (`-j12`) ; non-régression suite core **951 cas · 942 verts · 9 sautés · 27 852 assertions · 0 échec** (9 sautés = GL/vault absents, normal).
+- Commits poussés : `e06dfb4` (geste), `c05055e` (retrait d'un script parasite de la carte LIB-15 avalé par `git add -A`), `bd32c76` (preuve GUI + IPC) sur `bigb/library-drag-to-canvas`.
+
+**Pièges vaincus.**
+- `QTreeWidget` porte `mimeData()`, pas le `QWidget` du panneau : la sous-classe est nécessaire ; `supportedDragActions()` n'est pas virtuel, seul `mimeData()` est surchargé.
+- `mimeData()` est `const` mais doit enregistrer le payload : membre `mutable` sur l'arbre, lu par `query ui.library`.
+- Un `git add -A` sur un checkout partagé a avalé le script scratch de la carte parallèle LIB-15 ; retiré par un commit de suivi (jamais de réécriture d'une branche poussée).
+- Ne jamais supposer la coordonnée d'un dépôt : le test lit le point dans le journal du geste et le compare à la ligne `drop`, les deux issus du même funnel — une prédiction de pixel sous `offscreen` donnait un écart de 36 mm et ne prouvait rien.
+- `findChild<T>()` et `qobject_cast<T>()` exigent `Q_OBJECT` sur la sous-classe ; ajouté.
+
+**Hors périmètre.** Édition d'une entrée dans le GUI, enrichissement du contenu `share/` (carte `t_dc67b7bb`).
+
+---
+
 ## 2026-12-06 — GUI bibliothèque : navigateur natif (symbole↔empreinte↔3D) et pose par commande (carte `t_9033f8ed`) ✅
 
 **Mandat.** Lex : « on en est où, du chantier de librairies/composantes ? » Constat mesuré : le socle natif et les passerelles sont livrés (`SYMBOL`, `SYMBLIB`, `FOOTPRINT`, `FOOTPRINT3D`, `FOOTCHECK`, imports Altium/KiCad/UltraLibrarian), mais **aucun panneau de bibliothèque n'existe dans le GUI** — la bibliothèque ne s'utilise qu'en tapant des commandes, et `share/` ne contient que 5 symboles et 2 empreintes.

@@ -38,10 +38,18 @@ add_executable(vikicad-gui-library-tests test_library.cpp)
 target_link_libraries(vikicad-gui-library-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-library-tests COMMAND vikicad-gui-library-tests)
 
+# t_5a6651a6 — LIB-14: drag a row from the library panel onto the canvas:
+# real posted QDragEnter/QDrop events, one command/one undo, the world point,
+# the refusal outside the canvas, and the `drop library` IPC verb.
+add_executable(vikicad-gui-library-drag-tests test_library_drag.cpp)
+target_link_libraries(vikicad-gui-library-drag-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-library-drag-tests COMMAND vikicad-gui-library-drag-tests)
+
 # The window runs on the offscreen QPA: a GUI proof must not need a screen
 # (the binaries also set it themselves, so a direct run behaves the same).
 set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
                      vikicad-gui-open-multi-tests vikicad-gui-sch-drag-tests
                      vikicad-gui-recent-tests vikicad-gui-library-tests
+                     vikicad-gui-library-drag-tests
     PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

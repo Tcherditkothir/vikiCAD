@@ -903,6 +903,19 @@ int cmdConnect(const QStringList& args)
     // on the window: ONE file of the other side opens the companion pane,
     // anything else replaces the document / opens a fab selection as one kit.
     // Prouvable headless, no mouse involved.
+    // LIB-14 — `connect drop library KIND NAME X Y` is the library-row drop:
+    // same funnel, at a world point, so the gesture needs no mouse either.
+    else if (method == QLatin1String("drop") && rest.size() > 1
+             && rest[1] == QLatin1String("library")) {
+        if (rest.size() > 2)
+            params[QStringLiteral("library")] = rest[2];
+        if (rest.size() > 3)
+            params[QStringLiteral("name")] = rest[3];
+        if (rest.size() > 4)
+            params[QStringLiteral("x")] = rest[4].toDouble();
+        if (rest.size() > 5)
+            params[QStringLiteral("y")] = rest[5].toDouble();
+    }
     else if (method == QLatin1String("drop") && rest.size() > 1) {
         QJsonArray paths;
         for (int i = 1; i < rest.size(); ++i)
