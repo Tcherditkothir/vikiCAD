@@ -26,7 +26,7 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 **Fichiers.** `core/io/RecentFiles.{h,cpp}`, `core/CMakeLists.txt`, `gui/MainWindow.{h,cpp}`, `cli/main.cpp`, `tests/test_recent_files.cpp`, `tests/CMakeLists.txt`, `tests/gui/test_recent_files.cpp`, `tests/gui/CMakeLists.txt`, `scripts/recent-proof.sh`, `docs/DEVLOG.md`.
 
-**Livraison.** Branche `bigb/recent-files` (deux commits : `2fabb5f` cœur, `9ff0c88` GUI/preuves), fusion `f6fac28` poussée sur `origin/main` et vérifiée (`git log --oneline -1 origin/main` = `f6fac28`), build + suite rejoués VERT sur `main` après fusion. CI GitHub à consigner.
+**Livraison.** Branche `bigb/recent-files` (deux commits : `2fabb5f` cœur, `9ff0c88` GUI/preuves), fusion `f6fac28` poussée sur `origin/main` et vérifiée, `DEVLOG` `0ccfd49`. Build + suite rejoués VERT sur `main` après fusion (945/936/9/27 803/0). CI GitHub **success** sur les deux pushes `main` (`gh run 47708250100` = fusion, `47708631125` = DEVLOG).
 
 ---
 
