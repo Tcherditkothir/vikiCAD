@@ -20,6 +20,13 @@ namespace viki {
 // MIME type identifying VikiCAD payloads on the system clipboard.
 inline constexpr char kClipboardMimeType[] = "application/x-vikicad-entities";
 
+// LIB-14 — MIME type of a DRAG started in the library panel. The payload is
+// two UTF-8 fields, `kind` and `name`, separated by a newline:
+//   "symbol\nR" / "footprint\nR_0603". A model row is not droppable. The panel
+// and the canvas read THESE constants, so the producer and the gate cannot
+// drift into two spellings of the same gesture.
+inline constexpr char kLibraryMimeType[] = "application/x-vikicad-library";
+
 // Serializes `ids` (in document draw order) with their referenced layers,
 // block definitions and dimension styles. Empty result when no id resolves.
 QByteArray encodeClipboard(const Document& doc, const std::vector<EntityId>& ids);

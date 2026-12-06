@@ -2,6 +2,7 @@
 
 #include <QJsonObject>
 #include <QString>
+#include <QTreeWidget>
 #include <QWidget>
 
 #include "doc/Document.h"
@@ -9,11 +10,29 @@
 
 class QLabel;
 class QLineEdit;
+class QMimeData;
 class QPushButton;
-class QTreeWidget;
 class QTreeWidgetItem;
 
 namespace viki {
+
+// LIB-14 — the library tree is a DRAG SOURCE. QTreeWidget already runs the
+// press/move/release gesture; this subclass only decides WHAT a grabbed row
+// carries under the one MIME type the canvas reads. A root or 3D-model row
+// carries no payload, so it is not accepted as a drop anywhere.
+class LibraryTreeWidget : public QTreeWidget {
+public:
+    using QTreeWidget::QTreeWidget;
+    static constexpr int kRoleKind = Qt::UserRole;
+    static constexpr int kRoleName = Qt::UserRole + 1;
+
+    // LIB-14 — what the last drag actually carried ("symbol\nR"), recorded by
+    // mimeData() so `query ui.library` can name the payload headlessly.
+    mutable QString lastPayload;
+
+protected:
+    QMimeData* mimeData(const QList<QTreeWidgetItem*>& items) const override;
+};
 
 // LIB-13 — THE LIBRARY BROWSER.
 //
@@ -56,6 +75,11 @@ public:
     void placeSelected() { onPlace(); }
     void footcheckSelected() { onFootcheck(); }
 
+    // LIB-14 — the DRAG half. The tree's mimeData() override records the
+    // payload it put on the QDrag; the headless proof reads it back here.
+    QString lastDragPayload() const { return m_tree ? m_tree->lastPayload : QString(); }
+    void clearLastDragPayload() { if (m_tree) m_tree->lastPayload.clear(); }
+
     QJsonObject stateJson() const;
 
 signals:
@@ -77,7 +101,7 @@ private:
 
     Document* m_doc = nullptr;
     QLineEdit* m_search = nullptr;
-    QTreeWidget* m_tree = nullptr;
+    LibraryTreeWidget* m_tree = nullptr;
     QLabel* m_trio = nullptr;
     QLabel* m_target = nullptr;
     QPushButton* m_place = nullptr;

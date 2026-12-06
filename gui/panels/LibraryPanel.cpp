@@ -1,5 +1,7 @@
 #include "LibraryPanel.h"
 
+#include <QDrag>
+#include <QMimeData>
 #include <QHeaderView>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -11,13 +13,36 @@
 
 #include <algorithm>
 
+#include "io/ClipboardIo.h"
 #include "pcb/CrossSelect.h"
 
 namespace viki {
 namespace {
 
-constexpr int kRoleKind = Qt::UserRole;
-constexpr int kRoleName = Qt::UserRole + 1;
+constexpr int kRoleKind = LibraryTreeWidget::kRoleKind;
+constexpr int kRoleName = LibraryTreeWidget::kRoleName;
+
+QMimeData* libraryMimeData(const QList<QTreeWidgetItem*>& items, QString* record)
+{
+    // Only a SYMBOL or FOOTPRINT row is placeable; a root or 3D-model row is
+    // refused (no payload, so no drop is accepted downstream). One row per
+    // drag, the one the hand grabbed.
+    auto* mime = new QMimeData;
+    if (record)
+        record->clear();
+    for (QTreeWidgetItem* item : items) {
+        const QString kind = item->data(0, kRoleKind).toString();
+        if (kind != QStringLiteral("symbol") && kind != QStringLiteral("footprint"))
+            continue;
+        const QByteArray payload = (kind + QLatin1Char('\n') +
+                                    item->data(0, kRoleName).toString()).toUtf8();
+        mime->setData(QLatin1String(kLibraryMimeType), payload);
+        if (record)
+            *record = QString::fromUtf8(payload);
+        break;
+    }
+    return mime;
+}
 
 QString shortText(const QString& s, int max = 120)
 {
@@ -25,6 +50,12 @@ QString shortText(const QString& s, int max = 120)
 }
 
 } // namespace
+
+QMimeData* LibraryTreeWidget::mimeData(const QList<QTreeWidgetItem*>& items) const
+{
+    return libraryMimeData(items, &lastPayload);
+}
+
 
 LibraryPanel::LibraryPanel(QWidget* parent)
     : QWidget(parent)
@@ -34,8 +65,14 @@ LibraryPanel::LibraryPanel(QWidget* parent)
     m_search->setClearButtonEnabled(true);
     m_search->setObjectName(QStringLiteral("librarySearch"));
 
-    m_tree = new QTreeWidget(this);
+    m_tree = new LibraryTreeWidget(this);
     m_tree->setObjectName(QStringLiteral("libraryTree"));
+    // LIB-14 — a press on a symbol/footprint row followed by a movement IS a
+    // drag. QAbstractItemView runs the gesture and calls our mimeData(); only
+    // rows carrying `kRoleKind` are draggable, model/root rows are not.
+    m_tree->setDragEnabled(true);
+    m_tree->setDragDropMode(QAbstractItemView::DragOnly);
+    m_tree->setDefaultDropAction(Qt::CopyAction);
     m_tree->setColumnCount(2);
     m_tree->setHeaderLabels({QStringLiteral("Library entry"), QStringLiteral("Details")});
     m_tree->setRootIsDecorated(true);
@@ -333,6 +370,9 @@ QJsonObject LibraryPanel::stateJson() const
     out.insert(QStringLiteral("target"),
                m_doc ? QString(QLatin1String(pcb::sideName(pcb::sideOf(*m_doc))))
                      : QStringLiteral("none"));
+    // LIB-14 — what the last drag out of this panel actually carried, so a
+    // headless proof can name the payload without scraping a screenshot.
+    out.insert(QStringLiteral("lastDrag"), m_tree ? m_tree->lastPayload : QString());
     return out;
 }
 

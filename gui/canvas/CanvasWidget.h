@@ -86,6 +86,16 @@ public:
     // E2 — the object under the cursor. The status bar names it (type, layer,
     // net, component) so a board is readable without clicking, exactly as a CAM
     // tool shows the object it will act on. The pick uses the documented
+    // LIB-14 — map a GLOBAL pixel to the canvas's WORLD (mm) coordinates. A
+    // drag release carries a screen position; the command that places the row
+    // needs a world point. One conversion, shared by the mouse drop and the
+    // headless verb, so the two cannot round differently.
+    Vec2d globalToWorld(const QPointF& globalPos) const
+    {
+        return m_camera.screenToWorld(QPointF(globalPos.x() - x(),
+                                              globalPos.y() - y()));
+    }
+
     // priority (render/HitTest.h): top of the layer stack first.
     EntityId hoveredEntity() const { return m_hover; }
     // The pick stack at a WORLD point, with the reason for each candidate — the
