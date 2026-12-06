@@ -25,7 +25,7 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 **Contrats mis à jour sans affaiblissement.** `tests/test_library_index.cpp` `[share]` épingle 7/5, les 3 trios et la présence des STEP (22 assertions vertes) ; `tests/test_footprint.cpp` cherche le trio R par nom au lieu de supposer `trio[0]`, et nomme la seule entrée sans symbole ; `tests/gui/test_library.cpp` passe à count 12 / 7 / 5 / 5 ; `tests/test_footcheck.cpp` épingle les refus et leurs causes.
 
-**Preuves (sorties brutes).** build `cmake --build build/debug -j12` rc=0 (383 cibles) ; suite core **951 cas · 942 passés · 9 sautés · 27 994 assertions · 0 échec**, rc=0 ; `ctest` **100 % (957 tests, 0 échec, 191,50 s)**, rc=0 ; juge tiers **TOUT VERT**, rc=0. Aucune modale, aucun GUI orphelin de ce run (le GUI antérieur de Lex, démarré le 29 novembre, n'a pas été touché).
+**Preuves (sorties brutes).** build `cmake --build build/debug -j12` rc=0 (383 cibles) ; suite core **951 cas · 942 passés · 9 sautés · 27 994 assertions · 0 échec**, rc=0 ; `ctest` **100 % (957 tests, 0 échec, 191,50 s)**, rc=0 ; juge tiers **TOUT VERT**, rc=0. Sur `origin/main` fusionné : build rc=0, core **951/942/9/27 994/0**, `ctest` **100 % (958 tests, 0 échec, 191,85 s)**, juge tiers TOUT VERT. Commits poussés `d4bf204` (contenu + scripts) et `8013001` (contrats + preuves), fusion **`origin/main` = 9c27cd4** vérifiée par `git log --oneline -1 origin/main`. Le checkout partagé `/home/lex/projects/vikiCAD` n'a pas été touché (fusion faite en worktree). Aucune modale, aucun GUI orphelin de ce run (le GUI antérieur de Lex, démarré le 29 novembre, n'a pas été touché).
 
 ## 2026-12-06 — GUI bibliothèque : glisser une entrée du panneau vers le canevas (carte `t_5a6651a6`) ✅
 
