@@ -91,6 +91,11 @@ l'importeur de kit Gerber.
   avec la barre d'onglets : `/tmp/open-multi-proof/two-tabs.png`. `scripts/gui-tabs-proof.sh` (le harnais
   de la carte précédente) reste **15/15** : aucune régression des onglets.
 
+**Livraison.** Branche `bigb/open-multi-by-content`, commit `a4c213f` (11 fichiers, +890/−89), fusion
+`--no-ff` sur `main` → **`2a506ea`** poussé, `git log --oneline -1 origin/main` vérifié. Le binaire de
+release a été reconstruit APRÈS le correctif (`build/release/gui/vikicad`, 2026-12-06 15:13) : c'est celui
+que lance `~/.local/bin/vikicad`.
+
 **Pour Lex.** Le correctif est dans `build/release` : **fermer puis relancer VikiCAD** — la fenêtre
 ouverte continue de faire tourner l'ancienne image, c'est pour ça qu'un correctif compilé « ne change
 rien » tant que le processus n'est pas relancé. Ensuite File > Open, deux fichiers sélectionnés : deux
