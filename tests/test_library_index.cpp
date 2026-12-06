@@ -174,19 +174,38 @@ TEST_CASE("stateJson publishes counts, symbols, footprints, selected and trio", 
     CHECK(trio.value(QStringLiteral("legs")).toArray().size() == 3);
 }
 
-TEST_CASE("the compiled-in library holds five symbols and two footprints", "[lib][index][share]")
+TEST_CASE("the compiled-in library holds seven symbols and five footprints", "[lib][index][share]")
 {
     const io::LibraryIndexModel m = io::scanLibraryIndex();
-    REQUIRE(m.symbols.size() == 5);
-    REQUIRE(m.footprints.size() == 2);
-    CHECK(m.count() == 7);
+    REQUIRE(m.symbols.size() == 7);
+    REQUIRE(m.footprints.size() == 5);
+    CHECK(m.count() == 12);
+    // The five generated entries plus the two real component symbols. The
+    // SnapEDA connector ships no symbol: that absence is NAMED, never invented.
     const QStringList sn = {QStringLiteral("C"), QStringLiteral("CONN2"), QStringLiteral("LED"),
-                            QStringLiteral("R"), QStringLiteral("REG3")};
+                            QStringLiteral("R"), QStringLiteral("REG3"),
+                            QStringLiteral("524265-E"), QStringLiteral("B2B-XH-AM_LF__SN_")};
     for (const QString& n : sn)
         CHECK(m.filtered(n).size() >= 1);
-    const QStringList fn = {QStringLiteral("R_0603"), QStringLiteral("SOT23")};
+    const QStringList fn = {QStringLiteral("R_0603"), QStringLiteral("SOT23"),
+                            QStringLiteral("524265E"), QStringLiteral("B2BXHAMLFSN"),
+                            QStringLiteral("SM02B-SRSS-TB_LF__SN_")};
     for (const QString& n : fn)
         CHECK(m.filtered(n).size() == 1);
     const io::Trio t = m.trio(QStringLiteral("symbol"), QStringLiteral("R"));
     CHECK(hasLeg(t, io::LibraryKind::Footprint, QStringLiteral("R_0603"), true));
+
+    // The two complete real trios resolve by name in both directions, and
+    // their STEP bodies are present beside share/3d/ (LIB-15).
+    const io::Trio b2b = m.trio(QStringLiteral("symbol"), QStringLiteral("B2B-XH-AM_LF__SN_"));
+    CHECK(hasLeg(b2b, io::LibraryKind::Footprint, QStringLiteral("B2BXHAMLFSN"), true));
+    CHECK(hasLeg(b2b, io::LibraryKind::Model3d, QStringLiteral("B2BXHAMLFSN_B2B-XH-AM_LF__SN_"), true));
+    const io::Trio div = m.trio(QStringLiteral("footprint"), QStringLiteral("524265E"));
+    CHECK(hasLeg(div, io::LibraryKind::Symbol, QStringLiteral("524265-E"), true));
+    CHECK(hasLeg(div, io::LibraryKind::Model3d, QStringLiteral("524265E_524265-E"), true));
+    // The footprint-only package stays footprint-only: no symbol is fabricated.
+    const io::Trio smd = m.trio(QStringLiteral("footprint"), QStringLiteral("SM02B-SRSS-TB_LF__SN_"));
+    CHECK(hasLeg(smd, io::LibraryKind::Symbol, QString(), false));
+    CHECK(hasLeg(smd, io::LibraryKind::Model3d,
+                 QStringLiteral("SM02B-SRSS-TB_LF__SN__SM02B-SRSS-TB_LF__SN_"), true));
 }

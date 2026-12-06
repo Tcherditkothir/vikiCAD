@@ -4,6 +4,31 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-06 — LIB-15 : contenu `share/` enrichi de trois composants réels et jugé contre les sources (carte `t_dc67b7bb`) ✅
+
+**Mandat.** Suite de LIB-13 : le navigateur natif livré affichait 5 symboles et 2 empreintes, un minimum de démonstration. Enrichir le contenu livré avec le trio de composants réels que Lex utilise, EN PASSANT par les passerelles livrées, et vérifier chaque entrée contre la bibliothèque source par un juge tiers — pas seulement « importé sans erreur ». Aucun code du panneau ne doit changer.
+
+**Livré.** `scripts/share-content-gen.sh` (nouveau) : appelle `IMPORTLIB` sur les trois paquets réels de `~/computer/importlib-ref`, puis aplatit le résultat dans la structure plate que les deux scanners et le navigateur lisent déjà (`share/symbols/*.vkd`, `share/footprints/*.vkd`, `share/3d/*.stp`). Les générateurs `symbolc`/`footprintc` tournent dans un dossier SCRATCH pour fournir la baseline 5+2 sans réécrire les `.vkd` déjà commités (une réécriture SQLite change les octets sans changer le contenu). Les index sont reconstruits depuis les entrées que `IMPORTLIB` a RELUES de ses propres `.vkd` : le document reste la source de vérité, l'index en est dérivé. Deux passes consécutives donnent des sha256 identiques sur tous les fichiers de `share/`.
+
+**Contenu avant → après.** Symboles 5 → **7** (`524265-E`, `B2B-XH-AM_LF__SN_` ajoutés) ; empreintes 2 → **5** (`524265E`, `B2BXHAMLFSN`, `SM02B-SRSS-TB_LF__SN_`) ; modèles 2 → **5** (3 fichiers STEP réels, 1 404 475 octets). `query ui.library` dans un GUI xvfb à socket privé publie `count=12`, 7 symboles, 5 empreintes, 5 modèles, et les trois trios par nom.
+
+**Juges tiers rejouables** (`scripts/share-content-proof.py`, nouveau) :
+- `kicad-cli 9.0.8` : `sym upgrade --force` et `sym export svg` réussis sur les deux `.kicad_sym` vendeurs (2 et 10 broches tracées). Piège : `-o` nomme un FICHIER, pas un dossier, et refuse d'écraser une sortie existante.
+- `altium_monkey` (venv `~/.venvs/altium-monkey`) : lit les deux `.SchLib` binaires — 2 broches (`1`,`2`) et 10 (`1..6`,`MP1..MP4`). Piège : lancer depuis `/tmp` casse l'import (`bisect.py` fantôme).
+- Digests de pastilles source ↔ natif, égaux dans les trois cas : b2b `8e4482ccc06a4411` (`1,2,MH1`), div `90ddf0f2bf4695bf` (`1..12`), sm02b `2a434ff107ef5d75` (`1..4`).
+
+**Divergences NOMMÉES, pas masquées.**
+- Les jumeaux Altium/KiCad de deux paquets divergent sur la taille des pastilles (b2b 0,65 vs 1,30 mm pour `MH1` ; div 0,80 vs 1,60 mm pour `11`/`12`). L'Altium reste la source prioritaire (arbitrage LIB-7), l'écart est imprimé par `IMPORTLIB`.
+- Pour `524265-E`, KiCad et `altium_monkey` prennent `name` comme identifiant de broche (`1..6`, `MP1..MP4`) alors que `SchLibIo` prend `designator` (`1..10`) : le compte (10) est égal, la convention d'identité diffère. Le juge l'imprime au lieu de le confondre avec une régression.
+- `FOOTCHECK` REFUSE les trois entrées importées pour des raisons réelles : hauteur non déclarée (b2b 5,75 mm, div 11,20 mm, sm02b 2,95 mm mesurés sur le STEP) et courtyard `F.CrtYd` de SM02B laissant deux pastilles dehors. Les deux entrées générées restent acceptées, 0 échec. Le test épingle désormais `2 accepted, 3 REFUSED` et les causes — un refus est une information sur les données vendeur, jamais un défaut à réparer en silence.
+- Le paquet SnapEDA ne contient aucun symbole : l'entrée reste footprint-only, le nom est signalé, aucun symbole n'est fabriqué.
+
+**Contrats mis à jour sans affaiblissement.** `tests/test_library_index.cpp` `[share]` épingle 7/5, les 3 trios et la présence des STEP (22 assertions vertes) ; `tests/test_footprint.cpp` cherche le trio R par nom au lieu de supposer `trio[0]`, et nomme la seule entrée sans symbole ; `tests/gui/test_library.cpp` passe à count 12 / 7 / 5 / 5 ; `tests/test_footcheck.cpp` épingle les refus et leurs causes.
+
+**Preuves (sorties brutes).** build `cmake --build build/debug -j12` rc=0 (383 cibles) ; suite core **951 cas · 942 passés · 9 sautés · 27 994 assertions · 0 échec**, rc=0 ; `ctest` **100 % (957 tests, 0 échec, 191,50 s)**, rc=0 ; juge tiers **TOUT VERT**, rc=0. Aucune modale, aucun GUI orphelin de ce run (le GUI antérieur de Lex, démarré le 29 novembre, n'a pas été touché).
+
+---
+
 ## 2026-12-06 — GUI bibliothèque : navigateur natif (symbole↔empreinte↔3D) et pose par commande (carte `t_9033f8ed`) ✅
 
 **Mandat.** Lex : « on en est où, du chantier de librairies/composantes ? » Constat mesuré : le socle natif et les passerelles sont livrés (`SYMBOL`, `SYMBLIB`, `FOOTPRINT`, `FOOTPRINT3D`, `FOOTCHECK`, imports Altium/KiCad/UltraLibrarian), mais **aucun panneau de bibliothèque n'existe dans le GUI** — la bibliothèque ne s'utilise qu'en tapant des commandes, et `share/` ne contient que 5 symboles et 2 empreintes.

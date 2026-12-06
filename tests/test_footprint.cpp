@@ -153,9 +153,21 @@ TEST_CASE("footprint: the shipped library resolves R_0603 and SOT23 with their t
     // whole point of writing it down. A name that resolves nowhere would be a
     // comment, not a link.
     const sch::SymbolLibrary symbols = sch::scanSymbolLibrary();
+    // LIB-15: the two generated entries have a full trio. The three real
+    // packages add two complete trios and ONE footprint-only package (SnapEDA
+    // shipped no symbol). That absence is a named fact, not a hole to invent:
+    // the one permitted symbol-less entry is listed here by name.
+    const sch::SymbolEntry* b2b = sch::findSymbol(symbols, QStringLiteral("B2B-XH-AM_LF__SN_"));
+    const sch::SymbolEntry* div = sch::findSymbol(symbols, QStringLiteral("524265-E"));
+    REQUIRE(b2b != nullptr);
+    REQUIRE(div != nullptr);
     for (const pcb::FootprintEntry& e : lib.entries) {
         INFO("footprint " << e.name.toStdString() << " names symbol "
                           << e.symbol.toStdString());
+        if (e.name == QLatin1String("SM02B-SRSS-TB_LF__SN_")) {
+            CHECK(e.symbol.isEmpty()); // named absence, no symbol fabricated
+            continue;
+        }
         REQUIRE_FALSE(e.symbol.isEmpty());
         CHECK(sch::findSymbol(symbols, e.symbol) != nullptr);
     }
@@ -428,8 +440,20 @@ TEST_CASE("footprint: FOOTLIB JSON exposes both footprints with their pads and t
 
     const QJsonArray trio = root.value(QStringLiteral("trio")).toArray();
     REQUIRE(trio.size() >= 2);
-    CHECK(trio.at(0).toObject().value(QStringLiteral("component")).toString()
-          == QLatin1String("R_0603"));
+    // LIB-15 adds three real trios; the index is sorted by name, so R_0603 is
+    // no longer necessarily the FIRST one. Find it by its component name — a
+    // fixed index would be an assertion about ordering, not about the trio.
+    bool sawRTrio = false;
+    for (const QJsonValue& v : trio) {
+        const QJsonObject t = v.toObject();
+        if (t.value(QStringLiteral("component")).toString() == QLatin1String("R_0603")) {
+            sawRTrio = true;
+            CHECK(t.value(QStringLiteral("symbol")).toString() == QLatin1String("R"));
+            CHECK(t.value(QStringLiteral("footprint")).toString() == QLatin1String("R_0603"));
+            CHECK(t.value(QStringLiteral("model3d")).toString() == QLatin1String("R_0603_3D"));
+        }
+    }
+    CHECK(sawRTrio);
 }
 
 TEST_CASE("footprint: a footprint read from its .vkd twice has the same digest")

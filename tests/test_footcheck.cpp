@@ -689,8 +689,18 @@ TEST_CASE("footcheck: the command answers for the library, refuses an unknown na
         CHECK(text.contains(QStringLiteral("FOOTCHECK R_0603")));
         CHECK(text.contains(QStringLiteral("FOOTCHECK SOT23")));
         CHECK(text.contains(QStringLiteral("accepted")));
-        CHECK(text.contains(QStringLiteral("0 failure(s)")));
-        CHECK(text.contains(QStringLiteral("2 footprint(s)")));
+        // LIB-15: the two shipped entries stay accepted with ZERO failures.
+        // The three imported real packages are REFUSED for NAMED reasons
+        // (undeclared height; SM02B courtyard): a failure reported by
+        // FOOTCHECK is information about the vendor data, never something this
+        // test repairs or hides. The count and the reasons are asserted.
+        CHECK(text.contains(QStringLiteral("FOOTCHECK B2BXHAMLFSN")));
+        CHECK(text.contains(QStringLiteral("FOOTCHECK 524265E")));
+        CHECK(text.contains(QStringLiteral("FOOTCHECK SM02B-SRSS-TB_LF__SN_")));
+        CHECK(text.contains(QStringLiteral("5 footprint(s)")));
+        CHECK(text.contains(QStringLiteral("2 accepted, 3 REFUSED")));
+        CHECK(text.contains(QStringLiteral("height    FAIL")));
+        CHECK(text.contains(QStringLiteral("courtyard FAIL")));
     }
 
     SECTION("an unknown name is refused by name")
