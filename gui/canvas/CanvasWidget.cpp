@@ -215,19 +215,41 @@ pcb::DragPlan CanvasWidget::dragPlanFor(const Vec2d& from, const Vec2d& to) cons
     return {};
 }
 
+sch::SheetDragPlan CanvasWidget::schDragPlanFor(const Vec2d& from, const Vec2d& to) const
+{
+    if (!m_doc || !m_drag.sheet)
+        return {};
+    // PURE and CONST: the destination is already snapped (snapQuery before the
+    // grid, in updateObjectDrag). The plan the preview paints is the SAME object
+    // the release writes — never two truths.
+    return sch::planSheetDrag(*m_doc, m_drag.schTarget, from, to);
+}
+
 bool CanvasWidget::beginObjectDrag(const Vec2d& world, const QPointF& px, bool stretch)
 {
     if (!m_doc || m_readOnly)
         return false;
-    const pcb::DragTarget t =
-        pcb::dragTargetAt(*m_doc, world, pickTolerance(),
-                          stretch ? pcb::DragIntent::StretchEnd : pcb::DragIntent::Select);
-    if (t.kind == pcb::DragKind::None)
-        return false; // nothing draggable here: the press is a selection click
     m_drag = ObjectDrag{};
+    // The canvas chooses the module by the document's SIDE, not by what the
+    // click happens to hit: a sheet uses sch/Drag.h, a board keeps pcb/Drag.h
+    // byte for byte (its proofs, scripts/pcb-drag-proof.sh, stay green).
+    const bool sheet = pcb::sideOf(*m_doc) == pcb::DocSide::Sheet;
+    if (sheet) {
+        const sch::SheetDragTarget t = sch::sheetDragTargetAt(*m_doc, world, pickTolerance());
+        if (t.kind == sch::SheetDragKind::None)
+            return false; // nothing draggable here: the press is a selection click
+        m_drag.sheet = true;
+        m_drag.schTarget = t;
+    } else {
+        const pcb::DragTarget t =
+            pcb::dragTargetAt(*m_doc, world, pickTolerance(),
+                              stretch ? pcb::DragIntent::StretchEnd : pcb::DragIntent::Select);
+        if (t.kind == pcb::DragKind::None)
+            return false; // nothing draggable here: the press is a selection click
+        m_drag.kind = t.kind;
+        m_drag.target = t;
+    }
     m_drag.active = true;
-    m_drag.kind = t.kind;
-    m_drag.target = t;
     m_drag.from = world;
     m_drag.to = world;
     m_drag.pressPx = px;
@@ -259,19 +281,26 @@ void CanvasWidget::updateObjectDrag()
     if (!m_drag.moved && (m_cursorPx - m_drag.pressPx).manhattanLength() >= 4.0)
         m_drag.moved = true;
     if (m_drag.moved) {
-        m_drag.plan = dragPlanFor(m_drag.from, m_drag.to);
-        // PCB-UX1 — the ratsnest follows the hand, on the PAUSE and not on the
-        // pixel: each move restarts the timer, so what pays for a refresh is the
-        // moment the pointer holds still (kRatsnestPauseMs), which is also the
-        // moment the eye reads the lines.
-        if (m_drag.plan.ok && !m_drag.plan.items.empty()) {
-            if (!m_ratsnestTimer) {
-                m_ratsnestTimer = new QTimer(this);
-                m_ratsnestTimer->setSingleShot(true);
-                connect(m_ratsnestTimer, &QTimer::timeout, this,
-                        [this] { refreshDragRatsnest(); });
+        if (m_drag.sheet) {
+            // The sheet's plan is PURE: it computes the items AND the wiring
+            // verdict on a virtual ConductorSet. No ratsnest timer (that is a
+            // board instrument); the plan itself carries the named refusal.
+            m_drag.schPlan = schDragPlanFor(m_drag.from, m_drag.to);
+        } else {
+            m_drag.plan = dragPlanFor(m_drag.from, m_drag.to);
+            // PCB-UX1 — the ratsnest follows the hand, on the PAUSE and not on the
+            // pixel: each move restarts the timer, so what pays for a refresh is the
+            // moment the pointer holds still (kRatsnestPauseMs), which is also the
+            // moment the eye reads the lines.
+            if (m_drag.plan.ok && !m_drag.plan.items.empty()) {
+                if (!m_ratsnestTimer) {
+                    m_ratsnestTimer = new QTimer(this);
+                    m_ratsnestTimer->setSingleShot(true);
+                    connect(m_ratsnestTimer, &QTimer::timeout, this,
+                            [this] { refreshDragRatsnest(); });
+                }
+                m_ratsnestTimer->start(kRatsnestPauseMs);
             }
-            m_ratsnestTimer->start(kRatsnestPauseMs);
         }
     }
 }
@@ -282,6 +311,12 @@ void CanvasWidget::finishObjectDrag(bool commit)
         return;
     const ObjectDrag d = m_drag;
     m_drag = ObjectDrag{};
+    // A SHEET has its own rule and its own report; the board path below is left
+    // byte for byte untouched (scripts/pcb-drag-proof.sh stays its judge).
+    if (d.sheet) {
+        finishSchDrag(d, commit);
+        return;
+    }
     // PCB-UX1 — the preview dies with the gesture, whether it was written or
     // dropped: what stays on screen must be the board as it IS.
     dropDragRatsnest();
@@ -422,6 +457,126 @@ void CanvasWidget::finishObjectDrag(bool commit)
     emit interaction();
 }
 
+// ------------------------------------------------------------ SCHEMA gesture
+// The release writes EXACTLY the plan the preview painted, inside ONE
+// transaction opened here (one drag = one Ctrl+Z). A refused plan writes
+// nothing and publishes itself with its named reason, so `query ui` can prove
+// "jamais un demi-geste" without scraping a screenshot.
+void CanvasWidget::finishSchDrag(const ObjectDrag& d, bool commit)
+{
+    if (!commit || !m_doc) {
+        update();
+        return;
+    }
+    const sch::SheetDragPlan& plan = d.schPlan;
+    const auto refusedJson = [&d, &plan]() {
+        QJsonObject o;
+        o[QStringLiteral("kind")] = QLatin1String(sch::sheetDragKindName(d.schTarget.kind));
+        o[QStringLiteral("target")] = d.schTarget.object;
+        o[QStringLiteral("delta")] = QJsonArray{d.delta.x, d.delta.y};
+        o[QStringLiteral("from")] = QJsonArray{d.from.x, d.from.y};
+        o[QStringLiteral("to")] = QJsonArray{d.to.x, d.to.y};
+        o[QStringLiteral("refused")] = true;
+        o[QStringLiteral("error")] = plan.error;
+        o[QStringLiteral("changedPins")] = QJsonArray::fromStringList(plan.changedPins);
+        o[QStringLiteral("entities")] = 0;
+        o[QStringLiteral("transactions")] = 0;
+        return o;
+    };
+    if (!plan.ok) {
+        m_lastSchDrag = refusedJson();
+        if (m_processor)
+            m_processor->ctx().info(QStringLiteral("SCHDRAG %1: %2")
+                                       .arg(QLatin1String(sch::sheetDragKindName(
+                                                d.schTarget.kind)),
+                                            plan.error));
+        emit interaction();
+        update();
+        return;
+    }
+    sch::SheetDragPlan written;
+    {
+        TransactionScope tx(*m_doc, QStringLiteral("SCHDRAG"));
+        if (!sch::applySheetDrag(*m_doc, plan, &written))
+            tx.rollback();
+        else
+            tx.commit();
+    }
+    if (!written.ok) {
+        m_lastSchDrag = refusedJson();
+        m_lastSchDrag[QStringLiteral("error")] = written.error;
+        emit interaction();
+        update();
+        return;
+    }
+    // The report the headless proof reads: what moved, by how much, that ONE
+    // transaction did it, and that nothing was refused.
+    m_lastSchDrag = QJsonObject{};
+    m_lastSchDrag[QStringLiteral("kind")] =
+        QLatin1String(sch::sheetDragKindName(d.schTarget.kind));
+    m_lastSchDrag[QStringLiteral("target")] = written.object;
+    m_lastSchDrag[QStringLiteral("ref")] = written.ref;
+    m_lastSchDrag[QStringLiteral("from")] = QJsonArray{written.from.x, written.from.y};
+    m_lastSchDrag[QStringLiteral("to")] = QJsonArray{written.to.x, written.to.y};
+    m_lastSchDrag[QStringLiteral("delta")] = QJsonArray{written.delta.x, written.delta.y};
+    m_lastSchDrag[QStringLiteral("refused")] = false;
+    m_lastSchDrag[QStringLiteral("entities")] = written.entities;
+    m_lastSchDrag[QStringLiteral("followed")] = written.followed;
+    m_lastSchDrag[QStringLiteral("wiring")] = written.signature;
+    m_lastSchDrag[QStringLiteral("transactions")] = 1;
+    m_lastSchDrag[QStringLiteral("undo")] = QStringLiteral("SCHDRAG");
+    m_lastSchDrag[QStringLiteral("gridSnap")] = m_gridSnap;
+    m_lastSchDrag[QStringLiteral("snapMm")] = m_gridSpacing;
+    if (m_processor) {
+        m_processor->ctx().info(
+            QStringLiteral("SCHDRAG %1 %2: (%3, %4) → (%5, %6), delta (%7, %8); %9 "
+                           "entit(ies) moved, %10 wire(s) followed — one undo restores "
+                           "the sheet (%11)")
+                .arg(QLatin1String(sch::sheetDragKindName(d.schTarget.kind)), written.object,
+                     QString::number(written.from.x, 'f', 3),
+                     QString::number(written.from.y, 'f', 3),
+                     QString::number(written.to.x, 'f', 3),
+                     QString::number(written.to.y, 'f', 3),
+                     QString::number(written.delta.x, 'f', 3),
+                     QString::number(written.delta.y, 'f', 3),
+                     QString::number(written.entities), QString::number(written.followed),
+                     written.signature));
+        for (const QString& note : written.notes)
+            m_processor->ctx().info(QStringLiteral("  %1").arg(note));
+    }
+    markDocumentDirty();
+    emit interaction();
+}
+
+// The gesture IN PROGRESS: what is grabbed, the plan the preview paints, and
+// the transaction state (open = false: nothing is written until release).
+QJsonObject CanvasWidget::schDragJson() const
+{
+    QJsonObject o;
+    o[QStringLiteral("active")] = m_drag.active && m_drag.sheet;
+    o[QStringLiteral("moved")] = m_drag.moved && m_drag.sheet;
+    o[QStringLiteral("kind")] = QLatin1String(sch::sheetDragKindName(m_drag.schTarget.kind));
+    o[QStringLiteral("target")] = m_drag.schTarget.object;
+    o[QStringLiteral("ref")] = m_drag.schTarget.ref;
+    o[QStringLiteral("from")] = QJsonArray{m_drag.from.x, m_drag.from.y};
+    o[QStringLiteral("to")] = QJsonArray{m_drag.to.x, m_drag.to.y};
+    o[QStringLiteral("delta")] = QJsonArray{m_drag.delta.x, m_drag.delta.y};
+    const sch::SheetDragPlan& plan = m_drag.schPlan;
+    o[QStringLiteral("preview")] = QJsonObject{
+        {QStringLiteral("ok"), plan.ok},
+        {QStringLiteral("entities"), plan.entities},
+        {QStringLiteral("followed"), plan.followed},
+        {QStringLiteral("refused"), plan.wiringRefused},
+        {QStringLiteral("error"), plan.error},
+    };
+    o[QStringLiteral("transaction")] = QJsonObject{
+        {QStringLiteral("open"), m_doc && m_doc->inTransaction()},
+        {QStringLiteral("commitsOnRelease"), m_drag.active && m_drag.moved && plan.ok},
+        {QStringLiteral("undo"), QStringLiteral("SCHDRAG")},
+    };
+    return o;
+}
+
 QJsonObject CanvasWidget::dragJson() const
 {
     QJsonObject o;
@@ -474,6 +629,10 @@ void CanvasWidget::drawDragPreview(QPainter& p) const
 {
     if (!m_drag.active || !m_drag.moved || !m_doc)
         return;
+    if (m_drag.sheet) {
+        drawSchDragPreview(p);
+        return;
+    }
     const pcb::DragPlan& plan = m_drag.plan;
     const QColor colour = plan.ok ? kPreview : kRefused;
     // A refused plan carries no items (it stops before writing them), so the
@@ -495,6 +654,44 @@ void CanvasWidget::drawDragPreview(QPainter& p) const
     gc.pixelSize = m_camera.pixelsToWorld(1.0);
     gc.doc = m_doc;
     for (const pcb::DragItem& item : items) {
+        const Entity* e = m_doc->entity(item.id);
+        if (!e)
+            continue;
+        auto ghost = e->clone();
+        if (item.polyline.empty()) {
+            ghost->transform(Xform2d::translation(m_drag.delta));
+        } else if (auto* poly = dynamic_cast<PolylineEntity*>(ghost.get())) {
+            std::vector<PolyVertex> verts = poly->vertices();
+            if (verts.size() == item.polyline.size()) {
+                for (size_t i = 0; i < verts.size(); ++i)
+                    verts[i].pos = item.polyline[i];
+                poly->setVertices(std::move(verts));
+            }
+        }
+        PrimitiveList gl;
+        ghost->buildPrimitives(gc, gl);
+        drawPrimitives(p, gl, colour);
+    }
+}
+
+// The SCHEMA ghost: the pure plan's items, painted where the release WILL put
+// them. Same rule, same item list — the preview and the result cannot differ.
+// A refused plan carries no items, so what was GRABBED is drawn moved by the
+// pointer in the alert colour (the hand sees the refusal before letting go).
+void CanvasWidget::drawSchDragPreview(QPainter& p) const
+{
+    const sch::SheetDragPlan& plan = m_drag.schPlan;
+    const QColor colour = plan.ok ? kPreview : kRefused;
+    std::vector<sch::SheetDragItem> items = plan.items;
+    if (items.empty()) {
+        // Nothing was written by the plan: show the grabbed object anyway.
+        items.push_back(sch::SheetDragItem{m_drag.schTarget.id, {}});
+    }
+    RenderContext gc;
+    gc.chordTolerance = m_camera.pixelsToWorld(0.5);
+    gc.pixelSize = m_camera.pixelsToWorld(1.0);
+    gc.doc = m_doc;
+    for (const sch::SheetDragItem& item : items) {
         const Entity* e = m_doc->entity(item.id);
         if (!e)
             continue;

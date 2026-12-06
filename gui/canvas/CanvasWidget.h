@@ -10,8 +10,10 @@
 
 #include "Camera2d.h"
 #include "cmd/CommandProcessor.h"
+#include "pcb/CrossSelect.h"
 #include "pcb/Drag.h"
 #include "pcb/Ratsnest.h"
+#include "sch/Drag.h"
 #include "query/Mask.h"
 #include "snap/SnapEngine.h"
 
@@ -136,6 +138,11 @@ public:
     // was grabbed, the preview, and the transaction the release opened.
     QJsonObject dragJson() const;
     QJsonObject lastDragJson() const { return m_lastDrag; }
+    // SCHEMA drag: the gesture as `query ui` publishes it, live and after the
+    // release ({kind,target,delta,refused}), so a headless harness can prove the
+    // move, the single undo and the named refusal without scraping a picture.
+    QJsonObject schDragJson() const;
+    QJsonObject lastSchDragJson() const { return m_lastSchDrag; }
     // PCB-UX1 — what the ratsnest cost and what it is showing, published by
     // `query ui` under "ratsnest": the edges painted, whether the answer is the
     // PREVIEW of a pending placement, and the cost of the last refresh. A claim
@@ -321,9 +328,15 @@ private:
     struct ObjectDrag {
         bool active = false;
         bool moved = false;        // the pointer travelled: otherwise it is a click
+        bool sheet = false;        // sideOf(*m_doc) == Sheet: the SCHEMATIC rule
         pcb::DragKind kind = pcb::DragKind::None;
         pcb::DragTarget target;    // what was grabbed (pcb::dragTargetAt)
         pcb::DragPlan plan;        // the plan the release will write (the preview)
+        // The SAME lifecycle on a sheet: one press/move/release, one shared
+        // rule (sch/Drag.h). The preview is painted from THIS plan, and the
+        // release writes exactly these items in ONE transaction.
+        sch::SheetDragTarget schTarget;
+        sch::SheetDragPlan schPlan;
         Vec2d from;                // where it was grabbed (world)
         Vec2d to;                  // where the pointer is (world, snapped)
         Vec2d delta;               // the translation, grid-snapped when the toggle is on
@@ -331,6 +344,9 @@ private:
     };
     ObjectDrag m_drag;
     QJsonObject m_lastDrag;        // the report of the last applied drag
+    // The sheet gesture's report, published by `query ui` under "schDrag":
+    // {kind,target,delta,refused}, the headless proof of the card.
+    QJsonObject m_lastSchDrag;
     // `stretch` is Shift: arm the track END under the pointer rather than what the
     // click would have grabbed (PCB-20, pcb::DragIntent).
     bool beginObjectDrag(const Vec2d& world, const QPointF& px, bool stretch = false);
@@ -338,10 +354,16 @@ private:
     // Writes the drag (one transaction) or drops it. The message a hand sees goes
     // to the command history, exactly as a typed command's does.
     void finishObjectDrag(bool commit);
+    void finishSchDrag(const ObjectDrag& d, bool commit);
     void drawDragPreview(QPainter& p) const;
+    void drawSchDragPreview(QPainter& p) const;
     // The plan for the current pointer, computed from the shared rule (pcb/Drag.h)
     // with the delta this canvas's snap state produces.
     pcb::DragPlan dragPlanFor(const Vec2d& from, const Vec2d& to) const;
+    // The SAME on a sheet: the pure sch::planSheetDrag, with the destination
+    // already snapped by updateObjectDrag (snapQuery BEFORE the grid), so the
+    // preview and the release are one truth.
+    sch::SheetDragPlan schDragPlanFor(const Vec2d& from, const Vec2d& to) const;
 
     QPointF m_cursorPx;
     bool m_panning = false;

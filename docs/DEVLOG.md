@@ -4,6 +4,71 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-06 — GUI schéma : glisser un composant (fil, label) à la souris, un seul undo (carte `t_c6b2fa73`) ✅
+
+**Mandat.** Correction de Lex : « pour le drag and drop, je parlais de la sélection d'une composante
+puis de cliquer pour le glisser (pour le déplacer) ». La carte `t_59a9787d` avait livré le dépôt de
+FICHIER, ce n'était pas la demande. Constat mesuré sur `d1d6a87` : le glisser n'existait QUE pour la
+carte PCB (`core/pcb/Drag.*`, `CanvasWidget` lignes 200-237) et aucun `core/sch/Drag.*` n'existait ;
+la commande `MOVE`/`COPY` translatait déjà les objets, c'est le GESTE qui manquait.
+
+**Livré — la doctrine de PCB-A3 reprise telle quelle, sur la feuille.**
+
+- `core/sch/Drag.{h,cpp}` (nouveau) : `sheetDragTargetAt` (priorité au clic **symbole > fil >
+  extrémité de fil > label/port > jonction**, lue sur `hittest::pickStack` + les cibles ponctuelles
+  électriques), `planSheetDrag` **PUR et CONST** (produit `SheetDragItem{id, polyline}` sans muter),
+  `applySheetDrag` qui écrit dans une transaction **OUVERTE par l'appelant** (un glisser = une
+  transaction = un seul Ctrl+Z) et décale les tags `sch.connx/conny` d'un label avec lui,
+  `performSheetDrag` pour un appelant qui possède sa transaction. Rubber-band : un symbole déplacé
+  emmène les sommets de fil posés sur la pointe de ses broches (le fil S'ÉTIRE, il ne se détache pas) ;
+  un fil déplacé emmène ses deux extrémités ; une extrémité n'en déplace qu'une.
+- Le verdict électrique est **calculé sans écrire** : une `ConductorSet` VIRTUELLE reçoit EXACTEMENT la
+  liste d'items du plan, puis `sch::netlistFromSet` la signe. La signature compare les **GROUPES de
+  broches** (et le nom des nets NOMMÉS), jamais les noms auto `NetC<n>` qui dépendent de l'ordre de
+  parcours — sinon une pure translation aurait été refusée à tort. Un conflit est un **refus NOMMÉ**
+  (`changedPins` cite `R1/2 · R2/1`, zéro item écrit, document intact).
+- `CanvasWidget` choisit le module par `pcb::sideOf(*m_doc)` : feuille → `sch/Drag.h`, carte →
+  `pcb/Drag.h` **inchangé**. Un SEUL cycle press/move/release (`m_drag.sheet`), la preview est peinte
+  depuis le MÊME plan que le relâchement écrit (`drawSchDragPreview`), `snapQuery` s'applique au point
+  d'arrivée avant la grille comme pour un clic. `query ui` publie `schDrag` (geste en cours) et
+  `lastSchDrag` (`{kind,target,delta,refused}`, `transactions:1`, `undo:"SCHDRAG"`) ; `drag2d` IPC
+  pilote le même geste headless.
+
+**Piège vaincu (le seul qui ait coûté une itération).** Un déplacement naïf du set virtuel « par
+position » déplaçait AUSSI les broches des composants immobiles qui partageaient un nœud, ce qui
+faisait répondre « aucun changement » à un drag qui cassait un net. La bonne mesure est d'appliquer au
+set virtuel **exactement les `SheetDragItem`s du plan** (par id d'entité) : c'est aussi ce qui garantit
+structurellement « preview = résultat ». Corollaire de cible : un label/jonction posé SUR un fil perd
+le clic au profit du fil (priorité de la carte) — les tests les posent donc isolés.
+
+**Preuves (sorties brutes).**
+- Catch2 `test_sch_drag.cpp` : **7 cas / 92 assertions, tous verts** — symbole de 5,08 mm (toutes ses
+  entités bougent, le fil connecté suit, netlist inchangée, 1 undo), refus nommé, label (tag conny
+  suit), fil (segment = translate, extrémité = 1 sommet étiré), jonction, refus hors transaction,
+  signature structurelle.
+- Suite core : **935 cas · 926 verts · 9 sautés · 27 655 assertions · 0 échec** ; `ctest` 100 %
+  (938 tests, 9 sautés = kits/GL absents, normal sur BigB).
+- Test GUI `tests/gui/test_sch_drag.cpp` : **3 cas / 5 verts** — press/move/release sur une feuille
+  réelle (créée par `WIRE`+`SYMBOL`), bornes décalées de 5,08 mm, `UNDO` restaure tout, `query ui`
+  publie le geste, et un conflit de net refuse sans rien écrire.
+- Harnais `scripts/sch-drag-proof.sh` (nouveau) : **31/31 TOUT VERT** sous `xvfb-run` avec de VRAIS
+  mouvements X11 — `schDrag.active` pendant, `preview.entities>0`, `transaction.open=false` avant
+  relâchement, delta 5,06 mm mesuré sur les bornes, `transactions:1`, digest restauré par UNDO, et
+  **12 219 pixels** d'aperçu peint (seuil 12 niveaux entre la capture PENDANT et la scène après undo).
+  Captures : `/tmp/sch-drag-proof-final/01-avant.png`, `02-pendant.png`, `03-apres.png`, `04-undo.png`.
+- Non-régression : `gui-smoke.sh` **ALL GREEN (562 checks)** ; `scripts/pcb-drag-proof.sh` **49/50** —
+  le seul FAIL (« le refus est nommé ») est **préexistant sur `origin/main`** et hors de ce chantier :
+  il appelle la COMMANDE `PCBDRAG SEGMENT`, dont `core/cmd/CommandsPcbDrag.cpp` et `core/pcb/Drag.cpp`
+  sont **octet pour octet identiques** entre `origin/main` et cette branche (blob `67880ac…`). Le message
+  obtenu est l'arbitrage de cible livré par `04fa5ff` (PCB-20), pas un `refused:`. Les 3 gestes souris
+  PCB, l'undo unique, le digest et PCBDRC restent verts.
+
+**Fichiers.** `core/sch/Drag.{h,cpp}`, `core/CMakeLists.txt`, `gui/canvas/CanvasWidget.{h,cpp}`,
+`gui/MainWindow.cpp`, `tests/test_sch_drag.cpp`, `tests/CMakeLists.txt`,
+`tests/gui/test_sch_drag.cpp`, `tests/gui/CMakeLists.txt`, `scripts/sch-drag-proof.sh`.
+
+---
+
 ## 2026-12-06 — GUI : File>Open de deux documents = deux onglets, et le SIGSEGV au refus (coredump 3246119) (carte `t_bd5a0302`) ✅
 
 **Mandat.** Lex : « pour l'ouverture des fichiers, je ne peux toujours pas en ouvrir deux en même temps…

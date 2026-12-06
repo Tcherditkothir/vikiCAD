@@ -19,8 +19,15 @@ add_executable(vikicad-gui-open-multi-tests test_open_multi.cpp)
 target_link_libraries(vikicad-gui-open-multi-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-open-multi-tests COMMAND vikicad-gui-open-multi-tests)
 
+# t_c6b2fa73 — schematic DRAG: press/move/release on a real sheet, one undo,
+# `query ui` publishes the gesture, and a net conflict is refused by name.
+add_executable(vikicad-gui-sch-drag-tests test_sch_drag.cpp)
+target_link_libraries(vikicad-gui-sch-drag-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-sch-drag-tests COMMAND vikicad-gui-sch-drag-tests)
+
 # The window runs on the offscreen QPA: a GUI proof must not need a screen
 # (the binaries also set it themselves, so a direct run behaves the same).
 set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
-                     vikicad-gui-open-multi-tests PROPERTIES
+                     vikicad-gui-open-multi-tests vikicad-gui-sch-drag-tests
+    PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
