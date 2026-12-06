@@ -130,6 +130,7 @@ add_library(vikicore STATIC
     io/FileOpen.cpp
     io/QueryJson.cpp
     io/RecentFiles.cpp
+    io/LibraryIndex.cpp
     io/PdfPlotter.cpp
     script/ScriptRunner.cpp
     solid/OcctOps.cpp

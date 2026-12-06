@@ -4,6 +4,33 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-06 — GUI bibliothèque : navigateur natif (symbole↔empreinte↔3D) et pose par commande (carte `t_9033f8ed`) ✅
+
+**Mandat.** Lex : « on en est où, du chantier de librairies/composantes ? » Constat mesuré : le socle natif et les passerelles sont livrés (`SYMBOL`, `SYMBLIB`, `FOOTPRINT`, `FOOTPRINT3D`, `FOOTCHECK`, imports Altium/KiCad/UltraLibrarian), mais **aucun panneau de bibliothèque n'existe dans le GUI** — la bibliothèque ne s'utilise qu'en tapant des commandes, et `share/` ne contient que 5 symboles et 2 empreintes.
+
+**Livré — tranche 1 « voir et poser ».**
+- `core/io/LibraryIndex.{h,cpp}` (nouveau) : modèle PUR du navigateur — snapshot des deux scanners (`sch::scanSymbolLibrary`, `pcb::scanFootprintLibrary`), comptage, filtre incrémental (nom/description/prefix/valeur, insensible à la casse, ordre source préservé), résolution du trio **par nom canonique** dans les deux sens (symbole→empreinte retrouvée même quand le symbole ne déclare pas son lien, comme le `R` livré ; empreinte→symbole et→modèle), et `stateJson`. Un leg manquant est **nommé**, jamais inventé. Décision : `complete()` porte sur les trois legs + les deux liens bibliothèque ; l'absence du fichier STEP est signalée dans `missing` mais ne rend pas le lien incomplet (les deux modèles livrés n'ont pas de fichier — état normal).
+- `gui/panels/LibraryPanel.{h,cpp}` (nouveau) : dock `Library`, tabifié avec les sept autres, suivant l'onglet actif. Arbre symboles / empreintes / modèles 3D, recherche, volet trio avec broches, pastilles, hauteur, `FOOTCHECK` en un bouton, et ligne ciblant clairement ce que « Placer » fera (feuille ou planche). **Aucune mutation dans le panneau** : `placeRequested` est traduit par `MainWindow` en `CommandProcessor::submit("SYMBOL …"/"FOOTPRINT …")` — une transaction, un undo, le même code que la ligne de commande, zéro chemin de mutation en doublon.
+- `query ui.library` publie `{count,symbols,footprints,models,visible,filter,selected,trio,target,placeable,warnings}` ; verbe IPC `library [show] [filter TEXT] [select K N] [expand true|false] [place] [footcheck] [refresh] [capture PATH]`, câblé dans `cli/main.cpp`. Le verbe appelle les **mêmes slots** que les boutons.
+- `scripts/library-proof.sh` (nouveau) : harnais xvfb à socket privé, 11 vérifications + capture lisible du panneau.
+
+**Hors périmètre (cartes suivantes).** Glisser depuis le panneau vers le canevas (dépend du geste schéma `t_c6b2fa73`), édition d'une entrée dans le GUI, enrichissement du contenu de `share/` (5+2) — mérite sa propre carte de vérification contre les bibliothèques réelles de Lex.
+
+**Pièges vaincus.**
+- `buildLibraryIndex` doit **trier lui-même** les deux halves : les scanners livrent déjà triés, mais un appelant qui passe des vecteurs façonnés à la main (les tests) doit recevoir le même contrat.
+- `QJsonObject::unite` n'existe pas dans ce Qt 6.10 : utiliser `insert()`. Un `.arg()` variadique ne mélange pas `size_t` et `QString` : convertir en `QString::number`.
+- Un nouveau `.cpp` de la bibliothèque statique GUI peut rester **hors de l'archive** après un simple `cmake --build` incrémental : forcer le reconfigure CMake, sinon `undefined reference` à l'édition de liens de tous les tests GUI.
+
+**Preuves (sorties brutes).**
+- Catch2 `tests/test_library_index.cpp` : **6 cas / 49 assertions, tous verts** (`[lib][index]`), dont le cas `[share]` qui épingle 5 symboles + 2 empreintes et le lien R↔R_0603.
+- Test GUI `tests/gui/test_library.cpp` : **8/8 PASS** (6 cas + init/cleanup, 795 ms) sous `offscreen` : population 5/2/2, filtre `sot` → 1 ligne, **Placer R sur feuille = +1 insert exactement, 1 UNDO le retire**, **Placer R_0603 sur planche = +8 entités, 1 UNDO les retire**, `query ui.library` (target/placeable/trio), empreinte sur feuille **refusée** (0 écrit).
+- Harnais `scripts/library-proof.sh` : **11/11 TOUT VERT** sous `xvfb-run -a env QT_QPA_PLATFORM=xcb`. Capture `/tmp/library-proof-final/library-panel.png` (620×464), vérifiée à l'œil : arbre `Symbols(5) C/CONN2/LED/R/REG3`, `Footprints(2) R_0603/SOT23`, `3D models(2) R_0603_3D/SOT23_3D`, trio `pads 2 · height 0.5 / pins 2 · R · 10k / model3d ✗ file missing`, « Manquant: 3D model 'R_0603_3D' file missing », `Document courant: Board · Placer disponible`, boutons Placer/FOOTCHECK.
+- Non-régression : suite core **951 cas · 942 verts · 9 sautés · 27 852 assertions · 0 échec** (9 sautés = kits/vault et GL absents, normal) ; `ctest` **100 % (957 tests, 0 échec, 193,67 s)** ; `gui-smoke.sh` **ALL GREEN (562 checks)** sous `xvfb-run -a env QT_QPA_PLATFORM=xcb`, rc=0.
+
+**Fichiers.** `core/io/LibraryIndex.{h,cpp}`, `core/CMakeLists.txt`, `gui/panels/LibraryPanel.{h,cpp}`, `gui/MainWindow.{h,cpp}`, `gui/CMakeLists.txt`, `cli/main.cpp`, `tests/test_library_index.cpp`, `tests/CMakeLists.txt`, `tests/gui/test_library.cpp`, `tests/gui/CMakeLists.txt`, `scripts/library-proof.sh`, `docs/DEVLOG.md`.
+
+---
+
 ## 2026-12-06 — GUI : File > Open recent (récents + fréquents), magasin `recent.json` (carte `t_1e902acf`) ✅
 
 **Mandat.** Lex : « dans le menu ouvrir, ce serait sympa qu'il y ait une petite liste recently used et/ou freq use ». Constat mesuré : aucune trace de fichiers récents, `File > Open` ouvrait un sélecteur sans mémoire entre deux sessions.

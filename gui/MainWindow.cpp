@@ -78,6 +78,7 @@
 #include "panels/LayerPanel.h"
 #include "panels/DrcPanel.h"
 #include "panels/NetPanel.h"
+#include "panels/LibraryPanel.h"
 #include "panels/RuleInspectorPanel.h"
 #include "panels/PropertiesPanel.h"
 #include "pcb/Inspect.h"
@@ -303,12 +304,23 @@ MainWindow::MainWindow()
                          QDockWidget::DockWidgetClosable);
     addDockWidget(Qt::RightDockWidgetArea, drcDock);
 
+    // LIB-13 — the native library browser: symbols, footprints and 3D models,
+    // with the trio and a Place button that goes through the ONE processor.
+    m_libraryPanel = new LibraryPanel(this);
+    auto* libraryDock = new QDockWidget(QStringLiteral("Library"), this);
+    libraryDock->setObjectName(QStringLiteral("libraryDock"));
+    libraryDock->setWidget(m_libraryPanel);
+    libraryDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable |
+                             QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, libraryDock);
+
     tabifyDockWidget(layerDock, propsDock);
     tabifyDockWidget(propsDock, asmDock);
     tabifyDockWidget(asmDock, boardDock);
     tabifyDockWidget(boardDock, inspectorDock);
     tabifyDockWidget(inspectorDock, netDock);
     tabifyDockWidget(netDock, drcDock);
+    tabifyDockWidget(drcDock, libraryDock);
 
     // The cross-probe, wired once: a tree row asks the window for a gesture, the
     // window performs it on the board AND on the sheet when the link is open.
@@ -326,6 +338,36 @@ MainWindow::MainWindow()
                     ids.push_back(EntityId(b));
                 focusObjects(ids);
             });
+    // LIB-13 — a row asks to PLACE through the ONE CommandProcessor. The panel
+    // never mutates a document: the command line, the CLI and the IPC all run
+    // the same transaction, so one Place is exactly one UNDO. `footcheck` is
+    // the panel's one-click validation of the selected footprint.
+    connect(m_libraryPanel, &LibraryPanel::placeRequested, this,
+            [this](const QString& kind, const QString& name) {
+                QString line;
+                if (kind == QStringLiteral("symbol"))
+                    line = QStringLiteral("SYMBOL %1 %2,%3")
+                               .arg(name)
+                               .arg(m_ctx ? m_ctx->lastPoint().x : 0.0, 0, 'f', 3)
+                               .arg(m_ctx ? m_ctx->lastPoint().y : 0.0, 0, 'f', 3);
+                else if (kind == QStringLiteral("footprint"))
+                    line = QStringLiteral("FOOTPRINT %1 %2,%3")
+                               .arg(name)
+                               .arg(m_ctx ? m_ctx->lastPoint().x : 0.0, 0, 'f', 3)
+                               .arg(m_ctx ? m_ctx->lastPoint().y : 0.0, 0, 'f', 3);
+                else if (kind == QStringLiteral("footcheck"))
+                    line = QStringLiteral("FOOTCHECK %1").arg(name);
+                if (line.isEmpty())
+                    return;
+                const CommandProcessor::Result r = m_processor->submit(line, /*strict=*/true);
+                for (const QString& m : m_ctx->messages())
+                    m_commandBar->appendHistory(m);
+                m_ctx->clearMessages();
+                (void)r;
+                m_libraryPanel->refresh();
+            });
+    connect(m_libraryPanel, &LibraryPanel::feedback, this,
+            [this](const QString& msg) { m_commandBar->appendHistory(msg); });
     // The layer rows are the board's stack: names must be readable without
     // scrolling or an ellipsis (see LayerPanel's column widths). Sized after
     // the tabification, or the first dock's width is all the area gets.
@@ -1735,6 +1777,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                                                         : QJsonObject{};
             result[QStringLiteral("drc")] = m_drcPanel ? m_drcPanel->stateJson()
                                                        : QJsonObject{};
+            // LIB-13 — the browser's own model as the window shows it: counts,
+            // the 5 symbols and 2 footprints, the search, the selected row,
+            // the resolved trio and the document that Place will act on.
+            result[QStringLiteral("library")] = m_libraryPanel ? m_libraryPanel->stateJson()
+                                                               : QJsonObject{};
             // PCB-A3 — the DRAG gesture: what is grabbed right now (object,
             // preview, the transaction the release opens) and what the last drag
             // did (entities moved, followers, ONE undo, the DRC verdict around it).
@@ -2385,6 +2432,48 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                           EntityId(qint64(v.value(QStringLiteral("idB")).toDouble()))});
         }
         return {{QStringLiteral("ok"), true}, {QStringLiteral("drc"), m_drcPanel->stateJson()}};
+    }
+    if (method == QLatin1String("library")) {
+        // LIB-13 — drive the SAME slots a click drives: raise the dock, type in
+        // the search, select a row, press Place or FOOTCHECK, or grab the panel
+        // to a PNG. `query ui.library` then reads back what the window shows.
+        if (!m_libraryPanel)
+            return {{QStringLiteral("error"), QStringLiteral("no library panel")}};
+        if (params.value(QStringLiteral("show")).toBool(false)) {
+            if (auto* dock = findChild<QDockWidget*>(QStringLiteral("libraryDock")))
+                dock->raise();
+        }
+        if (params.contains(QStringLiteral("filter")))
+            m_libraryPanel->setFilter(params.value(QStringLiteral("filter")).toString());
+        const QJsonObject activate = params.value(QStringLiteral("select")).toObject();
+        if (!activate.isEmpty()) {
+            const QString kind = activate.value(QStringLiteral("kind")).toString();
+            const QString name = activate.value(QStringLiteral("name")).toString();
+            if (!m_libraryPanel->select(kind, name))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("no library row %1 '%2'").arg(kind, name)}};
+        }
+        if (params.contains(QStringLiteral("expand")))
+            m_libraryPanel->expandAll(params.value(QStringLiteral("expand")).toBool());
+        if (params.value(QStringLiteral("place")).toBool(false))
+            m_libraryPanel->placeSelected();
+        if (params.value(QStringLiteral("footcheck")).toBool(false))
+            m_libraryPanel->footcheckSelected();
+        if (params.value(QStringLiteral("refresh")).toBool(false))
+            m_libraryPanel->refresh();
+        if (params.contains(QStringLiteral("capture"))) {
+            const QString path = params.value(QStringLiteral("capture")).toString();
+            const QSize want(params.value(QStringLiteral("width")).toInt(620),
+                             params.value(QStringLiteral("height")).toInt(620));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("libraryDock"));
+            if (!capturePanel(m_libraryPanel, dock, path, want))
+                return {{QStringLiteral("error"), QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("library"), m_libraryPanel->stateJson()}};
+        }
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("library"), m_libraryPanel->stateJson()}};
     }
     if (method == QLatin1String("anim")) {
         // Drive the Timeline panel headlessly (gui-smoke + agents):
@@ -3340,6 +3429,7 @@ void MainWindow::installActiveSession()
     m_ruleInspectorPanel->attach(m_doc.get(), m_ctx.get());
     m_netPanel->attach(m_doc.get(), m_ctx.get());
     m_drcPanel->attach(m_doc.get(), m_ctx.get());
+    m_libraryPanel->attach(m_doc.get());
     m_propsPanel->attach(m_doc.get(), &m_selection);
     m_assemblyPanel->attach(m_doc.get(), &m_selection);
     watchDocument(m_doc.get());

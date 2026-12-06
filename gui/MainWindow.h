@@ -37,6 +37,7 @@ class BoardSetupPanel;
 class RuleInspectorPanel;
 class NetPanel;
 class DrcPanel;
+class LibraryPanel;
 class LayerPanel;
 class PropertiesPanel;
 class AssemblyPanel;
@@ -325,6 +326,7 @@ private:
     RuleInspectorPanel* m_ruleInspectorPanel = nullptr; // E4: the effective rules
     NetPanel* m_netPanel = nullptr;  // M10: the nets/components tree (live index)
     DrcPanel* m_drcPanel = nullptr;  // M10: the clickable DRC list
+    LibraryPanel* m_libraryPanel = nullptr; // LIB-13: the native library browser
     PropertiesPanel* m_propsPanel = nullptr;
     AssemblyPanel* m_assemblyPanel = nullptr;
     TimelinePanel* m_timelinePanel = nullptr;

@@ -31,10 +31,17 @@ add_executable(vikicad-gui-recent-tests test_recent_files.cpp)
 target_link_libraries(vikicad-gui-recent-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-recent-tests COMMAND vikicad-gui-recent-tests)
 
+# t_9033f8ed — LIB-13: the native library browser, driven by the `library` IPC
+# verb: the shipped 5+2 population, incremental filter, Place -> one command
+# and one undo, and a footprint on a sheet refused by name.
+add_executable(vikicad-gui-library-tests test_library.cpp)
+target_link_libraries(vikicad-gui-library-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-library-tests COMMAND vikicad-gui-library-tests)
+
 # The window runs on the offscreen QPA: a GUI proof must not need a screen
 # (the binaries also set it themselves, so a direct run behaves the same).
 set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
                      vikicad-gui-open-multi-tests vikicad-gui-sch-drag-tests
-                     vikicad-gui-recent-tests
+                     vikicad-gui-recent-tests vikicad-gui-library-tests
     PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
