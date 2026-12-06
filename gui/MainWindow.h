@@ -18,6 +18,7 @@
 class QLabel;
 class QLineEdit;
 class QMenu;
+class QMimeData;
 class QPushButton;
 class QShortcut;
 class QSplitter;
@@ -154,6 +155,24 @@ private:
     // behind the unsaved-changes guard File>Open uses (interactive=false never
     // prompts: it REFUSES and says why). Always leaves a "drop: …" line.
     bool dropPaths(const QStringList& paths, bool interactive);
+    // LIB-14 — the OTHER drop kind: a library row dragged from the LibraryPanel
+    // onto the CANVAS. `pos` is a GLOBAL pixel (a drop event's screenPos), which
+    // we map into the canvas through its camera, then submit the SAME
+    // SYMBOL/FOOTPRINT command the Place button submits — one transaction, one
+    // undo, no second mutation path. Returns true only when a row was placed.
+    // `out` (when given) says what happened in words the command bar and the
+    // IPC proof both quote.
+    bool dropLibraryAt(const QMimeData* mime, const QPointF& globalPos, QString* out = nullptr);
+    // Decode `kind\nname` from a library MIME payload. Empty kind/name = not a
+    // library payload this window honours (the drag cursor then says "no").
+    static bool decodeLibraryMime(const QMimeData* mime, QString& kind, QString& name);
+    // LIB-14 — THE ONE PLACE a library row becomes a command. The Place button,
+    // the canvas drop and the IPC verb all call it with the world point the row
+    // is to land on, so there is exactly one command string, one submit and one
+    // undo regardless of how the gesture reached the window. `atLastPoint`
+    // means "where the last canvas click was" (the button's existing contract).
+    bool placeLibraryRow(const QString& kind, const QString& name,
+                         const Vec2d* at, QString* out = nullptr);
     // additive, shared by the menu action (multi-select loop) and IPC
     // "insertstep"; refreshView=false skips the 3D/assembly-panel refresh so
     // a multi-file batch can do it once at the end instead of per file.

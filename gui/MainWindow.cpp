@@ -344,27 +344,9 @@ MainWindow::MainWindow()
     // the panel's one-click validation of the selected footprint.
     connect(m_libraryPanel, &LibraryPanel::placeRequested, this,
             [this](const QString& kind, const QString& name) {
-                QString line;
-                if (kind == QStringLiteral("symbol"))
-                    line = QStringLiteral("SYMBOL %1 %2,%3")
-                               .arg(name)
-                               .arg(m_ctx ? m_ctx->lastPoint().x : 0.0, 0, 'f', 3)
-                               .arg(m_ctx ? m_ctx->lastPoint().y : 0.0, 0, 'f', 3);
-                else if (kind == QStringLiteral("footprint"))
-                    line = QStringLiteral("FOOTPRINT %1 %2,%3")
-                               .arg(name)
-                               .arg(m_ctx ? m_ctx->lastPoint().x : 0.0, 0, 'f', 3)
-                               .arg(m_ctx ? m_ctx->lastPoint().y : 0.0, 0, 'f', 3);
-                else if (kind == QStringLiteral("footcheck"))
-                    line = QStringLiteral("FOOTCHECK %1").arg(name);
-                if (line.isEmpty())
-                    return;
-                const CommandProcessor::Result r = m_processor->submit(line, /*strict=*/true);
-                for (const QString& m : m_ctx->messages())
-                    m_commandBar->appendHistory(m);
-                m_ctx->clearMessages();
-                (void)r;
-                m_libraryPanel->refresh();
+                // LIB-14 — the button asks for the LAST POINT, the same contract
+                // it had in LIB-13; the shared funnel writes the command.
+                placeLibraryRow(kind, name, nullptr);
             });
     connect(m_libraryPanel, &LibraryPanel::feedback, this,
             [this](const QString& msg) { m_commandBar->appendHistory(msg); });
@@ -1782,6 +1764,10 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // the resolved trio and the document that Place will act on.
             result[QStringLiteral("library")] = m_libraryPanel ? m_libraryPanel->stateJson()
                                                                : QJsonObject{};
+            // LIB-14 — the last library drop as a WORDS line the command bar
+            // shows, so `query ui` and the `drop` verb cannot describe the same
+            // gesture differently. Empty before any drop.
+            result[QStringLiteral("lastDrop")] = m_lastDropMessage;
             // PCB-A3 — the DRAG gesture: what is grabbed right now (object,
             // preview, the transaction the release opens) and what the last drag
             // did (entities moved, followers, ONE undo, the DRC verdict around it).
@@ -2001,6 +1987,30 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         return reply;
     }
     if (method == QLatin1String("drop")) {
+        // LIB-14 — a library drop WITHOUT a mouse: `drop library KIND NAME X Y`
+        // feeds the SAME funnel a mouse release does, at the given world point,
+        // so a headless harness proves the gesture through the command bar line
+        // and the +1 entity / 1 undo the window itself reports.
+        const QString kind = params.value(QStringLiteral("library")).toString();
+        if (!kind.isEmpty()) {
+            const QString name = params.value(QStringLiteral("name")).toString();
+            const double x = params.value(QStringLiteral("x")).toDouble(0.0);
+            const double y = params.value(QStringLiteral("y")).toDouble(0.0);
+            if (name.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("drop library needs a name")}};
+            const Vec2d world{x, y};
+            QString message;
+            if (!placeLibraryRow(kind, name, &world, &message))
+                return {{QStringLiteral("error"), message}};
+            m_lastDropMessage = message;
+            m_commandBar->appendHistory(message);
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("message"), message},
+                    {QStringLiteral("kind"), kind},
+                    {QStringLiteral("name"), name},
+                    {QStringLiteral("at"), QJsonArray{x, y}},
+                    {QStringLiteral("count"), qint64(m_doc ? m_doc->entityCount() : 0)}};
+        }
         // t_59a9787d — the drop WITHOUT a mouse. A headless harness feeds the
         // same path list the window would receive from a file manager, and reads
         // back the very line the command bar shows (plus the new entity count).
@@ -4446,8 +4456,105 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
 }
 
 // ----------------------------------------------- t_59a9787d — file drag & drop
+// LIB-14 — THE place funnel. One submit, one transaction, one undo whether the
+// row arrived from the Place button, a drag release on the canvas, or the IPC
+// verb. `at` is the world point when the gesture names one (the drop), else
+// nullptr means "use the last canvas point" (the button's LIB-13 contract).
+bool MainWindow::placeLibraryRow(const QString& kind, const QString& name,
+                                 const Vec2d* at, QString* out)
+{
+    QString line;
+    if (kind == QStringLiteral("symbol") || kind == QStringLiteral("footprint")) {
+        const Vec2d p = at ? *at : (m_ctx ? m_ctx->lastPoint() : Vec2d{});
+        line = QStringLiteral("%1 %2 %3,%4")
+                   .arg(kind == QStringLiteral("symbol") ? QStringLiteral("SYMBOL")
+                                                          : QStringLiteral("FOOTPRINT"))
+                   .arg(name)
+                   .arg(p.x, 0, 'f', 3)
+                   .arg(p.y, 0, 'f', 3);
+    } else if (kind == QStringLiteral("footcheck")) {
+        line = QStringLiteral("FOOTCHECK %1").arg(name);
+    }
+    if (line.isEmpty()) {
+        if (out)
+            *out = QStringLiteral("drop: entrée bibliothèque inconnue '%1'").arg(kind);
+        return false;
+    }
+
+    const CommandProcessor::Result r = m_processor->submit(line, /*strict=*/true);
+    for (const QString& m : m_ctx->messages())
+        m_commandBar->appendHistory(m);
+    m_ctx->clearMessages();
+    m_libraryPanel->refresh();
+
+    if (out) {
+        if (r.ok)
+            *out = QStringLiteral("drop: %1 '%2' posé en %3,%4 (1 commande, 1 undo)")
+                       .arg(kind, name)
+                       .arg(at ? at->x : (m_ctx ? m_ctx->lastPoint().x : 0.0), 0, 'f', 3)
+                       .arg(at ? at->y : (m_ctx ? m_ctx->lastPoint().y : 0.0), 0, 'f', 3);
+        else
+            *out = QStringLiteral("drop: %1 '%2' refusé — %3").arg(kind, name, r.error);
+    }
+    return r.ok;
+}
+
+bool MainWindow::decodeLibraryMime(const QMimeData* mime, QString& kind, QString& name)
+{
+    kind.clear();
+    name.clear();
+    if (!mime || !mime->hasFormat(QLatin1String(kLibraryMimeType)))
+        return false;
+    const QString payload = QString::fromUtf8(mime->data(QLatin1String(kLibraryMimeType)));
+    const QStringList parts = payload.split(QLatin1Char('\n'));
+    if (parts.size() != 2)
+        return false;
+    if (parts.at(0) != QStringLiteral("symbol") && parts.at(0) != QStringLiteral("footprint"))
+        return false;
+    if (parts.at(1).isEmpty())
+        return false;
+    kind = parts.at(0);
+    name = parts.at(1);
+    return true;
+}
+
+bool MainWindow::dropLibraryAt(const QMimeData* mime, const QPointF& globalPos, QString* out)
+{
+    QString kind, name;
+    if (!decodeLibraryMime(mime, kind, name))
+        return false;
+    // Only the EDITABLE canvas accepts a library row. A companion pane shows
+    // the other side of a link and is read-only; dropping there would mutate a
+    // document the user did not choose to edit.
+    if (!m_canvas || !m_canvas->isVisible() || !m_canvas->rect().contains(
+                                                   m_canvas->mapFromGlobal(globalPos.toPoint())))
+        return false;
+    const Vec2d world = m_canvas->globalToWorld(globalPos);
+    QString message;
+    const bool ok = placeLibraryRow(kind, name, &world, &message);
+    m_lastDropMessage = message;
+    m_commandBar->appendHistory(message);
+    if (out)
+        *out = message;
+    return ok;
+}
+
 void MainWindow::dragEnterEvent(QDragEnterEvent* event)
 {
+    // LIB-14 — a library row is a payload of its own: accept it only when the
+    // pointer is over the EDITABLE canvas, so the drop cannot land in a panel
+    // or the companion (read-only) pane.
+    QString kind, name;
+    if (decodeLibraryMime(event->mimeData(), kind, name)) {
+        const QPointF global = event->position() + QPointF(pos());
+        if (m_canvas && m_canvas->isVisible()
+            && m_canvas->rect().contains(m_canvas->mapFromGlobal(global.toPoint()))) {
+            event->acceptProposedAction();
+            return;
+        }
+        event->ignore();
+        return;
+    }
     const QStringList paths = localPathsFromMime(event->mimeData());
     for (const QString& path : paths) {
         if (pathLooksOpenable(path)) {
@@ -4464,6 +4571,17 @@ void MainWindow::dragMoveEvent(QDragMoveEvent* event)
 {
     // The same gate: some platforms deliver only DragMove once the pointer is
     // inside, and a move left ignored would cancel an accepted drag.
+    QString kind, name;
+    if (decodeLibraryMime(event->mimeData(), kind, name)) {
+        const QPointF global = event->position() + QPointF(pos());
+        if (m_canvas && m_canvas->isVisible()
+            && m_canvas->rect().contains(m_canvas->mapFromGlobal(global.toPoint()))) {
+            event->acceptProposedAction();
+            return;
+        }
+        event->ignore();
+        return;
+    }
     const QStringList paths = localPathsFromMime(event->mimeData());
     for (const QString& path : paths) {
         if (pathLooksOpenable(path)) {
@@ -4476,7 +4594,11 @@ void MainWindow::dragMoveEvent(QDragMoveEvent* event)
 
 void MainWindow::dropEvent(QDropEvent* event)
 {
-    if (dropPaths(localPathsFromMime(event->mimeData()), /*interactive=*/true))
+    // LIB-14 — a library row is placed AT THE POINT of the release; the file
+    // path route stays as it was (it opens a document, no world point).
+    if (dropLibraryAt(event->mimeData(), event->position() + QPointF(pos())))
+        event->acceptProposedAction();
+    else if (dropPaths(localPathsFromMime(event->mimeData()), /*interactive=*/true))
         event->acceptProposedAction();
     else
         event->ignore();
