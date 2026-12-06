@@ -1676,6 +1676,10 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // did (entities moved, followers, ONE undo, the DRC verdict around it).
             result[QStringLiteral("drag")] = m_canvas->dragJson();
             result[QStringLiteral("lastDrag")] = m_canvas->lastDragJson();
+            // SCHEMA drag — the sheet's gesture, live and after the release:
+            // {kind,target,delta,refused}, the card's headless proof.
+            result[QStringLiteral("schDrag")] = m_canvas->schDragJson();
+            result[QStringLiteral("lastSchDrag")] = m_canvas->lastSchDragJson();
             // PCB-UX1 — the ratsnest as the canvas is showing it: the edges, and
             // whether that answer is the preview of a pending placement or the
             // committed board, with the cost of the last refresh. "Live" is a
@@ -2191,9 +2195,14 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                     {QStringLiteral("error"), QStringLiteral("nothing draggable at (%1, %2)")
                                                   .arg(from.x, 0, 'f', 3)
                                                   .arg(from.y, 0, 'f', 3)},
-                    {QStringLiteral("drag"), canvas->dragJson()}};
+                    {QStringLiteral("drag"), canvas->dragJson()},
+                    {QStringLiteral("schDrag"), canvas->schDragJson()}};
+        // A SHEET publishes its own report (kind/target/delta/refused, one
+        // transaction); a board keeps the PCB one. Both are the SAME gesture.
         return {{QStringLiteral("ok"), true},
                 {QStringLiteral("drag"), canvas->lastDragJson()},
+                {QStringLiteral("schDrag"), canvas->schDragJson()},
+                {QStringLiteral("lastSchDrag"), canvas->lastSchDragJson()},
                 {QStringLiteral("link"), linkJson()}};
     }
     if (method == QLatin1String("screenshot")) {
