@@ -161,6 +161,13 @@ QStringList localPathsFromMime(const QMimeData* mime)
 
 MainWindow::MainWindow()
 {
+    // t_bd5a0302 — NO NATIVE FILE DIALOGS, ever: that is the property that puts
+    // the KIO crash (coredump 3246119) out of reach. It belongs to the WINDOW,
+    // not only to gui/main.cpp, because every GUI test binary builds a
+    // MainWindow without going through that file — and the card's proof asserts
+    // the attribute is true once the window exists. gui/main.cpp sets it too,
+    // before QApplication, so no dialog can be created ahead of the window.
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true);
     resize(1400, 860);
     // t_59a9787d — accept drops on the whole window. Qt refuses a drop on a
     // widget that never called this, which is why "le drag-drop … ça marche
@@ -1908,7 +1915,7 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             const QString path = params.value(QStringLiteral("path")).toString();
             if (path.isEmpty())
                 return {{QStringLiteral("error"), QStringLiteral("tab open needs a path")}};
-            if (!openPaths({path}, /*interactive=*/false))
+            if (!openPaths({path}))
                 return {{QStringLiteral("error"),
                          m_lastOpenError.isEmpty()
                              ? QStringLiteral("could not open %1").arg(path)
@@ -3412,6 +3419,10 @@ QJsonArray MainWindow::tabsJson() const
             {QStringLiteral("path"), tabSourcePath(i)},
             {QStringLiteral("title"), tabCaption(i)},
             {QStringLiteral("modified"), tabModified(i)},
+            // t_bd5a0302 — how much the tab HOLDS. "nothing was replaced" and
+            // "the refused member added nothing" are read from this number, not
+            // inferred from the tab count alone.
+            {QStringLiteral("entities"), doc ? qint64(doc->entityCount()) : qint64(0)},
             {QStringLiteral("mode"),
              doc ? QLatin1String(pcb::modeDocKey(pcb::sideOf(*doc))) : QString()},
         });
@@ -3846,8 +3857,10 @@ void MainWindow::openCompanionDialog()
         return;
     QString error;
     if (!openCompanion(path, error)) {
+        // Straight after a file picker: a line, never a modal (coredump 3246119).
+        m_lastOpenError = error;
         m_commandBar->appendHistory(QStringLiteral("! companion: %1").arg(error));
-        QMessageBox::warning(this, QStringLiteral("Companion view"), error);
+        statusBar()->showMessage(error, 8000);
         return;
     }
     m_commandBar->appendHistory(
@@ -3909,7 +3922,7 @@ void MainWindow::toggleUnits()
                                                                : QStringLiteral("millimeters")));
 }
 
-bool MainWindow::loadFile(const QString& path, bool interactive, OpenMode mode)
+bool MainWindow::loadFile(const QString& path, OpenMode mode)
 {
     m_openWarnings.clear();
     m_lastOpenError.clear();
@@ -3926,10 +3939,13 @@ bool MainWindow::loadFile(const QString& path, bool interactive, OpenMode mode)
     };
     const auto reportError = [&](const QString& msg) {
         m_lastOpenError = msg;
-        if (interactive)
-            QMessageBox::warning(this, QStringLiteral("Open failed"), msg);
-        else
-            m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
+        // t_bd5a0302 — a refusal is a LINE, never a modal. The command bar keeps
+        // it readable afterwards and the status bar shows it now; a synchronous
+        // modal raised on top of the file picker's event loop is where the
+        // process died (coredump 3246119 — KJob::kill on the KIO job the
+        // destroyed dialog owned). The modal stays for DESTRUCTIVE gestures.
+        m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
+        statusBar()->showMessage(msg, 8000);
         return false;
     };
     const auto ends = [&](const char* ext) {
@@ -3939,7 +3955,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive, OpenMode mode)
     // A directory is a Gerber kit (fab outputs, one layer per file) — this is
     // also the headless path (IPC "open"), so gui-smoke can exercise kits.
     if (QFileInfo(path).isDir())
-        return loadGerberKit(path, interactive, mode);
+        return loadGerberKit(path, mode);
 
     if (ends(".vkd")) {
         QString error;
@@ -4119,7 +4135,7 @@ bool MainWindow::loadFile(const QString& path, bool interactive, OpenMode mode)
     // opens as a one-file kit, exactly like the CLI import path. Content
     // sniff, so it never hijacks the known extensions handled above.
     if (looksLikeGerberOrExcellon(path))
-        return loadGerberKit(path, interactive);
+        return loadGerberKit(path);
     return reportError(QStringLiteral("unsupported file type: %1").arg(path));
 }
 
@@ -4233,25 +4249,120 @@ bool MainWindow::dropPaths(const QStringList& paths, bool interactive)
     // line use, so the three channels cannot drift apart.
     if (interactive ? !maybeSaveBeforeDiscard() : isDocumentModified())
         return cannotDiscard();
-    if (!openPaths(paths, /*interactive=*/false, OpenMode::ReplaceActive)) {
+    if (!openPaths(paths, OpenMode::ReplaceActive)) {
         return refuse(m_lastOpenError.isEmpty()
                           ? QStringLiteral("impossible d'ouvrir %1 fichier(s)").arg(paths.size())
                           : m_lastOpenError);
     }
+    // t_bd5a0302 — the line quotes what openPaths() actually DID: a kit (one
+    // layer per file), or N tabs, or N tabs and a refusal — instead of promising
+    // "un seul kit" for a selection of documents.
     logDrop(paths.size() == 1
                 ? QStringLiteral("drop: 1 fichier → %1").arg(QFileInfo(paths.first()).fileName())
-                : QStringLiteral("drop: %1 fichier(s) → un seul kit (une couche par fichier)")
-                      .arg(paths.size()));
+                : QStringLiteral("drop: %1 fichier(s) → %2")
+                      .arg(paths.size())
+                      .arg(m_lastOpenMessage));
     return true;
 }
 
-bool MainWindow::openPaths(const QStringList& paths, bool interactive, OpenMode mode)
+namespace {
+// Fab extensions the EXPORT dispatch recognizes (lone-layer Gerber/Excellon).
+// Deliberately NOT the OPEN gate: a selection is one kit when its members SNIFF
+// as fab content (see isFabSelection), so a `.txt` drill report passes and a
+// notes.txt that merely ends in .txt does not.
+bool isFabSuffix(const QString& suffix)
+{
+    static const QStringList kFab{
+        QStringLiteral("gtl"), QStringLiteral("gbl"), QStringLiteral("gts"),
+        QStringLiteral("gbs"), QStringLiteral("gto"), QStringLiteral("gbo"),
+        QStringLiteral("gtp"), QStringLiteral("gbp"), QStringLiteral("gko"),
+        QStringLiteral("gbr"), QStringLiteral("ger"), QStringLiteral("txt"),
+        QStringLiteral("drl")};
+    return kFab.contains(suffix);
+}
+} // namespace
+
+bool MainWindow::isFabSelection(const QStringList& paths) const
 {
     if (paths.isEmpty())
         return false;
-    if (paths.size() == 1)
-        return loadFile(paths.first(), interactive, mode);
-    return loadGerberKitFiles(paths, interactive, mode);
+    for (const QString& path : paths) {
+        // A directory IS a kit (the importer expands it) — the historical rule,
+        // unchanged, so `open KITDIR` keeps meaning one document.
+        if (QFileInfo(path).isDir())
+            continue;
+        // The gate is the CONTENT, the same sniff a lone file passes in
+        // loadFile(): a Gerber with an exotic extension still counts, and a
+        // .txt that is not a drill report does not.
+        if (!looksLikeGerberOrExcellon(path))
+            return false;
+    }
+    return true;
+}
+
+bool MainWindow::openDocumentsAsTabs(const QStringList& paths, OpenMode mode)
+{
+    int opened = 0;
+    int refused = 0;
+    QString firstError;
+    for (const QString& path : paths) {
+        // A drop's FIRST document replaces what is open (the gesture's delivered
+        // contract); every document after it is a NEW tab beside it. Every other
+        // channel passes NewTab and simply adds tabs.
+        const OpenMode perFile = opened == 0 ? mode : OpenMode::NewTab;
+        if (loadFile(path, perFile)) {
+            ++opened;
+            continue;
+        }
+        // loadFile() named this member and its reason in the command bar (and
+        // the status bar). ONE bad member never cancels the documents that did
+        // open — that all-or-nothing refusal is what a modal used to throw away,
+        // and its event loop is where the process died (coredump 3246119).
+        ++refused;
+        if (firstError.isEmpty())
+            firstError = m_lastOpenError;
+        m_lastOpenError.clear();
+    }
+    if (opened == 0) {
+        m_lastOpenError = firstError.isEmpty()
+                              ? QStringLiteral("none of the %1 file(s) could be opened")
+                                    .arg(paths.size())
+                              : firstError;
+        statusBar()->showMessage(m_lastOpenError, 8000);
+        return false;
+    }
+    m_lastOpenMessage =
+        refused == 0
+            ? QStringLiteral("%1 onglet(s)").arg(opened)
+            : QStringLiteral("%1 onglet(s), %2 refusé(s) — voir la barre de commandes")
+                  .arg(opened)
+                  .arg(refused);
+    return true;
+}
+
+bool MainWindow::openPaths(const QStringList& paths, OpenMode mode)
+{
+    m_lastOpenError.clear();
+    m_lastOpenMessage.clear();
+    if (paths.isEmpty())
+        return false;
+    if (paths.size() == 1) {
+        if (!loadFile(paths.first(), mode))
+            return false;
+        m_lastOpenMessage = QFileInfo(paths.first()).fileName();
+        return true;
+    }
+    // t_bd5a0302 — routé par CONTENU, jamais par cardinalité. Two DOCUMENTS used
+    // to be handed to the Gerber kit importer purely because there were two of
+    // them: it refused, the refusal was a modal on top of the file dialog's
+    // event loop, and the process took a SIGSEGV (coredump 3246119).
+    if (isFabSelection(paths)) {
+        if (!loadGerberKitFiles(paths, mode))
+            return false;
+        m_lastOpenMessage = QStringLiteral("un seul kit (une couche par fichier)");
+        return true;
+    }
+    return openDocumentsAsTabs(paths, mode);
 }
 
 void MainWindow::newFile()
@@ -4293,7 +4404,14 @@ void MainWindow::openFile()
             "All files (*)"));
     if (paths.isEmpty())
         return;
-    openPaths(paths, /*interactive=*/true);
+    // t_bd5a0302 — the dialog is a SHELL: it picks paths, openPaths() decides.
+    // Feedback lands where it can be READ afterwards (command bar) and now
+    // (status bar); a modal here ran its event loop on the picker that had just
+    // been destroyed and killed the process (coredump 3246119).
+    openPaths(paths);
+    const QString line = m_lastOpenError.isEmpty() ? m_lastOpenMessage : m_lastOpenError;
+    if (!line.isEmpty())
+        statusBar()->showMessage(line, 8000);
 }
 
 void MainWindow::importDxfFile()
@@ -4309,7 +4427,11 @@ void MainWindow::importDxfFile()
                             ? importDwg(path)
                             : importDxf(path);
     if (!r.ok) {
-        QMessageBox::warning(this, QStringLiteral("Import failed"), r.error);
+        // An import runs right after its own file picker: the reason is a LINE
+        // (command bar + status bar), never a modal — coredump 3246119.
+        m_lastOpenError = r.error;
+        m_commandBar->appendHistory(QStringLiteral("! import: %1").arg(r.error));
+        statusBar()->showMessage(r.error, 8000);
         return;
     }
     openDocumentTab(std::move(r.document), path);
@@ -4333,7 +4455,10 @@ void MainWindow::importEagleFile()
         return;
     EagleImportResult r = importEagle(path);
     if (!r.ok) {
-        QMessageBox::warning(this, QStringLiteral("Import failed"), r.error);
+        // Same rule as every open gesture: a line, never a modal (3246119).
+        m_lastOpenError = r.error;
+        m_commandBar->appendHistory(QStringLiteral("! import: %1").arg(r.error));
+        statusBar()->showMessage(r.error, 8000);
         return;
     }
     openDocumentTab(std::move(r.document), path);
@@ -4358,19 +4483,22 @@ void MainWindow::openGerberKit()
         this, QStringLiteral("Open Gerber kit (fabrication output directory)"));
     if (dir.isEmpty())
         return;
-    loadGerberKit(dir, /*interactive=*/true);
+    loadGerberKit(dir);
 }
 
-bool MainWindow::loadGerberKit(const QString& path, bool interactive, OpenMode mode)
+bool MainWindow::loadGerberKit(const QString& path, OpenMode mode)
 {
+    m_lastOpenError.clear();
     auto doc = std::make_unique<Document>();
     const GerberKitResult r = importGerberKit(*doc, path);
     if (!r.ok) {
-        if (interactive)
-            QMessageBox::warning(this, QStringLiteral("Gerber kit import failed"),
-                                 r.error);
-        else
-            m_commandBar->appendHistory(QStringLiteral("! %1").arg(r.error));
+        // Same rule as loadFile(): a LINE in the command bar and the status bar,
+        // never a modal (coredump 3246119). `m_lastOpenError` carries the reason
+        // to the IPC "open" reply, which used to read an empty value here.
+        m_lastOpenError = r.error.isEmpty() ? QStringLiteral("Gerber kit import failed")
+                                            : r.error;
+        m_commandBar->appendHistory(QStringLiteral("! %1").arg(m_lastOpenError));
+        statusBar()->showMessage(m_lastOpenError, 8000);
         return false;
     }
     // The kit was imported as ONE transaction into the fresh document, so a
@@ -4400,7 +4528,7 @@ bool MainWindow::loadGerberKit(const QString& path, bool interactive, OpenMode m
     return true;
 }
 
-bool MainWindow::loadGerberKitFiles(const QStringList& paths, bool interactive, OpenMode mode)
+bool MainWindow::loadGerberKitFiles(const QStringList& paths, OpenMode mode)
 {
     // One dispatch for every channel: openFileAny(list) refuses non-fab
     // members BY NAME before touching the current document, then imports the
@@ -4412,11 +4540,12 @@ bool MainWindow::loadGerberKitFiles(const QStringList& paths, bool interactive, 
             r.error.isEmpty()
                 ? QStringLiteral("could not open %1 file(s)").arg(paths.size())
                 : r.error;
+        // The REFUSAL is the line a reader must still find afterwards: this is
+        // the very site where the modal used to run its event loop over the dead
+        // file dialog and take the process down (coredump 3246119).
         m_lastOpenError = msg;
-        if (interactive)
-            QMessageBox::warning(this, QStringLiteral("Gerber kit import failed"), msg);
-        else
-            m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
+        m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
+        statusBar()->showMessage(msg, 8000);
         return false;
     }
     if (mode == OpenMode::NewTab) {
@@ -4714,30 +4843,21 @@ void MainWindow::insertStepComponent()
                                                           : error);
     }
     refreshAfterAssemblyChange();
-    if (!failures.isEmpty())
-        QMessageBox::warning(
-            this, QStringLiteral("Insert failed"),
+    if (!failures.isEmpty()) {
+        // This runs straight after a file picker: the failures are LINES, never
+        // a modal (coredump 3246119).
+        m_lastOpenError = failures.join(QLatin1Char('\n'));
+        for (const QString& failure : failures)
+            m_commandBar->appendHistory(QStringLiteral("! insert: %1").arg(failure));
+        statusBar()->showMessage(
             failures.size() == 1
                 ? failures.first()
-                : QStringLiteral("%1 of %2 file(s) failed:\n%3")
+                : QStringLiteral("%1 of %2 file(s) failed — see the command bar")
                       .arg(failures.size())
-                      .arg(paths.size())
-                      .arg(failures.join(QLatin1Char('\n'))));
+                      .arg(paths.size()),
+            8000);
+    }
 }
-
-namespace {
-// Fab extensions the export dispatch recognizes (lone-layer Gerber/Excellon).
-bool isFabSuffix(const QString& suffix)
-{
-    static const QStringList kFab{
-        QStringLiteral("gtl"), QStringLiteral("gbl"), QStringLiteral("gts"),
-        QStringLiteral("gbs"), QStringLiteral("gto"), QStringLiteral("gbo"),
-        QStringLiteral("gtp"), QStringLiteral("gbp"), QStringLiteral("gko"),
-        QStringLiteral("gbr"), QStringLiteral("ger"), QStringLiteral("txt"),
-        QStringLiteral("drl")};
-    return kFab.contains(suffix);
-}
-} // namespace
 
 QString MainWindow::docBaseName() const
 {

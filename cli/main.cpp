@@ -878,10 +878,11 @@ int cmdConnect(const QStringList& args)
         }
     }
     else if (method == QLatin1String("open") && rest.size() > 2) {
-        // Several paths = a fab SELECTION: one layer per Gerber/Excellon file
-        // (File>Open multi-select parity). The reply and the command-bar
-        // messages read exactly as if the same files had been picked in the
-        // dialog.
+        // Several paths = one open of a SELECTION. The window routes it by
+        // CONTENT (t_bd5a0302): every member fab -> one kit, one layer per file;
+        // otherwise one TAB PER DOCUMENT, a refusal named in the command bar. The
+        // reply and the command-bar messages read exactly as if the same files
+        // had been picked in the dialog.
         QJsonArray paths;
         for (int i = 1; i < rest.size(); ++i)
             paths.append(rest[i]);

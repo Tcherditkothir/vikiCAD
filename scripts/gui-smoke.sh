@@ -1549,10 +1549,14 @@ else
 fi
 
 # --- Gerber multi-file selection (synthetic golden, self-contained) ---------
-# File>Open with several files picked = ONE kit, one layer per file: the IPC
-# face is `open` with a "paths" array (`connect open A.GTL B.GBL` on the CLI).
-# One drawing, one undo — and a selection mixing fab data with anything else
-# is refused BY NAME before the current document is touched.
+# File>Open with several files is routed by CONTENT (t_bd5a0302). Every member
+# fab = ONE kit, one layer per file: the IPC face is `open` with a "paths" array
+# (`connect open A.GTL B.GBL` on the CLI). One drawing, one undo.
+# A selection that MIXES fab data with anything else is NOT a kit any more: the
+# fab member opens as its own document, the other is REFUSED BY NAME in the
+# command bar (never a modal — the modal raised over the file picker's event
+# loop is what crashed the GUI, coredump 3246119), and the documents already
+# open are left intact.
 mkdir -p "$TMP/multisel"
 cp "$ROOT/tests/golden/gerber/draw_round.gbr" "$TMP/multisel/board.GTL"
 cp "$ROOT/tests/golden/gerber/region.gbr" "$TMP/multisel/board.GBL"
@@ -1574,10 +1578,22 @@ esac
 assert_eq "gerber-multi: both layers are still there after that UNDO" 4 "$(count)"
 assert_eq "gerber-multi: the loaded digest is untouched" "$multi_digest" \
     "$(jget "$(rpc query digest)" "d['result']['digest']")"
+# The mixed selection: the fab member still opens (its own tab), the README is
+# refused by name, and the drawing that was in front keeps its 4 entities.
+multisel_tabs="$(jget "$(rpc query ui)" "len(d['result']['tabs'])")"
+multisel_doc="$(jget "$(rpc query ui)" "d['result']['activeTab']")"
 out="$(rpc open "$TMP/multisel/board.GTL" "$ROOT/README.md")"
-assert_eq "gerber-multi: mixed selection refused" False "$(jget "$out" "d['ok']")"
-assert_eq "gerber-multi: refusal names the non-fab file" True \
-    "$(jget "$out" "'README.md' in d['error']['message']")"
+assert_eq "gerber-multi: mixed selection keeps the openable member" True \
+    "$(jget "$out" "d['result'].get('ok')")"
+assert_eq "gerber-multi: the refused member adds no tab" $((multisel_tabs + 1)) \
+    "$(jget "$(rpc query ui)" "len(d['result']['tabs'])")"
+case "$(jget "$(rpc query ui)" "' | '.join(d['result']['log'][-8:])")" in
+    *"unsupported file type: $ROOT/README.md"*)
+        record PASS "gerber-multi: refusal names the non-fab file" "command bar" ;;
+    *) record FAIL "gerber-multi: refusal names the non-fab file" \
+           "$(jget "$(rpc query ui)" "' | '.join(d['result']['log'][-8:])")" ;;
+esac
+rpc tab activate "$multisel_doc" >/dev/null
 assert_eq "gerber-multi: refused selection leaves the drawing alone" 4 "$(count)"
 
 # --- Gerber LPC paint-order phase (synthetic golden, self-contained) ----------

@@ -54,18 +54,28 @@ public:
     void clearPcb3d() override;
     bool hasPcb3d() const override;
 
-    // Opens any supported file (used for command-line / desktop launch).
-    // ONE entry point for every path count: several Gerber/Excellon files
-    // (a file-manager "Open with" on a selection) open as one kit, one layer
-    // per file; anything else opens one file at a time. `interactive` = show
-    // failure dialogs (File>Open only — IPC and the command line log to the
-    // command bar). false = refused or failed.
-    // `mode` = NewTab for every "open another document" channel (File > Open,
-    // the IPC open/tab open verbs, the imports) and ReplaceActive for the drop
-    // gesture, whose delivered contract is "this file replaces what is open".
+    // t_bd5a0302 — `mode` = NewTab for every "open another document" channel
+    // (File > Open, the IPC open/tab open verbs, the imports) and ReplaceActive
+    // for the drop gesture, whose delivered contract is "this file replaces what
+    // is open".
     enum class OpenMode { NewTab, ReplaceActive };
-    bool openPaths(const QStringList& paths, bool interactive = false,
-                   OpenMode mode = OpenMode::NewTab);
+    // Opens any supported path list: the ONE entry point every channel uses
+    // (File>Open, a desktop launch, the drop gesture, the IPC verbs).
+    //
+    // The dispatch is by CONTENT, never by CARDINALITY (coredump 3246119): a
+    // selection whose every member is a directory or SNIFFS as Gerber/Excellon
+    // is ONE kit, one layer per file; any other selection opens ONE TAB PER
+    // DOCUMENT, in the order it was picked, and a member that cannot be opened
+    // is REFUSED BY NAME in the command bar instead of cancelling the lot.
+    //
+    // No open failure ever raises a modal: the reason lands in the command bar
+    // and the status bar (`m_lastOpenError`). A dialog is a shell that picks
+    // paths; a synchronous modal on top of the (possibly native) file dialog's
+    // event loop crashed the process — the modal is reserved for DESTRUCTIVE
+    // gestures (close/save), which never run under a file picker.
+    //
+    // Returns false only when NOTHING was opened.
+    bool openPaths(const QStringList& paths, OpenMode mode = OpenMode::NewTab);
 
 protected:
     // t_59a9787d — Lex: « le drag-drop en sch… ça marche juste pas ». Qt was
@@ -98,16 +108,24 @@ private:
     bool capturePanel(QWidget* panel, QWidget* dockWidget, const QString& path,
                       const QSize& want);
     // Load any supported drawing by extension (.vkd/.dxf/.dwg/.step); a
-    // DIRECTORY is opened as a Gerber kit. On failure, shows a dialog when
-    // interactive, else logs to the command bar.
-    bool loadFile(const QString& path, bool interactive, OpenMode mode = OpenMode::NewTab);
+    // DIRECTORY is opened as a Gerber kit. On failure, names the reason in the
+    // command bar + the status bar (`m_lastOpenError`) — never a modal, see
+    // openPaths().
+    bool loadFile(const QString& path, OpenMode mode = OpenMode::NewTab);
     // Gerber kit import (directory or single fab file) into a fresh document.
-    bool loadGerberKit(const QString& path, bool interactive,
-                       OpenMode mode = OpenMode::NewTab);
+    bool loadGerberKit(const QString& path, OpenMode mode = OpenMode::NewTab);
     // The same for an explicit multi-file selection (openFileAny(list)): one
     // layer per selected Gerber/Excellon file, single undo step.
-    bool loadGerberKitFiles(const QStringList& paths, bool interactive,
-                            OpenMode mode = OpenMode::NewTab);
+    bool loadGerberKitFiles(const QStringList& paths, OpenMode mode = OpenMode::NewTab);
+    // t_bd5a0302 — is this SELECTION one fabrication kit? True when every
+    // member is a directory or SNIFFS as Gerber/Excellon; the suffix table is
+    // not the gate (a .txt drill report and a 3-file .GTL/.GBL/.GTS set both
+    // pass, a notes.txt that is not a drill file does not).
+    bool isFabSelection(const QStringList& paths) const;
+    // t_bd5a0302 — one tab per DOCUMENT, in selection order. A refused member
+    // is named in the command bar and the others still open; returns false
+    // only when none did.
+    bool openDocumentsAsTabs(const QStringList& paths, OpenMode mode);
     // Importer warnings from the last loadFile() call (e.g. "valid but
     // empty" fab files) — surfaced in the IPC "open" reply, mirroring the
     // CLI "import" JSON. Cleared on every loadFile().
@@ -117,6 +135,11 @@ private:
     // generic "could not open" line, so a headless caller reads the SAME
     // reason the command bar shows. Cleared on every loadFile().
     QString m_lastOpenError;
+    // t_bd5a0302 — what the last open DID, in words a person reads: "un seul
+    // kit (une couche par fichier)" or "2 onglets". The drop gesture's
+    // command-bar line quotes it, so the three channels cannot describe the
+    // same open differently.
+    QString m_lastOpenMessage;
     // t_59a9787d — the last "drop: N fichier(s) → …" line, verbatim. The command
     // bar shows it and the IPC "drop" reply carries the SAME text, so a headless
     // harness reads what a user would read instead of inferring it.
