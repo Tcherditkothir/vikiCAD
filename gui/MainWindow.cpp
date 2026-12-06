@@ -22,6 +22,8 @@
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
+#include <QPixmap>
+#include <QPoint>
 #include <QStatusBar>
 #include <QApplication>
 #include <QLineEdit>
@@ -199,8 +201,11 @@ MainWindow::MainWindow()
                        "d'un onglet à l'autre, Ctrl+F4 pour fermer (combinaisons "
                        "Altium, table core/cmd/Keymap.cpp)"));
     connect(m_docTabBar, &QTabBar::currentChanged, this, [this](int index) {
-        if (index >= 0 && index != m_activeTab)
+        if (index >= 0 && index != m_activeTab) {
             activateTab(index);
+            // t_1e902acf — clicking a tab re-opens (uses) that document.
+            recordActiveTabUse();
+        }
     });
     connect(m_docTabBar, &QTabBar::tabCloseRequested, this,
             [this](int index) { closeTab(index, /*interactive=*/true); });
@@ -456,6 +461,11 @@ MainWindow::MainWindow()
     fileMenu->addAction(QStringLiteral("&New"), QKeySequence::New, this, &MainWindow::newFile);
     fileMenu->addAction(QStringLiteral("&Open..."), QKeySequence::Open, this,
                         &MainWindow::openFile);
+    // t_1e902acf — File > Open recent: a sub-menu rebuilt each time it is
+    // raised (a headless open must show up at once), ordered by LAST USE with
+    // 1..9 keyboard access, then a separator and the 3 most frequently used.
+    m_recentMenu = fileMenu->addMenu(QStringLiteral("Open &recent"));
+    connect(m_recentMenu, &QMenu::aboutToShow, this, &MainWindow::rebuildRecentMenu);
     fileMenu->addAction(QStringLiteral("&Save"), QKeySequence::Save, this,
                         &MainWindow::saveFile);
     fileMenu->addAction(QStringLiteral("Save &As..."), QKeySequence::SaveAs, this,
@@ -1089,6 +1099,15 @@ MainWindow::MainWindow()
 
     loadShortcuts();
     loadMousePrefs();
+    // t_1e902acf — read recent.json once at startup; a fresh install (no file)
+    // is simply an empty store. The failure is reported, never fatal.
+    {
+        QString error;
+        if (!m_recentFiles.load(&error) && !error.isEmpty())
+            m_commandBar->appendHistory(
+                QStringLiteral("! recent: %1").arg(error));
+    }
+    m_recentMenu->setObjectName(QStringLiteral("recentMenu"));
     refreshModeChip(); // no document yet: the chip reads "AUCUN DOCUMENT" and is disabled
     m_commandBar->focusInput();
 }
@@ -1565,10 +1584,55 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                 {QStringLiteral("entityCount"), qint64(m_doc->entityCount())},
                 {QStringLiteral("messages"), messages}};
     }
+    if (method == QLatin1String("recent")) {
+        // t_1e902acf — drive the File > Open recent sub-menu headlessly.
+        // `show` POPS the real built menu (non-modal QMenu::popup, never exec())
+        // so an xvfb root capture can photograph it OPEN; `hide` closes it;
+        // `clear` is the menu's "Clear list" over IPC; `shot PATH` grabs the
+        // menu WIDGET itself (a legible, pixel-exact capture of the rows, since
+        // an override-redirect popup is not composited into xwd -root under
+        // Xvfb); no action = raw list.
+        const QString action = params.value(QStringLiteral("action")).toString();
+        if (action == QLatin1String("clear")) {
+            clearRecentFiles();
+            return m_recentFiles.toJson();
+        }
+        if (action == QLatin1String("shot")) {
+            const QString path = params.value(QStringLiteral("path")).toString();
+            if (path.isEmpty())
+                return {{QStringLiteral("error"), QStringLiteral("recent shot needs a path")}};
+            rebuildRecentMenu();
+            m_recentMenu->popup(mapToGlobal(QPoint(24, 30)));
+            qApp->processEvents(); // let the popup lay out + paint its actions
+            qApp->processEvents();
+            const QPixmap pm = m_recentMenu->grab();
+            const bool ok = pm.save(path);
+            m_recentMenu->hide();
+            return {{QStringLiteral("ok"), ok},
+                    {QStringLiteral("width"), pm.width()},
+                    {QStringLiteral("height"), pm.height()},
+                    {QStringLiteral("rows"), m_recentMenu->actions().size()}};
+        }
+        if (action == QLatin1String("show")) {
+            rebuildRecentMenu();
+            const QPoint at = mapToGlobal(QPoint(24, 30));
+            m_recentMenu->popup(at);
+        } else if (action == QLatin1String("hide")) {
+            m_recentMenu->hide();
+        }
+        QJsonObject reply = m_recentFiles.toJson();
+        reply.insert(QStringLiteral("visible"), m_recentMenu->isVisible());
+        reply.insert(QStringLiteral("rows"), m_recentMenu->actions().size());
+        return reply;
+    }
     if (method == QLatin1String("query")) {
         flushIpc3dSync(); // never observe a scene older than the document
         const QString kind = params[QStringLiteral("kind")].toString();
         QJsonObject result{{QStringLiteral("count"), qint64(m_doc->entityCount())}};
+        // t_1e902acf — the raw recent-files list: path/count/lastUsed plus the
+        // computed `exists` flag, for a headless proof of the menu's contract.
+        if (kind == QLatin1String("recent"))
+            return m_recentFiles.toJson();
         if (kind.isEmpty() || kind == QLatin1String("entities"))
             result[QStringLiteral("entities")] = queryjson::entitiesJson(*m_doc);
         if (kind == QLatin1String("layers"))
@@ -1714,6 +1778,23 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                                          {QStringLiteral("entries"), entries}});
             }
             result[QStringLiteral("menus")] = menus;
+            // t_1e902acf — the File > Open recent SUB-MENU as the window builds
+            // it: force the rebuild (aboutToShow does the same on a real click),
+            // then publish every row's label + enabled state. A headless proof
+            // reads THESE rows, so "missing file = greyed (introuvable)" is
+            // measured on the actual menu, not inferred from the store.
+            rebuildRecentMenu();
+            QJsonArray recentRows;
+            for (const QAction* a : m_recentMenu->actions()) {
+                QJsonObject row{{QStringLiteral("text"), a->text()},
+                                {QStringLiteral("enabled"), a->isEnabled()},
+                                {QStringLiteral("separator"), a->isSeparator()},
+                                {QStringLiteral("objectName"), a->objectName()}};
+                if (!a->statusTip().isEmpty())
+                    row[QStringLiteral("path")] = a->statusTip();
+                recentRows.append(row);
+            }
+            result[QStringLiteral("recentMenu")] = recentRows;
             // E6: what is typed in the command bar right now — the proof that a key
             // which is not a shortcut reached the input field instead of a gesture.
             result[QStringLiteral("commandBar")] = m_commandBar->inputText();
@@ -1934,6 +2015,8 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                              .arg(index < 0 ? 0 : index + 1)
                              .arg(m_tabs.size())}};
             activateTab(index);
+            // t_1e902acf — `tab activate N` re-opens (uses) that document.
+            recordActiveTabUse();
             QJsonObject reply = tabReply(true);
             QJsonArray selection;
             for (const EntityId id : m_selection.ids())
@@ -2430,6 +2513,119 @@ void MainWindow::loadMousePrefs()
     m_mousePrefs.zoomInvert = o[QStringLiteral("zoomInvert")].toBool(false);
 }
 
+// ---------------------------------------------- t_1e902acf — recent files store
+void MainWindow::recordRecentOpen(const QString& path)
+{
+    if (path.isEmpty())
+        return;
+    m_recentFiles.touch(path);
+    QString error;
+    if (!m_recentFiles.save(&error) && !error.isEmpty())
+        m_commandBar->appendHistory(QStringLiteral("! recent: %1").arg(error));
+}
+
+void MainWindow::recordActiveTabUse()
+{
+    // A user-made tab activation (mouse click on the bar, Ctrl+Tab, or IPC
+    // `tab activate`) is a USE of that document. Only these three sites call
+    // this — the internal activateTab() calls (closeTab recovery, etc.) do not,
+    // so a tab CLOSE never inflates a count. m_docSourcePath is the just-pulled
+    // path; an untitled document has none and is ignored by recordRecentOpen.
+    recordRecentOpen(m_docSourcePath);
+}
+
+void MainWindow::clearRecentFiles()
+{
+    m_recentFiles.clear();
+    QString error;
+    if (!m_recentFiles.save(&error) && !error.isEmpty())
+        m_commandBar->appendHistory(QStringLiteral("! recent: %1").arg(error));
+    m_commandBar->appendHistory(QStringLiteral("recent: liste effacée"));
+    // Defer the rebuild: this slot runs from the "Clear list" action's OWN
+    // triggered() signal, and rebuildRecentMenu() clears (deletes) that very
+    // action. A zero-timer lets the emission unwind before the menu is reset;
+    // aboutToShow rebuilds it anyway on the next raise.
+    QTimer::singleShot(0, this, [this] { rebuildRecentMenu(); });
+}
+
+void MainWindow::openRecentEntry(const QString& path)
+{
+    // The menu's action: open ONE remembered path through the SAME funnel as
+    // File > Open. A dead path is refused by loadFile() with a command-bar line
+    // (never a modal) — the entry stays in the list for Lex to see.
+    if (path.isEmpty())
+        return;
+    openPaths({path});
+}
+
+void MainWindow::rebuildRecentMenu()
+{
+    if (!m_recentMenu)
+        return;
+    m_recentMenu->clear();
+
+    const auto& entries = m_recentFiles.entries();
+    // 1..9 keyboard access on the LAST-USED rows (most recent first).
+    for (int i = 0; i < int(entries.size()); ++i) {
+        const RecentEntry& e = entries[size_t(i)];
+        const bool exists = RecentFiles::pathExists(e.path);
+        QString label = QFileInfo(e.path).fileName();
+        if (i < 9)
+            label = QStringLiteral("&%1  %2").arg(i + 1).arg(label);
+        if (!exists)
+            label += QStringLiteral(" (introuvable)");
+        QAction* act = m_recentMenu->addAction(label);
+        act->setObjectName(QStringLiteral("recent_%1").arg(i));
+        if (!exists) {
+            // Greyed, but NEVER silently removed: Lex sees what disappeared.
+            act->setEnabled(false);
+            act->setToolTip(e.path);
+        } else {
+            const QString path = e.path;
+            connect(act, &QAction::triggered, this,
+                    [this, path] { openRecentEntry(path); });
+        }
+        act->setStatusTip(e.path);
+    }
+
+    if (entries.empty()) {
+        QAction* empty = m_recentMenu->addAction(QStringLiteral("(aucun fichier récent)"));
+        empty->setEnabled(false);
+    }
+
+    m_recentMenu->addSeparator();
+    // "Frequently used" — a header (disabled) then the 3 highest counts.
+    QAction* header = m_recentMenu->addAction(QStringLiteral("Frequently used"));
+    header->setEnabled(false);
+    const auto frequent = m_recentFiles.frequent(3);
+    if (frequent.empty()) {
+        QAction* none = m_recentMenu->addAction(QStringLiteral("  (aucun)"));
+        none->setEnabled(false);
+    }
+    for (const RecentEntry& e : frequent) {
+        const bool exists = RecentFiles::pathExists(e.path);
+        QString label = QStringLiteral("  %1  (%2)")
+                            .arg(QFileInfo(e.path).fileName())
+                            .arg(e.count);
+        if (!exists)
+            label += QStringLiteral(" (introuvable)");
+        QAction* act = m_recentMenu->addAction(label);
+        if (!exists) {
+            act->setEnabled(false);
+            act->setToolTip(e.path);
+        } else {
+            const QString path = e.path;
+            connect(act, &QAction::triggered, this,
+                    [this, path] { openRecentEntry(path); });
+        }
+        act->setStatusTip(e.path);
+    }
+
+    m_recentMenu->addSeparator();
+    m_recentMenu->addAction(QStringLiteral("&Clear list"), this,
+                            &MainWindow::clearRecentFiles);
+}
+
 void MainWindow::openPreferences()
 {
     const QString dir =
@@ -2591,6 +2787,10 @@ bool MainWindow::adoptCompanion(std::unique_ptr<Document> doc, const QString& pa
     m_split->setSizes({width() / 2, width() / 2});
     refreshLinkBadges();
     refreshModeChip(); // the chip's menu names both files while the link is open
+    // t_1e902acf — the companion is a REALLY opened file (drop of the other
+    // side, or the IPC `companion` verb). adoptCompanion is the one funnel both
+    // take, so record it here on success (never on a refusal above).
+    recordRecentOpen(path);
     return true;
 }
 
@@ -3461,10 +3661,12 @@ void MainWindow::runWindowAction(const QString& action)
         return;
     if (action == QLatin1String("doc.tab.next")) {
         activateTab((m_activeTab + 1) % count);
+        recordActiveTabUse(); // t_1e902acf — Ctrl+Tab re-opens that document
         return;
     }
     if (action == QLatin1String("doc.tab.prev")) {
         activateTab((m_activeTab - 1 + count) % count);
+        recordActiveTabUse(); // t_1e902acf — Shift+Ctrl+Tab re-opens that document
         return;
     }
     if (action == QLatin1String("doc.tab.close")) {
@@ -3939,6 +4141,11 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
     // IPC verbs, the imports) keeps the document that is open; ReplaceActive is
     // the drop gesture's delivered contract.
     const auto handOff = [&](std::unique_ptr<Document> doc) {
+        // t_1e902acf — the ONE place every loadFile() success passes through:
+        // a document was REALLY opened, so it enters recent.json. The picker
+        // that was CANCELLED, or a member refused by reportError(), never gets
+        // here (reportError returns false before handOff).
+        recordRecentOpen(path);
         if (mode == OpenMode::NewTab) {
             openDocumentTab(std::move(doc), path);
             return;
@@ -4245,6 +4452,10 @@ bool MainWindow::dropPaths(const QStringList& paths, bool interactive)
         m_openWarnings = probe.warnings;
         m_docSourcePath = path;
         adoptDocument(std::move(probe.document));
+        // t_1e902acf — a single-file drop that REPLACES the active document is
+        // a real open; it bypasses loadFile()/loadGerberKit() (it uses
+        // openFileAny directly), so record it here on the success path.
+        recordRecentOpen(path);
         if (probe.importedKind())
             markNeverSaved();
         for (const QString& line : probe.messages) // File>Open parity lines
@@ -4445,6 +4656,8 @@ void MainWindow::importDxfFile()
     }
     openDocumentTab(std::move(r.document), path);
     markNeverSaved();
+    // t_1e902acf — a direct menu import is a real open too.
+    recordRecentOpen(path);
     QString msg = QStringLiteral("Imported %1 entities from %2").arg(r.imported).arg(path);
     if (r.skipped > 0)
         msg += QStringLiteral(" (%1 skipped: %2)")
@@ -4472,6 +4685,8 @@ void MainWindow::importEagleFile()
     }
     openDocumentTab(std::move(r.document), path);
     markNeverSaved();
+    // t_1e902acf — a direct menu import is a real open too.
+    recordRecentOpen(path);
     QString msg = QStringLiteral("Imported %1 entities from EAGLE %2 %3")
                       .arg(r.imported)
                       .arg(r.kind)
@@ -4512,6 +4727,9 @@ bool MainWindow::loadGerberKit(const QString& path, OpenMode mode)
     }
     // The kit was imported as ONE transaction into the fresh document, so a
     // single Ctrl+Z after adoption restores an empty drawing.
+    // t_1e902acf — a Gerber kit (a directory, or one lone fab file) is a real
+    // document open; it bypasses loadFile()'s handOff, so record it here.
+    recordRecentOpen(path);
     if (mode == OpenMode::NewTab) {
         openDocumentTab(std::move(doc), path);
     } else {
@@ -4557,23 +4775,27 @@ bool MainWindow::loadGerberKitFiles(const QStringList& paths, OpenMode mode)
         statusBar()->showMessage(msg, 8000);
         return false;
     }
+    // t_1e902acf — a multi-file fab selection opens as ONE kit: name it after
+    // the directory the files share (like a kit opened by directory), never
+    // after one layer. That shared directory (or the lone file) is the path
+    // remembered in recent.json.
+    QString source = paths.first();
+    if (paths.size() > 1) {
+        const QFileInfo first(paths.first());
+        bool sameDir = true;
+        for (const QString& p : paths)
+            if (QFileInfo(p).absolutePath() != first.absolutePath()) {
+                sameDir = false;
+                break;
+            }
+        if (sameDir)
+            source = first.absolutePath();
+    }
+    recordRecentOpen(source);
     if (mode == OpenMode::NewTab) {
-        QString source = paths.first();
-        if (paths.size() > 1) {
-            // A fab SELECTION is one kit: name the tab after the directory they
-            // came from, like a kit opened by directory (never after one layer).
-            const QFileInfo first(paths.first());
-            bool sameDir = true;
-            for (const QString& p : paths)
-                if (QFileInfo(p).absolutePath() != first.absolutePath()) {
-                    sameDir = false;
-                    break;
-                }
-            if (sameDir)
-                source = first.absolutePath();
-        }
         openDocumentTab(std::move(r.document), source);
     } else {
+        m_docSourcePath = source;
         adoptDocument(std::move(r.document));
     }
     markNeverSaved();

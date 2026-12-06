@@ -4,6 +4,32 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-06 — GUI : File > Open recent (récents + fréquents), magasin `recent.json` (carte `t_1e902acf`) ✅
+
+**Mandat.** Lex : « dans le menu ouvrir, ce serait sympa qu'il y ait une petite liste recently used et/ou freq use ». Constat mesuré : aucune trace de fichiers récents, `File > Open` ouvrait un sélecteur sans mémoire entre deux sessions.
+
+**Livré.**
+- `core/io/RecentFiles.{h,cpp}` (nouveau) : magasin `{path,count,lastUsed}` dans `~/.config/VikiCAD/recent.json`. Même famille que `keymap.json`/`prefs.json`, **GenericConfigLocation** (comme `Keymap::activePath`) pour que GUI et CLI partagent LE MÊME fichier — `AppConfigLocation` donnerait `~/.config/vikicad-cli` au CLI et `~/.config/VikiCAD` à la GUI, donc deux vérités. `$VIKICAD_RECENT` surcharge le chemin (tests). `touch()` incrémente `count`, estampe `lastUsed` (monotone strict, deux ouvertures dans la même ms restent ordonnées), place l'entrée en tête, évince au-delà de **15**. `save()` par `QSaveFile` (atomique), `load()` re-trie et re-borne même un fichier édité à la main. Un fichier disparu est **jamais retiré** : `pathExists()` est calculé AU TEMPS DE LECTURE (fichier OU dossier = kit Gerber), donc `query recent`/menu disent `(introuvable)` sans toucher au magasin. `frequent()` = copie triée `count` DESC puis `lastUsed` DESC.
+- `MainWindow` : charge le magasin au démarrage ; sous-menu `File > Open recent` reconstruit à `aboutToShow` — entrées en ordre du DERNIER USAGE, **1..9** pour l'accès clavier, séparateur, `Frequently used` (3 par `count` décroissant), entrée morte **GRISÉE** « (introuvable) » (jamais retirée), et `Clear list` (remise à zéro, rebuild différé par `QTimer::singleShot` pour ne pas détruire l'action pendant son propre `triggered`). `query recent` publie la liste brute (count/lastUsed/exists) ; `query ui.recentMenu` publie les lignes RÉELLES du menu (label/enabled/path). Verbes IPC `recent [list|show|hide|clear|shot PATH]` : `show` POP le sous-menu par `QMenu::popup` (**non-modal**, jamais `exec()`), `shot` le `grab()` en PNG lisible.
+- **Alimentation, une seule définition de « réellement ouvert ».** `recordRecentOpen(path)` est appelé à CHAQUE adoption réussie : `loadFile()` (le lambda `handOff`, donc .vkd/DXF/STEP/IGES/STL/EAGLE/PcbDoc/SchDoc), `loadGerberKit()` (répertoire / fab isolé), `loadGerberKitFiles()` (kit multi-fichiers, nommé par le dossier partagé), `dropPaths()` 1-fichier (compagnon via `adoptCompanion` + remplacement), les imports directs DXF/EAGLE du menu. « Réouverture par un onglet » = `recordActiveTabUse()` aux **trois** points d'activation utilisateur (clic `QTabBar::currentChanged`, Ctrl+Tab/Shift via `runWindowAction`, `tab activate` IPC) — et PAS dans `activateTab()` lui-même, sinon un `closeTab` (qui appelle `activateTab` en interne) gonflerait un compteur. Une sélection refusée ou un picker annulé n'atteint jamais `handOff` : elle n'entre pas dans la liste. `insertstep` (pose d'un composant DANS le document courant) n'est pas une ouverture : hors périmètre, non compté.
+
+**Pièges vaincus.**
+- **L'override-redirect d'un `QMenu` n'est pas composité dans `xwd -root` sous Xvfb** : la capture racine montrait le sous-menu comme un rectangle NOIR (les items peints dans une fenêtre X séparée, pas dans le backing store de la racine). La preuve « sous-menu ouvert » tient quand même par une **différence de 53 788 pixels** entre menu caché et menu `show` (quelque chose est bien peint à l'écran), et la capture **lisible** vient d'un `grab()` du widget du menu (`recent shot`), 226×238, vérifiée à l'œil : `1 alpha.vkd · 2 charlie.vkd (introuvable) grisé · 3 bravo.vkd · Frequently used · alpha.vkd (2) · charlie.vkd (1) (introuvable) grisé · bravo.vkd (1) · Clear list`.
+- **Deux fenêtres qui écrivent le même fichier** : le harnais isole `VIKICAD_RECENT` et le socket (`vikicad-recent-$$`, unité systemd par PID), donc ni `~/.config` de Lex ni la GUI d'une autre carte ne sont touchés.
+- **Compter un onglet, pas le fermer** : voir ci-dessus, `recordActiveTabUse` aux points utilisateur seulement.
+
+**Preuves (sorties brutes).**
+- Catch2 `tests/test_recent_files.cpp` : **10 cas / 148 assertions, tous verts** avec `QTemporaryDir` (ajout, incrément, ordre strict, refus de sélection, éviction du 16e, persistance save+restart, fichier disparu conservé+marqué, `frequent` avec départage, `clear`, corrompu refusé par nom, fichier hand-grown re-borné, `$VIKICAD_RECENT`).
+- Test GUI `tests/gui/test_recent_files.cpp` : **6/6 PASS** (init + 4 cas + cleanup) — 3 ouverts + réouverture (front/count 2), **restart** = un 2e `MainWindow` relit le même fichier, fichier disparu conservé+grisé, forme du menu. `VIKICAD_RECENT` temporaire.
+- Harnais `scripts/recent-proof.sh` (nouveau) : **22/22 TOUT VERT** sous `xvfb-run -a env QT_QPA_PLATFORM=xcb` — vrais .vkd, `query recent` (3 entrées, alpha en tête count 2, ordre, lastUsed ISO), `exists:false`, `recentMenu` grisé, sous-menu POP + 53 788 px de différence, capture lisible, `recent clear` -> 0 sur disque. Captures : `/tmp/recent-proof-final/01-menu-hidden.png`, `02-sous-menu-ouvert.png`, `03-fenetre.png`, `04-sous-menu-lisible.png`.
+- Non-régression : suite core **945 cas · 936 verts · 9 sautés · 27 803 assertions · 0 échec** ; `ctest` **100 % (950 tests, 9 sautés = kits/GL absents, normal)** ; `gui-smoke.sh` **ALL GREEN (562 checks)**.
+
+**Fichiers.** `core/io/RecentFiles.{h,cpp}`, `core/CMakeLists.txt`, `gui/MainWindow.{h,cpp}`, `cli/main.cpp`, `tests/test_recent_files.cpp`, `tests/CMakeLists.txt`, `tests/gui/test_recent_files.cpp`, `tests/gui/CMakeLists.txt`, `scripts/recent-proof.sh`, `docs/DEVLOG.md`.
+
+**Livraison.** Branche `bigb/recent-files`, fusion `main` + `origin/main` vérifié, sha consigné dans le résultat de carte.
+
+---
+
 ## 2026-12-06 — GUI schéma : glisser un composant (fil, label) à la souris, un seul undo (carte `t_c6b2fa73`) ✅
 
 **Mandat.** Correction de Lex : « pour le drag and drop, je parlais de la sélection d'une composante
