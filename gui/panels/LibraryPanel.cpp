@@ -51,9 +51,14 @@ QString shortText(const QString& s, int max = 120)
 
 } // namespace
 
-QMimeData* LibraryTreeWidget::mimeData(const QList<QTreeWidgetItem*>& items) const
+QMimeData* LibraryTreeWidget::dragMimeData(const QList<QTreeWidgetItem*>& items) const
 {
     return libraryMimeData(items, &lastPayload);
+}
+
+QMimeData* LibraryTreeWidget::mimeData(const QList<QTreeWidgetItem*>& items) const
+{
+    return dragMimeData(items);
 }
 
 

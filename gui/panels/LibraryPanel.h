@@ -21,6 +21,7 @@ namespace viki {
 // carries under the one MIME type the canvas reads. A root or 3D-model row
 // carries no payload, so it is not accepted as a drop anywhere.
 class LibraryTreeWidget : public QTreeWidget {
+    Q_OBJECT
 public:
     using QTreeWidget::QTreeWidget;
     static constexpr int kRoleKind = Qt::UserRole;
@@ -29,6 +30,11 @@ public:
     // LIB-14 — what the last drag actually carried ("symbol\nR"), recorded by
     // mimeData() so `query ui.library` can name the payload headlessly.
     mutable QString lastPayload;
+
+    // The exact payload a QDrag of `items` would carry. Public so the GUI test
+    // can post a drag with the PRODUCER's bytes instead of inventing a MIME
+    // payload that might drift from what a real hand releases.
+    QMimeData* dragMimeData(const QList<QTreeWidgetItem*>& items) const;
 
 protected:
     QMimeData* mimeData(const QList<QTreeWidgetItem*>& items) const override;
