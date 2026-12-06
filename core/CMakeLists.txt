@@ -129,6 +129,7 @@ add_library(vikicore STATIC
     io/ClipboardIo.cpp
     io/FileOpen.cpp
     io/QueryJson.cpp
+    io/RecentFiles.cpp
     io/PdfPlotter.cpp
     script/ScriptRunner.cpp
     solid/OcctOps.cpp
