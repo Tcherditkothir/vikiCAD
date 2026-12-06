@@ -4,6 +4,104 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-06 — GUI : File>Open de deux documents = deux onglets, et le SIGSEGV au refus (coredump 3246119) (carte `t_bd5a0302`) ✅
+
+**Mandat.** Lex : « pour l'ouverture des fichiers, je ne peux toujours pas en ouvrir deux en même temps…
+pire si j'essaie le logiciel se ferme ». Les onglets de `t_f8cdf536` étaient livrés : le défaut n'était
+donc pas la barre d'onglets mais **le routage de l'ouverture multiple**, qui envoyait deux DOCUMENTS à
+l'importeur de kit Gerber.
+
+**Preuve du crash (coredump réel, pas une hypothèse).** `coredumpctl info 3246119` — SIGSEGV le
+2026-12-06 14:53:12, binaire `build/release/gui/vikicad`, pile : `KJob::kill(KillVerbosity)`
+(`libKF6CoreAddons` +0x87808) ← `libKF6KIOGui` +0x49d7f ← `QTimerInfoList::activateTimers` →
+`QDialog::exec` ← `MainWindow::loadGerberKitFiles` ← `MainWindow::openFile` ← `QAction::triggered`.
+
+**Cause racine, double, et les deux moitiés étaient dans NOTRE code.**
+
+1. `MainWindow::openPaths` routait par **cardinalité** : `paths.size() > 1` → `loadGerberKitFiles`, sans
+   regarder ce que les fichiers SONT. Une sélection de deux documents (un `.vkd` + un `.SchDoc`) partait
+   donc à l'importeur de kit, qui la refusait.
+2. Le refus était une `QMessageBox::warning` levée **immédiatement après la fermeture du sélecteur de
+   fichiers natif** (thème KDE/KIO). La boucle d'événements de la boîte faisait tourner un job KIO encore
+   en vol dont le propriétaire (le `QFileDialog`, détruit juste avant) avait disparu → `KJob::kill` sur
+   mémoire libérée → SIGSEGV. La faute est dans le plugin KIO ; c'est notre enchaînement
+   « dialogue natif puis modale synchrone » qui la déclenche.
+
+**Livré.**
+
+- **Routage par CONTENU, jamais par cardinalité** (`gui/MainWindow.cpp`). `openPaths()` consulte
+  `isFabSelection()` : une sélection dont **chaque** membre est un dossier ou **renifle** Gerber/Excellon
+  (`looksLikeGerberOrExcellon`, le sniff que passe déjà un fichier seul) est **UN kit**, une couche par
+  fichier — comportement conservé. Toute autre sélection prend `openDocumentsAsTabs()` : **un onglet par
+  document, dans l'ordre de la sélection**, et un membre illisible est **refusé par son nom** dans la
+  barre de commandes pendant que les autres s'ouvrent. Un refus ne corrige plus l'ensemble : c'est
+  exactement ce que la modale jetait, puis ce qui tuait le processus. Le suffixe **n'est pas** la porte :
+  un `.txt` qui n'est pas un perçage ne transforme plus une sélection Gerber en kit (preuve dédiée).
+- **Plus de sélecteur natif** : `QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, true)` dans
+  `gui/main.cpp` (avant `QApplication`, comme le veut Qt) **et** en tête du constructeur de `MainWindow`
+  — ce second point est délibéré : les binaires de test GUI construisent la fenêtre **sans** compiler
+  `main.cpp`, et la preuve exigée est une assertion sur l'attribut au démarrage. Le `QFileDialog` de Qt
+  n'a aucun job KIO : le chemin du crash n'existe plus. Les **8** `QFileDialog` de l'application passent
+  tous par cette implémentation (6 dans `gui/MainWindow.cpp` — ouvrir/ouvrir l'autre côté/importer DXF/
+  importer EAGLE/insérer STEP/save — et 2 dans `gui/panels/TimelinePanel.cpp`), et le test GUI l'épingle
+  (`QApplication::testAttribute(Qt::AA_DontUseNativeDialogs)` vrai dès que la fenêtre existe).
+- **Aucune modale synchrone dans la pile d'un sélecteur de fichiers.** `loadFile`, `loadGerberKit`,
+  `loadGerberKitFiles`, les imports DXF/EAGLE, `Insert STEP/STL` et « Ouvrir l'autre côté du lien »
+  rapportent désormais en **ligne** : barre de commandes (`! <raison>`, qui nomme le fichier) **et** barre
+  d'état (`statusBar()->showMessage`, via `m_lastOpenError`/`m_lastOpenMessage`). La modale reste
+  réservée aux gestes **destructeurs** (save, close), qui ne tournent jamais sous un sélecteur.
+  `loadGerberKit` gagne au passage le `m_lastOpenError` qu'il ne posait pas du tout : la réponse IPC
+  `open` d'un kit refusé rendait un message générique au lieu de la raison de l'importeur.
+- **Le paramètre `interactive` disparaît** de `openPaths`/`loadFile`/`loadGerberKit(File)`. Il ne
+  choisissait qu'entre « modale » et « ligne » : garder un drapeau dont les deux branches font la même
+  chose aurait été un mensonge dans la signature. `openPaths(paths, mode)` ne prend plus que le mode.
+- **Surface headless** : `query ui` → `tabs[{index,active,path,title,modified,entities,mode}]` gagne
+  **`entities`** — « aucun document remplacé » et « le membre refusé n'a rien ajouté » se lisent sur ce
+  nombre, pas sur le seul compte d'onglets. La ligne de commande du glisser-déposer cite ce que
+  `openPaths()` a **fait** (`drop: N fichier(s) → un seul kit (une couche par fichier)` ou
+  `→ N onglet(s), M refusé(s) — voir la barre de commandes`) au lieu de promettre « un seul kit » pour
+  une sélection de documents.
+- **Doc** : `docs/AGENT.md` §1b (verbes `open` et `drop`) et la table « Dialogs et leurs jumeaux »
+  décrivent le routage par contenu et la règle « un refus est une ligne, jamais une modale ».
+
+**Preuves brutes.**
+
+- Build `build/debug` **rc=0** (16 cibles), `build/release` **rc=0** — le binaire que lance le lanceur du
+  bureau est reconstruit : `build/release/gui/vikicad` **2026-12-06 15:13**, 11 326 240 octets.
+- Suite core **928 cas · 924 verts · 4 sautés · 27 843 assertions · 0 échec** (le binaire `vikicad-tests`
+  n'est pas relinké par ce diff : aucun fichier de `core/` n'est touché) ; `ctest --test-dir build/debug`
+  → **931/931 tests passés, 0 échec** (4 sautés nommés : kits réels absents).
+- Suite GUI `ctest` : **`vikicad-gui-open-multi-tests` 8/8**, `vikicad-gui-tests` 7/7,
+  `vikicad-gui-tabs-tests` 8/8 — 0 échec. Le nouveau `tests/gui/test_open_multi.cpp` prouve : attribut
+  natif vrai au démarrage ; `openPaths([board.vkd, S5M0PCBA1.SchDoc])` → **2 onglets**, aucun remplacé
+  (entités de l'onglet d'origine intactes) ; `openPaths([3 Gerber])` → **1 onglet, 3 couches** (inchangé) ;
+  `openPaths([board.vkd, notes.xyz])` → **1 onglet ouvert + refus nommé**, aucune modale
+  (`activeModalWidget()==nullptr`), document en cours intact ; et un `.txt` non-perçage ne force pas le
+  kit. Le cas `SchDoc` réel est un `QSKIP` nommé quand le vault n'est pas monté (donc vert en CI).
+- **`scripts/gui-smoke.sh` : 562 vérifications, ALL GREEN.** Son bloc `gerber-multi` épinglait l'ANCIEN
+  contrat (« une sélection mixte est refusée en bloc ») ; il est mis à jour, et l'assertion est **plus
+  forte** (4 vérifications au lieu de 3) : le membre fab **s'ouvre** (son propre onglet), le membre non-fab
+  est **nommé dans la barre de commandes**, le refus **n'ajoute aucun onglet**, et le document qui était
+  devant garde ses **4 entités** — aucun test relâché.
+- **`scripts/gui-open-multi-proof.sh` (nouveau) : 9/9 sur le binaire de RELEASE**, le geste exact dans un
+  seul appel `connect open <PcbDoc> <SchDoc>` : `tabs=3, actif=2`, onglet `pcb` **1519 entités**, onglet
+  `schematic` **1062 entités** ; puis `connect open <PcbDoc> <notes.xyz>` → `tabs 3 → 4` (le refus
+  n'ajoute rien) et la barre de commandes porte `! unsupported file type: …/notes.xyz` ; **MainPID
+  inchangé, unité `active`, ping OK** — le geste ne tue plus le processus. Capture de la fenêtre entière
+  avec la barre d'onglets : `/tmp/open-multi-proof/two-tabs.png`. `scripts/gui-tabs-proof.sh` (le harnais
+  de la carte précédente) reste **15/15** : aucune régression des onglets.
+
+**Pour Lex.** Le correctif est dans `build/release` : **fermer puis relancer VikiCAD** — la fenêtre
+ouverte continue de faire tourner l'ancienne image, c'est pour ça qu'un correctif compilé « ne change
+rien » tant que le processus n'est pas relancé. Ensuite File > Open, deux fichiers sélectionnés : deux
+onglets, et un fichier illisible est nommé dans la barre de commandes au lieu de fermer le logiciel.
+
+**Ce qui reste ouvert (hors périmètre).** Le glisser-déposer d'une sélection de documents garde le
+contrat du dépôt (« le premier remplace, les suivants s'ajoutent ») ; le geste de LEX (glisser une
+composante de schéma à la souris) est la carte `t_c6b2fa73`, chaînée derrière celle-ci.
+
+---
+
 ## 2026-12-02 — GUI : plusieurs documents ouverts, en onglets (schéma + PCB côte à côte, Ctrl+Tab) (carte `t_f8cdf536`) ✅
 
 **Mandat.** Lex : « je ne peux pas ouvrir deux fichiers en même temps (un schéma et son PCB associé par

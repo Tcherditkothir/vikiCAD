@@ -11,7 +11,16 @@ add_executable(vikicad-gui-tabs-tests test_tabs.cpp)
 target_link_libraries(vikicad-gui-tabs-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-tabs-tests COMMAND vikicad-gui-tabs-tests)
 
+# t_bd5a0302 — File>Open with several files: routed by CONTENT (documents -> one
+# tab each, a fab selection -> one kit), refusals are command-bar lines, and
+# native file dialogs are off (coredump 3246119: KJob::kill under a modal raised
+# from the file picker's event loop).
+add_executable(vikicad-gui-open-multi-tests test_open_multi.cpp)
+target_link_libraries(vikicad-gui-open-multi-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-open-multi-tests COMMAND vikicad-gui-open-multi-tests)
+
 # The window runs on the offscreen QPA: a GUI proof must not need a screen
 # (the binaries also set it themselves, so a direct run behaves the same).
-set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests PROPERTIES
+set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
+                     vikicad-gui-open-multi-tests PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

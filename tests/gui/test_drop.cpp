@@ -334,14 +334,20 @@ void TestDrop::dropUnsupportedFileIsRefused()
     QVERIFY2(!alone.first, "an unopenable payload must be ignored by the drag gate");
     QCOMPARE(modeDoc(), QStringLiteral("pcb")); // nothing was replaced
 
-    // Half two: a MIXED payload passes the gate (one member IS openable) and
-    // the refusal is NAMED in the command bar — never a silence.
-    const auto mixed = dragAndDrop(window, {m_gtl, junk});
+    // Half two: a MIXED payload passes the gate (one member IS openable). Since
+    // t_bd5a0302 the routing is by CONTENT, so this is not a kit any more: the
+    // openable member opens as a document (the drop contract — "this file
+    // replaces what is open") and the other is REFUSED BY NAME in the command
+    // bar. Before that card the whole selection was refused by a modal, and the
+    // modal's event loop over the dead file dialog killed the process
+    // (coredump 3246119).
+    const auto mixed = dragAndDrop(window, {m_drawing, junk});
     QVERIFY(mixed.first);
-    QCOMPARE(modeDoc(), QStringLiteral("pcb")); // the refusal left the board alone
+    QCOMPARE(modeDoc(), QStringLiteral("drawing")); // the drawing took the drop
     const QStringList log = commandLog(10);
     const QString text = log.join(QStringLiteral(" | "));
-    QVERIFY2(log.filter(QStringLiteral("drop: 2 fichier(s) → refusé")).size() == 1,
+    QVERIFY2(log.filter(QStringLiteral("drop: 2 fichier(s) → 1 onglet(s), 1 refusé(s)"))
+                 .size() == 1,
              qPrintable(text));
     QVERIFY2(text.contains(QStringLiteral("notes.xyz")), qPrintable(text));
 }
