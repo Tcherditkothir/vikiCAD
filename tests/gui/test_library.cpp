@@ -162,10 +162,11 @@ void TestLibrary::theWindowShowsTheShippedLibrary()
     window.show();
     const QJsonObject lib = ui().value(QStringLiteral("library")).toObject();
     QVERIFY2(lib.contains(QStringLiteral("count")), "query ui must publish library");
-    QCOMPARE(lib.value(QStringLiteral("count")).toInt(), 7);
-    QCOMPARE(lib.value(QStringLiteral("symbols")).toArray().size(), 5);
-    QCOMPARE(lib.value(QStringLiteral("footprints")).toArray().size(), 2);
-    QCOMPARE(lib.value(QStringLiteral("models")).toArray().size(), 2);
+    QCOMPARE(lib.value(QStringLiteral("count")).toInt(), 12);
+    QCOMPARE(lib.value(QStringLiteral("symbols")).toArray().size(), 7);
+    QCOMPARE(lib.value(QStringLiteral("footprints")).toArray().size(), 5);
+    // LIB-15: 2 generated models with no STEP file + 3 real STEP bodies.
+    QCOMPARE(lib.value(QStringLiteral("models")).toArray().size(), 5);
     const QJsonObject sel = library({{QStringLiteral("select"),
                                       QJsonObject{{QStringLiteral("kind"), QStringLiteral("symbol")},
                                                   {QStringLiteral("name"), QStringLiteral("R")}}}})

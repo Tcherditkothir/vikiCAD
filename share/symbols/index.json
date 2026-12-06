@@ -2,15 +2,22 @@
     "generator": "tools/symbols-gen.cpp (symbolc) — do not edit by hand",
     "symbols": [
         {
-            "description": "Resistor, IEC rectangle (5.08 x 2.54 mm)",
-            "file": "R.vkd",
-            "name": "R",
-            "prefix": "R",
-            "tags": [
-                "resistor",
-                "passive"
-            ],
-            "value": "10k"
+            "description": "PCB Mount Header, Right Angle, Cable-to-Board, 6 Position, 6.2 mm [.244 in] Centerline, Fully Shrouded, Gold (Au), Surface Mount, ERNI VolTron 1000",
+            "file": "524265-E.vkd",
+            "footprint": "524265E",
+            "name": "524265-E",
+            "prefix": "J",
+            "tags": [],
+            "value": "524265-E"
+        },
+        {
+            "description": "CONN HEADER VERT 2POS 2.5MM",
+            "file": "B2B-XH-AM_LF__SN_.vkd",
+            "footprint": "B2BXHAMLFSN",
+            "name": "B2B-XH-AM_LF__SN_",
+            "prefix": "J",
+            "tags": [],
+            "value": "B2B-XH-AM_LF__SN_"
         },
         {
             "description": "Capacitor, two plates",
@@ -24,6 +31,16 @@
             "value": "100n"
         },
         {
+            "description": "Two-pin header (1x02)",
+            "file": "CONN2.vkd",
+            "name": "CONN2",
+            "prefix": "J",
+            "tags": [
+                "connector"
+            ],
+            "value": "Conn_01x02"
+        },
+        {
             "description": "LED, diode triangle with cathode bar",
             "file": "LED.vkd",
             "name": "LED",
@@ -35,6 +52,17 @@
             "value": "LED"
         },
         {
+            "description": "Resistor, IEC rectangle (5.08 x 2.54 mm)",
+            "file": "R.vkd",
+            "name": "R",
+            "prefix": "R",
+            "tags": [
+                "resistor",
+                "passive"
+            ],
+            "value": "10k"
+        },
+        {
             "description": "Three-pin regulator, VIN / GND / VOUT",
             "file": "REG3.vkd",
             "name": "REG3",
@@ -44,16 +72,6 @@
                 "ic"
             ],
             "value": "LM317"
-        },
-        {
-            "description": "Two-pin header (1x02)",
-            "file": "CONN2.vkd",
-            "name": "CONN2",
-            "prefix": "J",
-            "tags": [
-                "connector"
-            ],
-            "value": "Conn_01x02"
         }
     ],
     "units": "mm",
