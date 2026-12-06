@@ -25,9 +25,16 @@ add_executable(vikicad-gui-sch-drag-tests test_sch_drag.cpp)
 target_link_libraries(vikicad-gui-sch-drag-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-sch-drag-tests COMMAND vikicad-gui-sch-drag-tests)
 
+# t_1e902acf — File > Open recent: the store survives a restart, a vanished
+# file stays greyed "(introuvable)", and `query recent` publishes counters.
+add_executable(vikicad-gui-recent-tests test_recent_files.cpp)
+target_link_libraries(vikicad-gui-recent-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-recent-tests COMMAND vikicad-gui-recent-tests)
+
 # The window runs on the offscreen QPA: a GUI proof must not need a screen
 # (the binaries also set it themselves, so a direct run behaves the same).
 set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
                      vikicad-gui-open-multi-tests vikicad-gui-sch-drag-tests
+                     vikicad-gui-recent-tests
     PROPERTIES
     ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

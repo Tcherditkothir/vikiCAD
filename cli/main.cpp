@@ -820,7 +820,7 @@ int cmdConnect(const QStringList& args)
                          QStringLiteral("connect needs a method: ping|exec|query|open|"
                                         "save|screenshot|view3d|viewdir|pick3d|"
                                         "export|insertstep|sketchface|anim|companion|pick2d|"
-                                        "nets|drc|boardsetup|ruleinspector|drop|tab"));
+                                        "nets|drc|boardsetup|ruleinspector|drop|tab|recent"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -865,6 +865,16 @@ int cmdConnect(const QStringList& args)
     QJsonObject params;
     if (method == QLatin1String("exec") && rest.size() > 1)
         params[QStringLiteral("line")] = QStringList(rest.mid(1)).join(QLatin1Char(' '));
+    // t_1e902acf — `connect recent [show|hide|clear]` : pop the File>Open
+    // recent sub-menu (non-modal), hide it, or clear the list. No argument =
+    // the raw list (same as `query recent`).
+    else if (method == QLatin1String("recent")) {
+        if (rest.size() > 1)
+            params[QStringLiteral("action")] = rest[1];
+        // `connect recent shot PATH` — grab the popped sub-menu to a PNG.
+        if (rest.size() > 2 && rest[1] == QLatin1String("shot"))
+            params[QStringLiteral("path")] = rest[2];
+    }
     else if (method == QLatin1String("query") && rest.size() > 1) {
         params[QStringLiteral("kind")] = rest[1];
         // `query pick X Y [companion]` — the pick stack at a WORLD point,

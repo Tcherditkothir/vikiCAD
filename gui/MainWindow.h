@@ -8,6 +8,7 @@
 #include <QJsonArray>
 
 #include "PreferencesDialog.h" // MousePrefs
+#include "io/RecentFiles.h"
 #include "cmd/CommandProcessor.h"
 #include "cmd/Pcb3dView.h"
 #include "doc/Document.h"
@@ -16,6 +17,7 @@
 
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QPushButton;
 class QShortcut;
 class QSplitter;
@@ -417,6 +419,20 @@ private:
     void openPreferences();
     void loadMousePrefs();
     MousePrefs m_mousePrefs;
+
+    // t_1e902acf — File > Open recent. Every channel that REALLY opens a
+    // document (File>Open, drag-drop, IPC/CLI open, a tab reopened) funnels
+    // into recordRecentOpen(path): it increments count, stamps lastUsed and
+    // persists recent.json. A path merely SELECTED in a picker that is then
+    // cancelled never reaches it. The submenu is rebuilt on aboutToShow so a
+    // headless open is reflected the moment the menu is raised.
+    void recordRecentOpen(const QString& path);
+    void recordActiveTabUse(); // "réouverture par un onglet": a user-made activation
+    void rebuildRecentMenu();
+    void clearRecentFiles();
+    void openRecentEntry(const QString& path);
+    RecentFiles m_recentFiles;
+    QMenu* m_recentMenu = nullptr;
     std::vector<QShortcut*> m_userShortcuts; // rebuilt when edited
 };
 
