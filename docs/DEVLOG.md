@@ -67,6 +67,9 @@ le clic au profit du fil (priorité de la carte) — les tests les posent donc i
 `gui/MainWindow.cpp`, `tests/test_sch_drag.cpp`, `tests/CMakeLists.txt`,
 `tests/gui/test_sch_drag.cpp`, `tests/gui/CMakeLists.txt`, `scripts/sch-drag-proof.sh`.
 
+**Livraison.** Branche `bigb/sch-drag` (`a03c4a2` cœur + `3aa27fb` GUI/preuves), fusion `e396d93`
+poussée et vérifiée sur `origin/main` ; CI GitHub `gh run 47703440023` = **success**.
+
 ---
 
 ## 2026-12-06 — GUI : File>Open de deux documents = deux onglets, et le SIGSEGV au refus (coredump 3246119) (carte `t_bd5a0302`) ✅
