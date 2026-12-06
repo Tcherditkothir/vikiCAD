@@ -76,6 +76,7 @@ add_library(vikicore STATIC
     cmd/CommandsPcb3d.cpp
     sch/Geometry.cpp
     sch/Netlist.cpp
+    sch/Drag.cpp
     sch/Hierarchy.cpp
     sch/NetlistExport.cpp
     sch/SchPlot.cpp

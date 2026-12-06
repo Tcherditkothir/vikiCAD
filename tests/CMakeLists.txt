@@ -42,6 +42,7 @@ add_executable(vikicad-tests
     test_footprint.cpp
     test_wiring.cpp
     test_sch_align.cpp
+    test_sch_drag.cpp
     test_sch_props.cpp
     test_sch_gateways.cpp
     test_stl_export.cpp
