@@ -820,7 +820,8 @@ int cmdConnect(const QStringList& args)
                          QStringLiteral("connect needs a method: ping|exec|query|open|"
                                         "save|screenshot|view3d|viewdir|pick3d|"
                                         "export|insertstep|sketchface|anim|companion|pick2d|"
-                                        "nets|drc|boardsetup|ruleinspector|drop|tab|recent"));
+                                        "nets|drc|boardsetup|ruleinspector|drop|tab|recent|"
+                                        "library"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -1023,6 +1024,39 @@ int cmdConnect(const QStringList& args)
                 params[QStringLiteral("show")] = true;
             else if (w == QLatin1String("row") && i + 1 < rest.size())
                 params[QStringLiteral("row")] = rest[++i].toInt();
+        }
+    }
+    // LIB-13 — `library [show] [filter TEXT] [select symbol|footprint|model3d NAME]
+    // [place] [footcheck] [capture PATH]`: the same slots a click drives.
+    else if (method == QLatin1String("library")) {
+        for (int i = 1; i < rest.size(); ++i) {
+            const QString w = rest[i];
+            if (w == QLatin1String("show"))
+                params[QStringLiteral("show")] = true;
+            else if (w == QLatin1String("filter") && i + 1 < rest.size())
+                params[QStringLiteral("filter")] = rest[++i];
+            else if (w == QLatin1String("select") && i + 2 < rest.size()) {
+                params[QStringLiteral("select")] = QJsonObject{
+                    {QStringLiteral("kind"), rest[i + 1]},
+                    {QStringLiteral("name"), rest[i + 2]},
+                };
+                i += 2;
+            }
+            else if (w == QLatin1String("place"))
+                params[QStringLiteral("place")] = true;
+            else if (w == QLatin1String("footcheck"))
+                params[QStringLiteral("footcheck")] = true;
+            else if (w == QLatin1String("refresh"))
+                params[QStringLiteral("refresh")] = true;
+            else if (w == QLatin1String("expand")) {
+                params[QStringLiteral("expand")] = true;
+                if (i + 1 < rest.size() && rest[i + 1] == QLatin1String("false")) {
+                    params[QStringLiteral("expand")] = false;
+                    ++i;
+                }
+            }
+            else if (w == QLatin1String("capture") && i + 1 < rest.size())
+                params[QStringLiteral("capture")] = rest[++i];
         }
     }
 
