@@ -3,12 +3,16 @@
 
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QTemporaryDir>
 
 #include "doc/Annotations.h"
 #include "doc/Block.h"
 #include "io/DwgNativeReader.h"
 #include "io/DxfImporter.h"
+#include "io/NativeStore.h"
+#include "io/QueryJson.h"
 
 using namespace viki;
 using Catch::Approx;
@@ -265,4 +269,164 @@ TEST_CASE("native R2000 reader decodes HATCH and ATTDEF behind a multi-block EED
     REQUIRE(attdef->defaultValue() == QLatin1String("A-01"));
     REQUIRE(attdef->height() == Approx(120.0).margin(1e-9));
     REQUIRE(attdef->position().x == Approx(2000.0).margin(1e-9));
+}
+
+// ---------------------------------------------------------------------------
+// Palier P3 — R2007 (AC1021): Reed-Solomon pages, R2007 object header
+// ---------------------------------------------------------------------------
+TEST_CASE("native R2007 reader decodes a real AC1021 file", "[dwg][native]")
+{
+    // tests/golden/dwg/native-r2007.dwg: native-eed.dxf written as AC1021 by
+    // GNU LibreDWG 0.15 (dxf2dwg --as r2007), so the fixture carries the two
+    // records the R2000 fixture carries (a HATCH behind a multi-block EED and
+    // an ATTDEF with a default value) through the Reed-Solomon container.
+    const QString path = goldenDwg("native-r2007.dwg");
+    REQUIRE(QFile::exists(path));
+    REQUIRE(dwgNativeVersion(path) == QLatin1String("AC1021"));
+    REQUIRE(dwgNativeHandles(path));
+
+    const DwgNativeResult r = importDwgNative(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.error.isEmpty());
+    REQUIRE(r.imported == 2);
+    REQUIRE(r.skipped == 0);
+    REQUIRE(r.skippedTypes.isEmpty());
+    REQUIRE(r.typeCounts.value(QStringLiteral("HATCH")) == 1);
+    REQUIRE(r.typeCounts.value(QStringLiteral("ATTDEF")) == 1);
+    REQUIRE(r.document != nullptr);
+    REQUIRE(r.document->entityCount() == 2);
+
+    // The container is named as read, and the Reed-Solomon counters published.
+    REQUIRE(r.detail.contains(QStringLiteral("R2007 Reed-Solomon")));
+    REQUIRE(r.detail.contains(
+        QStringLiteral("0 bytes repaired by the Reed-Solomon parity")));
+
+    // The report: which container, and an empty unknown list rather than a
+    // silence.
+    REQUIRE(r.report.value(QStringLiteral("format")).toString() ==
+            QLatin1String("AC1021"));
+    REQUIRE(r.report.value(QStringLiteral("container")).toString() ==
+            QLatin1String("R2007 Reed-Solomon"));
+    REQUIRE(r.report.value(QStringLiteral("unknownObjects")).toArray().isEmpty());
+    REQUIRE(r.report.value(QStringLiteral("placed")).toInteger() == 2);
+
+    // The dispatch takes the native path, not libdxfrw (which loses content on
+    // an AC1021 file: docs/DWG_NATIF.md §2.7).
+    const DxfImportResult d = importDwg(path);
+    REQUIRE(d.ok);
+    REQUIRE(d.imported == 2);
+    REQUIRE_FALSE(d.skippedTypes.contains(QStringLiteral("via-dwg2dxf")));
+    REQUIRE_FALSE(d.importReport.isEmpty());
+}
+
+TEST_CASE("the Reed-Solomon parity repairs a damaged R2007 page", "[dwg][native]")
+{
+    // One flipped byte inside a data page is one code-word error, and the
+    // (255,251) parity is there to undo it: the import must yield exactly the
+    // pristine reading, and say that it repaired a byte. Without the parity the
+    // page would either fail or — worse — decode to plausible garbage.
+    QFile src(goldenDwg("native-r2007.dwg"));
+    REQUIRE(src.open(QIODevice::ReadOnly));
+    QByteArray bytes = src.readAll();
+    src.close();
+    // 0x1400 lies inside the objects page (the page map puts it at 0x1380).
+    bytes[0x1400] = char(quint8(bytes.at(0x1400)) ^ 0x5a);
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString damaged = dir.filePath(QStringLiteral("damaged-r2007.dwg"));
+    QFile out(damaged);
+    REQUIRE(out.open(QIODevice::WriteOnly));
+    out.write(bytes);
+    out.close();
+
+    const DwgNativeResult r = importDwgNative(damaged);
+    REQUIRE(r.ok);
+    REQUIRE(r.imported == 2);
+    REQUIRE(r.skipped == 0);
+    REQUIRE(r.document != nullptr);
+    REQUIRE(r.document->entityCount() == 2);
+    // The repair is reported, not silent.
+    REQUIRE(r.detail.contains(QStringLiteral("Reed-Solomon")));
+    REQUIRE(r.detail.contains(
+        QStringLiteral("1 bytes repaired by the Reed-Solomon parity")));
+
+    const DwgNativeResult pristine = importDwgNative(goldenDwg("native-r2007.dwg"));
+    REQUIRE(pristine.ok);
+    const QJsonObject a = queryjson::describeJson(*r.document);
+    const QJsonObject b = queryjson::describeJson(*pristine.document);
+    REQUIRE(a.value(QStringLiteral("entityCount")) ==
+            b.value(QStringLiteral("entityCount")));
+    REQUIRE(a.value(QStringLiteral("layers")) == b.value(QStringLiteral("layers")));
+}
+
+TEST_CASE("a truncated R2007 file is refused by name", "[dwg][native]")
+{
+    QFile src(goldenDwg("native-r2007.dwg"));
+    REQUIRE(src.open(QIODevice::ReadOnly));
+    const QByteArray bytes = src.readAll();
+    src.close();
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString cut = dir.filePath(QStringLiteral("cut-r2007.dwg"));
+    QFile out(cut);
+    REQUIRE(out.open(QIODevice::WriteOnly));
+    out.write(bytes.left(0x900)); // the file header, and nothing usable after it
+    out.close();
+
+    REQUIRE(dwgNativeVersion(cut) == QLatin1String("AC1021"));
+    REQUIRE(dwgNativeHandles(cut));
+    const DwgNativeResult r = importDwgNative(cut);
+    REQUIRE_FALSE(r.ok);
+    REQUIRE(r.document == nullptr);
+    // The refusal names the generation and the page it could not read.
+    REQUIRE(r.error.contains(QStringLiteral("AC1021")));
+}
+
+TEST_CASE("the import report answers unknownObjects after a save and a reload",
+          "[dwg][native][describe]")
+{
+    // The card's proof: an object the reader left out must stay answerable from
+    // the .vkd alone, as `unknownObjects` in `query --describe`, long after the
+    // source DWG is gone. The report travels in the document's meta.
+    const DwgNativeResult r = importDwgNative(goldenDwg("native-r2007.dwg"));
+    REQUIRE(r.ok);
+    REQUIRE(r.document != nullptr);
+
+    QJsonObject report = r.report;
+    QJsonArray unknown;
+    unknown.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("DIMENSION")},
+                               {QStringLiteral("count"), 3}});
+    report[QStringLiteral("unknownObjects")] = unknown;
+    report[QStringLiteral("unknownTotal")] = 3;
+    r.document->setImportReport(report);
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString vkd = dir.filePath(QStringLiteral("import.vkd"));
+    QString error;
+    REQUIRE(NativeStore::save(*r.document, vkd, error));
+
+    const auto loaded = NativeStore::load(vkd, error);
+    REQUIRE(loaded != nullptr);
+    REQUIRE(loaded->hasImportReport());
+
+    const QJsonObject d = queryjson::describeJson(*loaded);
+    const QJsonArray left = d.value(QStringLiteral("unknownObjects")).toArray();
+    REQUIRE(left.size() == 1);
+    REQUIRE(left.at(0).toObject().value(QStringLiteral("type")).toString() ==
+            QLatin1String("DIMENSION"));
+    REQUIRE(left.at(0).toObject().value(QStringLiteral("count")).toInt() == 3);
+    // The whole report is there too, so the container and the map size survive.
+    REQUIRE(d.value(QStringLiteral("import"))
+                .toObject()
+                .value(QStringLiteral("container"))
+                .toString() == QLatin1String("R2007 Reed-Solomon"));
+
+    // A document that never came from an importer says nothing at all: no empty
+    // `unknownObjects` key to mistake for "the importer looked and found none".
+    Document native;
+    REQUIRE_FALSE(queryjson::describeJson(native).contains(
+        QStringLiteral("unknownObjects")));
 }

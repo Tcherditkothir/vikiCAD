@@ -361,7 +361,7 @@ D'où trois paliers :
 |---|---|---|
 | **P1** | R2000 (AC1015) | 0 (mais c'est le format que nous écrivons) |
 | **P2** | R2004 (AC1018) + R2010→R2018 (AC1024, **AC1027**, **AC1032**) | **451 / 451** |
-| **P3** | R2007 (AC1021) | 0 (le banc §2.7 en tient lieu) |
+| **P3** | R2007 (AC1021-AC1023) | 0 (le banc §2.7 en tient lieu) — **livré le 2026-12-08** |
 
 ### Palier P1 — R2000, AC1015 : le format que nous écrivons
 
@@ -458,6 +458,56 @@ entités d'espace objet sont toutes comptées (1 464 placées + 237 nommées). `
 **refusés par nom** : même conteneur, en-tête d'objet différent, aucun fichier de test (§5).
 
 
+#### État au 2026-12-08 — P3 livré (carte `t_c3acd69a`, `docs/DEVLOG.md`)
+
+**Le conteneur R2007 se lit dans l'arbre, parité prouvée.** Le jeu d'acceptation est **dérivé**,
+comme cette note l'avait pronostiqué (aucun AC1021 dans le corpus) : quatre plans réels réécrits en
+R2007 par `dwgrewrite --as r2007` (LibreDWG 0.15), relus par le lecteur natif et comparés **type par
+type avec le même plan lu dans son propre conteneur** — même dessin, deux conteneurs. Banc rejouable :
+`scripts/dwg-r2007-bench.sh`.
+
+**Livré** (`core/io/DwgNativeReader.cpp`) :
+1. **conteneur** — en-tête de fichier en trois mots (255,239) à `0x80` (32 octets de cadrage + un
+   en-tête de 272 octets décompressé), page map et section map en pages système (255,239), puis
+   chaque section nommée page par page en (255,251) : dé-interlacement, **correction par la parité**
+   (décodeur écrit dans l'arbre : syndromes, Berlekamp-Massey, Chien, Forney), décompression LZ77 et
+   **publication des réparations**. Un témoin dans l'arbre
+   (`tests/golden/dwg/native-r2007.dwg`) prouve la réparation : un octet retourné dans une page de
+   données rend le même document et « 1 bytes repaired ».
+2. **compresseur R2007** — même famille LZ77 que R2004 sauf deux points : un flux peut s'ouvrir sur
+   une référence arrière (`0x20..0x2f`) et les **runs littéraux sont stockés permutés** (spec 5.0
+   p.30).
+3. **en-tête d'objet R2007** — `MS size`, type `BS`, `bitsize` (RL) en tête de la partie données,
+   handle propre, EED à avance **en octets** (décalage sous-octet conservé), flux de chaînes UTF-16
+   en queue, pas de `handlestream_size`. Deltas de version : aperçu en `RL`, pas de styles visuels,
+   pas d'ids de sommets (`LWPOLYLINE`/`VERTEX_2D`), `SPLINE` sans les champs de 2013.
+4. **section `CLASSES` de R2007** — pas de `handle size`, flux de chaînes à `bitsize + 159`.
+5. **les enregistrements de table de toute la famille sectionnée**, corrigés : préfixe commun d'objet
+   (`num_reactors`/`is_xdic_missing`/`has_ds_data` + owner/xdic/reactors), puis
+   `COMMON_TABLE_FLAGS` (`is_xref_resolved` en `BS`, handle xref), puis les cinq bits de
+   `BLOCK_HEADER`, `num_owned` et le point de base. Les blocs se nomment (`INSERT_WITHOUT_BLOCK`
+   10 → **0** sur `A-30`, 237 → **0** sur `Natacha`, 1 181 → **0** sur `A-15`), l'espace papier se
+   reclasse (508 sur `A-30`, 578 sur `YVES`).
+6. **le rapport `unknownObjects`** — `DwgNativeResult::report` → `.vkd` (clé `import_report`) →
+   `queryjson::describeJson` (`unknownObjects` + `import`) → ligne `DESCRIBE`. La comptabilité est
+   **exacte** : placés + nommés + possédés par un bloc + sans géométrie + enregistrements de table +
+   fusionnés = taille de la carte d'objets (vérifié à 0 près sur `YVES`, `A-30`, `papineau` et le
+   banc R2007).
+
+**Mesures (binaire debug, `scripts/dwg-r2007-bench.sh`)** :
+
+| Plan (source) | Taille | AC1021 : entités | nommées | temps | RSS | parité vs source |
+|---|---|---|---|---|---|---|
+| `31H05-010-3436_2017-2019.dwg` (AC1027) | 2,1 Mo | 9 882 | 0 | 0,39 s | 66 Mo | IDENTICAL |
+| `papineau -marie-anne.dwg` (AC1027) | 8,5 Mo | 68 671 | 0 | 1,42 s | 79 Mo | IDENTICAL |
+| `TEMPLATE COMPLET YVES REV.6.dwg` (AC1027) | 10,5 Mo | 15 297 | 900 | 0,60 s | 70 Mo | IDENTICAL |
+| `COMMANDE DE PANNEAUX.dwg` (AC1027) | 34,6 Mo | 2 586 | 94 | 1,45 s | 102 Mo | IDENTICAL |
+
+Le banc de la note §2.7 rend donc **9 882 entités, type par type identiques au DXF de `dwg2dxf`
+0.15** (LWPOLYLINE 5 817, LINE 2 801, MTEXT 895, CIRCLE 331, INSERT 32, POINT 6), là où libdxfrw en
+rendait 8 741 sans un mot. `AC1018` (R2004) reste **refusé par nom** : même conteneur, ni l'en-tête
+d'objet R2007 ni celui de 2010, aucun fichier de test.
+
 ### Palier P2 — conteneur R2004 étendu (AC1018 → AC1032) : les 451 fichiers du corpus
 
 Sections DWG à décoder :
@@ -546,6 +596,15 @@ sur `2021AMC21082P1` là où l'export 0.15 en écrit 15 393).
 | RSS | ≤ 1,8 Go jusqu'à 75 Mo, **≤ 2 Go** sur les 496-594 Mo (lecture en flux) | 464 Mo à 75 Mo, 841-1 113 Mo sur 496-622 Mo ; le fichier compressé n'est jamais chargé (0.15 : 9,8-10,7 Go) |
 | Blocs | politique de C2 appliquée et **comptée** (8,39/8,73 M entités de blocs sur les deux plus gros) | **comptés par type, non instanciés** : 8 392 753 sur `Natacha`, 8 733 445 sur `A-15`, publiés dans le détail |
 
+**Re-mesure du 2026-12-08 (carte C3, après la correction des enregistrements de table).** Les
+colonnes ci-dessus sont l'instantané du 2026-12-07 ; la correction des tables (préfixe commun d'objet,
+`is_xref_resolved`, `num_owned`) fait **nommer tous les blocs**, donc se résoudre les `INSERT` et se
+classer l'espace papier : `A-15 et A-20.dwg` rend **334 287 entités, 0 nommée** (la référence 0.15)
+en 29,3 s / 1 113 Mo ; `Natacha` **1 701, 0 nommée**, 19,9 s / 841 Mo ; `TEMPLATE COMPLET YVES`
+**15 295 + 887 nommées**, 0,6 s / 70 Mo (les 159 `ATTRIB` et 41 `VERTEX_2D` de la colonne
+`*_UNDECODED` rentrent) ; `A-30 ET RTE 116` **5 738 + 30**, `INSERT_WITHOUT_BLOCK` **0**. `papineau`
+(68 671), `info_index` (1 792) et `montreal` (1 654 971 + 56 `POLYLINE_3D`) sont inchangés.
+
 **Reste à mesurer dans une carte de clôture** : le corpus complet rejoué fichier par fichier (451
 fichiers) avec `scripts/dwg-corpus-measure.py` ; cette carte a mesuré les 4 plus gros, les 2 fichiers
 de non-régression et les 2 témoins de la carte, un par un.
@@ -561,10 +620,14 @@ fournira — en attendant, s'il en arrive un, il doit être **refusé en le nomm
 *Jeu d'acceptation* : le banc §2.7 (`dwgrewrite --as r2007` du plan de 2,1 Mo), qui doit rendre
 **9 882 entités** au lieu des 8 741 de libdxfrw, plus le refus **nommé** en attendant.
 
-| Critère | Seuil | Aujourd'hui (mesuré) |
+| Critère | Seuil | Mesuré le 2026-12-08 (P3 livré) |
 |---|---|---|
-| Banc r2007 | 9 882 entités, aucune perte | **8 741 (libdxfrw), sans un mot** |
-| Tant que P3 n'est pas livré | refus **nommé** (« R2007 non pris en charge »), jamais une lecture partielle | lecture partielle silencieuse |
+| Banc r2007 | 9 882 entités, aucune perte | **9 882, 0 nommée** (avant : 8 741 par libdxfrw, sans un mot) |
+| Dérivation du banc | un fichier de chaque version présent dans le corpus, sinon dérivé et documenté | **dérivé** : 4 plans réécrits par `dwgrewrite --as r2007`, parité type par type avec le plan source |
+| Parité | mêmes comptes par type que le même plan dans son conteneur | **IDENTICAL** sur les 4 plans |
+| Parité Reed-Solomon | un octet corrompu est réparé, jamais lu de travers | réparé et **annoncé** (« 1 bytes repaired ») ; témoin dans la suite |
+| Fichier tronqué | refus **nommé**, jamais une lecture partielle | refus nommé (AC1021), aucun document rendu |
+| Objets inconnus | listés avec leur population, jamais silencieux | `unknownObjects` publié par `query --describe` et par `DESCRIBE` |
 
 ### Critère transverse — le silence n'est plus un verdict
 

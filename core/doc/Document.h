@@ -290,6 +290,16 @@ public:
     // Board Setup panel is worth anything. Outside a transaction (importer,
     // file load) the write stays direct, exactly as before: those paths build
     // the document, they do not edit it.
+    // --- IMPORT PROVENANCE: what the reader that built this document mapped,
+    // what it left out (name + population) and which container it read.
+    // Published by `query --describe` as `unknownObjects` and `import`, so
+    // "this plan lost 19 HATCH" stays answerable after a save and a reload
+    // instead of living only in the import's messages. Provenance is not an
+    // edit: the write is direct and never enters the journal.
+    const QJsonObject& importReport() const { return m_importReport; }
+    void setImportReport(const QJsonObject& r) { m_importReport = r; }
+    bool hasImportReport() const { return !m_importReport.isEmpty(); }
+
     const QJsonObject& pcbDesign() const { return m_pcbDesign; }
     void setPcbDesign(const QJsonObject& d);
     bool hasPcbDesign() const { return !m_pcbDesign.isEmpty(); }
@@ -443,6 +453,7 @@ private:
     ParamTable m_params;
     QJsonObject m_pcbDesign; // net classes + design rules of an imported board
     QJsonObject m_pcbComponents; // Components6: designator -> footprint/layer/origin
+    QJsonObject m_importReport;  // importer provenance (see importReport())
     QJsonObject m_pcbBoard;      // Board6: the outline ring + the layer stack (LIB-8)
     QString m_pcbSource; // the .PcbDoc this board was imported from (EXPORTPCBDOC's default)
     SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)

@@ -998,6 +998,7 @@ DxfImportResult importDwg(const QString& path)
             result.skipped = native.skipped;
             result.skippedTypes = native.skippedTypes;
             result.typeCounts = native.typeCounts;
+            result.importReport = native.report;
             result.document = std::move(native.document);
             return result;
         }

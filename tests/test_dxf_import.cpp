@@ -4,6 +4,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QJsonObject>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 
@@ -522,11 +523,14 @@ TEST_CASE("DWG import: a 2013 plan is read, within a bounded time", "[dxf][dwg][
     // on purpose (a loaded machine must not fail the case) but a parse that
     // never returns now fails here instead of eating the machine.
     // Palier P2 (native R2004-container reader) reads the same file without a
-    // converter: 5 728 entities, the 40 others are named and counted (19
-    // HATCH_UNDECODED — card DWG-C1b —, 10 INSERT_WITHOUT_BLOCK, 9
-    // DIMENSION_ALIGNED, 2 VIEWPORT); type by type LINE 2 972, LWPOLYLINE
-    // 1 571, ARC 30, CIRCLE 2, SPLINE 323, TEXT 113, MTEXT 29 are exactly the
-    // DXF chain's counts.
+    // converter: 5 738 entities, the 30 others are named and counted (19
+    // HATCH_UNDECODED — cards DWG-C1b and t_5b790a79 —, 9 DIMENSION_ALIGNED,
+    // 2 VIEWPORT); type by type LINE 2 972, LWPOLYLINE 1 571, ARC 30, CIRCLE 2,
+    // SPLINE 323, TEXT 113, MTEXT 29 are exactly the DXF chain's counts.
+    // DWG-C3 (2026-12-08) reads the table records — common object prefix,
+    // is_xref_resolved, num_owned — which named every block header: the 10
+    // INSERT_WITHOUT_BLOCK of the P2 reading became 10 placed inserts (5 728 →
+    // 5 738) and the model-space header is found again.
     QElapsedTimer timer;
     timer.start();
     const DxfImportResult r = importDwg(
@@ -534,8 +538,22 @@ TEST_CASE("DWG import: a 2013 plan is read, within a bounded time", "[dxf][dwg][
     const qint64 ms = timer.elapsed();
 
     REQUIRE(r.ok);
-    CHECK(r.imported == 5728);
+    CHECK(r.imported == 5738);
     CHECK(ms < 30000);
+    // No insert lost to an unnamed block any more.
+    CHECK_FALSE(r.skippedTypes.contains(QStringLiteral("INSERT_WITHOUT_BLOCK")));
+    // Every object of the map is accounted for: placed + named + block-owned +
+    // without geometry + table records + merged == objectsInMap. This is the
+    // invariant that makes "no silent loss" measurable, and it is exact.
+    const QJsonObject rep = r.importReport;
+    REQUIRE_FALSE(rep.isEmpty());
+    CHECK(rep.value(QStringLiteral("objectsInMap")).toInteger() ==
+          rep.value(QStringLiteral("placed")).toInteger() +
+              rep.value(QStringLiteral("unknownTotal")).toInteger() +
+              rep.value(QStringLiteral("blockOwnedEntities")).toInteger() +
+              rep.value(QStringLiteral("objectsWithoutGeometry")).toInteger() +
+              rep.value(QStringLiteral("tableRecords")).toInteger() +
+              rep.value(QStringLiteral("mergedObjects")).toInteger());
 }
 
 TEST_CASE("DWG import: the plan that used to kill both readers is read natively",
@@ -561,8 +579,21 @@ TEST_CASE("DWG import: the plan that used to kill both readers is read natively"
     const qint64 ms = timer.elapsed();
 
     REQUIRE(r.ok);
-    CHECK(r.imported == 14881);
+    // DWG-C3: 15 295 (P2 read 14 881). The table records now decode, so blocks
+    // are named and their inserts resolve; the 887 objects still named are the
+    // types this reader does not map yet (DIMENSION, LEADER, HATCH, REGION,
+    // SOLID, VIEWPORT) and every one of them carries its population.
+    CHECK(r.imported == 15295);
     CHECK(ms < 30000);
+    const QJsonObject rep = r.importReport;
+    REQUIRE_FALSE(rep.isEmpty());
+    CHECK(rep.value(QStringLiteral("objectsInMap")).toInteger() ==
+          rep.value(QStringLiteral("placed")).toInteger() +
+              rep.value(QStringLiteral("unknownTotal")).toInteger() +
+              rep.value(QStringLiteral("blockOwnedEntities")).toInteger() +
+              rep.value(QStringLiteral("objectsWithoutGeometry")).toInteger() +
+              rep.value(QStringLiteral("tableRecords")).toInteger() +
+              rep.value(QStringLiteral("mergedObjects")).toInteger());
     // The native reader answered: no converter took part.
     CHECK_FALSE(r.skippedTypes.contains(QStringLiteral("via-dwg2dxf")));
     // And it says what it left out, with the population.

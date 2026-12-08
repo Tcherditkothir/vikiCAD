@@ -2,6 +2,7 @@
 
 #include <memory>
 
+#include <QJsonObject>
 #include <QString>
 #include <QStringList>
 
@@ -26,6 +27,11 @@ struct DxfImportResult {
     // be judged type by type against a reference (docs/DWG_NATIF.md §5). Empty
     // for the DXF and libdxfrw paths, which do not count per type.
     QHash<QString, int> typeCounts;
+    // The importer's own report (see DwgNativeResult::report): the container,
+    // the object map and every object left out by name. Persisted in the .vkd
+    // under `import_report`, so `query --describe` still answers
+    // `unknownObjects` long after the source file is gone.
+    QJsonObject importReport;
     std::unique_ptr<Document> document;
 };
 

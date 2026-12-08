@@ -4,6 +4,117 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — DWG-C3 : conteneur R2007 (pages Reed-Solomon), handles 64 bits, rapport d'objets inconnus (carte `t_c3acd69a`) ✅
+
+**Mandat.** Palier P3 de `docs/DWG_NATIF.md` : lire nativement R2007 (AC1021-AC1023), dont le
+conteneur en **pages Reed-Solomon** que la note C0 avait identifié sans fichier client ; couvrir les
+objets à taille variable de R2010+ (handles 64 bits, flux de chaînes) ; **sauter proprement** tout
+objet inconnu et le **compter dans un rapport `unknownObjects` publié par `query --describe`**.
+
+**La mesure a de nouveau corrigé le corps de carte, mais autrement qu'en P2.** Le corpus du coffre
+n'a **aucun** AC1021 (435 AC1027, 16 AC1032, §2.1) : le jeu d'acceptation de P3 est donc **dérivé**,
+comme la note C0 l'avait pronostiqué — quatre plans réels réécrits en R2007 par
+`dwgrewrite --as r2007` (LibreDWG 0.15) puis relus par le lecteur natif, plus un petit témoin dans
+l'arbre (`tests/golden/dwg/native-r2007.dwg`, le DXF de `native-eed` écrit en AC1021). Le contrôle
+n'est pas un compte absolu mais la **parité type par type avec le même plan lu dans son propre
+conteneur** : même dessin, deux conteneurs, donc une différence serait la faute du conteneur.
+
+**Livré.**
+
+1. **Le conteneur R2007** (`core/io/DwgNativeReader.cpp`) : en-tête de fichier à `0x80` en trois
+   mots de code (255,239) — 32 octets de cadrage, puis l'en-tête de 272 octets (34 `int64`)
+   décompressé ; **page map** et **section map** lues comme pages système (255,239) ; puis chaque
+   section nommée page par page (255,251), dé-interlacée, **corrigée par la parité** et décompressée
+   dans un tampon de la taille déclarée. Le décodeur de Reed-Solomon est écrit dans l'arbre
+   (syndromes, Berlekamp-Massey, Chien, Forney, GF(2^8), polynômes `0x169`/`0x11d`), et les
+   réparations sont **publiées** (« N bytes repaired by the Reed-Solomon parity »), jamais
+   silencieuses.
+2. **Le compresseur R2007** (`R2007Inflate`) : même famille LZ77 que R2004, sauf deux points
+   mesurés — un flux peut **s'ouvrir sur une référence arrière** (`0x20..0x2f`) et les **runs
+   littéraux sont stockés permutés** (spec 5.0 p.30 : inversions de 2 et 3 octets, échange des
+   demi-blocs de 16).
+3. **L'en-tête d'objet R2007** : `MS size`, type `BS` (pas de `BOT`), puis `bitsize` (RL) en tête de
+   la partie données, handle propre, EED (**avance en octets en gardant le décalage sous-octet**,
+   `dwg_decode_eed`), flux de chaînes UTF-16 en queue (`[données][RS longueur][B has_strings]`), pas
+   de `handlestream_size` (le flux de handles va de `bitsize` à la taille de l'objet). Les champs
+   versionnés suivent : taille d'aperçu en `RL` (et non `BLL`), pas de bits de styles visuels,
+   `LWPOLYLINE`/`VERTEX_2D` sans ids de sommets, `SPLINE` sans les deux champs de 2013.
+4. **La section `CLASSES` de R2007** : pas de `handle size`, `bitsize` en tête, cinq `BL` en fin
+   d'enregistrement, flux de chaînes à `bitsize + 159` (2010+ : `+191`).
+5. **Les enregistrements de table, corrigés pour toute la famille sectionnée.** Le préfixe commun
+   d'objet (`num_reactors`, `is_xdic_missing`, `has_ds_data` + owner/xdic/reactors dans le flux de
+   handles) manquait, et `BLOCK_HEADER` lisait `is_xref_ref`/`is_xref_dep` comme deux bits qui
+   n'existent plus depuis R2004 : chaque nom de bloc et chaque point de base étaient lus quatre bits
+   à côté. Rétabli d'après `spec.h` (`COMMON_TABLE_FLAGS`) et `dwg.spec` : **les blocs se nomment,
+   les `INSERT` se résolvent, l'espace papier se classe**. Effet mesuré : `INSERT_WITHOUT_BLOCK`
+   **10 → 0** sur `A-30` (AC1032), **237 → 0** sur `Natacha` (496 Mo), **1 181 → 0** sur `A-15`
+   (622 Mo) ; l'en-tête d'espace objet est retrouvé (`31`) et l'espace papier recompté (508 / 578).
+6. **Le rapport `unknownObjects`, de bout en bout.** `DwgNativeResult::report` (conteneur, taille de
+   la carte d'objets, objets placés par type, objets laissés de côté **avec leur population**)
+   → `DxfImportResult::importReport` → `Document::setImportReport` → clé `import_report` du `.vkd`
+   → `queryjson::describeJson` publie **`unknownObjects`** (et `import`, le rapport entier) → la
+   commande `DESCRIBE` imprime la même liste en une ligne. Le compte est **exact** : placés + nommés
+   + possédés par un bloc + sans géométrie + enregistrements de table + fusionnés = **taille de la
+   carte d'objets**, vérifié à 0 près sur `YVES` (41 892), `A-30` (28 854), le banc R2007 (11 449)
+   et `papineau` (121 180) — c'est l'assertion que porte la suite.
+
+**Preuves (sorties brutes, binaire debug, `scripts/dwg-r2007-bench.sh`).** Le banc dérive chaque
+AC1021 d'un plan réel, lit le fichier **et** sa source, et compare les deux rapports :
+
+| Plan (source) | Taille | AC1021 : entités | nommées | temps | RSS | parité vs source |
+|---|---|---|---|---|---|---|
+| `31H05-010-3436_2017-2019.dwg` (AC1027) | 2,1 Mo | **9 882** | **0** | 0,39 s | 66 Mo | **IDENTICAL** |
+| `papineau -marie-anne.dwg` (AC1027) | 8,5 Mo | **68 671** | **0** | 1,42 s | 79 Mo | **IDENTICAL** |
+| `TEMPLATE COMPLET YVES REV.6.dwg` (AC1027) | 10,5 Mo | **15 297** | 900 | 0,60 s | 70 Mo | **IDENTICAL** |
+| `COMMANDE DE PANNEAUX.dwg` (AC1027) | 34,6 Mo | **2 586** | 94 | 1,45 s | 102 Mo | **IDENTICAL** |
+
+La référence du banc 31H05 est le DXF de `dwg2dxf` 0.15 : `LWPOLYLINE` 5 817, `LINE` 2 801, `MTEXT`
+895, `CIRCLE` 331, `INSERT` 32, `POINT` 6 = **9 882** ; le lecteur natif rend les **mêmes comptes,
+type par type**, et libdxfrw en perdait 1 141 sans le dire (le défaut de fond de la note C0).
+La réparation par parité est **prouvée par construction** dans la suite : un octet retourné dans une
+page de données (offset `0x1400`) rend les **mêmes 2 entités** et le lecteur annonce
+« 1 bytes repaired by the Reed-Solomon parity ». Non-régression R2004/R2000 après la correction des
+tables : `A-15 et A-20.dwg` **334 287 entités, 0 nommée** (référence 0.15 : 334 287) en 29,3 s /
+1 113 Mo ; `Natacha` 496 Mo : **1 701, 0 nommée**, 19,9 s / 841 Mo ; `papineau` **68 671**,
+`info_index` **1 792**, `montreal` **1 654 971 + 56 `POLYLINE_3D`** inchangés. Build
+`cmake --build build/debug -j12` rc=0 ; suite **966 cas · 962 verts · 4 sautés · 28 450
+assertions · 0 échec** (4 cas neufs : lecture AC1021, réparation par parité, refus nommé d'un
+fichier tronqué, aller-retour du rapport; 2 cas dont le contrat a changé — A-30 5 728 → **5 738**
+et `YVES` 14 881 → **15 295** — tous deux vers le haut, avec la nouvelle assertion de comptabilité).
+
+**Pièges mesurés, tous payés une fois.**
+- **Les littéraux R2007 sont permutés, et l'erreur est crédible.** Sans la permutation, l'en-tête de
+  fichier sort avec ses octets échangés deux à deux : `pages_map_size_comp` = 6944656592455356417 au
+  lieu de 336 — des valeurs plausibles (grands entiers) mais fausses. Le juge qui a tranché est un
+  petit programme liant `rs_decode_data_block` + `decompress_r2007` de LibreDWG et comparant une page
+  entière octet par octet (`/tmp`, hors dépôt) : 29 391 octets d'écart au premier essai.
+- **`while (length >= 32) { copy16(); copy16(); src += 32; }` avec `src` capturé par valeur** : la
+  queue du run littéral se recopiait depuis le début, donc 32 octets répétés à l'identique — une page
+  qui se décompresse « sans erreur » et un plan qui perd 80 % de ses entités. La capture doit être
+  par référence.
+- **Une note construite à l'ouverture du conteneur ment sur la parité** : les pages ne passent au
+  décodeur RS que dans `readSection`, donc le compte « 0 bytes repaired » était vrai *au moment* de
+  l'écrire et faux pour le fichier. Le verdict est maintenant produit après la lecture des sections.
+- **Le préfixe commun d'objet n'est pas optionnel** : sans `num_reactors`/`is_xdic_missing`/
+  `has_ds_data`, un `BLOCK_HEADER` se décode « à peu près » — nom plausible, point de base faux — et
+  c'est exactement pour ça que 63 blocs d'un plan réel restaient anonymes pendant que la lecture
+  semblait saine. Une heuristique qui réussit sur un champ ne vaut pas une disposition lue.
+- **Le flux de chaînes commence où finissent les données** (`bitsize - 1 - gap - data_size`) : borner
+  la fenêtre de données à `handleStart` laisse le décodeur lire dans les chaînes et « ne referme
+  pas » sur le flux de handles ; borner à `s.pos()` est ce qui rend la fermeture exacte.
+- **La carte d'objets R2007 est celle de R2004** (« same code as read_2004_section_handles ») : les
+  deltas UMC/MC repartent de zéro à chaque page, et les handles 64 bits étaient déjà lus par `umc()`
+  — rien à ajouter, et c'est la mesure qui l'a confirmé (11 449 objets sur le banc, 315 916 sur
+  `COMMANDE`).
+
+**Ce qui reste nommé.** `HATCH` sur le chemin sectionné (19 sur `A-30`, 83 sur `YVES` :
+`HATCH_UNDECODED` — le bloc gradient est lu, le reste de l'enregistrement 2013+ ne referme pas) ;
+`DIMENSION`, `LEADER`, `SOLID`, `REGION`, `VIEWPORT`, `OLE2FRAME` : types nommés et comptés.
+`AC1018` (R2004) reste **refusé par nom** : même conteneur, ni l'en-tête d'objet R2007 ni celui de
+2010, et toujours aucun fichier de test. Le corpus complet (451 fichiers) reste à rejouer fichier par
+fichier dans une carte de clôture ; les deux options de la politique de blocs (instancier / exposer
+à la demande) restent à Lex.
+
 ## 2026-12-07 — DWG-C2 : le conteneur R2004 se lit dans l'arbre, les 520 Mo compris (carte `t_1f178994`) ✅
 
 **Mandat.** Palier P2 de `docs/DWG_NATIF.md` : lire nativement les DWG R2010-R2018 du corpus
