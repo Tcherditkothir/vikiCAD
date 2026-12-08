@@ -4,6 +4,27 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — DWG-REFUS : le refus chiffré nomme le chemin et la RAM libre (carte `t_76bda442`) ✅
+
+**Mandat.** Deux manques mesurés dans le message de refus livré par `t_c6917a30` :
+la phrase « budget: 1000 Mo = 70 % de la RAM de la machine » était fausse quand
+`VIKICAD_DWG_MAX_MB` fixait le budget, et le message ne nommait ni le chemin du
+fichier ni la RAM libre réelle (`MemAvailable` de `/proc/meminfo`). Décision de
+Lex : chemin, taille, besoin estimé, budget, RAM libre réelle et variable pour
+passer outre, avec une formulation distincte par mode.
+
+**Ce qui change.** `core/io/DwgNativeReader.cpp` : un helper `memInfoBytes(key)` partagé par `totalRamBytes()` et le nouveau `availableRamBytes()` ; `memoryBudgetOverridden()` distingue le budget par défaut du budget pinné ; `memoryBytesLabel()` uniformise les unités. Le bloc de refus de `runImpl()` écrit désormais les six champs dans `error` (donc dans le `message` du CLI, pas seulement dans `detail`) avec `budgetOrigin` = « 70 % of the machine's RAM (no VIKICAD_DWG_MAX_MB set) » **ou** « fixed by VIKICAD_DWG_MAX_MB », et la valeur entière à passer à la variable (arrondie par excès). `tests/test_dwg_native.cpp` : deux cas assertent la phrase dans chaque mode — le premier prouve l'absence de « 70 % » avec la variable, le second sa présence sans elle, et tous deux vérifient chemin, `MemAvailable` et `VIKICAD_DWG_MAX_MB=…`.
+
+**Preuve brute.** `VIKICAD_DWG_MAX_MB=1000` sur un AC1027 creux de 5 GiB :
+`budget: 1000 Mo (fixed by VIKICAD_DWG_MAX_MB)`, `MemAvailable: 23.5 Go`,
+`VIKICAD_DWG_MAX_MB=9216 Mo`. Sans variable, sur 14 GiB :
+`budget: 22 Go (70 % of the machine's RAM …)`, `MemAvailable: 23.5 Go`,
+`VIKICAD_DWG_MAX_MB=25805 Mo`. `cmake --build build/debug -j12` rc=0 ; suite
+**976 cas · 972 verts · 4 sautés · 28 952 assertions · 0 échec** (avant :
+975 · 971 · 4 · 28 925), `[dwg]` 28 · 27 · 1 · 705 · 0.
+
+---
+
 ## 2026-12-08 — DWG-GEANT : preuve en grandeur réelle tentée, modèle de RSS corrigé (carte `t_2fdef30b`)
 
 **Mandat.** Suite de `t_c6917a30` : Lex demande l'ouverture d'un DWG de plusieurs GiB

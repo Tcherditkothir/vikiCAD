@@ -5,6 +5,7 @@
 #include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QRegularExpression>
 #include <QTemporaryDir>
 
 #include "doc/Annotations.h"
@@ -519,8 +520,29 @@ TEST_CASE("a DWG past the reader's budget is refused by name, not frozen",
     REQUIRE(native.error.contains(QStringLiteral("budget of 1 Mo")));
     REQUIRE(native.detail.contains(QStringLiteral("VIKICAD_DWG_MAX_MB")));
 
-    // The final refusal is not handed to the converter chain: importDwg answers
-    // with the ceiling sentence, not with a dwg2dxf log.
+    // The exact refusal sentence is part of the contract: a budget pinned by
+    // the variable has no relation to the machine's RAM, so the 70 % phrase
+    // must NOT appear. The path, the real MemAvailable, the size, the estimate
+    // and the value to paste into the variable are all in the sentence.
+    INFO(native.error.toStdString());
+    INFO(native.detail.toStdString());
+    REQUIRE(native.error.contains(path));
+    REQUIRE(native.detail.contains(path));
+    REQUIRE(native.error.contains(QStringLiteral("fixed by VIKICAD_DWG_MAX_MB")));
+    REQUIRE_FALSE(native.error.contains(QStringLiteral("70 % of the machine's RAM")));
+    REQUIRE_FALSE(native.detail.contains(QStringLiteral("70 % of the machine's RAM")));
+    REQUIRE(native.error.contains(QStringLiteral("3.0 Mo")));
+    REQUIRE(native.error.contains(QStringLiteral("budget of 1 Mo")));
+    REQUIRE(native.error.contains(QStringLiteral("RAM free")));
+    REQUIRE(native.detail.contains(QStringLiteral("MemAvailable:")));
+    const QRegularExpression freeRe(QStringLiteral("MemAvailable: (\\d+\\.\\d+ Go|\\d+ Mo)"));
+    const QRegularExpressionMatch freeMatch = freeRe.match(native.detail);
+    REQUIRE(freeMatch.hasMatch());
+    REQUIRE_FALSE(freeMatch.captured(1).isEmpty());
+    // The value to paste: 3 Mo x 1.8 = 5.4 Mo -> rounded UP to 6 Mo.
+    REQUIRE(native.error.contains(QStringLiteral("VIKICAD_DWG_MAX_MB=6 Mo")));
+
+    // The CLI publishes the same sentence in `message`, not only in `detail`.
     const DxfImportResult r = importDwg(path);
     REQUIRE_FALSE(r.ok);
     REQUIRE(r.error.contains(QStringLiteral("budget of 1 Mo")));
@@ -572,4 +594,42 @@ TEST_CASE("the guard is a memory budget, not a file-size ceiling", "[dwg][native
     const DwgNativeResult def = importDwgNative(four);
     INFO(def.error.toStdString());
     REQUIRE_FALSE(def.error.contains(QStringLiteral("budget of")));
+}
+
+TEST_CASE("the default-mode refusal says 70 % of RAM and names the real free RAM",
+          "[dwg][native][c4]")
+{
+    // No VIKICAD_DWG_MAX_MB: the budget IS 70 % of MemTotal, so the phrase is
+    // true and must be there. A 14 GiB sparse AC1027 file costs 25.2 GiB on the
+    // measured model — past the ~22 GiB default budget on this workstation.
+    struct BudgetGuard {
+        ~BudgetGuard() { qunsetenv("VIKICAD_DWG_MAX_MB"); }
+    } guard;
+    qunsetenv("VIKICAD_DWG_MAX_MB");
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("default-huge.dwg"));
+    {
+        QFile f(path);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write("AC1027");
+        REQUIRE(f.resize(14LL * 1024 * 1024 * 1024));
+    }
+
+    const DwgNativeResult native = importDwgNative(path);
+    REQUIRE_FALSE(native.ok);
+    REQUIRE(native.fatal);
+    INFO(native.error.toStdString());
+    INFO(native.detail.toStdString());
+    REQUIRE(native.error.contains(path));
+    REQUIRE(native.detail.contains(path));
+    REQUIRE(native.error.contains(QStringLiteral("70 % of the machine's RAM")));
+    REQUIRE(native.detail.contains(QStringLiteral("70 % of the machine's RAM")));
+    REQUIRE_FALSE(native.error.contains(QStringLiteral("fixed by VIKICAD_DWG_MAX_MB")));
+    REQUIRE(native.error.contains(QStringLiteral("14.0 Go")));
+    REQUIRE(native.error.contains(QStringLiteral("25.2 Go")));
+    REQUIRE(native.error.contains(QStringLiteral("RAM free")));
+    REQUIRE(native.detail.contains(QStringLiteral("MemAvailable:")));
+    REQUIRE(native.error.contains(QStringLiteral("VIKICAD_DWG_MAX_MB=")));
 }
