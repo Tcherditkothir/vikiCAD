@@ -1,7 +1,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 
+#include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 
 #include "doc/Annotations.h"
@@ -472,4 +475,138 @@ TEST_CASE("DXF import: ellipse with negative extrusion sweeps the correct half",
     REQUIRE(e);
     const double mid = 0.5 * (e->startParam() + e->endParam());
     CHECK(e->pointAt(mid).y > 0.0); // top half
+}
+
+namespace {
+
+// The real reference set: Lex's "Fond de plan MTL" folder holds the DWGs the
+// 2026-12-07 report is about (a 75 Mo plan LibreDWG refuses, a 10 Mo plan that
+// is fine, a 520 Mo one that is damaged). Another machine does not have it, so
+// the cases below SKIP there — the same rule as the Gerber and PCB kits.
+QString dwgRefFolder()
+{
+    return QStringLiteral(
+        "/mnt/ssd120/ConceptsVariables/Concepts Variables/11-TPlants/DATA/"
+        "exemples/Autocad_donnees/base de donnee");
+}
+
+bool haveDwgRefs()
+{
+    return QDir(dwgRefFolder()).exists();
+}
+
+} // namespace
+
+TEST_CASE("DWG import: the count guard does not refuse a 2013 plan", "[dxf][dwg][ref]")
+{
+    if (!haveDwgRefs())
+        SKIP("real DWG reference folder not present on this machine");
+
+    // The regression this case exists for: a first version of the corrupt-count
+    // guard (drw_reserve.h `plausibleCount`) assumed 8 raw bytes per vertex and
+    // refused this whole healthy plan (68 671 entities, AC1027) — DWG 2010+
+    // stores coordinates bit-packed, so that assumption is false. A guard that
+    // closes a hang by refusing a good drawing is not a fix.
+    const DxfImportResult r = importDwg(
+        QDir(dwgRefFolder()).filePath(QStringLiteral("Fond de plan MTL/papineau -marie-anne.dwg")));
+    REQUIRE(r.ok);
+    CHECK(r.imported == 68671);
+}
+
+TEST_CASE("DWG import: a 2013 plan is read, within a bounded time", "[dxf][dwg][ref]")
+{
+    if (!haveDwgRefs())
+        SKIP("real DWG reference folder not present on this machine");
+
+    // Measured 2026-12-07: 5 760 entities, 2,8 s, 76 Mo RSS. The bound is wide
+    // on purpose (a loaded machine must not fail the case) but a parse that
+    // never returns now fails here instead of eating the machine.
+    QElapsedTimer timer;
+    timer.start();
+    const DxfImportResult r = importDwg(
+        QDir(dwgRefFolder()).filePath(QStringLiteral("TEMPLATES/A-30 ET RTE 116.dwg")));
+    const qint64 ms = timer.elapsed();
+
+    REQUIRE(r.ok);
+    CHECK(r.imported == 5760);
+    CHECK(ms < 30000);
+}
+
+TEST_CASE("DWG import: a plan neither reader can decode is refused, in bounded time",
+          "[dxf][dwg][ref]")
+{
+    if (!haveDwgRefs())
+        SKIP("real DWG reference folder not present on this machine");
+
+    // `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo) makes libdxfrw give up and
+    // LibreDWG write a DXF our reader cannot parse. Both refusals were measured
+    // under a second each; the point of the case is that the refusal NAMES the
+    // converter, carries a remedy, and that nothing loops.
+    const QString path =
+        QDir(dwgRefFolder())
+            .filePath(QStringLiteral("Fond de plan MTL/FICHIER INSTALLATION CAD/"
+                                     "TEMPLATE COMPLET YVES REV.6.dwg"));
+    QElapsedTimer timer;
+    timer.start();
+    const DxfImportResult r = importDwg(path);
+    const qint64 ms = timer.elapsed();
+
+    REQUIRE_FALSE(r.ok);
+    CHECK(ms < 30000);
+    // The message says who refused and what to do; the raw dump lives in detail.
+    CHECK(r.error.contains(QStringLiteral("not readable by")));
+    CHECK(r.error.contains(QStringLiteral("LibreDWG")));
+    CHECK(r.error.contains(QStringLiteral("newer LibreDWG")));
+    CHECK_FALSE(r.detail.isEmpty());
+    // `detail` is a digest, not the head of the dump: the first ERROR lines of
+    // this DWG (measured: 344 of them, after 197 "Unknown flag" warnings) plus
+    // the end of the log.
+    CHECK(r.detail.contains(QStringLiteral("ERROR:")));
+    CHECK(r.detail.contains(QStringLiteral("boundary_handles")));
+    CHECK(r.detail.size() < 6000);
+}
+
+TEST_CASE("DWG refusal: the cause is one readable line out of the converter dump",
+          "[dxf][dwg]")
+{
+    const QString dump = QStringLiteral(
+        "Warning: checksum: 0xda8b16b2 (calculated) CRC mismatch 0x1f02c374\n"
+        "ERROR: Invalid lit_length 4 > 3 bytes left\n"
+        "ERROR: Failed to read R2004 Section Page Map.\n");
+    CHECK(dwgCauseLine(dump) == QStringLiteral("Invalid lit_length 4 > 3 bytes left"));
+
+    // No ERROR line: the first Warning is the best there is, prefix stripped.
+    CHECK(dwgCauseLine(QStringLiteral("Warning: Invalid sections: 0 != numgaps: 7\n")) ==
+          QStringLiteral("Invalid sections: 0 != numgaps: 7"));
+
+    // Nothing usable at all is not a crash.
+    CHECK(dwgCauseLine(QString()).isEmpty());
+
+    // A wrapped log line stays one line, and a long one is capped.
+    CHECK_FALSE(dwgCauseLine(QStringLiteral("ERROR: a\nb")).contains(QLatin1Char('\n')));
+    const QString longCause = dwgCauseLine(QStringLiteral("ERROR: ") + QString(400, QLatin1Char('x')));
+    CHECK(longCause.size() == 160);
+    CHECK(longCause.endsWith(QStringLiteral("...")));
+}
+
+TEST_CASE("DWG refusal: the generation is read from the file signature", "[dxf][dwg]")
+{
+    QTemporaryDir dir;
+    const QString path = dir.filePath(QStringLiteral("sig.dwg"));
+    {
+        QFile f(path);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write("AC1027rest of the file");
+    }
+    CHECK(dwgFormatLabel(path) == QStringLiteral("AC1027 (2013)"));
+    CHECK(dwgFormatLabel(dir.filePath(QStringLiteral("absent.dwg"))).isEmpty());
+
+    // The remedy order is the project's decision: a newer LibreDWG first, the
+    // AutoCAD DXF re-export second.
+    const QString msg = dwgUnreadableMessage(QStringLiteral("AC1032 (2018)"),
+                                             QStringLiteral("CRC mismatch"));
+    CHECK(msg.contains(QStringLiteral("AC1032 (2018)")));
+    CHECK(msg.contains(QStringLiteral("CRC mismatch")));
+    CHECK(msg.indexOf(QStringLiteral("newer LibreDWG")) <
+          msg.indexOf(QStringLiteral("re-export")));
 }

@@ -62,12 +62,18 @@ int emitOk(QJsonObject result)
                             {QStringLiteral("result"), result}});
 }
 
-int emitError(const QString& code, const QString& message)
+// `detail` carries the raw log behind a refusal (LibreDWG's own dump) so the
+// message can stay actionable: the noise is available, it is just not the
+// sentence the user reads (docs/DWG.md).
+int emitError(const QString& code, const QString& message,
+              const QString& detail = QString())
 {
-    return emitJson(QJsonObject{
-        {QStringLiteral("ok"), false},
-        {QStringLiteral("error"),
-         QJsonObject{{QStringLiteral("code"), code}, {QStringLiteral("message"), message}}}});
+    QJsonObject error{{QStringLiteral("code"), code},
+                      {QStringLiteral("message"), message}};
+    if (!detail.isEmpty())
+        error[QStringLiteral("detail")] = detail;
+    return emitJson(QJsonObject{{QStringLiteral("ok"), false},
+                                {QStringLiteral("error"), error}});
 }
 
 int printUsage(FILE* out)
@@ -233,7 +239,7 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
         // summary lines and warnings land in the reply's `messages`.
         loaded = paths.size() == 1 ? openFileAny(paths.first()) : openFileAny(paths);
         if (!loaded.ok)
-            return emitError(QStringLiteral("E_OPEN"), loaded.error);
+            return emitError(QStringLiteral("E_OPEN"), loaded.error, loaded.detail);
         doc = std::move(loaded.document);
         preMessages = loaded.messages;
         importedDoc = loaded.kind != QLatin1String("vkd");
@@ -540,7 +546,7 @@ int cmdImport(const QStringList& args)
                             ? importDwg(inPath)
                             : importDxf(inPath);
     if (!r.ok)
-        return emitError(QStringLiteral("E_IMPORT"), r.error);
+        return emitError(QStringLiteral("E_IMPORT"), r.error, r.detail);
     QString error;
     if (!NativeStore::save(*r.document, outPath, error))
         return emitError(QStringLiteral("E_SAVE"), error);
