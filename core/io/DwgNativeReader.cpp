@@ -6,7 +6,9 @@
 #include <utility>
 #include <vector>
 
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonValue>
 #include <QSet>
@@ -15,6 +17,7 @@
 
 #include <drw_objects.h> // DRW::dxfColors — the ACI palette, already linked
 
+#include "DwgRoute.h"    // the one native/converter decision (docs/LESSONS.md)
 #include "DxfImporter.h" // decodeTextSymbols / decodeMtextContent
 #include "doc/Annotations.h"
 #include "doc/Block.h"
@@ -61,6 +64,24 @@ constexpr qint64 kMaxInMemoryBytes = 128LL * 1024 * 1024;
 // docs/DWG_NATIF.md §5 (RSS ≤ 2 Go on the 496-594 Mo drawings: a 652 Mo
 // object section plus its 8,4 M-entry map fits with room to spare).
 constexpr qint64 kMaxSectionBytes = 900LL * 1024 * 1024;
+
+// Ceiling on the FILE size of the sectioned container (paliers P2/P3). The
+// reader holds the object section (≤ kMaxSectionBytes) and its map (≤
+// kMaxObjects), so a drawing past this is refused *before* a page is read
+// instead of pushing the machine into swap: measured 1 113 Mo RSS on the
+// 622 Mo `A-15 et A-20.dwg`, the largest drawing of the corpus
+// (docs/DWG_NATIF.md §5). `VIKICAD_DWG_MAX_MB` overrides the ceiling — for the
+// suite, and for a workstation with less RAM than the 2 Go budget of §5.
+constexpr qint64 kMaxFileBytes = 1024LL * 1024 * 1024;
+
+qint64 maxDwgFileBytes()
+{
+    bool ok = false;
+    const int mb = qEnvironmentVariableIntValue("VIKICAD_DWG_MAX_MB", &ok);
+    if (ok && mb > 0)
+        return qint64(mb) * 1024 * 1024;
+    return kMaxFileBytes;
+}
 
 // ---------------------------------------------------------------------------
 // Bit stream. Absolute positions over the file buffer, with a [start, end)
@@ -2198,6 +2219,9 @@ public:
     DwgNativeResult run();
 
 private:
+    // The body of run(), timed by the wrapper above so every verdict (success,
+    // named refusal, unsupported generation) carries its wall time.
+    DwgNativeResult runImpl();
     struct Section {
         int number = 0;
         quint32 address = 0;
@@ -4797,6 +4821,22 @@ QJsonObject DwgReader::buildReport(const QString& version) const
 
 DwgNativeResult DwgReader::run()
 {
+    QElapsedTimer timer;
+    timer.start();
+    DwgNativeResult result = runImpl();
+    result.elapsedMs = timer.elapsed();
+    // Time is part of the published account (docs/DWG_NATIF.md §5, "Perf"):
+    // it goes in the report and on the last message line, so a corpus table
+    // is rebuilt from the product and not from a `time` wrapper.
+    result.report[QStringLiteral("elapsedMs")] = result.elapsedMs;
+    if (result.ok)
+        result.detail += QStringLiteral("\nread in %1 s")
+                             .arg(result.elapsedMs / 1000.0, 0, 'f', 2);
+    return result;
+}
+
+DwgNativeResult DwgReader::runImpl()
+{
     DwgNativeResult result;
     m_trace = qEnvironmentVariableIsSet("VIKICAD_DWG_TRACE");
     const QString version = dwgNativeVersion(m_path);
@@ -4804,35 +4844,39 @@ DwgNativeResult DwgReader::run()
         result.error = QStringLiteral("not a DWG file (no ACnnnn signature)");
         return result;
     }
-    // Paliers P2 and P3 cover the whole sectioned family: the R2004 container
-    // with the 2010+ object header (AC1024/AC1027/AC1032) and the R2007
-    // container with Reed-Solomon pages and the R2000-style object header
-    // (AC1021-AC1023). R2004 (AC1018) shares the container but has neither the
-    // R2007 nor the 2010 object header and still has no test file here: it is
-    // refused by name rather than read on a guess (docs/DWG_NATIF.md §5).
-    static const char* const kSupported[] = {"AC1024", "AC1027", "AC1032"};
-    const bool r2004 = std::any_of(
-        std::begin(kSupported), std::end(kSupported),
-        [&version](const char* v) { return version == QLatin1String(v); });
+    // The router is the only place that knows which generations this reader
+    // decodes (core/io/DwgRoute.cpp): the reader never keeps a second table.
+    const DwgRoute route = dwgRouteForSignature(version);
+    if (!route.isNative()) {
+        result.unsupported = true;
+        result.error = route.reason;
+        return result;
+    }
+    const bool r2004 = version == QLatin1String("AC1024") ||
+                       version == QLatin1String("AC1027") ||
+                       version == QLatin1String("AC1032");
     const bool r2007 = version >= QLatin1String("AC1021") &&
                        version <= QLatin1String("AC1023");
-    if (!r2004 && !r2007 && version != QLatin1String("AC1015")) {
-        result.unsupported = true;
-        if (version.startsWith(QLatin1String("AC1018"))) {
-            result.error = QStringLiteral(
-                               "%1 uses the sectioned container with the R2004 "
-                               "object header, which the native reader does "
-                               "not decode (no test file in the corpus: "
-                               "docs/DWG_NATIF.md §5) — the converter chain "
-                               "handles it")
-                               .arg(version);
-        } else {
-            result.error = QStringLiteral(
-                               "the native reader covers R2000 (AC1015), R2007 "
-                               "(AC1021-AC1023) and R2010-R2018 "
-                               "(AC1024/AC1027/AC1032); this file is %1")
-                               .arg(version);
-        }
+    // Perf ceiling (docs/DWG_NATIF.md §5, "Perf"): a drawing past the reader's
+    // budget is refused by name, immediately, instead of being read into swap
+    // or handed to a converter that would cost ten gigabytes. The refusal is
+    // FINAL (`fatal`): the fallback chain is not a way to make a 2 Go file fit.
+    const qint64 fileBytes = QFileInfo(m_path).size();
+    const qint64 capBytes = maxDwgFileBytes();
+    if (fileBytes > capBytes) {
+        result.fatal = true;
+        result.error = QStringLiteral(
+                           "this %1 DWG is %2 Mo, past the native reader's "
+                           "budget of %3 Mo (docs/DWG_NATIF.md §5); opening it "
+                           "would cost several GB of RAM and freeze the "
+                           "session, so it is refused instead")
+                           .arg(route.label())
+                           .arg(fileBytes / (1024.0 * 1024.0), 0, 'f', 1)
+                           .arg(capBytes / (1024.0 * 1024.0), 0, 'f', 0);
+        result.detail = QStringLiteral(
+            "ceiling: %1 Mo (VIKICAD_DWG_MAX_MB overrides it); measured RSS "
+            "model of §5: 1,1 Go on a 622 Mo drawing")
+                            .arg(capBytes / (1024.0 * 1024.0), 0, 'f', 0);
         return result;
     }
     m_r2004 = r2004 || r2007;
@@ -4898,10 +4942,16 @@ DwgNativeResult DwgReader::run()
     result.report = buildReport(version);
     result.document = std::move(m_b.doc);
     QStringList messages;
-    messages << QStringLiteral("native %1 reader: %2 objects in the map, %3 "
-                               "entities placed, %4 typed out, %5 objects "
-                               "without geometry, %6 block entities, %7 "
+    // The generation and the reader first: a success names what read the file
+    // (docs/DWG_NATIF.md §5, "Critère transverse"), then the counts. One line,
+    // not two — the summary sentence already carries the version, so this one
+    // leads with it and keeps the "native R2000/R2004-container reader" phrase
+    // the older assertions and the bench tables key on.
+    messages << QStringLiteral("%1: native %2 reader: %3 objects in the map, %4 "
+                               "entities placed, %5 typed out, %6 objects "
+                               "without geometry, %7 block entities, %8 "
                                "paper-space entities")
+                    .arg(route.label())
                     .arg(m_r2007 ? QStringLiteral("R2007 Reed-Solomon")
                                  : (m_r2004 ? QStringLiteral("R2004-container")
                                             : QStringLiteral("R2000")))
@@ -4976,14 +5026,7 @@ QString dwgNativeVersion(const QString& path)
 
 bool dwgNativeHandles(const QString& path)
 {
-    const QString version = dwgNativeVersion(path);
-    return version == QLatin1String("AC1015") ||
-           version == QLatin1String("AC1021") ||
-           version == QLatin1String("AC1022") ||
-           version == QLatin1String("AC1023") ||
-           version == QLatin1String("AC1024") ||
-           version == QLatin1String("AC1027") ||
-           version == QLatin1String("AC1032");
+    return dwgRoute(path).isNative();
 }
 
 DwgNativeResult importDwgNative(const QString& path)

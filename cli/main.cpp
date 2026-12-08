@@ -27,6 +27,7 @@
 #include "io/DxfExporter.h"
 #include "io/DxfImporter.h"
 #endif
+#include "io/DwgRoute.h"
 #include "io/ExcellonWriter.h"
 #include "io/EagleImporter.h"
 #include "io/FileOpen.h"
@@ -99,6 +100,10 @@ int printUsage(FILE* out)
         "               the M4 query language, answered as JSON, a bad expression\n"
         "               being an error with its position and token)\n"
         "  vikicad-cli import IN.dxf|IN.dwg --save-as OUT.vkd\n"
+        "  vikicad-cli dwg-route FILE.dwg   (the ONE DWG routing decision: the\n"
+        "              reader that takes the file, or why it is refused; the\n"
+        "              Obsidian plugin reads this instead of keeping its own\n"
+        "              version table)\n"
         "  vikicad-cli import IN.brd|IN.sch|IN.lbr --save-as OUT.vkd   (EAGLE 6+ "
         "XML, viewing-grade; .lbr = grid of packages/symbols)\n"
         "  vikicad-cli import KITDIR|IN.gbr|IN.txt --save-as OUT.vkd\n"
@@ -129,6 +134,23 @@ int printUsage(FILE* out)
         "               ../chains/<id>.json unless --chain says otherwise)\n"
         "All output is JSON on stdout.\n");
     return out == stdout ? 0 : 2;
+}
+
+// `dwg-route FILE.dwg` — the ONE decision (core/io/DwgRoute.h): which reader
+// takes this DWG, or why it is refused. Published so the Obsidian plugin reads
+// the product's verdict instead of keeping a second copy of the version table
+// (docs/LESSONS.md). Cheap: six bytes, no parse, no import.
+int cmdDwgRoute(const QStringList& args)
+{
+    if (args.isEmpty() || args.first().startsWith(QLatin1String("--")))
+        return emitError(QStringLiteral("E_ARGS"),
+                         QStringLiteral("dwg-route needs a DWG path"));
+    const QString path = args.first();
+    const DwgRoute route = dwgRoute(path);
+    QJsonObject result = dwgRouteJson(route);
+    result[QStringLiteral("path")] = path;
+    result[QStringLiteral("line")] = dwgRouteLine(route);
+    return emitOk(result);
 }
 
 int cmdQuery(const QStringList& args)
@@ -365,6 +387,15 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
         if (!loaded.skippedTypes.isEmpty())
             result[QStringLiteral("skippedTypes")] =
                 QJsonArray::fromStringList(loaded.skippedTypes);
+        // What read a `.dwg` (reader + generation) and how long it took: the
+        // `open` reply carries the same facts as `import`, so an agent never
+        // has to guess which path produced the numbers.
+        if (!loaded.dwgVersion.isEmpty()) {
+            result[QStringLiteral("dwgVersion")] = loaded.dwgVersion;
+            result[QStringLiteral("reader")] = loaded.reader;
+        }
+        if (!loaded.dwgVersion.isEmpty() && loaded.elapsedMs > 0)
+            result[QStringLiteral("elapsedMs")] = double(loaded.elapsedMs);
         if (!loaded.warnings.isEmpty())
             result[QStringLiteral("warnings")] = QJsonArray::fromStringList(loaded.warnings);
     }
@@ -573,14 +604,30 @@ int cmdImport(const QStringList& args)
     for (const Layer& l : r.document->layers())
         layers.append(l.name);
     result[QStringLiteral("layers")] = layers;
+    // What read the file, published as fields as well as on the message line:
+    // a caller that reads only JSON still learns that an AC1027 came in
+    // natively in 1,4 s instead of inferring it from a count.
+    if (!r.dwgVersion.isEmpty()) {
+        result[QStringLiteral("dwgVersion")] = r.dwgVersion;
+        result[QStringLiteral("reader")] = r.reader;
+    }
+    if (r.elapsedMs > 0)
+        result[QStringLiteral("elapsedMs")] = double(r.elapsedMs);
     // The importer's own account of the read — which container, how many
     // objects, which types were left out by name, how many block-owned
     // entities were counted instead of instantiated. Published so an
-    // instrument never has to trust a bare counter.
-    if (!r.detail.isEmpty()) {
-        const QStringList lines =
-            r.detail.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
-        result[QStringLiteral("messages")] = QJsonArray::fromStringList(lines);
+    // instrument never has to trust a bare counter. The summary line leads so
+    // `messages` alone answers "what read it, and how much".
+    {
+        QJsonArray msgs;
+        msgs.append(dxfImportSummary(r, inPath));
+        if (!r.detail.isEmpty()) {
+            const QStringList lines =
+                r.detail.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            for (const QString& line : lines)
+                msgs.append(line);
+        }
+        result[QStringLiteral("messages")] = msgs;
     }
     return emitOk(result);
 #else
@@ -1449,6 +1496,8 @@ int main(int argc, char** argv)
         return cmdNewOrOpen(verb, args);
     if (verb == QLatin1String("import"))
         return cmdImport(args);
+    if (verb == QLatin1String("dwg-route"))
+        return cmdDwgRoute(args);
     if (verb == QLatin1String("export"))
         return cmdExport(args);
     if (verb == QLatin1String("connect"))

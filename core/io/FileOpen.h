@@ -66,6 +66,12 @@ struct OpenFileResult {
     QStringList skippedTypes; // dxf/dwg/eagle
     QStringList warnings;     // stl/gerberkit (issue #4 advisories, kit noise)
     QStringList skippedFiles; // gerberkit: "<file>: <reason>"
+    // dxf/dwg: what read the file and how long it took — the route's answer
+    // ("native" | "libdxfrw" | "dwg2dxf", dwgVersion = "AC1027 (2013)").
+    // Published as fields by the CLI `open` reply and on the summary line.
+    QString reader;
+    QString dwgVersion;
+    qint64 elapsedMs = 0;
 
     // True when the file came in through an importer rather than the native
     // store. Callers use it to decide whether `--save` (which would overwrite

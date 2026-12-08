@@ -110,6 +110,9 @@ OpenFileResult openFileAnyRaw(const QString& path)
         r.imported = imp.imported;
         r.skipped = imp.skipped;
         r.skippedTypes = imp.skippedTypes;
+        r.reader = imp.reader;
+        r.dwgVersion = imp.dwgVersion;
+        r.elapsedMs = imp.elapsedMs;
         // The importer's provenance travels on the document itself: a .vkd
         // saved from this import answers `query --describe`'s `unknownObjects`
         // without the source file.
@@ -117,18 +120,9 @@ OpenFileResult openFileAnyRaw(const QString& path)
             r.document->setImportReport(imp.importReport);
         for (const Layer& l : r.document->layers())
             r.layers.append(l.name);
-        QString msg = QStringLiteral("Imported %1 entities from %2")
-                          .arg(imp.imported)
-                          .arg(path);
-        if (imp.imported == 0)
-            msg = QStringLiteral("⚠ %1 opened but 0 entities imported (%2 skipped)")
-                      .arg(path)
-                      .arg(imp.skipped);
-        else if (imp.skipped > 0)
-            msg += QStringLiteral(" (%1 skipped: %2)")
-                       .arg(imp.skipped)
-                       .arg(imp.skippedTypes.join(QStringLiteral(", ")));
-        r.messages.append(msg);
+        // One sentence, built in ONE place (core/io/DxfImporter.cpp): version,
+        // reader, counters, and the types left out by name.
+        r.messages.append(dxfImportSummary(imp, path));
         // The importer's own detail carries what a counter cannot say: which
         // container was read, how many objects the map held, which types were
         // left out by name, and whether block-owned entities were counted

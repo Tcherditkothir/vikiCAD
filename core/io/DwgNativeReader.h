@@ -19,6 +19,10 @@ struct DwgNativeResult {
     // R2004+, R2007+). The caller must fall through to the historic chain
     // (libdxfrw, then LibreDWG's dwg2dxf); this is not an error by itself.
     bool unsupported = false;
+    // The refusal is FINAL: the caller must not hand the file to the converter
+    // chain either (past the reader's memory budget — the chain would cost
+    // more, not less). Distinct from `unsupported`, which invites the chain.
+    bool fatal = false;
     QString error;              // actionable sentence when ok == false
     QString detail;             // raw diagnosis behind a refusal
     int imported = 0;           // entities placed in the document
@@ -34,6 +38,10 @@ struct DwgNativeResult {
     // object map size, the per-type mapped counts, and every object left out
     // with its DWG name and population. Filled even when ok == false.
     QJsonObject report;
+    // Wall time of the whole read (open + container + objects), published by
+    // the report and by the import messages so a corpus table never has to be
+    // rebuilt from `time` wrappers alone.
+    qint64 elapsedMs = 0;
     std::unique_ptr<Document> document;
 };
 

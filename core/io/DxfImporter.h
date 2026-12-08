@@ -32,6 +32,14 @@ struct DxfImportResult {
     // under `import_report`, so `query --describe` still answers
     // `unknownObjects` long after the source file is gone.
     QJsonObject importReport;
+    // What actually read the file, published by every channel so a success
+    // names its reader instead of leaving it to be inferred:
+    // "AC1027 (2013)", and "native" | "libdxfrw" | "dwg2dxf". Both empty for a
+    // plain DXF source.
+    QString dwgVersion;
+    QString reader;
+    // Wall time of the whole import (native read, or the converter chain).
+    qint64 elapsedMs = 0;
     std::unique_ptr<Document> document;
 };
 
@@ -39,12 +47,19 @@ struct DxfImportResult {
 // Model space only; unsupported entity types are counted, not fatal.
 DxfImportResult importDxf(const QString& path);
 
-// Imports a DWG file through libdxfrw's dwg reader (R14..2015 coverage,
-// LibreCAD's reader), falling back to GNU LibreDWG's dwg2dxf converter for the
-// formats/damage libdxfrw cannot take. Same conversion pipeline as DXF.
-// A DWG neither reader can make sense of is REFUSED with a remedy, in bounded
-// time and memory — see docs/DWG.md.
+// Imports a DWG file through the ONE route decision (core/io/DwgRoute.h): the
+// in-tree reader for the generations it decodes, the historic chain (libdxfrw,
+// then GNU LibreDWG's dwg2dxf) for the others. A DWG neither reader can make
+// sense of — or one past the reader's memory budget — is REFUSED with a named
+// cause and a remedy, in bounded time and memory. See docs/DWG_NATIF.md.
 DxfImportResult importDwg(const QString& path);
+
+// The one success line every channel shows (CLI `open`/`import` messages, GUI
+// command bar and status bar, and the plugin through the CLI): counters plus
+// the reader that produced them ("AC1027 (2013) read by the native reader") and
+// the types left out by name. There is exactly one copy of this sentence
+// (docs/LESSONS.md: duplicated report builders drift).
+QString dxfImportSummary(const DxfImportResult& result, const QString& path);
 
 // The DWG generation declared by the file's 6-byte signature, for the refusal
 // message: "AC1027 (2013)". Empty when the file does not carry a DWG signature.
@@ -56,10 +71,11 @@ QString dwgFormatLabel(const QString& path);
 QString dwgCauseLine(const QString& rawLog);
 
 // The refusal a user can act on. `formatLabel` and `cause` may be empty.
-// Names the converter that refused and says how to get the drawing in: first a
-// newer LibreDWG, then a DXF re-export, then the neighbouring .dxf. Exposed for
-// tests.
-QString dwgUnreadableMessage(const QString& formatLabel, const QString& cause);
+// Names the reader that refused and says how to get the drawing in: first a
+// DXF re-export (or a neighbouring .dxf when one exists), then a newer
+// LibreDWG. Exposed for tests.
+QString dwgUnreadableMessage(const QString& formatLabel, const QString& cause,
+                             const QString& sourcePath = QString());
 
 // Decodes MTEXT inline formatting to plain text: \P -> newline, group braces
 // and {\f...;}/ \H/ \W/ \C/... runs stripped, \S stacks -> "a/b", \U+XXXX and

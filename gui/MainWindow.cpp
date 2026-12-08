@@ -4293,17 +4293,9 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
             return reportError(r.error, r.detail);
         handOff(std::move(r.document));
         markNeverSaved();
-        QString msg = QStringLiteral("Imported %1 entities from %2")
-                          .arg(r.imported)
-                          .arg(path);
-        if (r.imported == 0)
-            msg = QStringLiteral("⚠ %1 opened but 0 entities imported (%2 "
-                                 "skipped)").arg(path).arg(r.skipped);
-        else if (r.skipped > 0)
-            msg += QStringLiteral(" (%1 skipped: %2)")
-                       .arg(r.skipped)
-                       .arg(r.skippedTypes.join(QStringLiteral(", ")));
-        m_commandBar->appendHistory(msg);
+        // One sentence for every channel (core/io/DxfImporter.cpp): counters,
+        // the reader that produced them and the types left out by name.
+        m_commandBar->appendHistory(dxfImportSummary(r, path));
         return true;
     }
 #endif
@@ -4875,12 +4867,9 @@ void MainWindow::importDxfFile()
     markNeverSaved();
     // t_1e902acf — a direct menu import is a real open too.
     recordRecentOpen(path);
-    QString msg = QStringLiteral("Imported %1 entities from %2").arg(r.imported).arg(path);
-    if (r.skipped > 0)
-        msg += QStringLiteral(" (%1 skipped: %2)")
-                   .arg(r.skipped)
-                   .arg(r.skippedTypes.join(QStringLiteral(", ")));
-    m_commandBar->appendHistory(msg);
+    // Same sentence as File > Open and the CLI: the reader is named, never
+    // inferred.
+    m_commandBar->appendHistory(dxfImportSummary(r, path));
 #endif
 }
 
