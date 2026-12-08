@@ -50,9 +50,10 @@ Contrôles de non-régression : `A-15 et A-20.dwg` (593,6 Mo) **334 287 entités
 887 ; `COMMANDE DE PANNEAUX` 2 586 + 78 (avant C4 : **0 entité, `ok:true`**). Le seuil de temps de
 §5 pour `montreal` (≤ 15 s) n'est pas tenu — 25,4 s — et reste nommé comme le seul critère ouvert.
 
-**Suite** : 970 cas · 966 verts · 4 sautés · **28 520 assertions** · 0 échec (5 cas neufs : la
-décision d'aiguillage par signature, le résumé qui ne tait pas un dessin vide, le plafond refusé par
-nom, la publication version/lecteur/temps, et le message de refus avec `.dxf` voisin).
+**Suite** : 970 cas · 966 verts · 4 sautés · **28 520 assertions** · 0 échec — `ctest` **977/977,
+0 échec** (4 sautés : kits absents) (5 cas neufs : la décision d'aiguillage par signature, le résumé
+qui ne tait pas un dessin vide, le plafond refusé par nom, la publication version/lecteur/temps, et
+le message de refus avec `.dxf` voisin).
 
 ## 2026-12-08 — DWG-C3 : conteneur R2007 (pages Reed-Solomon), handles 64 bits, rapport d'objets inconnus (carte `t_c3acd69a`) ✅
 
