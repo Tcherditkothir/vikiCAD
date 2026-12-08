@@ -68,6 +68,11 @@ réel, politique de blocs (décision de Lex), `$INSUNITS` non décodé (papineau
 pouce), R13/R14 sans lecteur natif, écriture DWG toujours `dxf2dwg r2000`, `montreal` à 21,1 s contre
 le seuil de 15 s de §5, et `ATTDEF` non mappé par notre lecteur DXF.
 
+**Livraison.** Branche `bigb/dwg-c5-corpus-bench`, deux commits (`269781c` le banc et les trois
+correctifs, `430198b` les juges, le rejeu et la clôture), fusion **`--no-ff` → `main` = `c0a5015`**,
+poussée et vérifiée par `git log --oneline -1 origin/main`. `docs/REPRISE.md` mis à jour **localement**
+seulement (le fichier est gitignoré dans ce dépôt, comme avant). `/tmp` nettoyé, aucun GUI orphelin.
+
 ## 2026-12-08 — DWG-C4 : le lecteur natif entre dans le produit — un seul aiguillage, messages, plafond, banc (carte `t_d9cd5e9e`) ✅
 
 **Mandat.** Palier d'intégration du chantier DWG : faire entrer la lecture native dans le produit et
