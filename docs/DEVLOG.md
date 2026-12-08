@@ -4,6 +4,29 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-07 — DWG-C0 : état des lieux et cible de la lecture DWG native (carte `t_0909009e`) ✅
+
+**Mandat.** Première carte du chantier (c) « lecture DWG maison » : inventorier le corpus réel, chiffrer les trois voies (LibreDWG plus récent, lecteur maison, autre lecteur libre) et fixer les paliers et les critères que C1..C4 devront tenir. Livrable : `docs/DWG_NATIF.md` + l'annexe de données `docs/dwg-corpus-2026-12-07.csv`. Aucun code de production.
+
+**Ce que la mesure a corrigé dans la prémisse.** La carte supposait un corpus AC1015/AC1018/AC1021/AC1024/AC1032 et situait « nos trois fichiers » en R2004. Mesuré sur les 451 DWG de `/mnt/ssd120/ConceptsVariables` (2,54 Go, en-tête de chaque fichier) : **435 AC1027 (R2013) et 16 AC1032 (R2018), aucun AC1015/1018/1021/1024**. Les trois plans en difficulté sont un AC1027 de 75,5 Mo et deux AC1032 de 496 et 545 Mo — le message de LibreDWG « R2004 Section Page Map » nomme le conteneur, pas la version. Les 896 DXF du coffre (2,24 Go) ne portent **aucun** nom de DWG : le « réexporte en DXF » du message de refus n'est pas une ressource disponible.
+
+**Ce que les trois lecteurs font du corpus** (mêmes fichiers, même machine, instrument rejouable) :
+- **0.13.3** : 445/448 convertis avec `EOF` (435 à l'identique), **2 troncatures silencieuses** (`TEMPLATE COMPLET YVES REV.6.dwg`, `papineau -marie-anne.dwg`, rc=0 sans `EOF`), 1 refus (`montreal`, 75,5 Mo), et les 3 fichiers de plus de 100 Mo refusés. Le défaut grave n'est pas le refus, c'est le succès incomplet.
+- **0.15** : **448/448** avec `EOF`, aucune régression sur les 435 comptes identiques ; les 3 gros plans passent aussi (montreal 10,3 s / 1,57 Go, Natacha 69,1 s / 9,99 Go, Update 1 68,2 s / 10,28 Go, `A-15 et A-20` 69,3 s / 10,66 Go, DXF de 2,4 à 2,9 Go).
+- **vikiCAD (CLI de `origin/main`)** : 446/448 ouverts, dont **441 sans perte** ; **5 imports en sous-compte qui répondent `ok:true`** (dont `COMMANDE DE PANNEAUX.dwg` : 0 entité importée contre 2 695 + 312 091 dans les blocs), 1 tué à **11 Go de RSS** (`TEMPLATE COMPLET YVES`, 91 s), 1 refusé. Le chemin natif libdxfrw n'échoue que sur 2 des 435 AC1027 ; les 13 AC1032 mesurés passent par le convertisseur.
+
+**Défaut de fond du lecteur lié, démontré.** Banc par version (`dwgrewrite --as rNNNN` d'un plan réel, 9 882 entités) : libdxfrw rend **8 741 entités sur un R2007 (‑1 141, ‑11,5 %) sans un mot** ; 0.13.3 tronque le même fichier (rc=0, sans `EOF`). `--as r2004` produit une coquille de 8 192 octets illisible : le banc AC1018 n'est pas fabricable.
+
+**Périmètre utile d'un lecteur maison.** 41 types DXF sur le corpus, **7 types = 90,6 %** des 7 173 706 entités (5 321 855 dans `ENTITIES`, 1 851 851 dans `BLOCKS`), 24 types ≈ 99,8 % — contre 1 151 types déclarés par LibreDWG (132 297 lignes de C hors tables de codepages).
+
+**Cible retenue (contrat des cartes C1..C4).** Trois paliers, calés sur le dispatcher de LibreDWG (`src/decode.c:262-283`) : **P1 R2000/AC1015** (le format que nous écrivons, testable par aller-retour), **P2 conteneur R2004 étendu** (AC1018 + AC1024/1027/1032 → **les 451 fichiers du corpus**), **P3 R2007/AC1021** (pages Reed-Solomon, aucun fichier client, banc §2.7). Critères mesurables par palier (fichiers, comptes par type, temps, RSS) + un critère transverse : plus jamais `ok:true` sur 0 entité, sur un DXF tronqué, sur des types sautés non listés, ni sans plafond mémoire.
+
+**Piège d'instrument, à ne pas refaire.** Un compteur DXF naïf (« ligne de code puis ligne de valeur ») se décale d'une paire quand `dwg2dxf` enveloppe une valeur longue à 254 octets (patch libdxfrw 0004) : il a déclaré **7 fichiers « convertis avec 0 entité »** qui en contenaient 16 288 à 21 082. Le compteur correct saute toute ligne qui n'est pas un entier quand il attend un code de groupe, et les deux scans ont été rejoués après correction. Corollaire : un total d'entités n'est pas une unité de comparaison entre deux chemins (libdxfrw présente les sommets de `POLYLINE` et les `ATTRIB` séparément) — la comparaison se fait **type par type**.
+
+**Portée du commit.** `docs/DWG_NATIF.md` (nouveau), `docs/dwg-corpus-2026-12-07.csv` (nouveau, 451 lignes : version, taille, verdicts 0.13.3 / 0.15 / vikiCAD par fichier) et cette entrée. Aucun fichier C++ ni de build touché : la suite n'est pas rejouée (état inchangé depuis `5590308`). L'arbre partagé `/home/lex/projects/vikiCAD` porte les 9 fichiers modifiés d'une autre carte (`bigb/dwg-bounded-import`), laissés intacts.
+
+---
+
 ## 2026-12-07 — DWG-B1 : LibreDWG 0.15 (release épinglée) lit les quatre DWG que 0.13.3 refusait (carte `t_1bc451c7`) ✅
 
 **Mandat.** Voie (b) retenue par Lex comme secours temporaire avant le chantier natif (c) : construire une version plus récente de LibreDWG **en parallèle** du 0.13.3 système, la passer sur le corpus réel, et ne la garder que si elle change quelque chose. Timebox : si elle ne règle rien, la carte se ferme avec la preuve.
