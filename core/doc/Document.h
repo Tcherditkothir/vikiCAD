@@ -376,6 +376,19 @@ public:
     void setSavedQueries(const QJsonObject& q) { m_savedQueries = q; }
     bool hasSavedQueries() const { return !m_savedQueries.isEmpty(); }
 
+    // --- THE DOCUMENT'S DECLARED KIND (new typed documents)
+    // One of the CANONICAL mode keys defined by pcb/CrossSelect.h:
+    // "drawing" | "schematic" | "pcb". Empty means UNDECLARED: the side is then
+    // inferred from the `sch.*` / `pcb.*` entity tags, as every imported
+    // document has always been. `pcb::sideOf()` is the ONLY reader of this
+    // field, so the chip, the title, `query ui.mode.doc` and the two headless
+    // twins cannot disagree about what a new document IS. Persisted in the
+    // .vkd as the "doc_kind" meta object; direct edit, not journaled (the same
+    // v1 choice as layers and the sheet info).
+    const QString& docKind() const { return m_docKind; }
+    void setDocKind(const QString& kind) { m_docKind = kind; }
+    bool hasDocKind() const { return !m_docKind.isEmpty(); }
+
     // --- extra snap points (transient reference targets, e.g. the sketch-on-
     // face outline). Not journaled, not persisted; SnapEngine also considers
     // them so the profile can snap to real face features. Cleared when the
@@ -458,6 +471,7 @@ private:
     QString m_pcbSource; // the .PcbDoc this board was imported from (EXPORTPCBDOC's default)
     SheetInfo m_sheetInfo;   // title block fields of a schematic sheet (S3.4)
     QJsonObject m_savedQueries; // named filters carried by the .vkd (M4)
+    QString m_docKind;           // declared kind: "drawing" | "schematic" | "pcb"
     LayerId m_currentLayer = 0;
     LayerId m_nextLayerId = 1;
     DisplayUnits m_displayUnits = DisplayUnits::Millimeters;

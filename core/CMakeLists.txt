@@ -18,6 +18,7 @@ add_library(vikicore STATIC
     doc/Entities.cpp
     doc/EntityFactory.cpp
     doc/Document.cpp
+    doc/NewDocument.cpp
     doc/GerberRole.cpp
     doc/EntitiesEx.cpp
     doc/RectProfile.cpp

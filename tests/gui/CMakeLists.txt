@@ -11,6 +11,12 @@ add_executable(vikicad-gui-tabs-tests test_tabs.cpp)
 target_link_libraries(vikicad-gui-tabs-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-tabs-tests COMMAND vikicad-gui-tabs-tests)
 
+# t_839cde4f — File > New Schematic / New PCB and its IPC twin: real menu
+# actions triggered, typed tabs, chip/title/mode read back, Ctrl+N unchanged.
+add_executable(vikicad-gui-new-kinds-tests test_new_kinds.cpp)
+target_link_libraries(vikicad-gui-new-kinds-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-new-kinds-tests COMMAND vikicad-gui-new-kinds-tests)
+
 # t_bd5a0302 — File>Open with several files: routed by CONTENT (documents -> one
 # tab each, a fab selection -> one kit), refusals are command-bar lines, and
 # native file dialogs are off (coredump 3246119: KJob::kill under a modal raised
@@ -48,6 +54,7 @@ add_test(NAME vikicad-gui-library-drag-tests COMMAND vikicad-gui-library-drag-te
 # The window runs on the offscreen QPA: a GUI proof must not need a screen
 # (the binaries also set it themselves, so a direct run behaves the same).
 set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
+                     vikicad-gui-new-kinds-tests
                      vikicad-gui-open-multi-tests vikicad-gui-sch-drag-tests
                      vikicad-gui-recent-tests vikicad-gui-library-tests
                      vikicad-gui-library-drag-tests

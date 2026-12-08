@@ -3,6 +3,7 @@
 #include <QFileInfo>
 
 #include "doc/EntitiesEx.h"
+#include "pcb/CrossSelect.h"
 
 #ifdef VIKICAD_HAS_DXF
 #include "io/DxfImporter.h"
@@ -438,8 +439,26 @@ OpenFileResult openFileAnyRaw(const QStringList& paths)
 // verb and keeps its single undoable step.
 OpenFileResult adoptOpened(OpenFileResult r)
 {
-    if (r.ok && r.document)
+    if (r.ok && r.document) {
         r.document->markLoaded();
+        // The EDA importers name their side in OpenFileResult::kind (and the
+        // EAGLE one in eagleKind). Declare it on the document from that single
+        // decision; the entity tags stay the source for every older file.
+        // A .vkd already carrying doc_kind keeps the kind it was saved with.
+        if (!r.document->hasDocKind()) {
+            pcb::DocSide side = pcb::DocSide::None;
+            if (r.kind == QLatin1String("schdoc") || r.kind == QLatin1String("kicadsch")
+                || (r.kind == QLatin1String("eagle")
+                    && r.eagleKind == QLatin1String("schematic")))
+                side = pcb::DocSide::Sheet;
+            else if (r.kind == QLatin1String("pcbdoc")
+                     || (r.kind == QLatin1String("eagle")
+                         && r.eagleKind == QLatin1String("board")))
+                side = pcb::DocSide::Board;
+            if (side != pcb::DocSide::None)
+                r.document->setDocKind(QLatin1String(pcb::modeDocKey(side)));
+        }
+    }
     return r;
 }
 

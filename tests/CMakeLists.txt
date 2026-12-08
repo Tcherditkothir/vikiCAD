@@ -12,6 +12,7 @@ add_executable(vikicad-tests
     test_regions.cpp
     test_occt_smoke.cpp
     test_document.cpp
+    test_new_doc_kinds.cpp
     test_transaction_scope.cpp
     test_commands.cpp
     test_store.cpp
