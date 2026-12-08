@@ -79,7 +79,10 @@ constexpr double kRamBudgetFraction = 0.70;
 constexpr qint64 kMinBudgetBytes = 1536LL * 1024 * 1024;
 constexpr qint64 kMaxSectionCap = 4LL * 1024 * 1024 * 1024;
 
-qint64 totalRamBytes()
+// One lookup of /proc/meminfo, shared by the budget and by the refusal text:
+// the sentence must quote the RAM the machine actually has, not the budget
+// derived from it. Returns 0 when procfs cannot be read (non-Linux, sandbox).
+qint64 memInfoBytes(const char* key)
 {
     QFile mem(QStringLiteral("/proc/meminfo"));
     if (!mem.open(QIODevice::ReadOnly))
@@ -90,7 +93,7 @@ qint64 totalRamBytes()
         const QByteArray line = mem.readLine();
         if (line.isEmpty())
             return 0;
-        if (!line.startsWith("MemTotal:"))
+        if (!line.startsWith(key))
             continue;
         const QList<QByteArray> parts = line.simplified().split(' ');
         if (parts.size() < 2)
@@ -99,6 +102,36 @@ qint64 totalRamBytes()
         const qint64 kb = parts.at(1).toLongLong(&ok);
         return ok && kb > 0 ? kb * 1024 : 0;
     }
+}
+
+qint64 totalRamBytes()
+{
+    return memInfoBytes("MemTotal:");
+}
+
+qint64 availableRamBytes()
+{
+    return memInfoBytes("MemAvailable:");
+}
+
+// The override is a separate question from the budget's value: a budget of
+// 1000 Mo can be the default on a small machine OR pinned by the variable,
+// and the refusal must not claim "70 % of the RAM" in the second case.
+bool memoryBudgetOverridden()
+{
+    bool ok = false;
+    const int mb = qEnvironmentVariableIntValue("VIKICAD_DWG_MAX_MB", &ok);
+    return ok && mb > 0;
+}
+
+// One label for every byte count in the refusal, so file size, RSS estimate,
+// budget and free RAM are all stated in the same unit and precision.
+QString memoryBytesLabel(qint64 bytes, int decimals)
+{
+    if (bytes >= 1024LL * 1024 * 1024)
+        return QStringLiteral("%1 Go").arg(bytes / (1024.0 * 1024.0 * 1024.0),
+                                           0, 'f', decimals);
+    return QStringLiteral("%1 Mo").arg(bytes / (1024.0 * 1024.0), 0, 'f', decimals);
 }
 
 qint64 dwgMemoryBudgetBytes()
@@ -4951,28 +4984,45 @@ DwgNativeResult DwgReader::runImpl()
     const qint64 fileBytes = QFileInfo(m_path).size();
     const qint64 budgetBytes = dwgMemoryBudgetBytes();
     const qint64 needBytes = estimatedDwgRssBytes(fileBytes);
-    const QString budgetLabel =
-        budgetBytes >= 1024LL * 1024 * 1024
-            ? QStringLiteral("%1 Go").arg(budgetBytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
-            : QStringLiteral("%1 Mo").arg(budgetBytes / (1024.0 * 1024.0), 0, 'f', 0);
+    const qint64 freeBytes = availableRamBytes();
+    const bool overridden = memoryBudgetOverridden();
+    // A budget under 1 GiB is written whole ("1 Mo") as in the earlier
+    // refusals; sizes and estimates keep one decimal ("5120.0 Mo").
+    const QString budgetLabel = memoryBytesLabel(budgetBytes, 0);
+    const QString needLabel = memoryBytesLabel(needBytes, 1);
+    const QString freeLabel = freeBytes > 0 ? memoryBytesLabel(freeBytes, 1)
+                                            : QStringLiteral("unknown");
+    // The override changes what the budget MEANS, not just its value: with
+    // VIKICAD_DWG_MAX_MB the 70 % model is gone, so saying it here is false.
+    const QString budgetOrigin =
+        overridden
+            ? QStringLiteral("fixed by VIKICAD_DWG_MAX_MB")
+            : QStringLiteral("70 % of the machine's RAM (no VIKICAD_DWG_MAX_MB set)");
+    // The value that lifts the guard is the one this file actually needs,
+    // rounded up to whole megabytes so the user can paste it as-is.
+    const qint64 neededMb = (needBytes + 1024 * 1024 - 1) / (1024 * 1024);
     if (needBytes > budgetBytes) {
         result.fatal = true;
+        // Everything Lex asked to see (chemin, taille, besoin, budget, RAM
+        // libre, variable) goes in the cause: `dwgUnreadableMessage` puts it in
+        // the CLI `message`, not in the raw `detail` where it can be missed.
         result.error = QStringLiteral(
-                           "this %1 DWG is %2 Mo; reading it costs about %3 Go of "
-                           "RAM on the measured 1.8x model, past the native "
-                           "reader's budget of %4 (docs/DWG_NATIF.md §5) — refused "
-                           "by name instead of pushing the session into swap")
-                           .arg(route.label())
-                           .arg(fileBytes / (1024.0 * 1024.0), 0, 'f', 1)
-                           .arg(needBytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
-                           .arg(budgetLabel);
+                           "%1: %2 is %3; reading it costs about %4 of RAM on "
+                           "the measured 1.8x model, past the native reader's "
+                           "budget of %5, %6 (%7 RAM free). Set "
+                           "VIKICAD_DWG_MAX_MB=%8 Mo to force this file "
+                           "(docs/DWG_NATIF.md §5) — refused by name instead of "
+                           "pushing the session into swap")
+                           .arg(route.label(), m_path, memoryBytesLabel(fileBytes, 1),
+                                needLabel, budgetLabel, budgetOrigin, freeLabel)
+                           .arg(neededMb);
         result.detail = QStringLiteral(
-                            "budget: %1 = 70 % of the machine's RAM; "
-                            "VIKICAD_DWG_MAX_MB overrides it (set it above %2 Mo "
-                            "to force this file)")
-                            .arg(budgetLabel)
-                            .arg(qint64(double(fileBytes) * kRssPerFileByte /
-                                        (1024.0 * 1024.0)));
+                            "file: %1\nsize: %2\nestimated RSS: %3\n"
+                            "budget: %4 (%5)\nMemAvailable: %6\n"
+                            "VIKICAD_DWG_MAX_MB: %7 Mo to force the file")
+                            .arg(m_path, memoryBytesLabel(fileBytes, 1), needLabel,
+                                 budgetLabel, budgetOrigin, freeLabel)
+                            .arg(neededMb);
         return result;
     }
     m_r2004 = r2004 || r2007;
