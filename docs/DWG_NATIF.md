@@ -670,9 +670,10 @@ en 29,3 s / 1 113 Mo ; `Natacha` **1 701, 0 nommée**, 19,9 s / 841 Mo ; `TEMPLA
 `*_UNDECODED` rentrent) ; `A-30 ET RTE 116` **5 738 + 30**, `INSERT_WITHOUT_BLOCK` **0**. `papineau`
 (68 671), `info_index` (1 792) et `montreal` (1 654 971 + 56 `POLYLINE_3D`) sont inchangés.
 
-**Reste à mesurer dans une carte de clôture** : le corpus complet rejoué fichier par fichier (451
-fichiers) avec `scripts/dwg-corpus-measure.py` ; cette carte a mesuré les 4 plus gros, les 2 fichiers
-de non-régression et les 2 témoins de la carte, un par un.
+**Rejoué intégralement à la clôture** (§6.2, carte `t_10e37acc`) : les **451 fichiers** passent par
+`scripts/dwg-corpus-replay.py` — 451/451 lus **nativement**, 5 653 089 entités, 0 refus, 0 `ok:true`
+avec 0 entité, 4 014 objets nommés avec leur population (13 fichiers). Les chiffres ci-dessus, mesurés
+un par un en C2/C3, sont confirmés par le rejeu.
 
 **AC1018 (R2004)** appartient au même conteneur mais n'a **aucun fichier de test** : le banc
 `dwgrewrite --as r2004` produit une coquille de 8 192 octets illisible (annexe A). Le code de P2 le
@@ -708,6 +709,183 @@ Les cinq cas de §2.5 et les deux succès sur DXF tronqué sont le vrai défaut 
 Ce critère-là ne dépend d'aucun palier : il peut être livré **avant** eux, sur le chemin actuel
 (libdxfrw + `dwg2dxf`), et il est le seul qui protège Lex dès demain matin.
 
+
+---
+
+## 6. Le banc de non-régression et la clôture du chantier (2026-12-08, carte `t_10e37acc`)
+
+Le chantier (c) ne se ferme pas sur une note : il se ferme sur un **banc** qui rend une régression
+visible dans la suite standard, et sur l'inventaire de ce qu'il ne sait toujours pas faire. Le banc
+existe en trois pièces — `tests/dwg/corpus.json` (les valeurs figées), `tests/test_dwg_corpus.cpp`
+(les assertions) et `tests/dwg/README.md` (le mode d'emploi) — plus deux instruments de mesure
+rejouables (`scripts/dwg-c5-judge.sh`, `scripts/dwg-corpus-replay.py`).
+
+### 6.1 Ce que le banc garde, et son coût
+
+Chaque fichier est jugé par le **produit** : `importDwg` (donc la route de `core/io/DwgRoute`), puis
+`--save-as`, puis `query --describe` sur le `.vkd` **relu**. Sept familles d'assertions : identité du
+fichier (taille + `sha256`), route (lecteur + libellé), compteurs d'import (entités, objets nommés
+avec leurs types, comptes par type, calques), provenance (`container`, `format`), `unknownObjects`,
+bornes en millimètres, et `contentDigest` du document.
+
+**Coût mesuré : 5,3 s, 397 assertions** (binaire debug, 2026-12-08) — six fixtures de quelques
+kilo-octets et quatre plans réels de 1,4 à 35 Mo, très en dessous des 30 s demandés. Suite complète :
+**974 cas · 970 verts · 4 sautés · 28 917 assertions · 0 échec** (les 4 sautés sont les kits absents,
+comme avant).
+
+**Les fixtures versionnées** (`tests/golden/dwg/`, ~56 Ko au total) sont le **même** DXF écrit à la
+main (`native-eed.dxf` : un `HATCH` derrière deux blocs d'EED, un `ATTDEF` avec valeur par défaut)
+réécrit par GNU LibreDWG 0.15 `dxf2dwg --as rNNNN` :
+
+| Fichier | Génération | Route | Lecteur | Entités | Nommés | Calques | Bornes (mm) |
+|---|---|---|---|---|---|---|---|
+| `native-eed.dwg` | AC1015 (2000) | natif | natif | 2 | 0 | 4 | 0,0 → 5000,2000 |
+| `versions-r2004.dwg` | AC1018 (2004) | convertisseur | libdxfrw | 1 | 0 | 4 | 0,0 → 4000,1000 |
+| `native-r2007.dwg` | AC1021 (2007) | natif | natif | 2 | 0 | 4 | 0,0 → 5000,2000 |
+| `versions-r2010.dwg` | AC1024 (2010) | natif | natif | 2 | 0 | 4 | 0,0 → 5000,2000 |
+| `versions-r2013.dwg` | AC1027 (2013) | natif | natif | 2 | 0 | 4 | 0,0 → 5000,2000 |
+| `versions-r2018.dwg` | AC1032 (2018) | natif | natif | 1 | 1 (`ATTDEF_UNDECODED`) | 4 | 0,0 → 5000,2000 |
+
+Un cas de **parité** vérifie que les quatre générations que le lecteur natif décode produisent *un
+seul* document : même `contentDigest` (`7a4870e8…`), donc mêmes entités, mêmes calques, même
+géométrie, quel que soit le conteneur. Un cas de **refus** vérifie qu'AC1018 est refusé par nom
+(`native.unsupported`, `error` nommant `AC1018`) et que la route le passe à la chaîne avec sa raison
+mesurée (en-tête d'objet R2004) — jamais lu à moitié.
+
+**Le corpus de référence** (le coffre de Lex, **jamais copié** : privé, et `/mnt/ssd120` est à 97 %)
+est référencé par chemin relatif + taille + `sha256` dans le manifeste :
+
+| Fichier | Taille | Génération | Entités | Nommés | Calques | Bornes (mm) |
+|---|---|---|---|---|---|---|
+| `info_index_carto_1000-1.dwg` | 1,4 Mo | AC1027 | 1 792 | 0 | 64 | 266 647…307 720 × 5 028 978…5 064 319 |
+| `papineau -marie-anne.dwg` | 8,5 Mo | AC1027 | 68 671 | 0 | 36 | 297 964…299 923 × 5 042 787…5 044 182 |
+| `TEMPLATE COMPLET YVES REV.6.dwg` | 10 Mo | AC1027 | 15 295 | 887 | 40 | −5 262 950…6 249 459 × −6 417 847…1 604 064 |
+| `COMMANDE DE PANNEAUX.dwg` | 34,6 Mo | AC1032 | 2 586 | 78 | 90 | −4 858 251…688 602 × −40 069…5 328 663 |
+
+Le cas vault est **sauté** si le chemin manque (autre machine, `VIKICAD_DWG_VAULT` pour pointer une
+autre copie) et sauté **en nommant les deux `sha256`** si le fichier a changé : un fichier différent
+n'est pas jugeable contre des compteurs figés. Les quatre gros plans (75/496/545/594 Mo) sont dans
+`big`, mesurés **sur demande seulement** (`VIKICAD_DWG_BIG=1 ./build/debug/tests/vikicad-tests
+"[.big]"`) : le tag `[.big]` les cache de la suite, et la variable d'environnement les garde hors d'un
+run filtré par `--tags` (Catch2 inclut un cas caché quand un tag le sélectionne — mesuré).
+
+### 6.2 Le corpus complet rejoué : le critère d'ouverture du chantier, tenu
+
+Le critère transverse de §5 (« le silence n'est plus un verdict ») se juge sur les 451 DWG du coffre,
+pas sur des témoins. `scripts/dwg-corpus-replay.py` les passe tous, un processus à la fois, sans
+écrire de `.vkd` (un document de 1,6 M d'entités n'est pas un artefact) :
+
+| Mesure | Résultat (2026-12-08, debug) |
+|---|---|
+| Fichiers | **451/451** |
+| Lecteur | **natif pour les 451** (aucun convertisseur lancé) |
+| Versions | 435 AC1027 (2013) · 16 AC1032 (2018) |
+| Entités | **5 653 089** |
+| `ok:true` avec 0 entité | **0** |
+| Refus / échec | **0** |
+| Fichiers nommant au moins un objet | 13 |
+| Objets nommés (nommés, comptés, jamais silencieux) | **4 014** |
+| Plus lents | `A-15 et A-20` 28,5 s · `montreal` 21,1 s · `Natacha` 19,8 s · `Update 1` 19,8 s |
+
+Les 4 014 objets nommés, par type : `DIMENSION_LINEAR` 1 409, `LEADER` 1 370, `HATCH_UNDECODED` 724,
+`DIMENSION_ALIGNED` 167, `SOLID` 151, `REGION` 104, `POLYLINE_3D` 56, `VIEWPORT` 29,
+`DIMENSION_ANG2LN` 3, `OLE2FRAME` 1. Ils sont publiés avec leur population par `query --describe`
+(`unknownObjects`) et par `DESCRIBE`, et **figés** dans le banc sur les quatre plans de référence : le
+jour où l'un cesse d'être nommé, une assertion rougit et il faut le dire.
+
+### 6.3 Trois défauts que le banc a trouvés (corrigés ici, parce que le banc ne pouvait pas les figer)
+
+1. **Un nom DWG peut compter son NUL terminal.** `DwgReader::readTU` lisait la longueur comme le
+   nombre d'unités UTF-16 et gardait le terminateur : sur un AC1024/AC1027/AC1032 écrit par LibreDWG
+   (`dxf2dwg`), chaque calque sortait `"HACHURE\0"`, était rejeté par la garde de `decodeLayer`, et
+   **quatre tables de calques plus les deux `BLOCK_HEADER` disparaissaient en silence** (`0 named
+   blocks`, entités rabattues sur le calque `0`). AutoCAD n'inclut pas le terminateur dans la
+   longueur : les fichiers réels ne montraient donc rien. Corrigé dans `readTU` (un NUL n'est jamais
+   du contenu), et c'est ce qui rend les six fixtures comparables.
+2. **Idem côté libdxfrw, et cette fois le fichier ne se sauvegardait plus.** Son lecteur DWG rendait
+   `"HACHURE\0"` (`get8bitStr`, longueur « T » qui compte le terminateur) ; le document portait donc
+   `0` **et** `0\0`, que SQLite compare comme la même valeur : `import` répondait `ok`, puis le
+   `--save-as` échouait en `E_SAVE: UNIQUE constraint failed: layers.name`. C'est le seul chemin qui
+   lit encore AC1018 — donc le seul endroit où le défaut pouvait apparaître. Patch **0007** de
+   `third_party/libdxfrw/patches/` (documenté, comme les six autres).
+3. **Le rapport d'import mourait au premier `save` par le CLI.** `FileOpen` (File > Open) attachait
+   bien `importReport` au document, `vikicad-cli import --save-as` non : un `.vkd` produit en headless
+   ne répondait plus `unknownObjects` ni `import` dans `query --describe`, c'est-à-dire que les pertes
+   nommées d'un import disparaissaient au premier enregistrement. Le rapport est maintenant attaché
+   **là où il est produit** (`importDwg`), une seule fois, et les deux appelants ne le recopient plus.
+
+### 6.4 Les juges externes, et les écarts connus
+
+**Le DXF d'AutoCAD n'existe pas dans le coffre.** Mesuré sur l'arbre entier : **451 DWG, 896 DXF,
+0 paire de même racine** ; 431 DWG ne partagent qu'un *préfixe* avec un DXF (`31H05-010-…`). Il n'y a
+donc rien à comparer à un export AutoCAD — et le remède « réexporte en DXF » du message de refus
+reste un travail que l'utilisateur fait dans AutoCAD, comme §2.1 le disait déjà.
+
+Le juge disponible est **GNU LibreDWG 0.15** : son `dwg2dxf` écrit un DXF, que notre **propre**
+lecteur DXF (une implémentation indépendante du lecteur DWG) relit ; `scripts/dwg-native-parity.py`
+compare alors ce que l'utilisateur voit — entités, calques avec leurs comptes par type, blocs, bornes,
+unités. `scripts/dwg-c5-judge.sh` rejoue les six fixtures et les quatre plans de référence (40 s) :
+
+| Fichier | Produit | Juge 0.15 | Verdict |
+|---|---|---|---|
+| les six fixtures (AC1015→AC1032) | 2/2/1/2/2/1 entités | 1 chacune | 3 écarts (sauf AC1018 : parité) |
+| `info_index_carto_1000-1.dwg` | 1 792 | 1 792 | 1 écart |
+| `papineau -marie-anne.dwg` | 68 671 | 68 671 | 5 écarts |
+| `TEMPLATE COMPLET YVES REV.6.dwg` | 15 295 | 16 004 | 450 écarts |
+| `COMMANDE DE PANNEAUX.dwg` | 2 586 | 2 633 | 505 écarts |
+
+Ces écarts ne sont pas des régressions : ils sont **classés**, et ce sont eux que la note doit au
+lecteur. Le script ne les traite pas comme un échec (le garde-fou, c'est `corpus.json`) ; il nomme le
+nombre d'écarts et laisse le pourquoi ici.
+
+| Classe | Ce que le juge montre | Pourquoi |
+|---|---|---|
+| Objets nommés vs matérialisés | `YVES` +709 entités, `COMMANDE` +47 ; calques `TEXTE` 502 vs 789, `GW COTE` 67 vs 450 | le chemin DXF mappe `DIMENSION` (383) et `LEADER` (342) comme entités ; le lecteur natif les **nomme** (§6.5). Ce n'est pas une perte de données, c'est un décodeur qui manque |
+| Politique de blocs | `BlockDef` vides côté natif : `TerminatorOpen_0.5` 0 vs 3 ; `A$C6A395E45` 0 vs 18 093 | palier P2 : les entités possédées par un `BLOCK_HEADER` sont **comptées, non instanciées** (8,4-8,7 M sur les gros plans) — décision de Lex encore ouverte (annexe C.1) |
+| Unités | `papineau`, `COMMANDE` : `mm` vs `in` | `$INSUNITS` n'est pas décodé par le lecteur natif (mm par défaut) ; le chemin DXF, lui, suit l'en-tête — et ces deux sources déclarent le pouce |
+| Bord de `HATCH` | bornes x 5000 (natif) vs 4000 (juge) sur les fixtures ; 1 écart sur AC2018 | le lecteur natif **parcourt l'arc** du contour, le chemin DXF s'arrête aux quatre lignes — la fixture écrite à la main porte l'arc, le natif est du côté juste |
+| `ATTDEF` | les six fixtures : juge 1 entité sur 2 | notre **lecteur DXF** ne mappe aucun `ATTDEF` (aucun `addAttdef` dans `DxfImporter`) — écart côté DXF, nommé ici pour ne pas être découvert en production |
+
+### 6.5 Ce qui reste hors de portée — à lire avant de promettre une ouverture
+
+- **Objets jamais décodés** (population mesurée sur les 451 fichiers, §6.2) : `DIMENSION_LINEAR`
+  1 409, `LEADER` 1 370, `HATCH_UNDECODED` 724, `DIMENSION_ALIGNED` 167, `SOLID` 151, `REGION` 104,
+  `POLYLINE_3D` 56, `VIEWPORT` 29, `DIMENSION_ANG2LN` 3, `OLE2FRAME` 1 — **4 014 objets nommés**.
+  Le juge prouve qu'ils *existent* dans les fichiers (il les matérialise) : c'est du décodage à
+  écrire, pas une limite du format. `HATCH_UNDECODED` (724) est le plus rentable : le C1b n'a corrigé
+  que l'alignement de l'EED, pas les autres causes d'échec du `HATCH`.
+- **`ATTDEF` multiligne de R2018** : l'`ATTDEF` d'un AC1032 range son texte dans un sous-objet MTEXT
+  (`AcDbMTextObjectEmbedded`, delta 2018) que le décodeur ne lit pas ; l'objet sort en
+  `ATTDEF_UNDECODED` — **nommé**, et figé comme tel dans la fixture AC1032 du banc.
+- **AC1018 (R2004)** : refus **nommé** du lecteur natif (en-tête d'objet R2004 non décodé), et la
+  chaîne libdxfrw n'en rend qu'une partie (1 entité sur 2 sur la fixture, aucun compte par type, aucun
+  rapport d'import). Aucun fichier AC1018 réel dans le corpus : le premier client qui en fournit est
+  le juge qui manque.
+- **Blocs non instanciés** : politique P2 (comptés par type, non matérialisés), décision de Lex
+  ouverte (annexe C.1) — c'est la moitié des écarts du juge.
+- **`$INSUNITS` non décodé** : mm par défaut côté natif, alors que le chemin DXF suit l'en-tête. Sur
+  `papineau` et `COMMANDE`, la source déclare le pouce ; un consommateur qui suppose les mm peut se
+  tromper d'un facteur 25,4. À décoder avant de promettre un import « métrique garanti ».
+- **Générations** : R13/R14 (AC1012/AC1014) n'ont **aucun** lecteur natif (chaîne seulement) et aucun
+  fichier du corpus ; R11/R12 (AC1009) et antérieurs sont hors sujet (le DXF R12 est natif).
+- **Écriture DWG** : toujours `dxf2dwg --as r2000` (processus externe). Le lecteur natif n'écrit rien.
+- **Temps** : `Fond de plan montreal.dwg` reste à 21,1 s (rejoué aujourd'hui) contre le seuil de 15 s
+  de §5 — seul critère de §5 non tenu, inchangé depuis C4.
+- **Côté DXF** (hors chantier, trouvé par le juge) : `ATTDEF` n'est pas mappé par notre lecteur DXF.
+
+### 6.6 Rejouer
+
+```bash
+cmake --build build/debug -j12
+./build/debug/tests/vikicad-tests "[corpus]"                    # 5,3 s, 397 assertions
+VIKICAD_DWG_BIG=1 ./build/debug/tests/vikicad-tests "[.big]"    # les 4 gros plans, ~90 s
+./scripts/dwg-c5-judge.sh                                       # la table des écarts, 40 s
+python3 scripts/dwg-corpus-replay.py                            # les 451 fichiers, ~3 min
+```
+
+Un compteur qui bouge est une **information**, pas une corvée : on re-mesure, on met à jour
+`corpus.json` et on écrit dans `docs/DEVLOG.md` pourquoi le chiffre a changé. On ne relâche jamais
+une assertion pour faire passer un correctif.
 
 ---
 
