@@ -137,7 +137,7 @@ endif()
 
 if(VIKICAD_HAS_DXF)
     target_sources(vikicad-tests PRIVATE test_dxf_import.cpp test_dxf_roundtrip.cpp
-                   test_dwg_export.cpp)
+                   test_dwg_export.cpp test_dwg_native.cpp)
 endif()
 
 # GLB round-trip through the INDEPENDENT vendored reader (cgltf); the

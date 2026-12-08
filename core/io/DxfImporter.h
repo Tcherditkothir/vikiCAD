@@ -12,7 +12,8 @@ namespace viki {
 struct DxfImportResult {
     bool ok = false;
     // Actionable sentence for the user: what could not be read and what to do
-    // about it (docs/DWG.md). Never a raw converter log — that lives in detail.
+    // about it (docs/DWG_NATIF.md). Never a raw converter log — that lives in
+    // detail.
     QString error;
     // Raw converter/library log behind a refusal (LibreDWG's own dump). Published
     // as the CLI's `error.detail` field so the noise is available without
@@ -21,6 +22,10 @@ struct DxfImportResult {
     int imported = 0;                 // entities converted
     int skipped = 0;                  // entities of unsupported types
     QStringList skippedTypes;         // unique type names skipped
+    // Per-type entity counts, filled by the native DWG reader so a palier can
+    // be judged type by type against a reference (docs/DWG_NATIF.md §5). Empty
+    // for the DXF and libdxfrw paths, which do not count per type.
+    QHash<QString, int> typeCounts;
     std::unique_ptr<Document> document;
 };
 

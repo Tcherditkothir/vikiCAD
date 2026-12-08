@@ -382,6 +382,21 @@ Objets à décoder pour ce palier : `BLOCK_HEADER`/`ENDBLK`, `LINE`, `LWPOLYLINE
 les tables `LAYER`, `LTYPE`, `STYLE`. Un objet non décodé est **nommé** (type + handle), jamais
 silencieux.
 
+#### État au 2026-12-07 — P1 livré (carte `t_db0b02ca`, `docs/DEVLOG.md`)
+
+`core/io/DwgNativeReader.{h,cpp}` décode l'AC1015 dans l'arbre et remplit le `Document` directement ;
+`importDwg` l'appelle en premier et retombe sur libdxfrw puis `dwg2dxf` pour tout le reste. Mesuré sur
+les bandes du banc C0 (`dwgrewrite --as r2000`, 1,1 à 674 Mo) : bandes 1,1 et 2,3 Mo en **parité exacte**
+avec la chaîne DXF (3 005/3 005 et 10 362/10 362 entités modèle, calques, blocs, bornes identiques) ;
+bandes 10,7 et 28,1 Mo à 5 217/5 760 et 14 948/15 324 entités modèle avec calques et blocs complets ;
+bande 98,8 Mo à 1 666 852 entités en 28,5 s / 450 Mo. **Au-delà de 128 Mo le lecteur refuse par un
+message nommé** (le fichier et la carte d'objets tiennent en mémoire : 618,5 Mo coûtait 8,2 Go) — la
+lecture en flux est le travail de P2. Restent hors P1, nommés et comptés : `SPLINE`, `POLYLINE_3D`,
+`SOLID`, `WIPEOUT`, `IMAGE`, `REGION`, `VIEWPORT`, `DIMENSION` (P2 par la note C0), plus deux défauts
+mesurés à instruire — `HATCH` et `ATTDEF` non décodés sur les bandes 10,7 et 28,1 Mo (987/1 130 et
+662/662 objets), et l'absence de `$INSUNITS` (millimètres par défaut, comme le chemin DXF).
+
+
 ### Palier P2 — conteneur R2004 étendu (AC1018 → AC1032) : les 451 fichiers du corpus
 
 Sections DWG à décoder :

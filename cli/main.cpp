@@ -558,6 +558,16 @@ int cmdImport(const QStringList& args)
     for (const QString& t : r.skippedTypes)
         skippedTypes.append(t);
     result[QStringLiteral("skippedTypes")] = skippedTypes;
+    if (!r.typeCounts.isEmpty()) {
+        // Native DWG reader: one entry per entity type it actually mapped, so
+        // a palier is judged type by type (docs/DWG_NATIF.md §5).
+        QJsonObject perType;
+        QStringList keys = r.typeCounts.keys();
+        keys.sort();
+        for (const QString& k : keys)
+            perType[k] = r.typeCounts.value(k);
+        result[QStringLiteral("typeCounts")] = perType;
+    }
     result[QStringLiteral("savedTo")] = outPath;
     QJsonArray layers;
     for (const Layer& l : r.document->layers())

@@ -15,6 +15,7 @@
 
 #include <QJsonDocument>
 
+#include "DwgNativeReader.h"
 #include "doc/Annotations.h"
 #include "doc/Block.h"
 #include "doc/StickyNote.h"
@@ -981,16 +982,45 @@ DxfImportResult importDwgViaLibredwg(const QString& path,
 DxfImportResult importDwg(const QString& path)
 {
     const QString formatLabel = dwgFormatLabel(path);
+    // P1 of the native reader (docs/DWG_NATIF.md): R2000 is decoded in-tree,
+    // with no converter process. Anything else falls through to the historic
+    // chain — libdxfrw first, then LibreDWG's dwg2dxf. A native failure on an
+    // R2000 is never fatal either: the fallbacks stay the safety net, and the
+    // native diagnosis is kept in the detail.
+    QString nativeDiagnosis;
+    if (dwgNativeHandles(path)) {
+        DwgNativeResult native = importDwgNative(path);
+        if (native.ok) {
+            DxfImportResult result;
+            result.ok = true;
+            result.detail = native.detail;
+            result.imported = native.imported;
+            result.skipped = native.skipped;
+            result.skippedTypes = native.skippedTypes;
+            result.typeCounts = native.typeCounts;
+            result.document = std::move(native.document);
+            return result;
+        }
+        nativeDiagnosis =
+            QStringLiteral("the native R2000 reader could not read it (%1)\n%2")
+                .arg(native.error, native.detail);
+    }
+
+    DxfImportResult result;
     Builder builder;
     dwgR reader(path.toUtf8().constData());
-    if (!reader.read(&builder, /*ext=*/true)) {
+    if (reader.read(&builder, /*ext=*/true)) {
+        result = finish(builder);
+    } else {
         const QString reason =
             QStringLiteral("libdxfrw cannot read this DWG (2018+ format or "
                            "damaged) [dwg error %1]")
                 .arg(int(reader.getError()));
-        return importDwgViaLibredwg(path, formatLabel, reason);
+        result = importDwgViaLibredwg(path, formatLabel, reason);
     }
-    return finish(builder);
+    if (!nativeDiagnosis.isEmpty())
+        result.detail = nativeDiagnosis + result.detail;
+    return result;
 }
 
 } // namespace viki
