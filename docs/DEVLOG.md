@@ -4,6 +4,24 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-07 — Un DWG illisible est refusé en 2,6 s au lieu de figer vikiCAD (carte `t_e1b70394`) ✅
+
+**Mandat.** Signalement de Lex : ouvrir « Fond de plan montreal.dwg » ne l'affiche jamais et gèle Obsidian, « même chose dans vikiCAD ». Deux chaînes à séparer : le plugin Obsidian (dépôt `vikicad-obsidian`, livré le même jour) et vikiCAD.
+
+**Le gel, mesuré côté vikiCAD.** `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo, AC1027) sur le binaire d'`origin/main` : **100 % de CPU, RSS plat à 68 528 kB, aucun retour en 120 s** (timeout), et le même processus sous `ulimit -v 6 Go` ne meurt pas — ce n'est pas une allocation, c'est une boucle de lecture dans libdxfrw. C'est exactement ce que Lex appelait « ça gèle sans message ».
+
+**Livré.**
+
+1. `third_party/libdxfrw/src/intern/drw_reserve.h` — `plausibleCount()` : un compte lu dans un flux abîmé ne peut pas dépasser les **bits restants** du tampon de l'enregistrement. Appliqué aux comptes de `LWPolyline` (sommets, bulges, largeurs), de `HATCH` (boucles, segments, splines, points de départ, objets de frontière) et de `SPLINE` (nœuds, points de contrôle, points d'ajustement). Même fichier : **2,6 s** et refus nommé. La borne est UN BIT par élément, délibérément la plus faible vraie : une première version supposait 8 octets par sommet et **refusait un plan sain** (`papineau -marie-anne.dwg`, 68 671 entités) parce que DWG 2010+ écrit les coordonnées en bits compactés. Un garde-fou qui ferme un gel en refusant un bon dessin n'est pas un correctif.
+2. `core/io/DxfImporter.{h,cpp}` — une seule phrase actionnable pour tout DWG illisible, dans tous les canaux (CLI `import`/`open`, File ▸ Open) : génération lue dans la signature (`AC1027 (2013)`), convertisseur nommé avec sa version (`LibreDWG 0.13.3`), cause tirée du journal (première ligne `ERROR:`, sinon `Warning:`), et **remèdes dans l'ordre décidé le 2026-12-07** : un LibreDWG plus récent d'abord, un réexport DXF ensuite. Le journal brut ne devient jamais la phrase : il va dans `error.detail` (digest : 12 premières lignes `ERROR:` + fin du journal, 4 000 o de budget) et, côté GUI, sur le journal du processus (`qWarning`), la barre de commandes ne gardant qu'une ligne.
+3. **Pas de test « marqueur EOF final ».** Une version intermédiaire refusait les DXF de dwg2dxf sans `0/EOF` ; mesuré faux : `papineau` (sain, 1 059 978 o) finit sur `0/ENDSEC` alors que le MÊME convertisseur écrit `0/EOF` sur `info_index_carto_1000-1.dwg`. C'est le lecteur qui doit consommer le DXF qui juge, pas un motif d'octets — le refus est donc celui d'`importDxf`, et `dwg2dxf` garde son rôle de convertisseur.
+
+**Preuves (sorties brutes).** Table mesurée sur les cinq DWG réels du dossier (`origin/main` → après) : `A-30 ET RTE 116` ok 5 760 entités 2,7 s → idem ; `papineau -marie-anne` ok 68 671 2,3 s → idem ; `info_index_carto_1000-1` ok 1 792 0,5 s → idem ; `TEMPLATE COMPLET YVES REV.6` **gel > 120 s** → refus 2,6 s, 92 Mo RSS ; `Fond de plan montreal` refus 0,25 s (LibreDWG, `read_R2004_section_info out of range`) → refus 0,25 s, message nommé ; `Fond de plan montreal Natacha` (520 Mo) refus 0,20 s → idem ; `A-15 et A-20` (622 Mo) refus 1,4 s → idem. Build `cmake --build build/debug -j12` rc=0 ; suite **956 cas · 952 passés · 4 sautés · 28 300 assertions · 0 échec** (5 cas neufs, dont le garde anti-faux-refus `papineau` 68 671 et le refus borné de TEMPLATE). Commits `c781f90` (correctif + tests) et celui de cette entrée, branche `bigb/dwg-bounded-import` fusionnée ; côté plugin, `origin/main` = `9e74b82`, bundle déployé sha256 `06688d83…`.
+
+**Ce qui n'est pas résolu, et qui est nommé.** LibreDWG **0.15** (construit le jour même dans `~/vikicad-deps/install-0.15`, chemin déjà pointé par le plugin) convertit le plan de 75 Mo en un DXF de **420 801 629 caractères** en 9,8 s : la chaîne vikiCAD lit désormais le DWG, mais le plugin refuse d'analyser un DXF de 421 Mo sur le fil d'une fenêtre (panneau « DXF trop volumineux »). L'affichage de ce plan demande une analyse par flux de bout en bout — carte fille ouverte. `docs/DWG.md` documente la chaîne DWG de vikiCAD et ses limites mesurées.
+
+---
+
 ## 2026-12-06 — LIB-15 : contenu `share/` enrichi de trois composants réels et jugé contre les sources (carte `t_dc67b7bb`) ✅
 
 **Mandat.** Suite de LIB-13 : le navigateur natif livré affichait 5 symboles et 2 empreintes, un minimum de démonstration. Enrichir le contenu livré avec le trio de composants réels que Lex utilise, EN PASSANT par les passerelles livrées, et vérifier chaque entrée contre la bibliothèque source par un juge tiers — pas seulement « importé sans erreur ». Aucun code du panneau ne doit changer.
