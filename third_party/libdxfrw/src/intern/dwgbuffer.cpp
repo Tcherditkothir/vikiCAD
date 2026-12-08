@@ -579,6 +579,18 @@ std::string dwgBuffer::get8bitStr(){
     std::string str(reinterpret_cast<char*>(tmpBuffer), textSize);
     delete[]tmpBuffer;
 
+    // A DWG "T" string's length COUNTS its NUL terminator (ODA spec; the
+    // comment on getUCSText above says the same for TU). Stock libdxfrw kept
+    // that byte, so every name read through the DWG reader arrived as
+    // "HACHURE\0" — and vikiCAD stores it in the document, where SQLite's
+    // UNIQUE index on the layer name sees "0" and "0\0" as the same value and
+    // the save fails (`E_SAVE: UNIQUE constraint failed: layers.name`).
+    // Measured on a 6 Ko AC1018 fixture: the import answered ok, then the
+    // save refused. Strip the terminator (never payload) here so every DWG
+    // string the reader hands out is clean.
+    while (!str.empty() && str.back() == '\0')
+        str.pop_back();
+
     return str;
 }
 

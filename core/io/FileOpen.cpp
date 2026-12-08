@@ -113,11 +113,8 @@ OpenFileResult openFileAnyRaw(const QString& path)
         r.reader = imp.reader;
         r.dwgVersion = imp.dwgVersion;
         r.elapsedMs = imp.elapsedMs;
-        // The importer's provenance travels on the document itself: a .vkd
-        // saved from this import answers `query --describe`'s `unknownObjects`
-        // without the source file.
-        if (!imp.importReport.isEmpty())
-            r.document->setImportReport(imp.importReport);
+        // The importer's provenance is already on the document: importDwg
+        // attaches its report where it is produced (core/io/DxfImporter.cpp).
         for (const Layer& l : r.document->layers())
             r.layers.append(l.name);
         // One sentence, built in ONE place (core/io/DxfImporter.cpp): version,

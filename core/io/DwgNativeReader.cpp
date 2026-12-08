@@ -2907,6 +2907,15 @@ QString DwgReader::readTU(Bits& d) const
     }
     if (d.failed())
         return QString();
+    // A DWG text length MAY count its NUL terminator (the R2004+ writers do
+    // not agree: AutoCAD's TU lengths exclude it, GNU LibreDWG's dxf2dwg
+    // include it). A NUL is never payload, so a trailing run of them is
+    // dropped here rather than reaching a name guard — measured on the
+    // per-version fixtures: without this, every LAYER name of a LibreDWG-
+    // written AC1024/AC1027/AC1032 decoded as "HACHURE\0" and was rejected by
+    // decodeLayer's control-character guard, i.e. four tables lost in silence.
+    while (out.endsWith(QChar(0)))
+        out.chop(1);
     return out;
 }
 
@@ -4319,8 +4328,15 @@ bool DwgReader::decodeLayer(Obj& o)
         // record's name is the object's first string (in the string stream
         // from R2007 on), then is_xref_ref, is_xref_resolved, is_xref_dep,
         // the flag byte and the ACI colour.
-        if (!openSectionedObject(o, "LAYER") || !readObjectCommon(o))
+        if (!openSectionedObject(o, "LAYER")) {
+            if (m_openReason.isEmpty())
+                m_openReason = QStringLiteral("LAYER object header");
             return false;
+        }
+        if (!readObjectCommon(o)) {
+            m_openReason = QStringLiteral("LAYER common data");
+            return false;
+        }
         const QString name = o.hasStrings ? readTU(o.s) : readString(o.d);
         o.d.bs();        // is_xref_resolved (256 => is_xref_dep)
         readHandle(o.h); // xref
@@ -4339,11 +4355,23 @@ bool DwgReader::decodeLayer(Obj& o)
         }
         if ((colorFlags & 0x42) == 0x42)
             readStringObj(o); // colour book name
-        if (o.d.failed() || o.h.failed() || name.isEmpty() || name.size() > 512)
+        if (o.d.failed() || o.h.failed() || name.isEmpty() || name.size() > 512) {
+            m_openReason = QStringLiteral("LAYER name '%1' (len %2, data=%3 "
+                                          "handle=%4)")
+                               .arg(name.left(16))
+                               .arg(name.size())
+                               .arg(o.d.failed())
+                               .arg(o.h.failed());
             return false;
-        for (const QChar c : name)
-            if (c.unicode() < 0x20)
+        }
+        for (const QChar c : name) {
+            if (c.unicode() < 0x20) {
+                m_openReason = QStringLiteral("LAYER name '%1' carries control "
+                                              "chars")
+                                   .arg(name.left(16));
                 return false;
+            }
+        }
         m_layerNames.insert(o.selfHandle, name);
         const bool frozen = (flag0 & 1) != 0;
         const bool off = (flag0 & 2) != 0;
@@ -4616,6 +4644,10 @@ void DwgReader::decodeObjects()
         default:
             break;
         }
+        if (!ok && m_trace)
+            fprintf(stderr, "table object type=%d handle=%llu failed: %s\n",
+                    int(o.type), (unsigned long long)o.selfHandle,
+                    m_openReason.toUtf8().constData());
         Q_UNUSED(ok)
     }
 
