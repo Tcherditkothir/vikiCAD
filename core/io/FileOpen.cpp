@@ -124,6 +124,17 @@ OpenFileResult openFileAnyRaw(const QString& path)
                        .arg(imp.skipped)
                        .arg(imp.skippedTypes.join(QStringLiteral(", ")));
         r.messages.append(msg);
+        // The importer's own detail carries what a counter cannot say: which
+        // container was read, how many objects the map held, which types were
+        // left out by name, and whether block-owned entities were counted
+        // instead of instantiated. It used to be dropped on success, which is
+        // exactly the silence the DWG work exists to remove.
+        if (!imp.detail.isEmpty()) {
+            const QStringList lines =
+                imp.detail.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+            for (int i = 0; i < lines.size() && i < 24; ++i)
+                r.messages.append(lines.at(i));
+        }
         r.ok = true;
         return r;
     }

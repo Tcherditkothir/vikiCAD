@@ -573,6 +573,15 @@ int cmdImport(const QStringList& args)
     for (const Layer& l : r.document->layers())
         layers.append(l.name);
     result[QStringLiteral("layers")] = layers;
+    // The importer's own account of the read — which container, how many
+    // objects, which types were left out by name, how many block-owned
+    // entities were counted instead of instantiated. Published so an
+    // instrument never has to trust a bare counter.
+    if (!r.detail.isEmpty()) {
+        const QStringList lines =
+            r.detail.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        result[QStringLiteral("messages")] = QJsonArray::fromStringList(lines);
+    }
     return emitOk(result);
 #else
     return emitError(QStringLiteral("E_NODXF"),
