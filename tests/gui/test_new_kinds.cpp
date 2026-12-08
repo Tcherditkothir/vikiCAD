@@ -135,6 +135,8 @@ void TestNewDocKinds::menuCreatesTypedTabsWithoutDiscarding()
                  .value(QStringLiteral("label")).toString(),
              QStringLiteral("SCHÉMA"));
     QVERIFY(window.windowTitle().contains(QStringLiteral("SCHÉMA")));
+    QVERIFY(ui().value(QStringLiteral("windowTitle")).toString()
+                .contains(QStringLiteral("SCHÉMA")));
 
     pcb->trigger();
     QCOMPARE(tabs().size(), 3);
@@ -146,6 +148,8 @@ void TestNewDocKinds::menuCreatesTypedTabsWithoutDiscarding()
                  .value(QStringLiteral("label")).toString(),
              QStringLiteral("PCB"));
     QVERIFY(window.windowTitle().contains(QStringLiteral("PCB")));
+    QVERIFY(ui().value(QStringLiteral("windowTitle")).toString()
+                .contains(QStringLiteral("PCB")));
     // Both typed documents are EMPTY: no placeholder entity was invented.
     for (int i = 1; i < 3; ++i)
         QCOMPARE(tabs().at(i).toObject().value(QStringLiteral("entities")).toInt(), 0);
@@ -202,6 +206,8 @@ void TestNewDocKinds::ctrlNStillCreatesADrawing()
     QCOMPARE(mode.value(QStringLiteral("doc")).toString(), QStringLiteral("drawing"));
     QCOMPARE(mode.value(QStringLiteral("label")).toString(), QStringLiteral("DESSIN"));
     QVERIFY(window.windowTitle().contains(QStringLiteral("DESSIN")));
+    QVERIFY(ui().value(QStringLiteral("windowTitle")).toString()
+                .contains(QStringLiteral("DESSIN")));
 }
 
 int main(int argc, char** argv)

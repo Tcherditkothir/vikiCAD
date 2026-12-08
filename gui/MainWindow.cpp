@@ -1995,6 +1995,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // the keymap table, so a rebind shows up here too).
             result[QStringLiteral("tabs")] = tabsJson();
             result[QStringLiteral("activeTab")] = m_activeTab;
+            // The window title is NOT capturable under Xvfb without a window
+            // manager (there is no decoration to grab). Publish it here so a
+            // harness reads the SAME title the chip and the canvas caption
+            // derive from pcb::modeLabel().
+            result[QStringLiteral("windowTitle")] = windowTitle();
             // The bar appears with the SECOND document (see updateTabBar): a
             // harness asserts the surface exists instead of reading pixels.
             result[QStringLiteral("tabBarVisible")] =
