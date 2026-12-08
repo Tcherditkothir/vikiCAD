@@ -4,6 +4,20 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — SOLID-UX1 : le chemin 2D→3D depuis un document vierge aboutit (carte `t_e1d5a45c`) ✅
+
+**Mandat.** Lex : « pour passer de 2D à 3D le extrude ne fonctionne pas ou pas bien … bref je n'y suis pas parvenue ». Chemin annoncé : `Solids ▸ New sketch ▸ plan`, tracer, `✓ Finish sketch`, `EXTRUDE` — aucun solide visible.
+
+**Cause racine (deux défauts).** (1) `Commands3D.cpp` n'acceptait l'extrusion qu'après des identifiants de profil explicitement sélectionnés : le bouton Solids soumet `EXTRUDE` nu, donc la commande s'annulait en attendant « Select profile entities: ». (2) `MainWindow::documentIsSolidsOnly()` exige `flat == 0`, alors que `EXTRUDE` **conserve** les entités du sketch comme référence réutilisable : le document contenant 1 solide + 1 profil ne déclenchait jamais la bascule vers le panneau 3D. Un troisième défaut est apparu à la capture : la bascule gardait la caméra d'un document précédent, donc le solide était hors écran.
+
+**Ce qui change.** `EXTRUDE <h>` sans identifiants résout maintenant son profil depuis le sketch actif, sinon depuis le sketch le plus récent (après `✓ Finish`). Les identifiants explicites sur la même ligne restent prioritaires (`EXTRUDE 20 SYMMETRIC 1`). `Step::refused(reason)` est un nouveau verdict de commande : le processeur le rend en `ok:false` + `error` au lieu d'une annulation silencieuse — refus NOMMÉ quand il n'y a aucun sketch, que le sketch est vide ou que son profil n'est pas fermé. Une extrusion réussie bascule vers 3D, recadre le solide, et chip/titre/`query ui.mode.view` suivent le panneau. `docs/AGENT.md` corrige le banc : un `SKETCH` nu ne fait que **lister** les sketches, il faut `SKETCH NEW <nom>`.
+
+**Preuve brute.** Test rouge avant correctif : `vikicad-tests "[ux1]"` → **7 cas · 3 verts · 4 rouges · 84 assertions · 7 rouges**, rc=42. Après : suite complète **981 cas · 977 verts · 4 sautés · 28 993 assertions · rc=0** ; build rc=0. CLI : `WORKPLANE XZ → SKETCH NEW Front-1 → RECT → SKETCH CLOSE → EXTRUDE 25 → INSPECT 2 → MEASURE3D 2 2` → `volume=30000.0 mm3`, `bbox=(0,-25,0)-(40,0,30)`, relecture du `.vkd` identique. `gui-smoke.sh` : **585/585 checks, rc=0** ; phase ux1 `query ui.mode.view` 2d→3d, label `3D — DESSIN`, `pick3d` touche le solide au centre, dhash avant/après 232. Deux pièges mesurés et consignés : Qt résout le socket IPC relatif sous `$TMPDIR` (scratch Hermes ici) tandis que le GUI systemd écoute dans `/tmp` → invocation avec `TMPDIR=/tmp` ; `BRepBndLib::Add` élargit de ~0,019 mm la boîte d'un cylindre, le harnais calibre son instrument à 0,05 mm sans toucher à la géométrie (volume exact à 1e-4).
+
+**Livraison.** Commits `888fb45` puis `ec85827` poussés sur `bigb/solid-ux1` ; merge local `3bf45cd` vert ; PR `#22`. Le garde-fou du terminal interdit `git push origin main` en exécution sans utilisateur présent : la fusion reste à pousser par Lex (ou par une session approuvée), sans contournement.
+
+---
+
 ## 2026-12-08 — DWG-REFUS : le refus chiffré nomme le chemin et la RAM libre (carte `t_76bda442`) ✅
 
 **Mandat.** Deux manques mesurés dans le message de refus livré par `t_c6917a30` :
