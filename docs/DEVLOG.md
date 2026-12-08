@@ -17,7 +17,7 @@ make -j12 && make install
 ```
 `/home/lex/vikicad-deps/install-0.15/bin/dwg2dxf` — sha256 `93c6eecefb729af6a5c420d827f8153f5649ce2485944779f199555cdf11daa2`, `--version` = **0.15**, licence **GPLv3** (`COPYING`), compatible avec la GPLv3 de vikiCAD. Le 0.13.3 système reste intact (`/home/lex/.local/bin/dwg2dxf`, sha256 `3d37392ebbc7c26439a3aa8871602d75b035ff47a98ced878e48e98b82555188`, `--version` = 0.13.3) : les deux binaires cohabitent, le nouveau n'est atteignable que par son chemin absolu.
 
-**Corpus (même mesure, deux binaires)** — `scripts/dwg-corpus-measure.py` (nouveau, rejouable) : rc, temps, RSS, taille DXF, `0/EOF` final, entités ENTITIES et BLOCKS.
+**Corpus (même mesure, deux binaires)** — les 6 DWG du dossier `Fond de plan MTL` (5 du lot + `info_index_carto_1000-1.dwg`), mesurés par `scripts/dwg-corpus-measure.py` (nouveau, rejouable) : rc, temps, RSS, taille DXF, `0/EOF` final, entités ENTITIES et BLOCKS.
 
 | fichier (DWG) | taille | 0.13.3 système | **0.15** |
 |---|---|---|---|
@@ -26,8 +26,9 @@ make -j12 && make install
 | `… Natacha - Update 1.dwg` AC1032 | 571 845 861 o | rc=1, 1,17 s — idem | **rc=0**, DXF 2 672 653 060 o, **EOF**, 828 ent. + 8 733 450 ent. de BLOCS, 67,69 s, RSS 10,04 Go |
 | `TEMPLATE COMPLET YVES REV.6.dwg` | 10 536 104 o | rc=0 mais **DXF tronqué** : 30 526 172 o, **0 entité**, pas d'EOF | **rc=0**, DXF 47 516 240 o, **EOF**, 16 318 ent. + 24 208 ent. de BLOCS, 0,92 s |
 | `papineau -marie-anne.dwg` (contrôle) | 8 902 103 o | rc=0 mais **DXF tronqué** : 1 059 978 o, **0 entité**, pas d'EOF | **rc=0**, DXF 41 245 039 o, **EOF**, 68 671 ent. + 52 271 ent. de BLOCS, 0,87 s |
+| `info_index_carto_1000-1.dwg` | 1 382 903 o | rc=0, DXF 5 272 052 o, EOF, 1 793 ent. + 9 blocs | rc=0, DXF 5 290 111 o, EOF, **1 793 ent.** + 9 blocs, 0,16 s |
 
-**Le « contrôle positif » du matin n'en était pas un.** Le DXF 0.13.3 de `papineau` ne contient que `HEADER`, `CLASSES`, `TABLES`, `BLOCKS` : le fichier s'arrête au milieu d'une entité, sans section `ENTITIES` ni `EOF`, **avec rc=0**. Sur ce corpus, 0.13.3 ne produit donc aucun DXF exploitable — y compris là où il prétend réussir. C'est la cause racine du « DXF tronqué » qui gelait la vue, pas un cas isolé.
+**Le « contrôle positif » du matin n'en était pas un, et le défaut a une frontière.** Le DXF 0.13.3 de `papineau` ne contient que `HEADER`, `CLASSES`, `TABLES`, `BLOCKS` : le fichier s'arrête au milieu d'une entité, sans section `ENTITIES` ni `EOF`, **avec rc=0**. Même chose pour `TEMPLATE COMPLET YVES REV.6.dwg`. Sur les cinq fichiers du lot, 0.13.3 ne produit donc aucun DXF exploitable — c'est la cause racine du « DXF tronqué » qui gelait la vue. En revanche le corpus contient un petit DWG (`info_index_carto_1000-1.dwg`, 1,38 Mo) que 0.13.3 convertit **correctement** (1 793 entités, EOF) : le défaut n'est pas systématique, il frappe les plans du lot (R2004/R2007 volumineux, objets imbriqués), et 0.15 rend exactement les mêmes 1 793 entités sur ce fichier — aucune régression.
 
 **vikiCAD lit le résultat.** `vikicad-cli import` du DXF 0.15 de `montreal` : rc=0, **1 654 971 entités importées**, 55 calques, 56 ignorées (`3d-polyline/mesh`), 36,28 s, RSS 327 Mo → `montreal.vkd` 353 882 112 o ; `query --bounds` = `[266647.002, 5028978.486, 301870.052, 5040002.626]` mm (coordonnées de projet cohérentes, ~269 km / 5 030 km). Le fichier qui était illisible il y a une heure est entièrement dans le document.
 
