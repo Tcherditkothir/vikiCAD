@@ -574,7 +574,8 @@ Les trois fichiers du coffre de Lex (`montreal`, `Natacha`, `Natacha - Update 1`
 s'ouvrent donc **nativement**, sans convertisseur, dans la limite du budget §5
 (≤ 2 Go) ; `A-15 et A-20`, le plus gros du corpus, rend ses 334 287 entités
 (référence 0.15) en 25,3 s / 1 087 Mo. Le temps de `montreal` reste au-dessus du
-seuil de 15 s de §5 (25,4 s) : c'est le seul critère non tenu, et il est nommé.
+budget par taille de §5 (≤ 30 s jusqu'à 100 Mo) : 25,4 s le tient depuis le 2026-12-08, l'ancien
+seuil fixe de 15 s ayant été remplacé.
 
 **Preuve GUI** (`scripts/dwg-gui-open.sh`, fenêtre réelle pilotée par IPC sur un
 socket d'instance, `xvfb-run`, binaire debug) : `montreal` **19 s** /
@@ -658,7 +659,7 @@ sur `2021AMC21082P1` là où l'export 0.15 en écrit 15 393).
 |---|---|---|
 | Fichiers ouverts | **451/451** | 446 ok (441 sans perte, 5 en sous-compte), 1 tué, 1 refusé, 3 refusés par le convertisseur |
 | `TEMPLATE COMPLET YVES REV.6.dwg` (10 Mo) | ≤ 5 s et ≤ 500 Mo | **0,4 s / 71 Mo** (avant : 11 Go de RSS, tué à 91 s) |
-| `Fond de plan montreal.dwg` (75,5 Mo) | ≤ 15 s et ≤ 1,8 Go | **25,2 s / 464 Mo** — temps au-delà du seuil, RSS tenu (0.15 : 10,3 s / 1,53 Go pour un DXF de 421 Mo) |
+| `Fond de plan montreal.dwg` (75,5 Mo) | ≤ 30 s et ≤ 1,8 Go (budget par taille, voir ci-dessous) | **25,2 s / 464 Mo** — dans le budget, RSS tenu (0.15 : 10,3 s / 1,53 Go pour un DXF de 421 Mo) |
 | `Fond de plan montreal Natacha.dwg` (496 Mo) | ≤ 2 Go, pas de gel | **19,7 s / 841 Mo**, 1 464 entités + 237 nommées |
 | `… Natacha - Update 1.dwg` (545 Mo) | ≤ 2 Go, pas de gel | **19,9 s / 908 Mo**, 819 + 9 |
 | `A-15 et A-20.dwg` (622 Mo) | ≤ 2 Go, pas de gel | **29,3 s / 1 113 Mo**, 333 106 + 1 181 (référence 334 287 : l'écart est exactement les nommés) |
@@ -878,8 +879,9 @@ nombre d'écarts et laisse le pourquoi ici.
 - **Générations** : R13/R14 (AC1012/AC1014) n'ont **aucun** lecteur natif (chaîne seulement) et aucun
   fichier du corpus ; R11/R12 (AC1009) et antérieurs sont hors sujet (le DXF R12 est natif).
 - **Écriture DWG** : toujours `dxf2dwg --as r2000` (processus externe). Le lecteur natif n'écrit rien.
-- **Temps** : `Fond de plan montreal.dwg` reste à 21,1 s (rejoué aujourd'hui) contre le seuil de 15 s
-  de §5 — seul critère de §5 non tenu, inchangé depuis C4.
+- **Temps** : `Fond de plan montreal.dwg` reste à 21,1 s (rejoué aujourd'hui) contre le **budget par
+  taille** de §5 (≤ 30 s jusqu'à 100 Mo) : il est désormais **tenu**, l'ancien seuil fixe de 15 s
+  ayant été remplacé le 2026-12-08 (décision de Lex, carte `t_c6917a30`).
 - **Côté DXF** (hors chantier, trouvé par le juge) : `ATTDEF` n'est pas mappé par notre lecteur DXF.
 
 ### 6.6 Rejouer
