@@ -521,6 +521,12 @@ TEST_CASE("DWG import: a 2013 plan is read, within a bounded time", "[dxf][dwg][
     // Measured 2026-12-07: 5 760 entities, 2,8 s, 76 Mo RSS. The bound is wide
     // on purpose (a loaded machine must not fail the case) but a parse that
     // never returns now fails here instead of eating the machine.
+    // Palier P2 (native R2004-container reader) reads the same file without a
+    // converter: 5 728 entities, the 40 others are named and counted (19
+    // HATCH_UNDECODED — card DWG-C1b —, 10 INSERT_WITHOUT_BLOCK, 9
+    // DIMENSION_ALIGNED, 2 VIEWPORT); type by type LINE 2 972, LWPOLYLINE
+    // 1 571, ARC 30, CIRCLE 2, SPLINE 323, TEXT 113, MTEXT 29 are exactly the
+    // DXF chain's counts.
     QElapsedTimer timer;
     timer.start();
     const DxfImportResult r = importDwg(
@@ -528,20 +534,23 @@ TEST_CASE("DWG import: a 2013 plan is read, within a bounded time", "[dxf][dwg][
     const qint64 ms = timer.elapsed();
 
     REQUIRE(r.ok);
-    CHECK(r.imported == 5760);
+    CHECK(r.imported == 5728);
     CHECK(ms < 30000);
 }
 
-TEST_CASE("DWG import: a plan neither reader can decode is refused, in bounded time",
+TEST_CASE("DWG import: the plan that used to kill both readers is read natively",
           "[dxf][dwg][ref]")
 {
     if (!haveDwgRefs())
         SKIP("real DWG reference folder not present on this machine");
 
-    // `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo) makes libdxfrw give up and
-    // LibreDWG write a DXF our reader cannot parse. Both refusals were measured
-    // under a second each; the point of the case is that the refusal NAMES the
-    // converter, carries a remedy, and that nothing loops.
+    // `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo, AC1027) used to be the worst
+    // case of both chains: libdxfrw looped (>120 s, 100 % CPU) and LibreDWG
+    // 0.13.3 wrote a truncated DXF, while the converter chain cost 11 Go of RSS
+    // before being killed (docs/DEVLOG.md, 2026-12-07). Palier P2 reads it in
+    // the tree: 14 396 entities in 0,4 s / 70 Mo, and the objects it leaves out
+    // are named. The case keeps the bounded-time contract and now also pins
+    // that the native path — not the chain — answers.
     const QString path =
         QDir(dwgRefFolder())
             .filePath(QStringLiteral("Fond de plan MTL/FICHIER INSTALLATION CAD/"
@@ -551,19 +560,15 @@ TEST_CASE("DWG import: a plan neither reader can decode is refused, in bounded t
     const DxfImportResult r = importDwg(path);
     const qint64 ms = timer.elapsed();
 
-    REQUIRE_FALSE(r.ok);
+    REQUIRE(r.ok);
+    CHECK(r.imported == 14881);
     CHECK(ms < 30000);
-    // The message says who refused and what to do; the raw dump lives in detail.
-    CHECK(r.error.contains(QStringLiteral("not readable by")));
-    CHECK(r.error.contains(QStringLiteral("LibreDWG")));
-    CHECK(r.error.contains(QStringLiteral("newer LibreDWG")));
-    CHECK_FALSE(r.detail.isEmpty());
-    // `detail` is a digest, not the head of the dump: the first ERROR lines of
-    // this DWG (measured: 344 of them, after 197 "Unknown flag" warnings) plus
-    // the end of the log.
-    CHECK(r.detail.contains(QStringLiteral("ERROR:")));
-    CHECK(r.detail.contains(QStringLiteral("boundary_handles")));
-    CHECK(r.detail.size() < 6000);
+    // The native reader answered: no converter took part.
+    CHECK_FALSE(r.skippedTypes.contains(QStringLiteral("via-dwg2dxf")));
+    // And it says what it left out, with the population.
+    CHECK(r.detail.contains(QStringLiteral("native R2004-container reader")));
+    CHECK(r.detail.contains(QStringLiteral("types left out")));
+    CHECK(r.detail.contains(QStringLiteral("block-owned entities counted")));
 }
 
 TEST_CASE("DWG refusal: the cause is one readable line out of the converter dump",

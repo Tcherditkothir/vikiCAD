@@ -397,6 +397,63 @@ mesurés à instruire — `HATCH` et `ATTDEF` non décodés sur les bandes 10,7 
 662/662 objets), et l'absence de `$INSUNITS` (millimètres par défaut, comme le chemin DXF).
 
 
+#### État au 2026-12-07 — P2 livré (carte `t_1f178994`, `docs/DEVLOG.md`)
+
+**La prémisse du corps de carte était fausse sur un point, et la mesure l'a tranché.** Le
+conteneur Reed-Solomon décrit en P3 n'est **pas** celui du corpus : LibreDWG route
+`SINCE (R_2010b)` vers `decode_R2004` (`src/decode.c:275-282`), et les octets le confirment —
+l'en-tête à `0x80` des fichiers AC1027/AC1032 déchiffre en `AcFssFcAJMB`, suivi d'une Section Page
+Map `0x41630e3b`. **Les 451 fichiers du corpus passent donc par le conteneur R2004**, celui que le
+corps de carte décrivait ; le Reed-Solomon (AC1021-AC1023) reste sans fichier client et reste
+refusé par nom. P3 ne disparaît pas : il reste vide de client, comme la note C0 l'avait pronostiqué.
+
+**Livré** (`core/io/DwgNativeReader.cpp`) :
+1. **conteneur** — en-tête `0x80` déchiffré (XOR du flux `rand()` MSVC), Section Page Map
+   (checksum Adler-32 vérifié), Section Info (idem), puis les pages **lues une à une depuis le
+   fichier** : le côté compressé n'est jamais tenu en RAM, chaque section est décompressée une fois
+   dans un tampon de sa taille déclarée. Chaque page de données vérifie son **CRC Adler-32** : un
+   désaccord est un refus nommé (« la page est corrompue »), pas un demi-décodage.
+2. **objets** — carte `AcDb:Handles` (deltas UMC/MC **relatifs par page**, règle de resynchronisation
+   de LibreDWG), en-tête 2010+ (`MS size`, `UMC handlestream_size`, type `BOT`), flux de chaînes
+   UTF-16 séparé en queue d'objet (`[données][RS longueur][B has_strings]`), données communes
+   d'entité R2013 (couleur **ENC**, matériau, ombre, styles visuels, `has_ds_data`), et les deltas
+   de types : `LWPOLYLINE` (vertex ids 2010b), `VERTEX_2D` (id), `POLYLINE_2D/3D` (`num_owned`),
+   `INSERT` (`num_owned` + vecteur d'attributs), `MTEXT` (hauteur de rectangle R2007, fond R2004,
+   bloc annotatif **R2018**), `SPLINE` (nœuds + points de contrôle, les deux branches).
+3. **politique de blocs de P2, appliquée et comptée** : les entités possédées par un `BLOCK_HEADER`
+   sont **comptées par type et non instanciées** (8,4 M sur `Natacha` — les matérialiser coûterait
+   des gigaoctets sans jamais être dessinées) ; l'espace objet **et** l'espace papier sont placés
+   (le chemin DXF montre les deux). La décision d'instancier ou non les blocs reste à Lex : la carte
+   publie les deux options chiffrées, elle ne tranche pas.
+4. **plafonds** : section ≤ 900 Mo (`kMaxSectionBytes`), carte d'objets ≤ 64 M d'entrées, refus
+   nommés. Aucun fichier du corpus n'approche : le plus gros demande 715 Mo de section d'objets.
+
+**Mesures (binaire debug, corpus du coffre, un fichier à la fois — `scripts/dwg-r2004-bench.sh`)** :
+
+| Fichier | Version | Taille | Temps | RSS | Entités placées | Nommées |
+|---|---|---|---|---|---|---|
+| `Fond de plan montreal.dwg` | AC1027 | 75,5 Mo | **25,2 s** | **464 Mo** | 1 654 971 | 56 |
+| `Fond de plan montreal Natacha.dwg` | AC1032 | 496,3 Mo | **19,7 s** | **841 Mo** | 1 464 | 237 |
+| `… Natacha - Update 1.dwg` | AC1032 | 545,4 Mo | **19,9 s** | **908 Mo** | 819 | 9 |
+| `papineau -marie-anne.dwg` | AC1027 | 8,5 Mo | **1,3 s** | **80 Mo** | 68 671 | 0 |
+| `info_index_carto_1000-1.dwg` | AC1027 | 1,4 Mo | **0,2 s** | **64 Mo** | 1 792 | 0 |
+| `TEMPLATE COMPLET YVES REV.6.dwg` | AC1027 | 10,5 Mo | **0,4 s** | **71 Mo** | 14 881 | 1 419 |
+
+Le fichier qui tuait les deux chaînes (`TEMPLATE COMPLET YVES` : 11 Go de RSS, tué à 91 s) est lu en
+**0,4 s / 71 Mo**. `papineau` et `info_index` rendent **exactement** leurs compteurs d'avant (68 671
+et 1 792). Sur `A-30 ET RTE 116.dwg` (AC1032), la comparaison **type par type** avec le DXF de
+`dwg2dxf` 0.15 est exacte pour tous les types mappés — `LINE` 2 972, `LWPOLYLINE` 1 571, `ARC` 30,
+`CIRCLE` 2, `SPLINE` 323, `TEXT` 113, `MTEXT` 29 — et les 40 objets d'écart sont nommés
+(19 `HATCH`, 10 `INSERT_WITHOUT_BLOCK`, 9 `DIMENSION`, 2 `VIEWPORT`).
+
+**Ce qui reste nommé, jamais silencieux.** `HATCH` (carte `t_5b790a79`), `DIMENSION`, `LEADER`,
+`SOLID`, `REGION`, `VIEWPORT`, `OLE2FRAME` sortent en types nommés et comptés ; sur le fichier
+`YVES`, 159 `ATTRIB` et 41 `VERTEX_2D` ne referment pas et sortent en `*_UNDECODED` ; sur
+`Natacha`, 237 `INSERT` nomment un bloc absent de la carte (`INSERT_WITHOUT_BLOCK`) — leurs 1 701
+entités d'espace objet sont toutes comptées (1 464 placées + 237 nommées). `AC1018`/`AC1021` sont
+**refusés par nom** : même conteneur, en-tête d'objet différent, aucun fichier de test (§5).
+
+
 ### Palier P2 — conteneur R2004 étendu (AC1018 → AC1032) : les 451 fichiers du corpus
 
 Sections DWG à décoder :
@@ -472,15 +529,22 @@ sur `2021AMC21082P1` là où l'export 0.15 en écrit 15 393).
 | Critère | Seuil | Aujourd'hui (mesuré) |
 |---|---|---|
 | Fichiers ouverts | **451/451** | 446 ok (441 sans perte, 5 en sous-compte), 1 tué, 1 refusé, 3 refusés par le convertisseur |
-| `TEMPLATE COMPLET YVES REV.6.dwg` (10 Mo) | ≤ 5 s et ≤ 500 Mo | **11 Go de RSS, tué à 91 s** |
-| `Fond de plan montreal.dwg` (75,5 Mo) | ≤ 15 s et ≤ 1,8 Go | refusé (0.15 : 10,3 s / 1,53 Go) |
-| `papineau -marie-anne.dwg` (8,5 Mo) | complet (0.15 : 68 671 entités) | 0.13.3 tronqué → vikiCAD `ok` partiel |
-| `COMMANDE DE PANNEAUX.dwg` (34,6 Mo) | 2 695 entités + 312 091 dans les blocs | **0 entité, `ok:true`** |
-| Comptes par type | égaux à la référence, type par type | non comparable aujourd'hui (§2.5) |
-| Succès incomplet | **aucun** `ok:true` avec 0 entité, sur un DXF tronqué, ou avec des types sautés non listés | 5 cas + 2 aujourd'hui |
-| Temps | ≤ 1,5 s/Mo (113 s au pire pour 75 Mo ; 840 s pour 594 Mo) | 0,4 s/Mo sur les petits, ∞ sur le cas tué |
-| RSS | ≤ 1,8 Go jusqu'à 75 Mo, **≤ 2 Go** sur les 496-594 Mo (lecture en flux) | 11 Go sur un fichier 7× plus petit ; 0.15 : 9,8-10,7 Go sur les gros |
-| Blocs | politique de C2 appliquée et **comptée** (8,39/8,73 M entités de blocs sur les deux plus gros) | non traitée aujourd'hui |
+| `TEMPLATE COMPLET YVES REV.6.dwg` (10 Mo) | ≤ 5 s et ≤ 500 Mo | **0,4 s / 71 Mo** (avant : 11 Go de RSS, tué à 91 s) |
+| `Fond de plan montreal.dwg` (75,5 Mo) | ≤ 15 s et ≤ 1,8 Go | **25,2 s / 464 Mo** — temps au-delà du seuil, RSS tenu (0.15 : 10,3 s / 1,53 Go pour un DXF de 421 Mo) |
+| `Fond de plan montreal Natacha.dwg` (496 Mo) | ≤ 2 Go, pas de gel | **19,7 s / 841 Mo**, 1 464 entités + 237 nommées |
+| `… Natacha - Update 1.dwg` (545 Mo) | ≤ 2 Go, pas de gel | **19,9 s / 908 Mo**, 819 + 9 |
+| `A-15 et A-20.dwg` (622 Mo) | ≤ 2 Go, pas de gel | **29,3 s / 1 113 Mo**, 333 106 + 1 181 (référence 334 287 : l'écart est exactement les nommés) |
+| `papineau -marie-anne.dwg` (8,5 Mo) | complet (0.15 : 68 671 entités) | **68 671**, identique |
+| `COMMANDE DE PANNEAUX.dwg` (34,6 Mo) | 2 695 entités + 312 091 dans les blocs | **2 405 + 259 nommées**, 312 102 blocs comptés (avant : **0 entité, `ok:true`**) |
+| Comptes par type | égaux à la référence, type par type | exact sur `A-30 ET RTE 116` pour les 7 types mappés ; totaux exacts sur `papineau` et `info_index` |
+| Succès incomplet | **aucun** `ok:true` avec 0 entité, sur un DXF tronqué, ou avec des types sautés non listés | tenu : chaque import publie ses types nommés **avec leur population**, la politique de blocs et le conteneur lu |
+| Temps | ≤ 1,5 s/Mo (113 s au pire pour 75 Mo ; 840 s pour 594 Mo) | 0,33 s/Mo sur le 75 Mo, 0,05 s/Mo sur 622 Mo (0,4 s/Mo sur les petits, ∞ sur le cas tué) |
+| RSS | ≤ 1,8 Go jusqu'à 75 Mo, **≤ 2 Go** sur les 496-594 Mo (lecture en flux) | 464 Mo à 75 Mo, 841-1 113 Mo sur 496-622 Mo ; le fichier compressé n'est jamais chargé (0.15 : 9,8-10,7 Go) |
+| Blocs | politique de C2 appliquée et **comptée** (8,39/8,73 M entités de blocs sur les deux plus gros) | **comptés par type, non instanciés** : 8 392 753 sur `Natacha`, 8 733 445 sur `A-15`, publiés dans le détail |
+
+**Reste à mesurer dans une carte de clôture** : le corpus complet rejoué fichier par fichier (451
+fichiers) avec `scripts/dwg-corpus-measure.py` ; cette carte a mesuré les 4 plus gros, les 2 fichiers
+de non-régression et les 2 témoins de la carte, un par un.
 
 **AC1018 (R2004)** appartient au même conteneur mais n'a **aucun fichier de test** : le banc
 `dwgrewrite --as r2004` produit une coquille de 8 192 octets illisible (annexe A). Le code de P2 le

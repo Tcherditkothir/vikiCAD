@@ -4,6 +4,93 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-07 — DWG-C2 : le conteneur R2004 se lit dans l'arbre, les 520 Mo compris (carte `t_1f178994`) ✅
+
+**Mandat.** Palier P2 de `docs/DWG_NATIF.md` : lire nativement les DWG R2010-R2018 du corpus
+(`Fond de plan montreal.dwg` 75,5 Mo, `Natacha` 496 Mo, `Natacha - Update 1` 545 Mo), sans convertir,
+sans charger le fichier en RAM, et sans jamais perdre d'objet en silence.
+
+**La mesure a corrigé la prémisse du corps de carte.** Le corps annonçait « R2004 (AC1018) : Section
+Page Map, sections compressées ». Exact — et ce **sont** les fichiers du corpus : LibreDWG route
+`SINCE (R_2010b)` vers `decode_R2004` (`src/decode.c:275-282`), et l'en-tête à `0x80` de `montreal`
+déchiffre en `AcFssFcAJMB` suivi d'une Section Page Map `0x41630e3b`. Le conteneur **Reed-Solomon**
+(AC1021-AC1023) décrit au palier P3 n'apparaît dans aucun fichier client. C'est la note C0 qui avait
+raison sur le fond (« P3 : aucun fichier client ») mais elle plaçait le corpus entier en P3 ; il est
+en P2. Ce que la carte ne peut pas couvrir : **AC1018 (R2004)** — même conteneur, en-tête d'objet
+différent (pas de `handlestream_size`, pas de type `BOT`, chaînes en codepage) — n'a **aucun fichier
+de test** ; il est donc **refusé par nom**, comme la note l'exige, et non lu au hasard.
+
+**Livré.**
+
+1. `core/io/DwgNativeReader.cpp` — le conteneur sectionné : en-tête `0x80` déchiffré (XOR du flux
+   `rand()` MSVC), **Section Page Map** et **Section Info** décompressées et leur checksum Adler-32
+   vérifié, puis chaque page **lue depuis le fichier** et décompressée dans le tampon de la section.
+   Le fichier compressé n'est jamais tenu en mémoire ; le **CRC Adler-32 de chaque page de données**
+   est vérifié (mesuré : `data_crc` = Adler-32 du payload compressé, vérifié sur les 15 sections de
+   `montreal`) — un désaccord est un refus nommé, pas un demi-décodage.
+2. Les objets : carte `AcDb:Handles` avec **deltas UMC/MC relatifs à chaque page** (et la règle de
+   resynchronisation d'un octet de LibreDWG), en-tête 2010+ (`MS size`, `UMC handlestream_size`,
+   type `BOT`), **flux de chaînes UTF-16 séparé** en queue d'objet (`[données][RS longueur][B
+   has_strings]`, formule `obj_string_stream`), données communes d'entité R2013 (couleur **ENC**,
+   matériau, ombre, styles visuels, `has_ds_data`) et les deltas de types : `LWPOLYLINE` (vertex ids
+   2010b), `VERTEX_2D` (id), `POLYLINE_2D/3D` (`num_owned`), `INSERT` (`num_owned` + attributs),
+   `MTEXT` (hauteur de rectangle 2007, fond 2004, bloc annotatif **2018**), et **`SPLINE`** (nœuds +
+   points de contrôle : `SplineEntity` existait déjà dans le modèle, aucun code d'approximation).
+3. **Politique de blocs de P2, appliquée et publiée** : une entité possédée par un `BLOCK_HEADER`
+   est **comptée par type et non instanciée** (8 392 753 objets sur `Natacha`, 8 733 445 sur
+   `A-15`), l'espace objet **et l'espace papier** sont placés (le chemin DXF montre les deux). Les
+   deux options chiffrées (instancier, ou exposer les blocs à la demande) restent à Lex.
+4. Le **détail du lecteur remonte enfin à l'utilisateur** : `FileOpen.cpp` et `cli/main.cpp`
+   publiaient les compteurs et jetaient la diagnose. Chaque import dit maintenant le conteneur lu, le
+   nombre d'objets de la carte, les types nommés **avec leur population**, et le compte de blocs
+   laissés non instanciés. `VIKICAD_DWG_TRACE=1` imprime le refus du lecteur avant que la chaîne de
+   secours ne réponde.
+5. `scripts/dwg-r2004-bench.sh` — le banc rejouable : temps, RSS, compteurs, types nommés et les
+   lignes de détail, fichier par fichier ; `--parity` construit la référence par `dwg2dxf` + lecteur
+   DXF et diffe les deux documents avec l'instrument de C1.
+
+**Preuves (sorties brutes, binaire debug, un fichier à la fois).** `Fond de plan montreal.dwg`
+(75,5 Mo, AC1027) : **1 654 971 entités, 56 `POLYLINE_3D` nommées, 57 calques, 25,2 s / 464 Mo**
+(la note P2 visait ≤ 15 s et ≤ 1,8 Go : le RSS tient, le temps dépasse — la chaîne 0.15 met 10,3 s
+mais rend un DXF de 421 Mo qu'aucune fenêtre n'affiche). `Fond de plan montreal Natacha.dwg`
+(496 Mo, AC1032) : **1 464 entités + 237 nommées, 65 calques, 19,7 s / 841 Mo**, sans gel.
+`… Natacha - Update 1.dwg` (545 Mo) : **819 + 9, 130 calques, 19,9 s / 908 Mo**. `A-15 et A-20.dwg`
+(622 Mo) : **333 106 + 1 181, 130 calques, 29,3 s / 1 113 Mo** — la référence 0.15 en compte
+334 287, l'écart est **exactement** les 1 181 nommés. `COMMANDE DE PANNEAUX.dwg` (36,3 Mo) : **2 405
++ 259**, 312 102 objets de blocs comptés — le fichier qui rendait « 0 entité, `ok:true` » rend
+maintenant son contenu. `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo), qui tuait les deux chaînes
+(**11 Go de RSS, tué à 91 s**) : **14 881 entités, 0,4 s / 71 Mo**. Non-régression : `papineau
+-marie-anne.dwg` **68 671** et `info_index_carto_1000-1.dwg` **1 792**, identiques à avant. Parité
+type par type sur `A-30 ET RTE 116.dwg` (AC1032) contre le DXF de `dwg2dxf` 0.15 : **exacte** pour
+les 7 types mappés (`LINE` 2 972, `LWPOLYLINE` 1 571, `ARC` 30, `CIRCLE` 2, `SPLINE` 323, `TEXT`
+113, `MTEXT` 29). Build `cmake --build build/debug -j12` rc=0 ; suite **961 cas · 957 verts ·
+4 sautés · 28 365 assertions · 0 échec** (1 cas neuf, 2 cas dont le contrat a changé).
+
+**Pièges mesurés, tous payés une fois.**
+- **La borne du décompresseur n'est pas la taille de section** : une page de 1 055 o produit
+  29 696 o et la section `CLASSES` n'en garde que 1 232 ; borner à 1 817 faisait échouer la
+  décompression sur un fichier sain. C'est `num_pages × max_decomp_size` (LibreDWG), pas `size`.
+- **Les deltas de la carte d'objets repartent de zéro à chaque page** : accumuler sur tout le flux
+  donne des adresses jusqu'à 93 Go (mesuré) et 1 objet sur 10 décodable.
+- **Le payload d'EED garde son décalage sous-octet** : aligner au byte suivant (ce que fait le
+  lecteur R2000, validé en P1) décalait tous les champs d'après — **3 838 objets d'un plan réel en
+  `*_UNDECODED`**, ramenés à 1 416 par le seul changement.
+- **`color.flag & 0x40` et `& 0x80` sont exclusifs** : lire le RGB *et* le handle de couleur
+  ajoutait un long et décalait tout ce qui suit (129 `VERTEX_2D` perdus, mesuré).
+- **`SPLINE` écrit encore `scenario` en 2013**, *avant* `splineflags`/`knotparam` : l'oublier coûtait
+  684 splines sur un plan (scenario 1, knotparam 15, degree 3, 10 nœuds, 6 points de contrôle).
+- **`MTEXT` 2018 ajoute un bloc annotatif** (`is_not_annotative`, `class_version`, appid, colonnes) :
+  sans lui, 29 `MTEXT` perdus sur un AC1032.
+
+**Ce qui reste nommé, et qui ne l'est plus en silence.** `HATCH` (carte `t_5b790a79`), `DIMENSION`,
+`LEADER`, `SOLID`, `REGION`, `VIEWPORT`, `OLE2FRAME` : types nommés et comptés. Sur `YVES`,
+159 `ATTRIB` et 41 `VERTEX_2D` ne referment pas (population mesurée, `*_UNDECODED`) ; sur les gros
+plans, 237 / 9 / 1 181 `INSERT` nomment un bloc absent de la carte (`INSERT_WITHOUT_BLOCK`) — leurs
+entités d'espace objet sont toutes comptées, placées ou nommées. `AC1018`/`AC1021` : refus par nom.
+Le corpus complet (451 fichiers) reste à rejouer fichier par fichier dans une carte de clôture.
+
+---
+
 ## 2026-12-07 — DWG-C1 : un DWG R2000 se lit dans l'arbre, sans convertisseur (carte `t_db0b02ca`) ✅
 
 **Mandat.** Palier P1 de `docs/DWG_NATIF.md` : décoder soi-même l'AC1015 (le format que `exportDwg` écrit) plutôt que d'appeler LibreDWG, et prouver la parité avec la chaîne DXF sur le banc C0 — sans supprimer le secours existant, sans jamais perdre d'entité en silence.

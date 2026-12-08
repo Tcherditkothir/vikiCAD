@@ -53,6 +53,12 @@ constexpr int kMaxObjects = 4 * 1000 * 1000;
 // being defensible (measured: 460 Mo RSS for 75 Mo, 8,2 Go for 520 Mo). The
 // refusal is named and immediate; palier P2 replaces it with a streaming map.
 constexpr qint64 kMaxInMemoryBytes = 128LL * 1024 * 1024;
+// Palier P2 reads the R2004 container page by page straight from the file:
+// the compressed side is never held, and each named section is decompressed
+// once into a buffer of its declared size. The cap is the memory budget of
+// docs/DWG_NATIF.md §5 (RSS ≤ 2 Go on the 496-594 Mo drawings: a 652 Mo
+// object section plus its 8,4 M-entry map fits with room to spare).
+constexpr qint64 kMaxSectionBytes = 900LL * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Bit stream. Absolute positions over the file buffer, with a [start, end)
@@ -286,6 +292,42 @@ public:
         }
         m_err = true;
         return 0;
+    }
+
+    // BOT (2010+): 2-bit code — 0: byte, 1: byte + 0x1f0, 2/3: raw short.
+    quint16 bot()
+    {
+        switch (bits2()) {
+        case 0:
+            return rc();
+        case 1:
+            return quint16(rc() + 0x1f0);
+        default:
+            return rs();
+        }
+    }
+
+    // BLL: 3-bit length prefix — 1: byte, 2: short, 4: long, else that many
+    // little-endian bytes.
+    quint64 bll()
+    {
+        const quint32 len = (quint32(bits2()) << 1) | bit();
+        switch (len) {
+        case 1:
+            return rc();
+        case 2:
+            return rs();
+        case 4:
+            return rl();
+        default: {
+            quint64 v = 0;
+            for (quint32 i = 0; i < len && i < 8; ++i)
+                v |= quint64(rc()) << (8 * i);
+            if (len > 8)
+                m_err = true;
+            return v;
+        }
+        }
     }
 
 private:
@@ -545,6 +587,687 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// R2004 / 2010+ container (AC1018, AC1024, AC1027, AC1032)
+//
+// AutoCAD 2004 and *every* later generation (2010, 2013, 2018 included) store
+// the drawing in the same sectioned container: a 0x100-byte file header whose
+// 0x80..0xEC part is XOR-ciphered, a compressed "Section Page Map" listing the
+// sections and their offsets, a compressed "Section Info" describing the named
+// sections (`AcDb:Header`, `AcDb:Classes`, `AcDb:Handles`, `AcDb:AcDbObjects`…)
+// and their pages, then a set of compressed pages each carrying its own
+// encrypted 32-byte header and an Adler-32 (0xFFF1 seeded) of its payload.
+// The Reed-Solomon page format is *only* used by R2007-R2009 (AC1021-AC1023);
+// no file of the corpus is one, so it is refused by name (docs/DWG_NATIF.md).
+// ---------------------------------------------------------------------------
+constexpr quint32 kR2004PageType = 0x4163043bu;
+constexpr quint32 kR2004SectionMapType = 0x41630e3bu;
+constexpr quint32 kR2004SectionInfoType = 0x4163003bu;
+constexpr quint32 kR2004PageMask = 0x4164536bu;
+
+// LibreDWG dwg_section_page_checksum: Adler-32 over 0xFFF1, reduced every
+// 0x15b0 bytes. `skipChecksum` zeroes the 4 checksum bytes of a 20-byte page
+// header so the seed can be computed from the header itself.
+quint32 sectionChecksum(quint32 seed, const unsigned char* data, qint64 size,
+                        bool skipChecksum = false)
+{
+    quint32 sum1 = seed & 0xffffu;
+    quint32 sum2 = seed >> 16;
+    qint64 left = size;
+    qint64 i = 0;
+    while (left > 0) {
+        const qint64 chunk = std::min<qint64>(left, 0x15b0);
+        for (qint64 k = 0; k < chunk; ++k, ++i) {
+            if (!skipChecksum || i < 16 || i >= 20)
+                sum1 += data[i];
+            sum2 += sum1;
+        }
+        sum1 %= 0xfff1u;
+        sum2 %= 0xfff1u;
+        left -= chunk;
+    }
+    return (sum2 << 16) | (sum1 & 0xffffu);
+}
+
+// The R2004 LZ77 variant (LibreDWG decompress_R2004_section). `dst` receives
+// the page at `startOffset`; `cap` is the allocation size, which for a real
+// file is the whole section (a final back-reference may run past the page's
+// declared size and is never read). Returns false with a named reason.
+class R2004Inflate {
+public:
+    R2004Inflate(const unsigned char* src, qint64 size)
+        : m_src(src), m_size(size)
+    {
+    }
+
+    bool run(unsigned char* dst, qint64 cap, qint64 startOffset, qint64* produced,
+             QString* why)
+    {
+        m_dst = dst;
+        m_cap = cap;
+        m_pos = startOffset;
+        m_start = startOffset;
+        if (m_size < 2) {
+            *why = QStringLiteral("compressed page is %1 bytes").arg(m_size);
+            return false;
+        }
+        quint8 opcode = rc();
+        if ((opcode & 0xf0) == 0) {
+            quint32 lit = 0;
+            if (!literalLength(opcode, &lit, why))
+                return false;
+            if (!copyLiteral(lit, why))
+                return false;
+            opcode = rc();
+        }
+        while (m_srcPos < m_size && m_pos < m_cap && opcode != 0x11) {
+            qint32 compBytes = 0;
+            qint64 compOffset = 0;
+            if (opcode < 0x10 || opcode >= 0x40) {
+                compBytes = (opcode >> 4) - 1;
+                const quint8 opcode2 = rc();
+                compOffset = (((opcode >> 2) & 3) | (opcode2 << 2)) + 1;
+            } else if (opcode < 0x20) {
+                if (!compressedBytes(opcode, 7, &compBytes, why))
+                    return false;
+                compOffset = (opcode & 8) << 11;
+                if (!twoByteOffset(0x4000, &compOffset, &opcode, why))
+                    return false;
+            } else {
+                if (!compressedBytes(opcode, 0x1f, &compBytes, why))
+                    return false;
+                if (!twoByteOffset(1, &compOffset, &opcode, why))
+                    return false;
+            }
+            if (compBytes < 0 || compOffset <= 0) {
+                *why = QStringLiteral("bad back-reference (%1 bytes, offset %2)")
+                           .arg(compBytes)
+                           .arg(compOffset);
+                return false;
+            }
+            qint64 pos = m_pos;
+            const qint64 end = pos + compBytes;
+            if (end > m_cap || pos < compOffset) {
+                *why = QStringLiteral("back-reference %1 bytes / offset %2 "
+                                      "overruns the %3-byte page buffer")
+                           .arg(compBytes)
+                           .arg(compOffset)
+                           .arg(m_cap);
+                return false;
+            }
+            for (; pos < end; ++pos)
+                m_dst[pos] = m_dst[pos - compOffset];
+            m_pos = end;
+            quint32 lit = opcode & 3;
+            if (lit == 0) {
+                opcode = rc();
+                if ((opcode & 0xf0) == 0 && !literalLength(opcode, &lit, why))
+                    return false;
+            }
+            if (lit && end + qint64(lit) <= m_cap) {
+                if (!copyLiteral(lit, why))
+                    return false;
+                opcode = rc();
+            } else if (lit) {
+                break;
+            }
+        }
+        *produced = m_pos - m_start;
+        return true;
+    }
+
+private:
+    quint8 rc()
+    {
+        if (m_srcPos >= m_size) {
+            m_overrun = true;
+            return 0;
+        }
+        return m_src[m_srcPos++];
+    }
+
+    bool literalLength(quint8 opcode, quint32* length, QString* why)
+    {
+        quint32 low = opcode & 0xf;
+        if (low == 0) {
+            quint8 last = 0;
+            while ((last = rc()) == 0 && m_srcPos < m_size)
+                low += 0xff;
+            if (m_overrun) {
+                *why = QStringLiteral("literal length runs past the page");
+                return false;
+            }
+            low += 0xf + last;
+        }
+        *length = low + 3;
+        return true;
+    }
+
+    bool compressedBytes(quint8 opcode, quint32 bits, qint32* bytes, QString* why)
+    {
+        quint32 value = opcode & bits;
+        if (value == 0) {
+            quint8 last = 0;
+            while ((last = rc()) == 0 && m_srcPos < m_size)
+                value += 0xff;
+            if (m_overrun) {
+                *why = QStringLiteral("compressed length runs past the page");
+                return false;
+            }
+            value += last + bits;
+        }
+        *bytes = qint32(value) + 2;
+        return true;
+    }
+
+    bool twoByteOffset(int plus, qint64* offset, quint8* opcode, QString* why)
+    {
+        const quint8 first = rc();
+        const quint8 second = rc();
+        if (m_overrun) {
+            *why = QStringLiteral("two-byte offset runs past the page");
+            return false;
+        }
+        *offset |= (first >> 2);
+        *offset |= qint64(second) << 6;
+        *offset += plus;
+        *opcode = first;
+        return true;
+    }
+
+    bool copyLiteral(quint32 length, QString* why)
+    {
+        if (m_pos + qint64(length) > m_cap) {
+            *why = QStringLiteral("literal of %1 bytes overruns the page "
+                                  "buffer (%2 left)")
+                       .arg(length)
+                       .arg(m_cap - m_pos);
+            return false;
+        }
+        for (quint32 i = 0; i < length; ++i) {
+            m_dst[m_pos++] = rc();
+            if (m_overrun) {
+                *why = QStringLiteral("literal runs past the compressed page");
+                return false;
+            }
+        }
+        return true;
+    }
+
+    const unsigned char* m_src = nullptr;
+    qint64 m_size = 0;
+    qint64 m_srcPos = 0;
+    unsigned char* m_dst = nullptr;
+    qint64 m_cap = 0;
+    qint64 m_pos = 0;
+    qint64 m_start = 0;
+    bool m_overrun = false;
+};
+
+struct R2004SectionRef {
+    qint64 address = 0;
+    quint32 size = 0;
+};
+
+struct R2004PageRef {
+    qint32 number = 0;
+    quint32 size = 0;
+    quint64 address = 0;
+};
+
+struct R2004Desc {
+    QString name;
+    quint32 type = 0;
+    qint64 size = 0;
+    quint32 maxDecomp = 0;
+    int compressed = 0;
+    QVector<R2004PageRef> pages;
+};
+
+class R2004Container {
+public:
+    bool open(const QString& path, QString* why);
+    int find(const QString& name) const;
+    const R2004Desc* desc(int index) const
+    {
+        return index >= 0 && index < m_descs.size() ? &m_descs.at(index) : nullptr;
+    }
+    // Decompresses one named section, page by page, straight from the file:
+    // the compressed side is never held in RAM and the pages are written into
+    // one buffer of the declared size.
+    bool readSection(int index, QByteArray* out, QString* why);
+    QStringList noteList() const { return m_notes; }
+    int sectionCount() const { return m_sections.size(); }
+
+private:
+    bool readAt(qint64 offset, qint64 length, QByteArray* out);
+    bool readSystemSection(qint64 address, quint32 declaredDecomp,
+                           quint32 declaredComp, quint32 declaredChecksum,
+                           QByteArray* out, QString* why);
+
+    QFile m_file;
+    qint64 m_fileSize = 0;
+    QHash<qint32, R2004SectionRef> m_sections;
+    QVector<R2004Desc> m_descs;
+    QStringList m_notes;
+    qint64 m_objectsBytes = 0;
+};
+
+bool R2004Container::readAt(qint64 offset, qint64 length, QByteArray* out)
+{
+    if (offset < 0 || length < 0 || offset + length > m_fileSize)
+        return false;
+    if (!m_file.seek(offset))
+        return false;
+    *out = m_file.read(length);
+    return out->size() == length;
+}
+
+bool R2004Container::readSystemSection(qint64 address, quint32 decompSize,
+                                       quint32 compSize, quint32 checksum,
+                                       QByteArray* out, QString* why)
+{
+    QByteArray head;
+    if (!readAt(address, 20, &head)) {
+        *why = QStringLiteral("system section at %1 is outside the file").arg(address);
+        return false;
+    }
+    // The seed is the header with its own checksum field taken as zero, then
+    // the compressed payload is folded in (LibreDWG 4.3).
+    const quint32 seed = sectionChecksum(0, reinterpret_cast<const unsigned char*>(head.constData()), 20, true);
+    QByteArray payload;
+    if (!readAt(address + 20, compSize, &payload)) {
+        *why = QStringLiteral("system section payload at %1 (%2 bytes) runs "
+                              "past the end of the file")
+                   .arg(address + 20)
+                   .arg(compSize);
+        return false;
+    }
+    const quint32 calc = sectionChecksum(seed, reinterpret_cast<const unsigned char*>(payload.constData()), compSize);
+    if (calc != checksum)
+        m_notes << QStringLiteral("system section at %1 has checksum %2, computed %3")
+                       .arg(address)
+                       .arg(checksum, 8, 16, QLatin1Char('0'))
+                       .arg(calc, 8, 16, QLatin1Char('0'));
+    if (decompSize == 0 || decompSize > 64 * 1024 * 1024) {
+        *why = QStringLiteral("system section at %1 declares %2 decompressed bytes")
+                   .arg(address)
+                   .arg(decompSize);
+        return false;
+    }
+    out->resize(qint64(decompSize) + 1024);
+    qint64 produced = 0;
+    R2004Inflate inflate(reinterpret_cast<const unsigned char*>(payload.constData()), compSize);
+    if (!inflate.run(reinterpret_cast<unsigned char*>(out->data()), out->size(), 0,
+                     &produced, why)) {
+        *why = QStringLiteral("system section at %1: %2").arg(address).arg(*why);
+        return false;
+    }
+    out->resize(decompSize);
+    return true;
+}
+
+bool R2004Container::open(const QString& path, QString* why)
+{
+    m_file.setFileName(path);
+    if (!m_file.open(QIODevice::ReadOnly)) {
+        *why = QStringLiteral("cannot open the file");
+        return false;
+    }
+    m_fileSize = m_file.size();
+    if (m_fileSize < 0x200) {
+        *why = QStringLiteral("file too short to hold an R2004 header");
+        return false;
+    }
+    QByteArray raw;
+    if (!readAt(0x80, 0x6c, &raw)) {
+        *why = QStringLiteral("the 0x80 header is outside the file");
+        return false;
+    }
+    // decrypt_R2004_header: MSVC rand() stream XOR.
+    quint32 rseed = 1;
+    QByteArray hdr(raw.size(), Qt::Uninitialized);
+    for (int i = 0; i < raw.size(); ++i) {
+        rseed = rseed * 0x343fdu + 0x269ec3u;
+        hdr[i] = char(quint8(raw.at(i)) ^ quint8(rseed >> 16));
+    }
+    if (!hdr.startsWith("AcFssFcAJMB")) {
+        *why = QStringLiteral("the R2004 header does not decrypt to its "
+                              "AcFssFcAJMB signature (this is not the "
+                              "sectioned container this reader knows)");
+        return false;
+    }
+    const auto u32 = [&hdr](int off) {
+        return quint32(quint8(hdr.at(off))) |
+               (quint32(quint8(hdr.at(off + 1))) << 8) |
+               (quint32(quint8(hdr.at(off + 2))) << 16) |
+               (quint32(quint8(hdr.at(off + 3))) << 24);
+    };
+    const auto u64 = [&u32](int off) {
+        return quint64(u32(off)) | (quint64(u32(off + 4)) << 32);
+    };
+    const quint64 sectionMapAddress = u64(84);
+    const qint32 sectionInfoId = qint32(u32(92));
+    const quint32 sectionArraySize = u32(96);
+
+    // --- Section Page Map: the list of (number, size) that names every
+    // section and gives it an absolute address, computed by accumulation.
+    QByteArray head;
+    if (!readAt(qint64(0x100) + qint64(sectionMapAddress), 20, &head)) {
+        *why = QStringLiteral("the Section Page Map at %1 is outside the file")
+                   .arg(qint64(0x100) + qint64(sectionMapAddress));
+        return false;
+    }
+    const auto hu32 = [&head](int off) {
+        return quint32(quint8(head.at(off))) |
+               (quint32(quint8(head.at(off + 1))) << 8) |
+               (quint32(quint8(head.at(off + 2))) << 16) |
+               (quint32(quint8(head.at(off + 3))) << 24);
+    };
+    const quint32 mapType = hu32(0);
+    if (mapType != kR2004SectionMapType) {
+        *why = QStringLiteral("the Section Page Map at %1 starts with 0x%2 "
+                              "instead of 0x%3")
+                   .arg(qint64(0x100) + qint64(sectionMapAddress))
+                   .arg(mapType, 8, 16, QLatin1Char('0'))
+                   .arg(kR2004SectionMapType, 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    QByteArray pageMap;
+    if (!readSystemSection(qint64(0x100) + qint64(sectionMapAddress), hu32(4),
+                           hu32(8), hu32(16), &pageMap, why))
+        return false;
+
+    qint64 address = 0x100;
+    int pos = 0;
+    int parsed = 0;
+    while (pos + 8 <= pageMap.size() && parsed <= int(sectionArraySize) + 2) {
+        const qint32 number = qint32(quint32(quint8(pageMap.at(pos))) |
+                                     (quint32(quint8(pageMap.at(pos + 1))) << 8) |
+                                     (quint32(quint8(pageMap.at(pos + 2))) << 16) |
+                                     (quint32(quint8(pageMap.at(pos + 3))) << 24));
+        const quint32 size = quint32(quint8(pageMap.at(pos + 4))) |
+                             (quint32(quint8(pageMap.at(pos + 5))) << 8) |
+                             (quint32(quint8(pageMap.at(pos + 6))) << 16) |
+                             (quint32(quint8(pageMap.at(pos + 7))) << 24);
+        pos += 8;
+        m_sections.insert(number, {address, size});
+        if (number <= qint32(sectionArraySize))
+            address += size;
+        if (number < 0) // a gap record carries a 16-byte tree node
+            pos += 16;
+        ++parsed;
+    }
+    if (m_sections.isEmpty()) {
+        *why = QStringLiteral("the Section Page Map decoded to no section");
+        return false;
+    }
+    if (!m_sections.contains(sectionInfoId)) {
+        *why = QStringLiteral("the Section Info section %1 is not in the "
+                              "Section Page Map (%2 sections)")
+                   .arg(sectionInfoId)
+                   .arg(m_sections.size());
+        return false;
+    }
+
+    // --- Section Info: the named sections (`AcDb:Classes`, `AcDb:Handles`,
+    // `AcDb:AcDbObjects`…), each with its decompressed size and its pages.
+    const R2004SectionRef info = m_sections.value(sectionInfoId);
+    if (!readAt(info.address, 20, &head)) {
+        *why = QStringLiteral("the Section Info at %1 is outside the file")
+                   .arg(info.address);
+        return false;
+    }
+    const auto iu32 = [&head](int off) {
+        return quint32(quint8(head.at(off))) |
+               (quint32(quint8(head.at(off + 1))) << 8) |
+               (quint32(quint8(head.at(off + 2))) << 16) |
+               (quint32(quint8(head.at(off + 3))) << 24);
+    };
+    if (iu32(0) != kR2004SectionInfoType) {
+        *why = QStringLiteral("the Section Info at %1 starts with 0x%2 instead "
+                              "of 0x%3")
+                   .arg(info.address)
+                   .arg(iu32(0), 8, 16, QLatin1Char('0'))
+                   .arg(kR2004SectionInfoType, 8, 16, QLatin1Char('0'));
+        return false;
+    }
+    QByteArray infoBytes;
+    if (!readSystemSection(info.address, iu32(4), iu32(8), iu32(16), &infoBytes,
+                           why))
+        return false;
+
+    const auto rd32 = [&infoBytes](int off) {
+        return quint32(quint8(infoBytes.at(off))) |
+               (quint32(quint8(infoBytes.at(off + 1))) << 8) |
+               (quint32(quint8(infoBytes.at(off + 2))) << 16) |
+               (quint32(quint8(infoBytes.at(off + 3))) << 24);
+    };
+    const auto rd64 = [&rd32](int off) {
+        return quint64(rd32(off)) | (quint64(rd32(off + 4)) << 32);
+    };
+    if (infoBytes.size() < 20) {
+        *why = QStringLiteral("the Section Info decoded to %1 bytes")
+                   .arg(infoBytes.size());
+        return false;
+    }
+    const quint32 numDesc = rd32(0);
+    if (numDesc == 0 || numDesc > 4096) {
+        *why = QStringLiteral("the Section Info declares %1 descriptors")
+                   .arg(numDesc);
+        return false;
+    }
+    int p = 20;
+    for (quint32 i = 0; i < numDesc; ++i) {
+        if (p + 96 > infoBytes.size())
+            break;
+        R2004Desc d;
+        d.size = qint64(rd64(p));
+        const quint32 numSections = rd32(p + 8);
+        d.maxDecomp = rd32(p + 12);
+        d.compressed = int(rd32(p + 20));
+        d.type = rd32(p + 24);
+        const QByteArray rawName = infoBytes.mid(p + 32, 64);
+        d.name = QString::fromLatin1(rawName.constData(),
+                                     int(qstrnlen(rawName.constData(), 64)));
+        p += 96;
+        if (numSections > 100000) {
+            *why = QStringLiteral("section %1 declares %2 pages")
+                       .arg(d.name)
+                       .arg(numSections);
+            return false;
+        }
+        for (quint32 k = 0; k < numSections; ++k) {
+            if (p + 16 > infoBytes.size()) {
+                *why = QStringLiteral("section %1 page list runs past the "
+                                      "Section Info (%2 bytes)")
+                           .arg(d.name)
+                           .arg(infoBytes.size());
+                return false;
+            }
+            R2004PageRef r;
+            r.number = qint32(rd32(p));
+            r.size = rd32(p + 4);
+            r.address = rd64(p + 8);
+            p += 16;
+            d.pages.append(r);
+        }
+        if (d.name.isEmpty() && d.size == 0)
+            continue;
+        m_descs.append(d);
+    }
+    if (m_descs.isEmpty()) {
+        *why = QStringLiteral("the Section Info listed no usable section");
+        return false;
+    }
+    if (qEnvironmentVariableIsSet("VIKICAD_DWG_TRACE")) {
+        for (const R2004Desc& d : m_descs)
+            fprintf(stderr, "section %-24s size=%lld pages=%d max=0x%x comp=%d type=%u\n",
+                    d.name.toUtf8().constData(), (long long)d.size, int(d.pages.size()),
+                    d.maxDecomp, d.compressed, d.type);
+    }
+    return true;
+}
+
+int R2004Container::find(const QString& name) const
+{
+    for (int i = 0; i < m_descs.size(); ++i)
+        if (m_descs.at(i).name.compare(name, Qt::CaseInsensitive) == 0)
+            return i;
+    return -1;
+}
+
+bool R2004Container::readSection(int index, QByteArray* out, QString* why)
+{
+    const R2004Desc* d = desc(index);
+    if (!d) {
+        *why = QStringLiteral("unknown section");
+        return false;
+    }
+    if (d->size <= 0) {
+        *out = QByteArray();
+        return true;
+    }
+    if (d->size > kMaxSectionBytes) {
+        *why = QStringLiteral("section %1 declares %2 Mo decompressed, above "
+                              "the %3 Mo the reader keeps in memory")
+                   .arg(d->name)
+                   .arg(d->size / (1024.0 * 1024.0), 0, 'f', 1)
+                   .arg(kMaxSectionBytes / (1024.0 * 1024.0), 0, 'f', 0);
+        return false;
+    }
+    if (d->pages.isEmpty()) {
+        *why = QStringLiteral("section %1 has no page").arg(d->name);
+        return false;
+    }
+    // The decompressor is given the *page allocation* as its bound, not the
+    // section size: a compressed page legitimately produces more bytes than
+    // the section keeps (a 1 055-byte page expands to 29 696 bytes on a real
+    // file whose CLASSES section declares 1 232), and a final back-reference
+    // may overrun the declared size. LibreDWG allocates num_pages *
+    // max_decomp_size; the bytes past `size` are dropped below.
+    const qint64 cap = std::max<qint64>(
+                           qint64(d->pages.size()) * qint64(d->maxDecomp),
+                           qint64(d->size)) +
+                       1024;
+    if (cap > kMaxSectionBytes + 1024) {
+        *why = QStringLiteral("section %1 needs a %2 Mo page buffer, above the "
+                              "%3 Mo the reader keeps in memory")
+                   .arg(d->name)
+                   .arg(cap / (1024.0 * 1024.0), 0, 'f', 1)
+                   .arg(kMaxSectionBytes / (1024.0 * 1024.0), 0, 'f', 0);
+        return false;
+    }
+    out->resize(int(cap));
+    unsigned char* dst = reinterpret_cast<unsigned char*>(out->data());
+    for (const R2004PageRef& page : d->pages) {
+        if (!m_sections.contains(page.number)) {
+            *why = QStringLiteral("section %1 needs page %2, which the "
+                                  "Section Page Map does not hold")
+                       .arg(d->name)
+                       .arg(page.number);
+            return false;
+        }
+        const R2004SectionRef ref = m_sections.value(page.number);
+        QByteArray raw;
+        if (!readAt(ref.address, 32, &raw)) {
+            *why = QStringLiteral("section %1 page %2 header at %3 is outside "
+                                  "the file")
+                       .arg(d->name)
+                       .arg(page.number)
+                       .arg(ref.address);
+            return false;
+        }
+        const quint32 mask = kR2004PageMask ^ quint32(ref.address);
+        quint32 words[8];
+        for (int k = 0; k < 8; ++k) {
+            const quint32 w = quint32(quint8(raw.at(k * 4))) |
+                              (quint32(quint8(raw.at(k * 4 + 1))) << 8) |
+                              (quint32(quint8(raw.at(k * 4 + 2))) << 16) |
+                              (quint32(quint8(raw.at(k * 4 + 3))) << 24);
+            words[k] = w ^ mask;
+        }
+        const quint32 pageType = words[0];
+        const quint32 dataSize = words[2];
+        const quint32 pageSize = words[3];
+        const quint64 dstOffset = words[4];
+        const quint32 dataCrc = words[7];
+        if (pageType != kR2004PageType) {
+            *why = QStringLiteral("section %1 page %2 at %3 has page type "
+                                  "0x%4 instead of 0x%5 (the file is corrupt "
+                                  "or uses a container this reader does not "
+                                  "know)")
+                       .arg(d->name)
+                       .arg(page.number)
+                       .arg(ref.address)
+                       .arg(pageType, 8, 16, QLatin1Char('0'))
+                       .arg(kR2004PageType, 8, 16, QLatin1Char('0'));
+            return false;
+        }
+        if (dataSize > 0x2000000u || dstOffset + pageSize > quint64(out->size())) {
+            *why = QStringLiteral("section %1 page %2 declares %3 compressed "
+                                  "bytes at offset %4 of a %5-byte section")
+                       .arg(d->name)
+                       .arg(page.number)
+                       .arg(dataSize)
+                       .arg(dstOffset)
+                       .arg(d->size);
+            return false;
+        }
+        QByteArray payload;
+        if (!readAt(ref.address + 32, dataSize, &payload)) {
+            *why = QStringLiteral("section %1 page %2 payload at %3 (%4 bytes) "
+                                  "runs past the end of the file")
+                       .arg(d->name)
+                       .arg(page.number)
+                       .arg(ref.address + 32)
+                       .arg(dataSize);
+            return false;
+        }
+        // Integrity: the page header carries the Adler-32 of its own
+        // compressed payload. A mismatch is a real corruption, reported as
+        // such, not papered over by a partial decode.
+        const quint32 crc = sectionChecksum(
+            0, reinterpret_cast<const unsigned char*>(payload.constData()),
+            dataSize);
+        if (crc != dataCrc) {
+            *why = QStringLiteral("section %1 page %2 at %3 has CRC 0x%4, "
+                                  "computed 0x%5: the page is corrupt")
+                       .arg(d->name)
+                       .arg(page.number)
+                       .arg(ref.address)
+                       .arg(dataCrc, 8, 16, QLatin1Char('0'))
+                       .arg(crc, 8, 16, QLatin1Char('0'));
+            return false;
+        }
+        if (d->compressed == 2) {
+            qint64 produced = 0;
+            R2004Inflate inflate(
+                reinterpret_cast<const unsigned char*>(payload.constData()),
+                dataSize);
+            if (!inflate.run(dst, out->size(), qint64(dstOffset), &produced, why)) {
+                *why = QStringLiteral("section %1 page %2 at %3: %4")
+                           .arg(d->name)
+                           .arg(page.number)
+                           .arg(ref.address)
+                           .arg(*why);
+                return false;
+            }
+        } else {
+            const qint64 take = std::min<qint64>(payload.size(), pageSize);
+            if (qint64(dstOffset) + take > out->size()) {
+                *why = QStringLiteral("section %1 page %2 overruns its buffer")
+                           .arg(d->name)
+                           .arg(page.number);
+                return false;
+            }
+            std::memcpy(dst + dstOffset, payload.constData(), size_t(take));
+        }
+    }
+    out->resize(int(d->size));
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // The reader
 // ---------------------------------------------------------------------------
 class DwgReader {
@@ -565,9 +1288,12 @@ private:
         quint32 size = 0;
         qint64 dataStart = 0;
         qint64 handleStart = 0;
+        qint64 dataEnd = 0; // end of the data stream (== handleStart for P1)
         quint64 selfHandle = 0;
         Bits d;
         Bits h;
+        Bits s; // R2007+ string stream (inside the object, before the handles)
+        bool hasStrings = false;
     };
 
     struct EntCommon {
@@ -579,10 +1305,14 @@ private:
         int colorIndex = 256;
         int ltypeFlags = 0;
         int plotstyleFlags = 0;
+        bool trueColor = false; // R2004+ ENC flag 0x80: the colour is an RGB
+        quint32 rgb = 0;
         QString layer;
     };
 
     bool load();
+    bool loadR2004();
+    void noteModelSpace();
     bool parseHeader();
     void parseClasses();
     bool parseObjectMap();
@@ -599,6 +1329,13 @@ private:
     QString decodeText(const QByteArray& raw) const;
     QByteArray readRawString(Bits& d) const;
     QString readString(Bits& d) const;
+    QString readTU(Bits& d) const;
+    // Palier P2: from R2007 on, an object keeps its strings in a third stream
+    // at the end of its data window, encoded in UTF-16 (TU) instead of the
+    // drawing codepage. `readStringObj` picks the right stream by generation.
+    QString readStringObj(Obj& o) const;
+    void setupStringStream(Obj& o);
+    void skipEedList(Bits& d);
 
     bool decodeLine(Obj& o, EntCommon& e);
     bool decodePoint(Obj& o, EntCommon& e);
@@ -612,6 +1349,7 @@ private:
     bool decodeSolidLikeWrapper(Obj& o, EntCommon& e);
     bool decodeTextEntity(Obj& o, EntCommon& e);
     bool decodeMText(Obj& o, EntCommon& e);
+    bool decodeSpline(Obj& o, EntCommon& e);
     bool decodeInsert(Obj& o, EntCommon& e);
     bool decodeAttrib(Obj& o, EntCommon& e, bool isDef);
     bool decodeAttribWrapper(Obj& o, EntCommon& e);
@@ -639,6 +1377,26 @@ private:
     int m_codepage = 30;
     int m_sections = 0;
     Section m_sec[6];
+    // Palier P2: the sectioned container (AC1018 -> AC1032) is read page by
+    // page; m_bytes then holds the decompressed AcDb:AcDbObjects section.
+    bool m_r2004 = false;
+    QString m_version;
+    quint8 m_maintVersion = 0;
+    R2004Container m_rc;
+    QByteArray m_classesBytes;
+    QByteArray m_handlesBytes;
+    int m_blockOwned = 0;                 // entities owned by a block, counted
+    QHash<QString, int> m_blockOwnedTypes; // …and per type
+    QStringList m_containerNotes;
+    // A refusal the reader must state itself (corrupt page, unsupported
+    // container) rather than let the fallback chain answer instead.
+    bool m_namedRefusal = false;
+    QString m_refusal;
+    QString m_containerFailure;
+    // Object-generation switches for the R2004+ family.
+    bool m_strings = false;  // R2007+: strings in a separate UTF-16 stream
+    bool m_is2018 = false;    // AC1032: fields added by the 2018 generation
+    bool m_hasDsData = false; // R2013+: has_ds_data bit in the common data
     QVector<QPair<quint64, qint64>> m_objMap; // handle, absolute file offset
     QHash<int, QString> m_classes;            // (type - 500) -> DXF name
     QHash<int, int> m_classKind;              // (type - 500) -> 0x1f2 / 0x1f3
@@ -646,6 +1404,10 @@ private:
     quint64 m_modelSpaceHeader = 0;
     quint64 m_paperSpaceHeader = 0;
     bool m_tooLarge = false;
+    // VIKICAD_DWG_TRACE=1 prints the reader's own diagnosis to stderr (the
+    // fallback chain otherwise swallows it). Same switch as palier P1's
+    // per-object trace.
+    bool m_trace = false;
     QHash<quint64, QString> m_layerNames;     // LAYER handle -> name
     NativeBuilder m_b;
     QString m_openReason;
@@ -657,6 +1419,8 @@ private:
 // ---------------------------------------------------------------------------
 bool DwgReader::load()
 {
+    if (m_r2004)
+        return loadR2004();
     QFile f(m_path);
     if (!f.open(QIODevice::ReadOnly)) {
         m_notes << QStringLiteral("cannot open the file");
@@ -686,8 +1450,98 @@ bool DwgReader::load()
     return true;
 }
 
+// Palier P2 container: the compressed pages are read one at a time from the
+// file (the 520 Mo drawings are never loaded whole), and only the sections the
+// reader actually needs are decompressed. Peak RAM is the object section plus
+// the object map, both bounded by docs/DWG_NATIF.md §5.
+bool DwgReader::loadR2004()
+{
+    QString why;
+    if (!m_rc.open(m_path, &why)) {
+        m_notes << why;
+        m_namedRefusal = true;
+        m_refusal = QStringLiteral("%1: %2").arg(m_version, why);
+        return false;
+    }
+    m_containerNotes = m_rc.noteList();
+    QStringList unavailable;
+    const auto take = [this, &unavailable](const char* name,
+                                           QByteArray* out) -> bool {
+        const int idx = m_rc.find(QString::fromLatin1(name));
+        if (idx < 0) {
+            unavailable << QString::fromLatin1(name);
+            return false;
+        }
+        QString why;
+        if (!m_rc.readSection(idx, out, &why)) {
+            m_containerFailure = QStringLiteral("%1: %2")
+                                     .arg(QString::fromLatin1(name), why);
+            return false;
+        }
+        return true;
+    };
+    // Classes and handles are small (a few Mo); the object section is the one
+    // that can be huge, and it is decompressed once, in place.
+    if (!take("AcDb:Classes", &m_classesBytes))
+        return false;
+    if (!take("AcDb:Handles", &m_handlesBytes))
+        return false;
+    if (!take("AcDb:AcDbObjects", &m_bytes))
+        return false;
+    if (m_bytes.isEmpty()) {
+        m_containerFailure =
+            QStringLiteral("AcDb:AcDbObjects decoded to nothing");
+        return false;
+    }
+    m_data = reinterpret_cast<const unsigned char*>(m_bytes.constData());
+    m_sizeBits = qint64(m_bytes.size()) * 8;
+    if (!unavailable.isEmpty())
+        m_containerNotes << QStringLiteral("sections absent, skipped by name: %1")
+                                .arg(unavailable.join(QStringLiteral(", ")));
+    const R2004Desc* objects = m_rc.desc(m_rc.find(QStringLiteral("AcDb:AcDbObjects")));
+    m_containerNotes << QStringLiteral(
+                            "R2004 container: %1 sections in the page map, "
+                            "%2 bytes of objects decompressed in %3 pages")
+                            .arg(m_rc.sectionCount())
+                            .arg(objects ? objects->size : 0)
+                            .arg(objects ? objects->pages.size() : 0);
+    return true;
+}
+
+void DwgReader::noteModelSpace()
+{
+    m_containerNotes << (m_modelSpaceHeader
+                             ? QStringLiteral("model-space block header: %1 "
+                                              "(%2 named blocks)")
+                                   .arg(m_modelSpaceHeader)
+                                   .arg(m_blockNames.size())
+                             : QStringLiteral("model-space block header NOT "
+                                              "found (%1 named blocks)")
+                                   .arg(m_blockNames.size()));
+}
+
 bool DwgReader::parseHeader()
 {
+    if (m_r2004) {
+        // The 0x00..0x80 header of a 2010+ file is plain (only the 0x80 R2004
+        // block is ciphered). The reader needs two fields from it: the
+        // maintenance release and the codepage (irrelevant from R2007 on,
+        // where every string is UTF-16, but kept for the messages).
+        QFile f(m_path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            m_notes << QStringLiteral("cannot open the file");
+            return false;
+        }
+        const QByteArray head = f.read(0x80);
+        if (head.size() < 0x15) {
+            m_notes << QStringLiteral("file too short to hold a header");
+            return false;
+        }
+        m_maintVersion = quint8(head.at(0x0b));
+        m_codepage = int(quint8(head.at(0x13))) |
+                     (int(quint8(head.at(0x14))) << 8);
+        return true;
+    }
     Bits b(m_data, 0, m_sizeBits);
     b.seek(6 * 8);
     for (int i = 0; i < 5; ++i)
@@ -728,6 +1582,88 @@ bool DwgReader::parseHeader()
 
 void DwgReader::parseClasses()
 {
+    if (m_r2004) {
+        // Palier P2: the CLASSES section of a 2010+ file. The section starts
+        // with a 16-byte sentinel, then the payload size, an optional handle
+        // size (2010 maint > 3 and 2018), the string-stream size (R2007+),
+        // the maximum class number, two bytes and one bit, then the records.
+        // From R2007 on the names live in a section-level UTF-16 string
+        // stream at the tail, so they are read from a second cursor.
+        static const unsigned char kClassBegin[16] = {
+            0x8D, 0xA1, 0xC4, 0xB8, 0xC4, 0xA9, 0xF8, 0xC5,
+            0xC0, 0xDC, 0xF4, 0x5F, 0xE7, 0xCF, 0xB6, 0x8A};
+        if (m_classesBytes.size() < 40)
+            return;
+        if (std::memcmp(m_classesBytes.constData(), kClassBegin, 16) != 0) {
+            m_notes << QStringLiteral("the CLASSES section does not start "
+                                      "with its sentinel");
+            return;
+        }
+        Bits sec(reinterpret_cast<const unsigned char*>(m_classesBytes.constData()),
+                 16 * 8, qint64(m_classesBytes.size()) * 8);
+        const quint32 payload = sec.rl();
+        Q_UNUSED(payload)
+        const quint32 handleSize = sec.rl();
+        Q_UNUSED(handleSize)
+        const quint32 bitsize = sec.rl();
+        const quint16 maxNum = sec.bs();
+        sec.rc();
+        sec.rc();
+        sec.bit();
+        if (sec.failed() || maxNum < 500 || maxNum > 20000) {
+            m_notes << QStringLiteral("the CLASSES section declares %1 as its "
+                                      "maximum class number")
+                           .arg(maxNum);
+            return;
+        }
+        // Section string stream (LibreDWG section_string_stream): the strings
+        // end `bitsize` bits after the 24-byte sentinel+size+hsize block.
+        Bits str(reinterpret_cast<const unsigned char*>(m_classesBytes.constData()),
+                 qint64(bitsize) + 191,
+                 qint64(m_classesBytes.size()) * 8);
+        const quint8 endbit = str.bit();
+        if (endbit) {
+            Bits sizeBits(
+                reinterpret_cast<const unsigned char*>(m_classesBytes.constData()),
+                qint64(bitsize) + 191 - 16,
+                qint64(m_classesBytes.size()) * 8);
+            quint32 dataSize = sizeBits.rc() | (quint32(sizeBits.rc()) << 8);
+            qint64 gap = 16;
+            if (dataSize & 0x8000) {
+                dataSize &= 0x7fff;
+                Bits hiBits(
+                    reinterpret_cast<const unsigned char*>(m_classesBytes.constData()),
+                    qint64(bitsize) + 191 - 32,
+                    qint64(m_classesBytes.size()) * 8);
+                dataSize |= quint32(hiBits.rc() | (hiBits.rc() << 8)) << 15;
+                gap = 32;
+            }
+            const qint64 start = qint64(bitsize) + 191 - gap - qint64(dataSize);
+            if (start >= 0)
+                str = Bits(
+                    reinterpret_cast<const unsigned char*>(m_classesBytes.constData()),
+                    start, qint64(bitsize) + 191 - gap);
+        } else {
+            str = Bits(nullptr, 0, 0);
+        }
+        const int count = maxNum - 499;
+        int index = 0;
+        for (int i = 0; i < count && !sec.failed(); ++i) {
+            sec.bs(); // class number
+            sec.bs(); // proxy flag
+            readTU(str); // application name
+            readTU(str); // C++ class name
+            const QString dxfName = readTU(str);
+            sec.bit();          // is_zombie
+            const quint16 kind = sec.bs(); // 0x1f2 entity / 0x1f3 object
+            if (!dxfName.isEmpty()) {
+                m_classes.insert(index, dxfName);
+                m_classKind.insert(index, kind);
+            }
+            ++index;
+        }
+        return;
+    }
     // Section 1: an optional 16-byte sentinel, an RL payload size, then per
     // class: BS number, BS proxyflag, TV appname, TV cppname, TV dxfname,
     // B is_zombie, BS item_class_id (0x1f2 entity / 0x1f3 object).
@@ -777,6 +1713,93 @@ void DwgReader::parseClasses()
 
 bool DwgReader::parseObjectMap()
 {
+    if (m_r2004) {
+        // Palier P2: the AcDb:Handles section. Same entry encoding as R2000
+        // (UMC handle delta, MC offset delta) but the deltas restart at zero on
+        // each page, so a page's first MC value is its first object's absolute
+        // address. LibreDWG's resync rule is kept: a zero handle byte that
+        // cannot be a real delta is re-read one byte later.
+        if (m_handlesBytes.size() < 16) {
+            m_notes << QStringLiteral("the AcDb:Handles section is %1 bytes")
+                           .arg(m_handlesBytes.size());
+            return false;
+        }
+        const unsigned char* data =
+            reinterpret_cast<const unsigned char*>(m_handlesBytes.constData());
+        const qint64 size = qint64(m_handlesBytes.size()) * 8;
+        qint64 pos = 0;
+        int pages = 0;
+        int resyncs = 0;
+        while (pos + 16 <= size) {
+            Bits page(data, pos, size);
+            const qint64 secpos = pos;
+            const quint16 pageSize = page.rsBE();
+            if (pageSize <= 2)
+                break; // end-of-map terminator
+            if (pageSize > 2040) {
+                m_notes << QStringLiteral("object-map page %1 at %2 declares "
+                                          "%3 bytes (above 2040)")
+                               .arg(pages)
+                               .arg(secpos / 8)
+                               .arg(pageSize);
+                return false;
+            }
+            const qint64 pageEnd = secpos + qint64(pageSize) * 8;
+            if (pageEnd > size) {
+                m_notes << QStringLiteral("object-map page %1 at %2 runs past "
+                                          "the AcDb:Handles section")
+                               .arg(pages)
+                               .arg(secpos / 8);
+                return false;
+            }
+            qint64 offset = 0;
+            while (page.pos() < pageEnd) {
+                const qint64 entryPos = page.pos();
+                quint64 handleOff = page.umc();
+                if (handleOff == 0 && entryPos + 8 < size) {
+                    page.seek(entryPos + 8);
+                    handleOff = page.umc();
+                    ++resyncs;
+                }
+                const qint32 delta = page.mc();
+                if (page.failed() || page.pos() <= entryPos)
+                    break;
+                offset += delta;
+                if (offset <= 0 || offset >= qint64(m_bytes.size())) {
+                    m_notes << QStringLiteral("object-map entry %1 addresses "
+                                              "%2, outside the %3-byte object "
+                                              "section")
+                                   .arg(m_objMap.size())
+                                   .arg(offset)
+                                   .arg(m_bytes.size());
+                    return false;
+                }
+                m_objMap.append({0, offset});
+                if (m_objMap.size() > 64 * 1000 * 1000) {
+                    m_notes << QStringLiteral("object map over %1 entries")
+                                   .arg(m_objMap.size());
+                    return false;
+                }
+            }
+            pos = pageEnd + 16; // page CRC
+            ++pages;
+        }
+        if (m_objMap.isEmpty()) {
+            m_notes << QStringLiteral("the AcDb:Handles section decoded to no "
+                                      "object");
+            return false;
+        }
+        if (resyncs > 0)
+            m_notes << QStringLiteral("%1 object-map entries needed a one-byte "
+                                      "resync")
+                           .arg(resyncs);
+        std::sort(m_objMap.begin(), m_objMap.end(),
+                  [](const auto& a, const auto& z) { return a.second < z.second; });
+        m_containerNotes << QStringLiteral("AcDb:Handles: %1 objects in %2 pages")
+                                .arg(m_objMap.size())
+                                .arg(pages);
+        return true;
+    }
     // Section 2: pages. A page is RS_BE size (the byte count of the page,
     // including that size field), then entries of (UMC handle delta, MC offset
     // delta), then a byte-aligned RS_BE CRC.
@@ -868,6 +1891,64 @@ QString DwgReader::readString(Bits& d) const
     return decodeText(readRawString(d));
 }
 
+// TU (UTF-16LE): BS length in code units, then that many 16-bit code units.
+// Used from R2007 on for every string of an object.
+QString DwgReader::readTU(Bits& d) const
+{
+    const quint16 len = d.bs();
+    if (d.failed() || len > 8192) {
+        d.fail();
+        return QString();
+    }
+    QString out;
+    out.reserve(len);
+    for (quint16 i = 0; i < len; ++i) {
+        const quint16 lo = d.rc();
+        const quint16 hi = d.rc();
+        out.append(QChar(ushort(lo | (hi << 8))));
+    }
+    if (d.failed())
+        return QString();
+    return out;
+}
+
+// From R2007 the strings of an object live at the tail of its data window:
+// [string data][16-bit length][1 has-strings bit], the bit being the last one
+// before the handle stream. LibreDWG obj_string_stream.
+void DwgReader::setupStringStream(Obj& o)
+{
+    o.hasStrings = false;
+    const qint64 bitsize = o.handleStart - o.dataStart;
+    if (bitsize < 17 || o.handleStart > o.dataEnd)
+        return;
+    Bits flag(m_data, o.handleStart - 1, o.dataEnd);
+    if (flag.bit() == 0)
+        return;
+    Bits lenBits(m_data, o.handleStart - 17, o.dataEnd);
+    quint32 dataSize = lenBits.rc() | (quint32(lenBits.rc()) << 8);
+    qint64 gap = 16;
+    if (dataSize & 0x8000) {
+        dataSize &= 0x7fff;
+        Bits hiBits(m_data, o.handleStart - 33, o.dataEnd);
+        dataSize |= quint32(hiBits.rc() | (hiBits.rc() << 8)) << 15;
+        gap = 32;
+    }
+    const qint64 start = o.handleStart - 1 - gap - qint64(dataSize);
+    if (start < o.dataStart || qint64(dataSize) == 0) {
+        o.hasStrings = false;
+        return;
+    }
+    o.hasStrings = true;
+    o.s = Bits(m_data, start, o.handleStart - 1 - gap);
+}
+
+QString DwgReader::readStringObj(Obj& o) const
+{
+    if (m_strings)
+        return readTU(o.s);
+    return readString(o.d);
+}
+
 // Candidate starts for a table record. `base` is where the EED skipper left
 // the stream and is right in the overwhelming majority of records; the small
 // +-64 bit window around it absorbs the records whose EED prefix is a couple of
@@ -932,14 +2013,67 @@ bool DwgReader::openObject(qint64 offset, Obj& o)
         return false;
     }
     o.size = msize;
+    if (m_r2004) {
+        // 2010+ object header: MSIZE(MS), handle-stream size(UMC), type(BOT).
+        // The data window is `size` bytes from the object's address, its
+        // handle stream is the last `handle-stream size` bits of that window
+        // and its strings (R2007+) sit at the tail of the data part.
+        const quint32 hsize = b.umc();
+        if (b.failed() || hsize > msize * 8) {
+            m_notes << QStringLiteral("object at %1 declares a %2-bit handle "
+                                      "stream in %3 bytes")
+                           .arg(offset)
+                           .arg(hsize)
+                           .arg(msize);
+            return false;
+        }
+        o.dataStart = b.pos();
+        const qint64 objAddress = o.dataStart >> 3;
+        o.dataEnd = (objAddress + qint64(msize)) * 8;
+        if (o.dataEnd > m_sizeBits)
+            return false;
+        const qint64 bitsize = qint64(msize) * 8 - qint64(hsize);
+        if (bitsize <= 0)
+            return false;
+        o.handleStart = objAddress * 8 + bitsize;
+        o.d = Bits(m_data, o.dataStart, o.handleStart);
+        o.type = o.d.bot();
+        if (o.d.failed())
+            return false;
+        o.d = Bits(m_data, o.d.pos(), o.handleStart);
+        o.h = Bits(m_data, o.handleStart, o.dataEnd);
+        return true;
+    }
     o.dataStart = b.pos();
     const qint64 dataByte = o.dataStart >> 3;
     const qint64 endBit = std::min((dataByte + qint64(msize)) * 8, m_sizeBits);
     if (endBit <= o.dataStart)
         return false;
+    o.dataEnd = endBit;
     o.d = Bits(m_data, o.dataStart, endBit);
     o.type = o.d.bs();
     return !o.d.failed();
+}
+
+// EED as LibreDWG decodes it for R13+: a list of (BS size, H app id, `size`
+// bytes) blocks, terminated by a zero size. The byte cursor advances by `size`
+// from the byte the handle ended in, and the sub-byte offset is *kept* (ODA
+// quirk read from decode.c:dwg_decode_eed) — aligning to the next byte instead
+// shifts every following field and turned 3 838 objects of a real plan into
+// `*_UNDECODED` (measured on TEMPLATE COMPLET YVES).
+void DwgReader::skipEedList(Bits& d)
+{
+    for (int guard = 0; guard < 64; ++guard) {
+        const quint16 size = d.bs();
+        if (d.failed() || size == 0)
+            return;
+        readHandle(d);
+        if (d.failed())
+            return;
+        const qint64 bit = d.pos() & 7;
+        const qint64 bytePos = d.pos() >> 3;
+        d.seek((bytePos + qint64(size)) * 8 + bit);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -947,6 +2081,36 @@ bool DwgReader::openObject(qint64 offset, Obj& o)
 // ---------------------------------------------------------------------------
 bool DwgReader::entityPrologue(Obj& o, EntCommon& e)
 {
+    if (m_r2004) {
+        // 2010+: the object's own handle, then the EED list, then the data.
+        // The bit length of the data part is known (object size minus the
+        // handle stream), so the handles do not need a guessed alignment; the
+        // only unknown is where the string stream starts, and that comes from
+        // the object's own tail.
+        const Handle self = readHandle(o.d);
+        if (!self.valid() || o.d.failed()) {
+            m_openReason = QStringLiteral("self-handle");
+            return false;
+        }
+        skipEedList(o.d);
+        if (o.d.failed()) {
+            m_openReason = QStringLiteral("EED runs past the object");
+            return false;
+        }
+        o.selfHandle = self.value;
+        setupStringStream(o);
+        const qint64 dataStart = o.d.pos();
+        const qint64 dataLimit = o.hasStrings ? o.s.pos() : o.handleStart;
+        if (dataLimit <= dataStart || dataLimit > o.dataEnd) {
+            m_openReason = QStringLiteral("data window %1-%2 is empty")
+                               .arg(dataStart)
+                               .arg(dataLimit);
+            return false;
+        }
+        o.d = Bits(m_data, dataStart, dataLimit);
+        e.dataStarts = {dataStart};
+        return true;
+    }
     // dwg_decode_entity: bitsize, own handle, EED, then the common part; the
     // handle stream starts `bitsize` bits after the object data start.
     const quint32 bitsize = o.d.rl();
@@ -979,6 +2143,108 @@ bool DwgReader::entityPrologue(Obj& o, EntCommon& e)
 
 bool DwgReader::openEntityAt(Obj& o, EntCommon& e, qint64 dataStart)
 {
+    if (m_r2004) {
+        // Common entity data, 2010+ order (LibreDWG common_entity_data.spec
+        // with its R2004a / R2007a / R2010b / R2013 branches).
+        o.d.seek(dataStart);
+        if (o.d.bit()) { // preview_exists
+            const quint64 preview = o.d.bll();
+            if (o.d.failed() || preview > quint64(o.size))
+                return false;
+            o.d.seek(o.d.pos() + qint64(preview) * 8);
+        }
+        e.entmode = o.d.bits2();
+        e.numReactors = o.d.bl();
+        const quint8 xdicMissing = o.d.bit();
+        if (m_hasDsData)
+            o.d.bit(); // has_ds_data
+        // ENC colour: BS raw = index | flags << 8. Flags 0x40 (a colour book
+        // reference) and 0x80 (true colour) are *exclusive*: the ODA layout
+        // reads the RGB long only when 0x40 is clear, and the colour handle
+        // follows in the handle stream when it is set (common_entity_data.spec
+        // `if (flags & 0x40) … else if (flags & 0x80)`). Reading both shifted
+        // every following field by a long on the corpus.
+        const quint16 rawColor = o.d.bs();
+        e.colorIndex = rawColor & 0x1ff;
+        const quint16 colorFlags = quint16(rawColor >> 8);
+        if (colorFlags & 0x40) {
+            // colour book / name: handle in the handle stream, names in the
+            // string stream (read below, in field order)
+        } else if (colorFlags & 0x80) {
+            e.trueColor = true;
+            e.rgb = quint32(o.d.bl()) & 0x00ffffffu;
+        }
+        if (colorFlags & 0x20)
+            o.d.bl(); // alpha
+        if ((colorFlags & 0x41) == 0x41)
+            readStringObj(o); // colour name
+        if ((colorFlags & 0x42) == 0x42)
+            readStringObj(o); // colour book name
+        o.d.bd(); // ltype scale
+        e.ltypeFlags = o.d.bits2();
+        const int materialFlags = o.d.bits2();
+        e.plotstyleFlags = o.d.bits2();
+        const quint8 shadowFlags = o.d.rc();
+        const quint8 hasFullVisual = o.d.bit();
+        const quint8 hasFaceVisual = o.d.bit();
+        const quint8 hasEdgeVisual = o.d.bit();
+        o.d.bs();  // invisible
+        o.d.rc();  // lineweight
+        if (o.d.failed() || e.numReactors > 4096) {
+            m_openReason = QStringLiteral("common data pos=%1 limit=%2 "
+                                          "reactors=%3")
+                               .arg(o.d.pos())
+                               .arg(o.d.end())
+                               .arg(e.numReactors);
+            return false;
+        }
+        e.owner = e.entmode == 0 ? resolveHandle(readHandle(o.h), o.selfHandle)
+                                  : (e.entmode == 1 ? m_paperSpaceHeader
+                                                    : m_modelSpaceHeader);
+        for (quint32 i = 0; i < e.numReactors; ++i)
+            readHandle(o.h);
+        if (!xdicMissing)
+            readHandle(o.h);
+        if (colorFlags & 0x40)
+            readHandle(o.h); // colour handle
+        const quint64 layer = resolveHandle(readHandle(o.h), o.selfHandle);
+        e.layer = m_layerNames.value(layer, QStringLiteral("0"));
+        if (e.ltypeFlags == 3)
+            readHandle(o.h);
+        if (materialFlags == 3)
+            readHandle(o.h);
+        if (shadowFlags == 3)
+            readHandle(o.h);
+        if (e.plotstyleFlags == 3)
+            readHandle(o.h);
+        if (hasFullVisual)
+            readHandle(o.h);
+        if (hasFaceVisual)
+            readHandle(o.h);
+        if (hasEdgeVisual)
+            readHandle(o.h);
+        if (o.h.failed()) {
+            m_openReason = QStringLiteral("handle stream pos=%1 end=%2 "
+                                          "entmode=%3 reactors=%4 xdic_missing=%5 "
+                                          "colorFlags=0x%6 ltype=%7 material=%8 "
+                                          "plot=%9 shadow=%10 vs=%11%12%13")
+                               .arg(o.h.pos())
+                               .arg(o.h.end())
+                               .arg(e.entmode)
+                               .arg(e.numReactors)
+                               .arg(xdicMissing)
+                               .arg(colorFlags, 0, 16)
+                               .arg(e.ltypeFlags)
+                               .arg(materialFlags)
+                               .arg(e.plotstyleFlags)
+                               .arg(shadowFlags)
+                               .arg(hasFullVisual)
+                               .arg(hasFaceVisual)
+                               .arg(hasEdgeVisual);
+            return false;
+        }
+        return true;
+    }
     // The entity data cannot run past the handle stream: capping here makes a
     // wrong alignment fail immediately instead of wandering into the handles.
     o.d = Bits(m_data, dataStart, o.handleStart);
@@ -1039,7 +2305,10 @@ void DwgReader::place(std::unique_ptr<Entity> e, const EntCommon& common,
     const LayerId layer = m_b.doc->ensureLayer(common.layer, 0xFFFFFF);
     e->setLayerId(layer);
     ColorSpec color; // default by layer
-    if (common.colorIndex > 0 && common.colorIndex < 256) {
+    if (common.trueColor) {
+        color.byLayer = false;
+        color.rgb = common.rgb;
+    } else if (common.colorIndex > 0 && common.colorIndex < 256) {
         color.byLayer = false;
         color.rgb = NativeBuilder::aciToRgb(common.colorIndex);
     }
@@ -1063,8 +2332,15 @@ void DwgReader::place(std::unique_ptr<Entity> e, const EntCommon& common,
         return;
     }
     if (owner.startsWith(QLatin1Char('*'))) {
-        if (owner.contains(QStringLiteral("Paper"), Qt::CaseInsensitive))
+        if (owner.contains(QStringLiteral("Paper"), Qt::CaseInsensitive)) {
+            // Paper space is drawing content too: the DXF chain shows it (its
+            // ENTITIES section carries both spaces), so the native reader
+            // places it and merely counts it apart. A block definition's
+            // anonymous *D…/*U… content is not instanced here (policy of P2).
             ++m_b.paperSpaceEntities;
+            m_b.doc->restoreEntity(std::move(e), m_b.doc->nextId());
+            m_b.doc->setNextId(m_b.doc->nextId() + 1);
+        }
         return;
     }
     if (BlockDef* def = m_b.doc->blockByName(owner)) {
@@ -1180,12 +2456,14 @@ bool DwgReader::decodeLwPolyline(Obj& o, EntCommon& e)
     if (flag & 1)
         read3BD(o.d); // extrusion
     const quint32 numPoints = o.d.bl();
-    quint32 numBulges = 0, numWidths = 0;
+    quint32 numBulges = 0, numWidths = 0, numVertexIds = 0;
     if (flag & 16)
         numBulges = o.d.bl();
+    if (m_r2004 && (flag & 1024))
+        numVertexIds = o.d.bl(); // R2010b+ writes one id per vertex
     if (flag & 32)
         numWidths = o.d.bl();
-    if (numBulges > 20000 || numWidths > 20000)
+    if (numBulges > 20000 || numWidths > 20000 || numVertexIds > 20000)
         return false;
     if (o.d.failed() || numPoints > 20000)
         return false;
@@ -1206,6 +2484,8 @@ bool DwgReader::decodeLwPolyline(Obj& o, EntCommon& e)
     }
     for (quint32 i = 0; i < numBulges && i < numPoints; ++i)
         verts[i].bulge = o.d.bd();
+    for (quint32 i = 0; i < numVertexIds && i < numPoints; ++i)
+        o.d.bl(); // vertex id (DXF 91): not a geometry field
     for (quint32 i = 0; i < numWidths && i < numPoints; ++i) {
         o.d.bd(); // start width
         o.d.bd(); // end width
@@ -1237,6 +2517,8 @@ bool DwgReader::decodePolyline2D(Obj& o, EntCommon& e)
     o.d.bt(0.0); // thickness
     o.d.bd();    // elevation
     readBE(o.d);
+    if (m_r2004)
+        o.d.bl(); // R2004a+ number of owned vertices (the handles follow)
     if (o.d.failed())
         return false;
     if (m_b.dry)
@@ -1277,6 +2559,8 @@ bool DwgReader::decodeVertex2D(Obj& o)
         o.d.bd(); // end width
     }
     const double bulge = o.d.bd();
+    if (m_r2004)
+        o.d.bl(); // R2010b+ vertex id (DXF 91)
     o.d.bd(); // tangent direction
     if (o.d.failed())
         return false;
@@ -1330,7 +2614,7 @@ bool DwgReader::decodeTextEntity(Obj& o, EntCommon& e)
     const double height = o.d.rd();
     if (!(dataflags & 0x10))
         o.d.rd(); // width factor
-    const QString text = readString(o.d);
+    const QString text = readStringObj(o);
     if (!(dataflags & 0x20))
         o.d.bs(); // generation
     quint16 horiz = 0, vert = 0;
@@ -1373,17 +2657,59 @@ bool DwgReader::decodeMText(Obj& o, EntCommon& e)
     const P3 ins = read3BD(o.d);
     read3BD(o.d); // extrusion (FIELD_3BD)
     const P3 dir = read3BD(o.d);
-    o.d.bd();    // reference rectangle width
+    o.d.bd(); // reference rectangle width
+    if (m_r2004)
+        o.d.bd(); // reference rectangle height (R2007a+)
     const double height = o.d.bd();
     const quint16 attachment = o.d.bs();
     o.d.bs(); // flow direction
     o.d.bd(); // extents height
     o.d.bd(); // extents width
-    const QString text = readString(o.d);
+    const QString text = readStringObj(o);
     readHandle(o.h); // style
     o.d.bs();        // line spacing style
     const double linespace = o.d.bd();
     o.d.bit();       // unknown_b0
+    if (m_r2004) {
+        // R2004a+ background fill: a flag, then its scale, colour and
+        // transparency when it is set.
+        const quint32 bgFlag = o.d.bl();
+        if (bgFlag & 1) {
+            o.d.bd();    // background scale
+            o.d.bs();    // background colour (ACI)
+            o.d.bl();    // transparency
+        }
+    }
+    if (m_is2018) {
+        // AC1032 appends the annotative block: measured on the corpus
+        // (A-30 ET RTE 116): is_not_annotative 1, class_version 4,
+        // default_flag 1, an appid handle, then the redundant geometry and
+        // the column layout.
+        if (o.d.bit()) { // is_not_annotative
+            o.d.bs();        // class_version
+            o.d.bit();       // default_flag
+            readHandle(o.h); // appid
+            o.d.bl();        // ignore_attachment
+            read3BD(o.d);    // x_axis_dir (binary order)
+            read3BD(o.d);    // ins_pt
+            o.d.bd();        // rect_width
+            o.d.bd();        // rect_height
+            o.d.bd();        // extents_width
+            o.d.bd();        // extents_height
+            const quint16 columnType = o.d.bs();
+            if (columnType) {
+                const quint32 numColumns = o.d.bl();
+                o.d.bd();  // column width
+                o.d.bd();  // gutter
+                const quint8 autoHeight = o.d.bit();
+                o.d.bit(); // flow reversed
+                if (!autoHeight && columnType == 2) {
+                    for (quint32 i = 0; i < numColumns && i < 4096; ++i)
+                        o.d.bd(); // per-column heights
+                }
+            }
+        }
+    }
     if (o.d.failed())
         return false;
     double rotation = 0.0;
@@ -1428,13 +2754,22 @@ bool DwgReader::decodeInsert(Obj& o, EntCommon& e)
     const double rotation = o.d.bd();
     read3BD(o.d); // extrusion (FIELD_3DPOINT)
     const bool hasAttribs = o.d.bit() != 0;
+    quint32 numOwned = 0;
+    if (m_r2004 && hasAttribs)
+        numOwned = o.d.bl(); // R2004a+: the owned attributes, one handle each
     if (o.d.failed())
         return false;
     const quint64 blockHeader = resolveHandle(readHandle(o.h), o.selfHandle);
     if (hasAttribs) {
-        readHandle(o.h); // first attribute
-        readHandle(o.h); // last attribute
-        readHandle(o.h); // seqend
+        if (m_r2004) {
+            for (quint32 i = 0; i < numOwned && i < 65535; ++i)
+                readHandle(o.h);
+            readHandle(o.h); // seqend
+        } else {
+            readHandle(o.h); // first attribute
+            readHandle(o.h); // last attribute
+            readHandle(o.h); // seqend
+        }
     }
     auto entity = std::make_unique<InsertEntity>();
     entity->blockName = m_blockNames.value(blockHeader);
@@ -1481,19 +2816,19 @@ bool DwgReader::decodeAttrib(Obj& o, EntCommon& e, bool isDef)
     const double height = o.d.rd();
     if (!(dataflags & 0x10))
         o.d.rd(); // width factor
-    const QString value = isDef ? QString() : readString(o.d);
+    const QString value = isDef ? QString() : readStringObj(o);
     if (!(dataflags & 0x20))
         o.d.bs(); // generation
     if (!(dataflags & 0x40))
         o.d.bs(); // horizontal alignment
     if (!(dataflags & 0x80))
         o.d.bs(); // vertical alignment
-    const QString tag = readString(o.d);
+    const QString tag = readStringObj(o);
     if (!isDef)
         o.d.bs(); // field length
     o.d.rc();     // flags
     if (isDef) {
-        readString(o.d); // prompt
+        readStringObj(o); // prompt
     }
     readHandle(o.h); // style
     if (o.d.failed())
@@ -1511,6 +2846,74 @@ bool DwgReader::decodeAttrib(Obj& o, EntCommon& e, bool isDef)
                                            decodeTextSymbols(value)),
               e, QStringLiteral("ATTRIB"));
     }
+    return true;
+}
+
+bool DwgReader::decodeSpline(Obj& o, EntCommon& e)
+{
+    // The layout is the same from R13 to R2018: `scenario` (still written),
+    // then from R2013 two fields that *redefine* it (a flag word and the knot
+    // parametrization: 15 = custom knots, i.e. the control points are
+    // present), then the degree, then one of the two point sets.
+    // Measured on the corpus (TEMPLATE COMPLET YVES): scenario 1, splineflags
+    // 0, knotparam 15, degree 3, 10 knots / 6 control points.
+    quint32 scenario = o.d.bl();
+    if (m_r2004) {
+        const quint32 splineFlags = o.d.bl();
+        const quint32 knotParam = o.d.bl();
+        if (splineFlags & 1)
+            scenario = 2;
+        if (knotParam == 15)
+            scenario = 1;
+    }
+    auto sp = std::make_unique<SplineEntity>();
+    sp->degree = int(o.d.bl());
+    if (o.d.failed())
+        return false;
+    if ((scenario & 1) != 0) {
+        const bool rational = o.d.bit() != 0;
+        const bool closed = o.d.bit() != 0;
+        o.d.bit(); // periodic
+        o.d.bd();  // knot tolerance
+        o.d.bd();  // control-point tolerance
+        const quint32 numKnots = o.d.bl();
+        const quint32 numCtrl = o.d.bl();
+        const bool weighted = o.d.bit() != 0;
+        if (o.d.failed() || numKnots > 100000 || numCtrl > 100000)
+            return false;
+        sp->knots.reserve(numKnots);
+        for (quint32 i = 0; i < numKnots; ++i)
+            sp->knots.push_back(o.d.bd());
+        sp->controlPoints.reserve(numCtrl);
+        for (quint32 i = 0; i < numCtrl; ++i) {
+            const P3 p = read3BD(o.d);
+            sp->controlPoints.push_back(Vec2d{p.x, p.y});
+            if (weighted)
+                sp->weights.push_back(o.d.bd());
+        }
+        sp->closed = closed;
+        if (rational && !weighted)
+            sp->weights.assign(numCtrl, 1.0);
+    } else {
+        o.d.bd(); // fit tolerance
+        read3BD(o.d); // start tangent
+        read3BD(o.d); // end tangent
+        const quint32 numFit = o.d.bl();
+        if (o.d.failed() || numFit > 100000)
+            return false;
+        sp->fitPoints.reserve(numFit);
+        for (quint32 i = 0; i < numFit; ++i) {
+            const P3 p = read3BD(o.d);
+            sp->fitPoints.push_back(Vec2d{p.x, p.y});
+        }
+    }
+    if (o.d.failed())
+        return false;
+    if (sp->controlPoints.size() < 2 && sp->fitPoints.size() < 2) {
+        m_b.skip(QStringLiteral("SPLINE_DEGENERATE"));
+        return true;
+    }
+    place(std::move(sp), e, QStringLiteral("SPLINE"));
     return true;
 }
 
@@ -1769,6 +3172,36 @@ bool DwgReader::readBlockHeaderAt(Obj& o, qint64 start, QString& name, P3& base,
 
 bool DwgReader::decodeLayer(Obj& o)
 {
+    if (m_r2004) {
+        // 2010+ table object: own handle, EED list, then the record. The
+        // record's name is the object's first string (in the string stream
+        // from R2007 on), then is_xref_ref, is_xref_resolved, is_xref_dep,
+        // the flag byte and the ACI colour.
+        const Handle self = readHandle(o.d);
+        if (!self.valid() || o.d.failed())
+            return false;
+        skipEedList(o.d);
+        o.selfHandle = self.value;
+        setupStringStream(o);
+        const QString name = o.hasStrings ? readTU(o.s) : readString(o.d);
+        o.d.bit(); // is_xref_ref
+        o.d.bs();  // is_xref_resolved
+        o.d.bit(); // is_xref_dep
+        const quint16 flag0 = o.d.bs();
+        const quint16 aci = o.d.bs();
+        if (o.d.failed() || name.isEmpty() || name.size() > 512)
+            return false;
+        for (const QChar c : name)
+            if (c.unicode() < 0x20)
+                return false;
+        m_layerNames.insert(self.value, name);
+        const bool frozen = (flag0 & 1) != 0;
+        const bool off = (flag0 & 2) != 0;
+        const bool locked = (flag0 & 8) != 0;
+        m_b.doc->ensureLayer(name, NativeBuilder::aciToRgb(aci & 0xFF),
+                             !(frozen || off), locked);
+        return true;
+    }
     // A table object: bitsize, own handle, EED, then the record. The EED prefix
     // has an ambiguous length (see skipEed), so four alignments are tried and
     // the one that closes exactly on the handle stream is kept.
@@ -1825,6 +3258,64 @@ bool DwgReader::decodeTableNameOnly(Obj& o)
 
 bool DwgReader::decodeBlockHeader(Obj& o)
 {
+    if (m_r2004) {
+        // 2010+ BLOCK_HEADER: the name is the object's first string, then the
+        // xref bits and the base point. Two flag widths are found in the wild
+        // (R2000 wrote an extra `xref_loaded` bit); the base point keeps the
+        // reading that lands on a plausible coordinate, so a wrong guess
+        // cannot name a block with garbage.
+        const Handle self = readHandle(o.d);
+        if (!self.valid() || o.d.failed())
+            return false;
+        skipEedList(o.d);
+        o.selfHandle = self.value;
+        setupStringStream(o);
+        const QString name = o.hasStrings ? readTU(o.s) : readString(o.d);
+        if (name.isEmpty() || name.size() > 512)
+            return false;
+        for (const QChar c : name)
+            if (c.unicode() < 0x20)
+                return false;
+        const qint64 flagStart = o.d.pos();
+        const auto plausible = [](const P3& p) {
+            const auto ok = [](double v) {
+                return std::isfinite(v) && std::abs(v) < 1e9;
+            };
+            return ok(p.x) && ok(p.y) && ok(p.z);
+        };
+        P3 basePt;
+        bool found = false;
+        for (const int extraBits : {8, 0}) { // with / without xref_loaded
+            Bits d = o.d;
+            d.seek(flagStart);
+            d.bit(); // is_xref_ref
+            d.bs();  // is_xref_resolved
+            d.bit(); // is_xref_dep
+            d.bit(); // anonymous
+            d.bit(); // hasattrs
+            d.bit(); // blkisxref
+            d.bit(); // xrefoverlaid
+            if (extraBits)
+                d.bit(); // xref_loaded (R2000 only)
+            const P3 p = read3BD(d);
+            if (d.failed() || !plausible(p))
+                continue;
+            basePt = p;
+            found = true;
+            break;
+        }
+        if (!found)
+            return false;
+        m_blockNames.insert(self.value, name);
+        if (name.compare(QStringLiteral("*Model_Space"), Qt::CaseInsensitive) == 0)
+            m_modelSpaceHeader = self.value;
+        else if (name.compare(QStringLiteral("*Paper_Space"), Qt::CaseInsensitive) == 0)
+            m_paperSpaceHeader = self.value;
+        if (name.startsWith(QLatin1Char('*')))
+            return true; // model/paper space and anonymous blocks need no def
+        m_b.doc->createBlock(name, Vec2d{basePt.x, basePt.y});
+        return true;
+    }
     const quint32 bitsize = o.d.rl();
     const Handle self = readHandle(o.d);
     skipEed(o.d);
@@ -1873,17 +3364,25 @@ bool DwgReader::decodeEntityAuto(Obj& o, EntCommon& e, EntDecoder fn)
     const Obj pristine = o;
     qint64 bestCand = -1;
     qint64 bestSlack = 0;
+    QString trace;
     for (const qint64 cand : e.dataStarts) {
         Obj probe = pristine;
         EntCommon common = e;
-        if (!openEntityAt(probe, common, cand))
+        if (!openEntityAt(probe, common, cand)) {
+            trace += QStringLiteral(" cand=%1 open:%2").arg(cand).arg(m_openReason);
             continue;
+        }
         m_b.dry = true;
         const bool okDry = (this->*fn)(probe, common);
         m_b.dry = false;
-        if (!okDry || probe.d.failed())
+        if (!okDry || probe.d.failed()) {
+            trace += QStringLiteral(" cand=%1 dry:%2/%3")
+                         .arg(cand)
+                         .arg(probe.d.pos())
+                         .arg(probe.d.end());
             continue;
-        const qint64 slack = probe.d.pos() - probe.handleStart;
+        }
+        const qint64 slack = probe.d.pos() - probe.d.end();
         if (slack < -8 || slack > 8)
             continue;
         if (bestCand < 0 || std::abs(slack) < std::abs(bestSlack)) {
@@ -1891,8 +3390,18 @@ bool DwgReader::decodeEntityAuto(Obj& o, EntCommon& e, EntDecoder fn)
             bestSlack = slack;
         }
     }
-    if (bestCand < 0)
+    if (bestCand < 0) {
+        if (m_trace) {
+            fprintf(stderr,
+                    "FAIL type=%s size=%u dataStart=%lld dataEnd=%lld "
+                    "handleStart=%lld bit=%d |%s\n",
+                    typeName(o.type).toUtf8().constData(), o.size,
+                    (long long)o.dataStart, (long long)o.dataEnd,
+                    (long long)o.handleStart, o.type,
+                    trace.toUtf8().constData());
+        }
         return false;
+    }
     Obj real = pristine;
     EntCommon committed = e;
     if (!openEntityAt(real, committed, bestCand))
@@ -1958,6 +3467,32 @@ void DwgReader::decodeObjects()
         const QString name = typeName(o.type);
         EntCommon e;
         bool ok = true;
+        if (m_r2004 && isEntityType(o.type)) {
+            // Block policy of palier P2 (docs/DWG_NATIF.md §5, "Blocs"): a
+            // block-owned entity is COUNTED by type and NOT instantiated. The
+            // corpus carries 8,4-8,7 M block entities on the two 500 Mo
+            // drawings; materialising them would cost gigabytes without ever
+            // being drawn. Paper space is counted apart. The reading tells
+            // which case it is without decoding any geometry.
+            Obj probe = o;
+            EntCommon pe;
+            if (entityPrologue(probe, pe) && !pe.dataStarts.isEmpty() &&
+                openEntityAt(probe, pe, pe.dataStarts.first())) {
+                // Model space (entmode 2) and paper space (entmode 1) are both
+                // drawing content; only an entity that names a block header
+                // (entmode 0) is block content, and that is what the policy
+                // leaves unexpanded.
+                const bool drawingContent =
+                    pe.entmode != 0 ||
+                    (pe.entmode == 0 && pe.owner == m_modelSpaceHeader) ||
+                    (pe.entmode == 0 && pe.owner == m_paperSpaceHeader);
+                if (!drawingContent) {
+                    ++m_blockOwned;
+                    ++m_blockOwnedTypes[name];
+                    continue;
+                }
+            }
+        }
         switch (o.type) {
         case T_LAYER: case T_STYLE: case T_LTYPE: case T_BLOCK_HEADER:
             continue; // done in pass 1
@@ -1975,6 +3510,9 @@ void DwgReader::decodeObjects()
             break;
         case T_ELLIPSE:
             ok = entityPrologue(o, e) && decodeEntityAuto(o, e, &DwgReader::decodeEllipse);
+            break;
+        case T_SPLINE:
+            ok = entityPrologue(o, e) && decodeEntityAuto(o, e, &DwgReader::decodeSpline);
             break;
         case T_LWPOLYLINE:
             ok = entityPrologue(o, e) && decodeEntityAuto(o, e, &DwgReader::decodeLwPolyline);
@@ -2050,23 +3588,68 @@ void DwgReader::decodeObjects()
 DwgNativeResult DwgReader::run()
 {
     DwgNativeResult result;
+    m_trace = qEnvironmentVariableIsSet("VIKICAD_DWG_TRACE");
     const QString version = dwgNativeVersion(m_path);
     if (version.isEmpty()) {
         result.error = QStringLiteral("not a DWG file (no ACnnnn signature)");
         return result;
     }
-    if (version != QLatin1String("AC1015")) {
+    // Palier P2 covers the sectioned container with the 2010+ object header:
+    // R2010 (AC1024), R2013 (AC1027) and R2018 (AC1032) — the whole corpus.
+    // R2004 (AC1018) and R2007 (AC1021-AC1023) share the container but not the
+    // object header (no handle-stream size, no BOT type, codepage strings) and
+    // have no test file here: they are refused by name rather than read on a
+    // guess (docs/DWG_NATIF.md §5, P2).
+    static const char* const kSupported[] = {"AC1024", "AC1027", "AC1032"};
+    const bool r2004 = std::any_of(
+        std::begin(kSupported), std::end(kSupported),
+        [&version](const char* v) { return version == QLatin1String(v); });
+    if (!r2004 && version != QLatin1String("AC1015")) {
         result.unsupported = true;
-        result.error = QStringLiteral(
-                           "the native reader covers R2000 (AC1015) only; this "
-                           "file is %1")
-                           .arg(version);
+        if (version.startsWith(QLatin1String("AC1018")) ||
+            (version >= QLatin1String("AC1021") &&
+             version <= QLatin1String("AC1023"))) {
+            result.error = QStringLiteral(
+                               "%1 uses the sectioned container with the R2004/"
+                               "R2007 object header, which the native reader "
+                               "does not decode (no test file in the corpus: "
+                               "docs/DWG_NATIF.md §5) — the converter chain "
+                               "handles it")
+                               .arg(version);
+        } else {
+            result.error = QStringLiteral(
+                               "the native reader covers R2000 (AC1015) and "
+                               "R2010-R2018 (AC1024/AC1027/AC1032); this file "
+                               "is %1")
+                               .arg(version);
+        }
         return result;
     }
+    m_r2004 = r2004;
+    m_version = version;
+    m_strings = r2004;   // R2007+: strings in a separate UTF-16 stream
+    m_is2018 = version == QLatin1String("AC1032");
+    m_hasDsData = r2004; // R2013+: has_ds_data bit in the common entity data
     if (!load()) {
-        result.error = m_notes.join(QStringLiteral("; "));
+        if (m_namedRefusal) {
+            // A corrupt page or a container this reader does not know: the
+            // verdict is stated here, it is not handed to the fallback chain.
+            result.error = m_refusal;
+            result.detail = m_containerNotes.join(QLatin1Char('\n'));
+            if (m_trace)
+                fprintf(stderr, "native DWG refusal: %s\n",
+                        result.error.toUtf8().constData());
+            return result;
+        }
+        result.error = m_containerFailure.isEmpty()
+                           ? m_notes.join(QStringLiteral("; "))
+                           : m_containerFailure;
         result.detail = m_notes.join(QLatin1Char('\n'));
         result.unsupported = m_tooLarge;
+        if (m_trace)
+            fprintf(stderr, "native DWG load failure: %s\n%s\n",
+                    result.error.toUtf8().constData(),
+                    result.detail.toUtf8().constData());
         return result;
     }
     if (!parseHeader()) {
@@ -2086,6 +3669,7 @@ DwgNativeResult DwgReader::run()
         return result;
     }
     decodeObjects();
+    noteModelSpace();
 
     // Model units: the corpus is millimetres, and the DXF path defaults to mm
     // ($INSUNITS = 4). $INSUNITS itself is not decoded yet (see the header note).
@@ -2099,24 +3683,51 @@ DwgNativeResult DwgReader::run()
     result.skippedCounts = m_b.skippedCounts;
     result.document = std::move(m_b.doc);
     QStringList messages;
-    messages << QStringLiteral("native R2000 reader: %1 objects in the map, %2 "
-                               "entities placed, %3 typed out, %4 objects "
-                               "without geometry, %5 block entities, %6 "
+    messages << QStringLiteral("native %1 reader: %2 objects in the map, %3 "
+                               "entities placed, %4 typed out, %5 objects "
+                               "without geometry, %6 block entities, %7 "
                                "paper-space entities")
+                    .arg(m_r2004 ? QStringLiteral("R2004-container")
+                                 : QStringLiteral("R2000"))
                     .arg(m_objMap.size())
                     .arg(m_b.imported)
                     .arg(m_b.skipped)
                     .arg(m_b.ignoredObjects)
                     .arg(m_b.blockEntities)
                     .arg(m_b.paperSpaceEntities);
+    if (m_r2004 && m_blockOwned > 0) {
+        // The block policy, stated with its numbers: what was left unexpanded
+        // and in which types, so "0 block entity drawn" is never silent.
+        QStringList top;
+        QList<QPair<int, QString>> sorted;
+        for (auto it = m_blockOwnedTypes.constBegin();
+             it != m_blockOwnedTypes.constEnd(); ++it)
+            sorted.append({-it.value(), it.key()});
+        std::sort(sorted.begin(), sorted.end());
+        for (int i = 0; i < sorted.size() && i < 12; ++i)
+            top << QStringLiteral("%1 %2").arg(-sorted[i].first).arg(sorted[i].second);
+        messages << QStringLiteral("%1 block-owned entities counted, not "
+                                   "instantiated (policy of palier P2; top "
+                                   "types: %2)")
+                        .arg(m_blockOwned)
+                        .arg(top.join(QStringLiteral(", ")));
+    }
     if (m_b.decodeErrors > 0)
         messages << QStringLiteral("%1 objects could not be decoded")
                         .arg(m_b.decodeErrors);
-    if (!m_b.skippedTypes.isEmpty())
+    if (!m_b.skippedTypes.isEmpty()) {
+        // With their counts: "types left out" is a verdict, so it carries the
+        // population that made it (a type named once is not a defect, a type
+        // named 3 000 times is).
+        QStringList named;
+        for (const QString& t : m_b.skippedTypes)
+            named << QStringLiteral("%1 %2").arg(m_b.skippedCounts.value(t)).arg(t);
         messages << QStringLiteral("types left out (named, counted): %1")
-                        .arg(m_b.skippedTypes.join(QStringLiteral(", ")));
+                        .arg(named.join(QStringLiteral(", ")));
+    }
     messages << QStringLiteral("$INSUNITS is not decoded yet: geometry taken in "
                                "drawing units, document declared in mm");
+    messages << m_containerNotes;
     if (!m_notes.isEmpty())
         messages << m_notes.mid(0, 8);
     result.detail = messages.join(QLatin1Char('\n'));
@@ -2149,7 +3760,11 @@ QString dwgNativeVersion(const QString& path)
 
 bool dwgNativeHandles(const QString& path)
 {
-    return dwgNativeVersion(path) == QLatin1String("AC1015");
+    const QString version = dwgNativeVersion(path);
+    return version == QLatin1String("AC1015") ||
+           version == QLatin1String("AC1024") ||
+           version == QLatin1String("AC1027") ||
+           version == QLatin1String("AC1032");
 }
 
 DwgNativeResult importDwgNative(const QString& path)
