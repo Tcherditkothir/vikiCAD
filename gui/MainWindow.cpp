@@ -1984,6 +1984,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         if (!m_openWarnings.isEmpty())
             reply[QStringLiteral("warnings")] =
                 QJsonArray::fromStringList(m_openWarnings);
+        // A DXF/DWG open publishes the same facts as the CLI reply (generation,
+        // reader, entities, wall time, summary line): the window's headless
+        // face answers what its command bar says.
+        if (!m_lastDxfOpen.isEmpty())
+            reply[QStringLiteral("import")] = m_lastDxfOpen;
         return reply;
     }
     if (method == QLatin1String("drop")) {
@@ -4237,6 +4242,7 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
 {
     m_openWarnings.clear();
     m_lastOpenError.clear();
+    m_lastDxfOpen = QJsonObject();
     // t_f8cdf536 — WHICH TAB the document lands in. NewTab (File > Open, the
     // IPC verbs, the imports) keeps the document that is open; ReplaceActive is
     // the drop gesture's delivered contract.
@@ -4291,19 +4297,27 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
         DxfImportResult r = ends(".dwg") ? importDwg(path) : importDxf(path);
         if (!r.ok)
             return reportError(r.error, r.detail);
+        const qint64 entityCount = r.document ? r.document->entityCount() : 0;
         handOff(std::move(r.document));
         markNeverSaved();
-        QString msg = QStringLiteral("Imported %1 entities from %2")
-                          .arg(r.imported)
-                          .arg(path);
-        if (r.imported == 0)
-            msg = QStringLiteral("⚠ %1 opened but 0 entities imported (%2 "
-                                 "skipped)").arg(path).arg(r.skipped);
-        else if (r.skipped > 0)
-            msg += QStringLiteral(" (%1 skipped: %2)")
-                       .arg(r.skipped)
-                       .arg(r.skippedTypes.join(QStringLiteral(", ")));
-        m_commandBar->appendHistory(msg);
+        // One sentence for every channel (core/io/DxfImporter.cpp): counters,
+        // the reader that produced them and the types left out by name.
+        const QString summary = dxfImportSummary(r, path);
+        m_commandBar->appendHistory(summary);
+        // ...and the same facts on the IPC reply, so `connect open` answers
+        // what the command bar says instead of forcing a caller to re-import
+        // through the CLI to learn which reader ran.
+        m_lastDxfOpen = QJsonObject{
+            {QStringLiteral("dispatch"), ends(".dwg") ? QStringLiteral("dwg")
+                                                      : QStringLiteral("dxf")},
+            {QStringLiteral("entityCount"), entityCount},
+            {QStringLiteral("imported"), r.imported},
+            {QStringLiteral("skipped"), r.skipped},
+            {QStringLiteral("dwgVersion"), r.dwgVersion},
+            {QStringLiteral("reader"), r.reader},
+            {QStringLiteral("elapsedMs"), double(r.elapsedMs)},
+            {QStringLiteral("message"), summary},
+        };
         return true;
     }
 #endif
@@ -4875,12 +4889,9 @@ void MainWindow::importDxfFile()
     markNeverSaved();
     // t_1e902acf — a direct menu import is a real open too.
     recordRecentOpen(path);
-    QString msg = QStringLiteral("Imported %1 entities from %2").arg(r.imported).arg(path);
-    if (r.skipped > 0)
-        msg += QStringLiteral(" (%1 skipped: %2)")
-                   .arg(r.skipped)
-                   .arg(r.skippedTypes.join(QStringLiteral(", ")));
-    m_commandBar->appendHistory(msg);
+    // Same sentence as File > Open and the CLI: the reader is named, never
+    // inferred.
+    m_commandBar->appendHistory(dxfImportSummary(r, path));
 #endif
 }
 

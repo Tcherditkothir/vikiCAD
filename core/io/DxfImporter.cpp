@@ -3,7 +3,9 @@
 #include <algorithm>
 
 #include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QProcess>
 #include <QStandardPaths>
@@ -16,6 +18,7 @@
 #include <QJsonDocument>
 
 #include "DwgNativeReader.h"
+#include "DwgRoute.h"
 #include "doc/Annotations.h"
 #include "doc/Block.h"
 #include "doc/StickyNote.h"
@@ -840,21 +843,13 @@ QString dwgFormatLabel(const QString& path)
     if (head.size() != 6 || !head.startsWith("AC"))
         return QString();
     const QString code = QString::fromLatin1(head);
-    static const QHash<QString, QString> generations{
-        {QStringLiteral("AC1009"), QStringLiteral("R11/R12")},
-        {QStringLiteral("AC1012"), QStringLiteral("R13")},
-        {QStringLiteral("AC1014"), QStringLiteral("R14")},
-        {QStringLiteral("AC1015"), QStringLiteral("2000")},
-        {QStringLiteral("AC1018"), QStringLiteral("2004")},
-        {QStringLiteral("AC1021"), QStringLiteral("2007")},
-        {QStringLiteral("AC1024"), QStringLiteral("2010")},
-        {QStringLiteral("AC1027"), QStringLiteral("2013")},
-        {QStringLiteral("AC1032"), QStringLiteral("2018")},
-    };
-    const auto it = generations.constFind(code);
-    if (it == generations.constEnd())
+    // The generation table lives in DwgRoute.cpp, with the routing decision
+    // that reads it. A second copy here is how "AC1027 (2013)" in a refusal
+    // and "AC1027" in a route drift apart.
+    const QString generation = dwgGenerationLabel(code);
+    if (generation.isEmpty())
         return code;
-    return QStringLiteral("%1 (%2)").arg(code, it.value());
+    return QStringLiteral("%1 (%2)").arg(code, generation);
 }
 
 QString dwgCauseLine(const QString& rawLog)
@@ -888,24 +883,42 @@ QString dwgCauseLine(const QString& rawLog)
     return cause;
 }
 
-QString dwgUnreadableMessage(const QString& formatLabel, const QString& cause)
+QString dwgUnreadableMessage(const QString& formatLabel, const QString& cause,
+                             const QString& sourcePath)
 {
     const QString format =
         formatLabel.isEmpty() ? QStringLiteral("This DWG")
                               : QStringLiteral("This %1 DWG").arg(formatLabel);
     const QString why =
-        cause.isEmpty() ? QStringLiteral("no cause was reported by the converter")
+        cause.isEmpty() ? QStringLiteral("no cause was reported by the reader")
                         : cause;
-    // Remedy order is the project's decision (2026-12-07): a newer LibreDWG is
-    // the temporary fix for the formats 0.13.3 mangles; a DXF re-export is the
-    // fallback when the drawing itself is damaged. See docs/DWG.md.
+    // A DXF re-export is the remedy that always works (vikiCAD reads DXF
+    // natively); a newer LibreDWG is the second one, because it is what makes
+    // the converter chain read more 2004+ drawings. When a DXF of the same
+    // drawing already sits next to the DWG, the first remedy is already done:
+    // name it instead of describing it. (The 2026-12-07 corpus had 896 DXF and
+    // none sharing a DWG's name — measured 0/896 — so this is a real find when
+    // it triggers, not noise.)
+    QString neighbour;
+    if (!sourcePath.isEmpty()) {
+        const QFileInfo info(sourcePath);
+        const QString dxf =
+            info.dir().filePath(info.completeBaseName() + QStringLiteral(".dxf"));
+        if (QFileInfo::exists(dxf)) {
+            neighbour =
+                QStringLiteral(" A DXF of this drawing already exists next to "
+                               "it — open that one: %1.")
+                    .arg(dxf);
+        }
+    }
     return QStringLiteral(
-               "%1 is not readable by %2: %3. "
-               "Install a newer LibreDWG (dwg2dxf 0.13.3 is the current one; "
-               "several 2004+ drawings need a more recent build), or re-export "
-               "the drawing as DXF from AutoCAD (File > Save As > DXF) and open "
-               "that — vikiCAD reads DXF natively. See docs/DWG.md.")
-        .arg(format, dwgConverterProduct(), why);
+               "%1 is not readable by vikiCAD: %2. "
+               "Remedy, in order: (1) re-export the drawing as DXF from "
+               "AutoCAD (File > Save As > DXF) and open that — vikiCAD reads "
+               "DXF natively; (2) install a newer LibreDWG, whose dwg2dxf "
+               "converter reads more 2004+ drawings than %3 does.%4 "
+               "See docs/DWG_NATIF.md.")
+        .arg(format, why, dwgConverterProduct(), neighbour);
 }
 
 namespace {
@@ -913,10 +926,10 @@ namespace {
 // The one DWG refusal every channel reports (CLI `import`/`open`, File > Open):
 // the raw converter log never becomes the message, it becomes `detail`.
 DxfImportResult dwgRefusal(const QString& formatLabel, const QString& cause,
-                           const QString& detail)
+                           const QString& detail, const QString& sourcePath)
 {
     DxfImportResult result;
-    result.error = dwgUnreadableMessage(formatLabel, cause);
+    result.error = dwgUnreadableMessage(formatLabel, cause, sourcePath);
     result.detail = cappedDetail(detail);
     return result;
 }
@@ -932,7 +945,7 @@ DxfImportResult importDwgViaLibredwg(const QString& path,
         return dwgRefusal(formatLabel,
                           QStringLiteral("the dwg2dxf fallback converter "
                                          "(GNU LibreDWG) is not installed"),
-                          reason);
+                          reason, path);
 
     QTemporaryDir tmp;
     const QString dxfPath = tmp.filePath(QStringLiteral("converted.dxf"));
@@ -945,13 +958,13 @@ DxfImportResult importDwgViaLibredwg(const QString& path,
     const QString log = QString::fromLocal8Bit(proc.readAllStandardError());
     if (!finished || proc.exitCode() != 0) {
         return dwgRefusal(formatLabel, dwgCauseLine(log),
-                          log + QLatin1Char('\n') + reason);
+                          log + QLatin1Char('\n') + reason, path);
     }
     if (!QFile::exists(dxfPath))
         return dwgRefusal(formatLabel,
                           QStringLiteral("dwg2dxf reported success but wrote no "
                                          "DXF"),
-                          reason);
+                          reason, path);
 
     // No "final EOF marker" test here, on purpose: dwg2dxf 0.13.3 does not write
     // one at all on some files. Measured 2026-12-07 on `papineau -marie-anne.dwg`
@@ -970,9 +983,11 @@ DxfImportResult importDwgViaLibredwg(const QString& path,
             formatLabel,
             QStringLiteral("the DXF LibreDWG converted from it could not be "
                            "parsed"),
-            log + QLatin1Char('\n') + converted.error);
+            log + QLatin1Char('\n') + converted.error, path);
         return result;
     }
+    converted.reader = QStringLiteral("dwg2dxf");
+    converted.dwgVersion = formatLabel;
     converted.skippedTypes.append(QStringLiteral("via-dwg2dxf"));
     return converted;
 }
@@ -981,18 +996,35 @@ DxfImportResult importDwgViaLibredwg(const QString& path,
 
 DxfImportResult importDwg(const QString& path)
 {
-    const QString formatLabel = dwgFormatLabel(path);
-    // P1 of the native reader (docs/DWG_NATIF.md): R2000 is decoded in-tree,
-    // with no converter process. Anything else falls through to the historic
-    // chain — libdxfrw first, then LibreDWG's dwg2dxf. A native failure on an
-    // R2000 is never fatal either: the fallbacks stay the safety net, and the
-    // native diagnosis is kept in the detail.
+    QElapsedTimer timer;
+    timer.start();
+    // THE decision (core/io/DwgRoute.h), read from the six-byte signature once
+    // and reused by every channel: the CLI verbs, the GUI's File > Open and —
+    // through `vikicad-cli dwg-route` — the Obsidian plugin. No channel keeps
+    // its own copy of the version table (docs/LESSONS.md).
+    const DwgRoute route = dwgRoute(path);
+    const QString formatLabel = route.label();
+
+    if (route.reader == DwgReaderKind::Refused) {
+        DxfImportResult result;
+        result.error = QStringLiteral("%1 is not a drawing vikiCAD can read: "
+                                      "%2. %3")
+                           .arg(QFileInfo(path).fileName(), route.reason,
+                                route.remedy);
+        result.detail = dwgRouteLine(route);
+        result.elapsedMs = timer.elapsed();
+        return result;
+    }
+
     QString nativeDiagnosis;
-    if (dwgNativeHandles(path)) {
+    if (route.isNative()) {
         DwgNativeResult native = importDwgNative(path);
         if (native.ok) {
             DxfImportResult result;
             result.ok = true;
+            result.reader = QStringLiteral("native");
+            result.dwgVersion = formatLabel;
+            result.elapsedMs = native.elapsedMs;
             result.detail = native.detail;
             result.imported = native.imported;
             result.skipped = native.skipped;
@@ -1002,9 +1034,20 @@ DxfImportResult importDwg(const QString& path)
             result.document = std::move(native.document);
             return result;
         }
+        if (native.fatal) {
+            // Past the reader's memory budget: the converter chain would cost
+            // more, not less (10 Go measured on the two 520 Mo drawings), so
+            // the refusal is final instead of being retried on another reader.
+            DxfImportResult result =
+                dwgRefusal(formatLabel, native.error, native.detail, path);
+            result.elapsedMs = timer.elapsed();
+            return result;
+        }
+        // Any other native failure keeps the historic chain as the safety net;
+        // its diagnosis is preserved in the detail, never swallowed.
         nativeDiagnosis =
-            QStringLiteral("the native R2000 reader could not read it (%1)\n%2")
-                .arg(native.error, native.detail);
+            QStringLiteral("%1: the native reader could not read it (%2)\n%3")
+                .arg(dwgRouteLine(route), native.error, native.detail);
     }
 
     DxfImportResult result;
@@ -1012,6 +1055,8 @@ DxfImportResult importDwg(const QString& path)
     dwgR reader(path.toUtf8().constData());
     if (reader.read(&builder, /*ext=*/true)) {
         result = finish(builder);
+        result.reader = QStringLiteral("libdxfrw");
+        result.dwgVersion = formatLabel;
     } else {
         const QString reason =
             QStringLiteral("libdxfrw cannot read this DWG (2018+ format or "
@@ -1021,7 +1066,79 @@ DxfImportResult importDwg(const QString& path)
     }
     if (!nativeDiagnosis.isEmpty())
         result.detail = nativeDiagnosis + result.detail;
+    result.elapsedMs = timer.elapsed();
+
+    // The silence this work exists to remove: a DWG that answers `ok` with an
+    // empty document. A blank drawing is possible, but it must SAY so — and a
+    // drawing whose objects were all left out is a refusal with the types
+    // named, never a success with 0 entities.
+    if (result.ok && result.imported == 0) {
+        if (result.skipped > 0) {
+            const QString types =
+                result.skippedTypes.isEmpty()
+                    ? QStringLiteral("unnamed types")
+                    : result.skippedTypes.join(QStringLiteral(", "));
+            DxfImportResult refusal = dwgRefusal(
+                formatLabel,
+                QStringLiteral("it decoded %1 object(s) and mapped none of "
+                               "them (types: %2)")
+                    .arg(result.skipped)
+                    .arg(types),
+                result.detail, path);
+            refusal.skipped = result.skipped;
+            refusal.skippedTypes = result.skippedTypes;
+            refusal.reader = result.reader;
+            refusal.dwgVersion = result.dwgVersion;
+            refusal.elapsedMs = result.elapsedMs;
+            return refusal;
+        }
+        result.detail = QStringLiteral("the drawing decoded to no entity at "
+                                       "all: it is empty (no object carried "
+                                       "geometry)\n") +
+                        result.detail;
+    }
     return result;
+}
+
+QString dxfImportSummary(const DxfImportResult& result, const QString& path)
+{
+    // One sentence, three shapes: a plain DXF, a DWG read in-tree, a DWG read
+    // by the converter chain. The reader is named on every DWG success so
+    // "which path produced these numbers" is never inferred from a guess.
+    QString msg = QStringLiteral("Imported %1 entities from %2")
+                      .arg(result.imported)
+                      .arg(path);
+    if (!result.dwgVersion.isEmpty()) {
+        if (result.reader == QLatin1String("native")) {
+            msg += QStringLiteral(" — %1 read by the native reader")
+                       .arg(result.dwgVersion);
+        } else if (!result.reader.isEmpty()) {
+            msg += QStringLiteral(" — %1 read by the %2 chain")
+                       .arg(result.dwgVersion, result.reader);
+        } else {
+            msg += QStringLiteral(" — %1").arg(result.dwgVersion);
+        }
+    }
+    if (result.elapsedMs > 0)
+        msg += QStringLiteral(" in %1 s").arg(result.elapsedMs / 1000.0, 0, 'f', 2);
+    if (result.imported == 0 && result.skipped == 0) {
+        // A legitimately empty drawing still speaks: silence here is the defect
+        // the DWG work removes.
+        msg += QStringLiteral(" — the drawing is empty (0 object carried "
+                              "geometry)");
+    } else if (result.imported == 0) {
+        msg += QStringLiteral(" — ⚠ none mapped: %1 object(s) of types the "
+                              "reader does not map (%2)")
+                   .arg(result.skipped)
+                   .arg(result.skippedTypes.join(QStringLiteral(", ")));
+    } else if (result.skipped > 0) {
+        msg += QStringLiteral(", %1 object(s) left out by name (%2)")
+                   .arg(result.skipped)
+                   .arg(result.skippedTypes.join(QStringLiteral(", ")));
+    }
+    if (result.skippedTypes.contains(QStringLiteral("via-dwg2dxf")))
+        msg += QStringLiteral(" [converted by LibreDWG's dwg2dxf]");
+    return msg;
 }
 
 } // namespace viki

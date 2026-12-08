@@ -11,6 +11,8 @@
 #include "doc/Annotations.h"
 #include "doc/Entities.h"
 #include "doc/EntitiesEx.h"
+#include "io/DwgNativeReader.h"
+#include "io/DwgRoute.h"
 #include "io/DxfImporter.h"
 
 using namespace viki;
@@ -637,12 +639,92 @@ TEST_CASE("DWG refusal: the generation is read from the file signature", "[dxf][
     CHECK(dwgFormatLabel(path) == QStringLiteral("AC1027 (2013)"));
     CHECK(dwgFormatLabel(dir.filePath(QStringLiteral("absent.dwg"))).isEmpty());
 
-    // The remedy order is the project's decision: a newer LibreDWG first, the
-    // AutoCAD DXF re-export second.
+    // The remedy order is the project's decision (DWG-C4, 2026-12-08): with the
+    // native reader first, a DXF re-export is the remedy that always works and
+    // comes first; a newer LibreDWG is the second one, because it only widens
+    // what the converter chain takes.
     const QString msg = dwgUnreadableMessage(QStringLiteral("AC1032 (2018)"),
                                              QStringLiteral("CRC mismatch"));
     CHECK(msg.contains(QStringLiteral("AC1032 (2018)")));
     CHECK(msg.contains(QStringLiteral("CRC mismatch")));
-    CHECK(msg.indexOf(QStringLiteral("newer LibreDWG")) <
-          msg.indexOf(QStringLiteral("re-export")));
+    CHECK(msg.indexOf(QStringLiteral("re-export")) <
+          msg.indexOf(QStringLiteral("newer LibreDWG")));
+    // The LibreDWG version stays readable: a refusal is re-judged after an
+    // upgrade, so the message has to say which build refused.
+    CHECK(msg.contains(QStringLiteral("LibreDWG ")));
+
+    // A DXF of the same drawing next to the DWG is the first remedy already
+    // done: the message names it instead of describing it.
+    const QString sibling = dir.filePath(QStringLiteral("sig.dxf"));
+    {
+        QFile f(sibling);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write("0\nEOF\n");
+    }
+    const QString withSibling = dwgUnreadableMessage(
+        QStringLiteral("AC1032 (2018)"), QStringLiteral("CRC mismatch"), path);
+    CHECK(withSibling.contains(sibling));
+}
+
+TEST_CASE("DWG route: one decision, read from the signature", "[dwg][route]")
+{
+    QTemporaryDir dir;
+    auto routeOf = [&dir](const char* signature) {
+        const QString path =
+            dir.filePath(QStringLiteral("%1.dwg").arg(QString::fromLatin1(signature)));
+        QFile f(path);
+        if (!f.open(QIODevice::WriteOnly))
+            return DwgRoute{};
+        f.write(signature);
+        f.write(" rest of the file");
+        f.close(); // QFile buffers: the route must read a CLOSED file
+        return dwgRoute(path);
+    };
+
+    // The generations the in-tree reader decodes.
+    for (const char* sig : {"AC1015", "AC1021", "AC1023", "AC1024", "AC1027",
+                            "AC1032"}) {
+        const DwgRoute r = routeOf(sig);
+        INFO(sig);
+        CHECK(r.isNative());
+        CHECK(r.signature == QLatin1String(sig));
+        CHECK_FALSE(r.generation.isEmpty());
+        CHECK(dwgNativeHandles(
+            dir.filePath(QStringLiteral("%1.dwg").arg(QString::fromLatin1(sig)))));
+    }
+
+    // AC1018 shares the container but not the object header: the converter
+    // chain takes it, and the reason says why the native reader declines.
+    const DwgRoute ac1018 = routeOf("AC1018");
+    CHECK(ac1018.isConverter());
+    CHECK(ac1018.reason.contains(QStringLiteral("AC1018")));
+    CHECK(ac1018.label() == QStringLiteral("AC1018 (2004)"));
+
+    // Older generations go down the chain too.
+    CHECK(routeOf("AC1014").isConverter());
+    CHECK(routeOf("AC1009").isConverter());
+
+    // Not a DWG at all: refused with a remedy, and never routed to a reader.
+    const QString notDwg = dir.filePath(QStringLiteral("not.dwg"));
+    {
+        QFile f(notDwg);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write("0\nSECTION\n");
+    }
+    const DwgRoute refused = dwgRoute(notDwg);
+    CHECK_FALSE(refused.isNative());
+    CHECK_FALSE(refused.isConverter());
+    CHECK_FALSE(refused.remedy.isEmpty());
+    CHECK(dwgReaderName(refused.reader) == QStringLiteral("refused"));
+    CHECK(dwgFormatLabel(notDwg).isEmpty());
+
+    // The JSON surface the CLI (`dwg-route`) and the plugin read.
+    const QJsonObject json = dwgRouteJson(routeOf("AC1027"));
+    CHECK(json.value(QStringLiteral("reader")).toString() ==
+          QStringLiteral("native"));
+    CHECK(json.value(QStringLiteral("label")).toString() ==
+          QStringLiteral("AC1027 (2013)"));
+    CHECK(json.value(QStringLiteral("native")).toBool());
+    CHECK(dwgRouteLine(routeOf("AC1027"))
+              .contains(QStringLiteral("native reader")));
 }

@@ -430,3 +430,103 @@ TEST_CASE("the import report answers unknownObjects after a save and a reload",
     REQUIRE_FALSE(queryjson::describeJson(native).contains(
         QStringLiteral("unknownObjects")));
 }
+
+// ---------------------------------------------------------------------------
+// DWG-C4 — integration: the published account (version, reader, time), the
+// memory ceiling that refuses instead of freezing, and the summary line every
+// channel shows.
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the DWG import publishes its generation, reader and wall time",
+          "[dwg][native][c4]")
+{
+    const QString path = goldenDwg("native-mini.dwg");
+    REQUIRE(QFile::exists(path));
+    const DxfImportResult r = importDwg(path);
+    REQUIRE(r.ok);
+    // The route's answer travels with the result: a success names what read it.
+    REQUIRE(r.reader == QLatin1String("native"));
+    REQUIRE(r.dwgVersion == QLatin1String("AC1015 (2000)"));
+    REQUIRE(r.elapsedMs >= 0);
+    // The report carries the time too, so a corpus table is rebuilt from the
+    // product and not from a `time` wrapper.
+    REQUIRE(r.importReport.contains(QStringLiteral("elapsedMs")));
+    REQUIRE(r.importReport.value(QStringLiteral("format")).toString() ==
+            QLatin1String("AC1015"));
+    REQUIRE(r.detail.contains(QStringLiteral("AC1015 (2000): native R2000 reader")));
+    REQUIRE(r.detail.contains(QStringLiteral("read in ")));
+
+    // ONE summary line for the CLI, the GUI and (through the CLI) the plugin.
+    const QString summary = dxfImportSummary(r, path);
+    INFO(summary.toStdString());
+    REQUIRE(summary.contains(QStringLiteral("AC1015 (2000) read by the native reader")));
+    REQUIRE(summary.contains(QStringLiteral("Imported 8 entities")));
+    // A DWG success never carries the converter marker: the reader is named,
+    // and the chain is not silently credited.
+    REQUIRE_FALSE(summary.contains(QStringLiteral("via-dwg2dxf")));
+}
+
+TEST_CASE("the import summary never reports an empty drawing in silence",
+          "[dwg][c4]")
+{
+    // A result with zero entities and zero named objects is either an empty
+    // drawing or a reader that said nothing — the line says which.
+    DxfImportResult empty;
+    empty.ok = true;
+    const QString msg = dxfImportSummary(empty, QStringLiteral("drawing.dwg"));
+    INFO(msg.toStdString());
+    REQUIRE(msg.contains(QStringLiteral("the drawing is empty")));
+
+    // All objects named and none mapped is not a success sentence: it names the
+    // types and says none was mapped.
+    DxfImportResult named;
+    named.ok = true;
+    named.skipped = 53;
+    named.skippedTypes = {QStringLiteral("HATCH"), QStringLiteral("REGION")};
+    const QString namedMsg = dxfImportSummary(named, QStringLiteral("p.dwg"));
+    INFO(namedMsg.toStdString());
+    REQUIRE(namedMsg.contains(QStringLiteral("none mapped")));
+    REQUIRE(namedMsg.contains(QStringLiteral("HATCH")));
+}
+
+TEST_CASE("a DWG past the reader's budget is refused by name, not frozen",
+          "[dwg][native][c4]")
+{
+    // The ceiling is the one the reader applies before it reads a page
+    // (docs/DWG_NATIF.md §5): VIKICAD_DWG_MAX_MB lets the suite drive it to
+    // 1 Mo so the case costs nothing and needs no 2 Go file.
+    struct CeilingGuard {
+        ~CeilingGuard() { qunsetenv("VIKICAD_DWG_MAX_MB"); }
+    } guard;
+    qputenv("VIKICAD_DWG_MAX_MB", "1");
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("huge.dwg"));
+    {
+        QFile f(path);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        // A real sectioned signature, then a sparse body past the ceiling: the
+        // refusal must happen on the size alone, before any page is read.
+        f.write("AC1027");
+        REQUIRE(f.resize(3 * 1024 * 1024));
+    }
+
+    const DwgNativeResult native = importDwgNative(path);
+    REQUIRE_FALSE(native.ok);
+    REQUIRE(native.fatal);
+    REQUIRE(native.imported == 0);
+    REQUIRE(native.error.contains(QStringLiteral("budget of 1 Mo")));
+    REQUIRE(native.detail.contains(QStringLiteral("VIKICAD_DWG_MAX_MB")));
+
+    // The final refusal is not handed to the converter chain: importDwg answers
+    // with the ceiling sentence, not with a dwg2dxf log.
+    const DxfImportResult r = importDwg(path);
+    REQUIRE_FALSE(r.ok);
+    REQUIRE(r.error.contains(QStringLiteral("budget of 1 Mo")));
+    // The chain was NOT tried: no reader is named, and the detail is the
+    // ceiling note, not a dwg2dxf dump.
+    REQUIRE(r.reader.isEmpty());
+    REQUIRE_FALSE(r.detail.contains(QStringLiteral("ERROR:")));
+    REQUIRE_FALSE(r.skippedTypes.contains(QStringLiteral("via-dwg2dxf")));
+}

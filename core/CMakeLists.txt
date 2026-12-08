@@ -129,6 +129,7 @@ add_library(vikicore STATIC
     io/ClipboardIo.cpp
     io/FileOpen.cpp
     io/DwgNativeReader.cpp
+    io/DwgRoute.cpp
     io/QueryJson.cpp
     io/RecentFiles.cpp
     io/LibraryIndex.cpp
