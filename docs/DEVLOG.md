@@ -4,6 +4,70 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — DWG-C5 : le banc de non-régression du corpus, et la clôture du chantier DWG (carte `t_10e37acc`) ✅
+
+**Mandat.** Dernière carte du chantier (c) : le banc qui empêche la régression (un DWG versionné par
+génération lue + les fichiers réellement problématiques du coffre référencés par chemin/taille/sha256,
+importés puis décrits), les juges externes, et la clôture — entrée DEVLOG, `REPRISE`, et le paragraphe
+« ce qui reste hors de portée » pour que personne ne le découvre en production.
+
+**Livré.**
+
+1. **Le banc** (`tests/dwg/corpus.json`, `tests/dwg/README.md`, `tests/test_dwg_corpus.cpp`). Pour
+   chaque fichier : `import` par la route unique, `--save-as`, puis `query --describe` sur le `.vkd`
+   **relu**. Sept familles d'assertions — identité (taille + `sha256`), route, compteurs (entités,
+   nommés par type, comptes par type, calques), provenance (`container`/`format`), `unknownObjects`,
+   bornes mm, `contentDigest` — plus un cas de **parité** (les quatre générations natives du même DXF
+   doivent rendre un seul document) et un cas de **refus** (AC1018 refusé par nom, jamais lu à
+   moitié). **5,3 s · 397 assertions**, très en dessous du budget de 30 s ; les quatre gros plans
+   (75/496/545/594 Mo) sont un cas caché `[.big]`, gardé par `VIKICAD_DWG_BIG=1` (un `--tags` de
+   Catch2 sélectionne un cas caché, mesuré).
+2. **Le corpus versionné** : six DWG (AC1015, AC1018, AC1021, AC1024, AC1027, AC1032, ~56 Ko) écrits
+   par `dxf2dwg --as rNNNN` (LibreDWG 0.15) depuis **le même** DXF écrit à la main — donc le même
+   dessin dans six conteneurs. Le coffre de Lex n'est **pas** copié (privé, disque à 97 %) : quatre
+   plans réels (1,4/8,5/10/35 Mo) sont référencés par chemin relatif + taille + `sha256`, sautés si
+   absents (autre machine) et sautés **en nommant les deux sha** si le fichier a changé.
+3. **Le corpus complet rejoué** (`scripts/dwg-corpus-replay.py`, nouveau) : **451/451 fichiers lus
+   nativement**, 5 653 089 entités, **0 refus, 0 `ok:true` avec 0 entité**, 4 014 objets nommés avec
+   leur population dans 13 fichiers. C'est le critère transverse de §5 (« le silence n'est plus un
+   verdict ») tenu sur le corpus entier, pas sur des témoins.
+4. **Les juges externes** (`scripts/dwg-c5-judge.sh`, nouveau). Le DXF d'AutoCAD n'existe pas dans le
+   coffre : mesuré sur l'arbre entier, **451 DWG, 896 DXF, 0 paire de même racine** (431 partagent un
+   préfixe). Le juge est donc LibreDWG 0.15 (`dwg2dxf` → notre lecteur DXF, indépendant du lecteur
+   DWG) : les écarts mesurés sur les dix fichiers (3 à 505 par fichier) sont **classés** et consignés
+   dans `docs/DWG_NATIF.md` §6.4 — objets nommés vs matérialisés, politique de blocs, unités, bord de
+   `HATCH`, `ATTDEF` absent du lecteur DXF.
+5. **La clôture** : `docs/DWG_NATIF.md` §6 (banc, rejeu, juges, **§6.5 ce qui reste hors de portée**),
+   §5 mis à jour (le rejeu du corpus n'est plus « à faire »), `docs/DWG.md` (le banc dans la chaîne
+   livrée), et cette entrée.
+
+**Trois défauts trouvés par le banc, corrigés à la racine** (détaillés en §6.3) :
+
+- `DwgReader::readTU` gardait le NUL terminal que certains écrivains comptent dans la longueur : sur
+  un AC1024/AC1027/AC1032 écrit par LibreDWG, **quatre tables de calques et les deux `BLOCK_HEADER`
+  disparaissaient en silence** (entités rabattues sur le calque `0`, « 0 named blocks »). Corrigé ;
+  c'est ce qui rend les six fixtures comparables.
+- Même défaut côté libdxfrw (`get8bitStr`) : le document portait `0` **et** `0\0`, SQLite les compare
+  égaux, et `import --save-as` d'un AC1018 mourait en `E_SAVE: UNIQUE constraint failed:
+  layers.name`. Patch **0007** (`third_party/libdxfrw/patches/0007-dwg-t-string-nul-terminator.md`).
+- Le rapport d'import n'était attaché au document que par `FileOpen` : **`vikicad-cli import --save-as`
+  perdait `unknownObjects` au premier enregistrement**. Attaché une seule fois, dans `importDwg`, là
+  où il est produit ; les deux appelants ne le recopient plus.
+
+**Mesures (debug, 2026-12-08).** Suite complète **974 cas · 970 verts · 4 sautés · 28 917 assertions
+· 0 échec** (avant : 970/966/4/28 520 — les 4 cas et 397 assertions du banc) ;
+`[corpus]` **4 verts + 1 sauté, 397 assertions, 5,3 s** ; `ctest` **100 % (981 tests, 0 échec,
+199,89 s)** ; `[.big]` avec `VIKICAD_DWG_BIG=1` **21 assertions, 1 cas vert** (`montreal` 1 654 971 + 56, `Natacha` 1 701, `Update 1` 828, `A-15` 334 287,
+tous conformes aux chiffres C4). Rejeu du corpus : 451/451 natifs, 5 653 089 entités, 0 échec
+(plus lents : `A-15` 28,5 s, `montreal` 21,1 s, `Natacha` 19,8 s, `Update 1` 19,8 s). Juge 0.15 sur
+dix fichiers : parité exacte sur AC1018, écarts classés ailleurs (max 505 sur `COMMANDE`).
+
+**Reste ouvert, nommé (§6.5)** : 4 014 objets non décodés (dont 1 409 `DIMENSION_LINEAR`, 1 370
+`LEADER`, 724 `HATCH_UNDECODED`), `ATTDEF` multiligne de R2018, AC1018 sans lecteur natif ni fichier
+réel, politique de blocs (décision de Lex), `$INSUNITS` non décodé (papineau/COMMANDE déclarent le
+pouce), R13/R14 sans lecteur natif, écriture DWG toujours `dxf2dwg r2000`, `montreal` à 21,1 s contre
+le seuil de 15 s de §5, et `ATTDEF` non mappé par notre lecteur DXF.
+
 ## 2026-12-08 — DWG-C4 : le lecteur natif entre dans le produit — un seul aiguillage, messages, plafond, banc (carte `t_d9cd5e9e`) ✅
 
 **Mandat.** Palier d'intégration du chantier DWG : faire entrer la lecture native dans le produit et

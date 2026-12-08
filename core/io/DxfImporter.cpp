@@ -1032,6 +1032,15 @@ DxfImportResult importDwg(const QString& path)
             result.typeCounts = native.typeCounts;
             result.importReport = native.report;
             result.document = std::move(native.document);
+            // The provenance rides on the DOCUMENT, attached here where the
+            // report is produced: every caller that saves the document (CLI
+            // `import --save-as`, File > Open, the bench) then keeps
+            // `unknownObjects` in `query --describe` without having to
+            // remember a second step. Measured by the DWG-C5 bench: while this
+            // lived in the callers, `vikicad-cli import` forgot it and the
+            // named losses of an import vanished at the first save.
+            if (!result.importReport.isEmpty())
+                result.document->setImportReport(result.importReport);
             return result;
         }
         if (native.fatal) {

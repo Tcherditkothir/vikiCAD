@@ -6,7 +6,10 @@ Given two documents built from the same DWG — one by `vikicad-cli import X.dwg
 compare what the user sees: model-space entity count, every layer with its
 per-type counts, every block definition with its entity count, bounds, units.
 
-    scripts/dwg-native-parity.py NATIVE.vkd REFERENCE.vkd [...]
+    scripts/dwg-native-parity.py X-native.vkd [Y-native.vkd ...]
+
+The reference is derived by name (X-native.vkd pairs with X-dxf.vkd), so one
+path is enough; passing the pair explicitly also works.
 
 Exit code 0 when every fixture is in exact parity, 1 otherwise (the divergences
 are printed, never summarised away).
@@ -73,7 +76,9 @@ def diff(a, b, label):
 
 
 def main(argv):
-    if len(argv) < 3:
+    # One path is enough: the reference is derived by name (-native.vkd pairs
+    # with -dxf.vkd). Passing several pairs still works.
+    if len(argv) < 2:
         print(__doc__)
         return 2
     bad = 0

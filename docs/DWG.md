@@ -57,6 +57,17 @@ Mesuré : `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo) faisait tourner le binaire
 d'origine à 100 % de CPU sans jamais rendre la main (> 120 s, RSS plat) ; il est
 refusé en 2,6 s.
 
+## Le banc de non-régression
+
+Depuis DWG-C5 (2026-12-08), cette chaîne est **gardée** : `tests/dwg/corpus.json` fige les compteurs
+d'un DWG par génération lue (R2000, R2004, R2007, R2010, R2013, R2018) et des quatre plans réels du
+coffre, et `tests/test_dwg_corpus.cpp` les asserts dans la suite standard — import, `--save-as`,
+`query --describe` sur le `.vkd` relu, provenance et `unknownObjects` compris. Environ six secondes.
+Le mode d'emploi, la politique du coffre (référencé par chemin + taille + sha256, jamais copié) et
+la façon de re-figer un chiffre sont dans `tests/dwg/README.md` ; les écarts connus avec le juge
+externe (le DXF de GNU LibreDWG 0.15) et **ce qui reste hors de portée** sont dans
+`docs/DWG_NATIF.md` §6.
+
 ## Ce qui reste impossible, et pourquoi
 
 `dwg2dxf` **0.13.3** ne sait pas lire certains plans 2004+ : `read_R2004_section_info

@@ -120,9 +120,11 @@ add_executable(vikicad-tests
     test_library_index.cpp
 )
 
-# Committed golden files (synthetic Gerber fixtures, ...).
+# Committed golden files (synthetic Gerber fixtures, ...) and the DWG corpus
+# bench's frozen manifest (tests/dwg/corpus.json, DWG-C5).
 target_compile_definitions(vikicad-tests PRIVATE
-    VIKICAD_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden")
+    VIKICAD_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden"
+    VIKICAD_DWG_CORPUS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/dwg")
 
 # test_version.cpp compares the binary's version identity to the project VERSION
 # declared in the top-level CMakeLists.txt (drift is then impossible), and runs
@@ -137,7 +139,7 @@ endif()
 
 if(VIKICAD_HAS_DXF)
     target_sources(vikicad-tests PRIVATE test_dxf_import.cpp test_dxf_roundtrip.cpp
-                   test_dwg_export.cpp test_dwg_native.cpp)
+                   test_dwg_export.cpp test_dwg_native.cpp test_dwg_corpus.cpp)
 endif()
 
 # GLB round-trip through the INDEPENDENT vendored reader (cgltf); the
