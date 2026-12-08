@@ -4,6 +4,41 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-07 — DWG-B1 : LibreDWG 0.15 (release épinglée) lit les quatre DWG que 0.13.3 refusait (carte `t_1bc451c7`) ✅
+
+**Mandat.** Voie (b) retenue par Lex comme secours temporaire avant le chantier natif (c) : construire une version plus récente de LibreDWG **en parallèle** du 0.13.3 système, la passer sur le corpus réel, et ne la garder que si elle change quelque chose. Timebox : si elle ne règle rien, la carte se ferme avec la preuve.
+
+**Build (rejouable).** Source `git clone https://github.com/LibreDWG/libredwg.git` ; worktree `/home/lex/vikicad-deps/libredwg-0.15` sur le **tag `0.15`, commit `a8f182c48` « Release 0.15 »** ; préfixe dédié, rien d'écrasé :
+```
+./configure --prefix=/home/lex/vikicad-deps/install-0.15 --enable-silent-rules \
+  --disable-docs --disable-bindings --disable-python --disable-shared \
+  --enable-static --disable-werror
+make -j12 && make install
+```
+`/home/lex/vikicad-deps/install-0.15/bin/dwg2dxf` — sha256 `93c6eecefb729af6a5c420d827f8153f5649ce2485944779f199555cdf11daa2`, `--version` = **0.15**, licence **GPLv3** (`COPYING`), compatible avec la GPLv3 de vikiCAD. Le 0.13.3 système reste intact (`/home/lex/.local/bin/dwg2dxf`, sha256 `3d37392ebbc7c26439a3aa8871602d75b035ff47a98ced878e48e98b82555188`, `--version` = 0.13.3) : les deux binaires cohabitent, le nouveau n'est atteignable que par son chemin absolu.
+
+**Corpus (même mesure, deux binaires)** — `scripts/dwg-corpus-measure.py` (nouveau, rejouable) : rc, temps, RSS, taille DXF, `0/EOF` final, entités ENTITIES et BLOCKS.
+
+| fichier (DWG) | taille | 0.13.3 système | **0.15** |
+|---|---|---|---|
+| `Fond de plan montreal.dwg` AC1027 | 75 523 770 o | rc=1, 0,36 s — `read_R2004_section_info out of range`, CRC mismatch | **rc=0**, DXF 420 802 298 o, **EOF**, 1 655 379 ent., 10,28 s, RSS 1,53 Go |
+| `Fond de plan montreal Natacha.dwg` AC1032 | 520 413 108 o | rc=1, 1,07 s — CRC mismatch, `Failed to read R2004 Section Page Map` | **rc=0**, DXF 2 407 673 602 o, **EOF**, 1 701 ent. + 8 392 758 ent. de BLOCS, 72,28 s, RSS 9,76 Go |
+| `… Natacha - Update 1.dwg` AC1032 | 571 845 861 o | rc=1, 1,17 s — idem | **rc=0**, DXF 2 672 653 060 o, **EOF**, 828 ent. + 8 733 450 ent. de BLOCS, 67,69 s, RSS 10,04 Go |
+| `TEMPLATE COMPLET YVES REV.6.dwg` | 10 536 104 o | rc=0 mais **DXF tronqué** : 30 526 172 o, **0 entité**, pas d'EOF | **rc=0**, DXF 47 516 240 o, **EOF**, 16 318 ent. + 24 208 ent. de BLOCS, 0,92 s |
+| `papineau -marie-anne.dwg` (contrôle) | 8 902 103 o | rc=0 mais **DXF tronqué** : 1 059 978 o, **0 entité**, pas d'EOF | **rc=0**, DXF 41 245 039 o, **EOF**, 68 671 ent. + 52 271 ent. de BLOCS, 0,87 s |
+
+**Le « contrôle positif » du matin n'en était pas un.** Le DXF 0.13.3 de `papineau` ne contient que `HEADER`, `CLASSES`, `TABLES`, `BLOCKS` : le fichier s'arrête au milieu d'une entité, sans section `ENTITIES` ni `EOF`, **avec rc=0**. Sur ce corpus, 0.13.3 ne produit donc aucun DXF exploitable — y compris là où il prétend réussir. C'est la cause racine du « DXF tronqué » qui gelait la vue, pas un cas isolé.
+
+**vikiCAD lit le résultat.** `vikicad-cli import` du DXF 0.15 de `montreal` : rc=0, **1 654 971 entités importées**, 55 calques, 56 ignorées (`3d-polyline/mesh`), 36,28 s, RSS 327 Mo → `montreal.vkd` 353 882 112 o ; `query --bounds` = `[266647.002, 5028978.486, 301870.052, 5040002.626]` mm (coordonnées de projet cohérentes, ~269 km / 5 030 km). Le fichier qui était illisible il y a une heure est entièrement dans le document.
+
+**Plugin Obsidian : la chaîne DWG → DXF → vue marche avec 0.15.** Preuve faite sur une copie **octet pour octet** du plugin déployé (`main.js` sha256 `6894ef06a4059d72c7659d42df644887c560d7a0eff567f5bae560e06bd57918`), dans un coffre de test (lancer une instance headless sur le coffre vivant écraserait `workspace.json` de Lex) : `dwg2dxfPath` → 0.15, ouverture de `TEMPLATE COMPLET YVES REV.6.dwg` → vue `vikicad-dwg-view`, 1 canvas, plan affiché (titre, cadres de tableau, symboles en couleurs ; captures `/tmp/dwg-b1/preuve/obs-yves.png` et `obs-yves-zoom2.png`). Le DXF du cache du plugin est **identique au bit près** à la sortie directe de 0.15 (sha256 `91ff3448225692f2e655ab5e39ba9eb97daf076b5cf7be579e33dafd4343ae32`, 47 516 240 o) — donc c'est bien le nouveau binaire qui a tourné, pas le 0.13.3. Le réglage `dwg2dxfPath` du coffre vivant `/mnt/ssd120/ConceptsVariables/.obsidian/plugins/vikicad-viewer/data.json` est passé de `/home/lex/.local/bin/dwg2dxf` à `/home/lex/vikicad-deps/install-0.15/bin/dwg2dxf` (réversible en une ligne ; le 0.13.3 reste installé).
+
+**Limites mesurées, non masquées.** (1) Les deux plans de 520 et 571 Mo demandent **~10 Go de RSS** et 68–72 s : c'est le plafond à surveiller sur une machine plus petite que BigB (31 Go). (2) Leur contenu est presque entièrement **dans les BLOCS** (8,39 M et 8,73 M entités de blocs, contre 1 701 et 828 inserts dans `ENTITIES`) : la lecture est correcte, mais un import vikiCAD de ces deux fichiers devra expanser les blocs. (3) La version 0.15 est un **secours**, pas la cible : le chantier (c) reste la voie de fond, la carte `DWG-C0` doit chiffrer les trois voies avec ces mesures.
+
+**Portée du commit.** Aucun fichier de source C++ ni de build touché : `scripts/dwg-corpus-measure.py` (instrument de mesure) et cette entrée. La suite n'est donc pas rejouée ; l'arbre partagé `/home/lex/projects/vikiCAD` porte par ailleurs 9 fichiers modifiés d'une autre carte (`bigb/dwg-bounded-import`), laissés intacts et non commités ici.
+
+---
+
 ## 2026-12-06 — LIB-15 : contenu `share/` enrichi de trois composants réels et jugé contre les sources (carte `t_dc67b7bb`) ✅
 
 **Mandat.** Suite de LIB-13 : le navigateur natif livré affichait 5 symboles et 2 empreintes, un minimum de démonstration. Enrichir le contenu livré avec le trio de composants réels que Lex utilise, EN PASSANT par les passerelles livrées, et vérifier chaque entrée contre la bibliothèque source par un juge tiers — pas seulement « importé sans erreur ». Aucun code du panneau ne doit changer.
