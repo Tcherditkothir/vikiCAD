@@ -1206,7 +1206,8 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
     if (flags & 1)
         extPoint = buf->getExtrusion(false);
     vertexnum = buf->getBitLong();
-    if (!DRW::reserve( vertlist, vertexnum)) {
+    if (!DRW::reserve( vertlist, vertexnum) ||
+        !DRW::plausibleCount( buf, vertexnum, 8)) {
         return false;
     }
 
@@ -1221,6 +1222,14 @@ bool DRW_LWPolyline::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
     unsigned int widthsnum = 0;
     if (flags & 32)
         widthsnum = buf->getBitLong();
+    // Same rule as the hatch: a count that cannot fit in the remaining buffer is
+    // corrupt, and pushing past the end is what made an unreadable DWG allocate
+    // for minutes (plausibleCount in drw_reserve.h).
+    if (!DRW::plausibleCount( buf, bulgesnum, 8) ||
+        !DRW::plausibleCount( buf, vertexIdCount, 8) ||
+        !DRW::plausibleCount( buf, widthsnum, 8)) {
+        return false;
+    }
     DRW_DBG("\nvertex num: "); DRW_DBG(vertexnum); DRW_DBG(" bulges num: "); DRW_DBG(bulgesnum);
     DRW_DBG(" vertexIdCount: "); DRW_DBG(vertexIdCount); DRW_DBG(" widths num: "); DRW_DBG(widthsnum);
     //clear all bit except 128 = plinegen and set 1 to open/close //RLZ:verify plinegen & open
@@ -1890,6 +1899,10 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
     solid = buf->getBit();
     associative = buf->getBit();
     loopsnum = buf->getBitLong();
+    // A corrupt HATCH announces an absurd loop/vertex count and the parse then
+    // walks past the end of the buffer for minutes (see plausibleCount).
+    if (!DRW::plausibleCount(buf, loopsnum, 8))
+        return false;
 
     //read loops
     for (dint32 i = 0 ; i < loopsnum; ++i){
@@ -1897,6 +1910,8 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
         havePixelSize |= loop->type & 4;
         if (!(loop->type & 2)){ //Not polyline
             dint32 numPathSeg = buf->getBitLong();
+            if (!DRW::plausibleCount(buf, numPathSeg, 4))
+                return false;
             for (dint32 j = 0; j<numPathSeg;++j){
                 duint8 typePath = buf->getRawChar8();
                 if (typePath == 1){ //line
@@ -1925,11 +1940,13 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
                     spline->flags |= (isRational << 2); //rational
                     spline->flags |= (buf->getBit() << 1); //periodic
                     spline->nknots = buf->getBitLong();
-                    if (!DRW::reserve( spline->knotslist, spline->nknots)) {
+                    if (!DRW::reserve( spline->knotslist, spline->nknots) ||
+                        !DRW::plausibleCount( buf, spline->nknots, 8)) {
                         return false;
                     }
                     spline->ncontrol = buf->getBitLong();
-                    if (!DRW::reserve( spline->controllist, spline->ncontrol)) {
+                    if (!DRW::reserve( spline->controllist, spline->ncontrol) ||
+                        !DRW::plausibleCount( buf, spline->ncontrol, 8)) {
                         return false;
                     }
                     for (dint32 j = 0; j < spline->nknots;++j){
@@ -1943,7 +1960,8 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
                     }
                     if (version > DRW::AC1021) { //2010+
                         spline->nfit = buf->getBitLong();
-                        if (!DRW::reserve( spline->fitlist, spline->nfit)) {
+                        if (!DRW::reserve( spline->fitlist, spline->nfit) ||
+                            !DRW::plausibleCount( buf, spline->nfit, 8)) {
                             return false;
                         }
                         for (dint32 j = 0; j < spline->nfit;++j){
@@ -1960,6 +1978,8 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
             bool asBulge = buf->getBit();
             pline->flags = buf->getBit();//closed bit
             dint32 numVert = buf->getBitLong();
+            if (!DRW::plausibleCount( buf, numVert, 8))
+                return false;
             for (dint32 j = 0; j<numVert;++j){
                 DRW_Vertex2D v;
                 v.x = buf->getRawDouble();
@@ -2007,6 +2027,8 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
     }
     dint32 numSeedPoints = buf->getBitLong();
     DRW_DBG("\nnum Seed Points  "); DRW_DBG(numSeedPoints);
+    if (!DRW::plausibleCount( buf, numSeedPoints, 8))
+        return false;
     //read Seed Points
     DRW_Coord seedPt;
     for (dint32 i = 0 ; i < numSeedPoints; ++i){
@@ -2021,6 +2043,8 @@ bool DRW_Hatch::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
         return ret;
     DRW_DBG("Remaining bytes: "); DRW_DBG(buf->numRemainingBytes()); DRW_DBG("\n");
 
+    if (!DRW::plausibleCount( buf, totalBoundItems, 2))
+        return false;
     for (duint32 i = 0 ; i < totalBoundItems; ++i){
         dwgHandle biH = buf->getHandle();
         DRW_DBG("Boundary Items Handle: "); DRW_DBGHL(biH.code, biH.size, biH.ref);
@@ -2171,13 +2195,15 @@ bool DRW_Spline::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
         return false; //RLZ: from doc only 1 or 2 are ok ?
     }
 
-    if (!DRW::reserve( knotslist, nknots)) {
+    if (!DRW::reserve( knotslist, nknots) ||
+        !DRW::plausibleCount( buf, nknots, 8)) {
         return false;
     }
     for (dint32 i= 0; i<nknots; ++i){
         knotslist.push_back (buf->getBitDouble());
     }
-    if (!DRW::reserve( controllist, ncontrol)) {
+    if (!DRW::reserve( controllist, ncontrol) ||
+        !DRW::plausibleCount( buf, ncontrol, 8)) {
         return false;
     }
     for (dint32 i= 0; i<ncontrol; ++i){
@@ -2187,7 +2213,8 @@ bool DRW_Spline::parseDwg(DRW::Version version, dwgBuffer *buf, duint32 bs){
             DRW_DBG(buf->getBitDouble()); //RLZ Warning: D (BD or RD)
         }
     }
-    if (!DRW::reserve( fitlist, nfit)) {
+    if (!DRW::reserve( fitlist, nfit) ||
+        !DRW::plausibleCount( buf, nfit, 8)) {
         return false;
     }
     for (dint32 i= 0; i<nfit; ++i)

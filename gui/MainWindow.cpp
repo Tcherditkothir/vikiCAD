@@ -4253,7 +4253,7 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
         m_docSourcePath = path; // a named board must not be captioned "untitled"
         adoptDocument(std::move(doc));
     };
-    const auto reportError = [&](const QString& msg) {
+    const auto reportError = [&](const QString& msg, const QString& detail = QString()) {
         m_lastOpenError = msg;
         // t_bd5a0302 — a refusal is a LINE, never a modal. The command bar keeps
         // it readable afterwards and the status bar shows it now; a synchronous
@@ -4262,6 +4262,11 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
         // destroyed dialog owned). The modal stays for DESTRUCTIVE gestures.
         m_commandBar->appendHistory(QStringLiteral("! %1").arg(msg));
         statusBar()->showMessage(msg, 8000);
+        // t_f04545ab — the RAW log behind a refusal (LibreDWG's own dump) never
+        // becomes a command-bar line: it goes to the process log where a bug
+        // report can quote it, while the sentence above carries the remedy.
+        if (!detail.isEmpty())
+            qWarning().noquote() << "import detail:" << detail;
         return false;
     };
     const auto ends = [&](const char* ext) {
@@ -4285,7 +4290,7 @@ bool MainWindow::loadFile(const QString& path, OpenMode mode)
     if (ends(".dxf") || ends(".dwg")) {
         DxfImportResult r = ends(".dwg") ? importDwg(path) : importDxf(path);
         if (!r.ok)
-            return reportError(r.error);
+            return reportError(r.error, r.detail);
         handOff(std::move(r.document));
         markNeverSaved();
         QString msg = QStringLiteral("Imported %1 entities from %2")

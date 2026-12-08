@@ -36,7 +36,8 @@ namespace viki {
 
 struct OpenFileResult {
     bool ok = false;
-    QString error;      // set only when ok is false
+    QString error;      // set only when ok is false (actionable, see docs/DWG.md)
+    QString detail;     // raw importer/converter log behind a refusal (CLI `error.detail`)
     QString kind;       // "vkd" "dxf" "dwg" "step" "iges" "stl" "eagle" "schdoc"
                         // "pcbdoc" "gerberkit"
     QStringList messages; // File>Open parity lines (import summary, warnings)

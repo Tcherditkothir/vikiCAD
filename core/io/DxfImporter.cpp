@@ -3,6 +3,8 @@
 #include <algorithm>
 
 #include <QDir>
+#include <QFile>
+#include <QHash>
 #include <QProcess>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -765,34 +767,212 @@ namespace {
 
 // AC1032 (2018+) DWGs are beyond libdxfrw's reader. Fall back to GNU
 // LibreDWG's dwg2dxf converter when it is installed (PATH or ~/.local/bin).
-DxfImportResult importDwgViaLibredwg(const QString& path, const QString& reason)
+QString findDwg2dxfTool()
 {
-    DxfImportResult result;
     QString tool = QStandardPaths::findExecutable(QStringLiteral("dwg2dxf"));
     if (tool.isEmpty())
         tool = QStandardPaths::findExecutable(
             QStringLiteral("dwg2dxf"),
             {QDir::homePath() + QStringLiteral("/.local/bin")});
-    if (tool.isEmpty()) {
-        result.error = reason +
-                       QStringLiteral(" — and the dwg2dxf fallback converter "
-                                      "(GNU LibreDWG) is not installed");
-        return result;
+    return tool;
+}
+
+// "LibreDWG 0.13.3" — the refuser is named with its version so a refusal can be
+// re-judged after an upgrade. Falls back to the bare product name.
+QString dwgConverterProduct()
+{
+    static const QString product = [] {
+        const QString tool = findDwg2dxfTool();
+        if (tool.isEmpty())
+            return QStringLiteral("LibreDWG");
+        QProcess proc;
+        proc.start(tool, {QStringLiteral("--version")});
+        if (!proc.waitForFinished(5000))
+            return QStringLiteral("LibreDWG");
+        const QString out =
+            QString::fromLocal8Bit(proc.readAllStandardOutput()).trimmed();
+        // dwg2dxf prints "dwg2dxf 0.13.3" (GNU LibreDWG).
+        const QStringList parts = out.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        if (parts.size() >= 2 && parts.first().startsWith(QLatin1String("dwg2dxf")))
+            return QStringLiteral("LibreDWG %1").arg(parts.at(1));
+        return QStringLiteral("LibreDWG");
+    }();
+    return product;
+}
+
+// A converter dump is mostly repeated warnings (measured 2026-12-07: 48 869 o
+// for one 10 Mo DWG, 344 ERROR lines buried after 197 warnings). Keeping the
+// first 4 000 bytes kept only "Unknown flag" noise and lost the diagnosis, so a
+// long dump keeps its ERROR lines — the diagnosis — and its end, where an
+// interrupted read shows up.
+QString cappedDetail(const QString& text, int cap = 4000)
+{
+    const QString dump = text.trimmed();
+    if (dump.size() <= cap)
+        return dump;
+
+    QStringList errors;
+    const QStringList lines = dump.split(QLatin1Char('\n'));
+    for (const QString& line : lines) {
+        const QString trimmed = line.trimmed();
+        if (!trimmed.startsWith(QStringLiteral("ERROR"), Qt::CaseInsensitive))
+            continue;
+        errors.append(trimmed);
+        if (errors.size() == 12)
+            break;
     }
+
+    const QString tail = dump.right(qMin(1200, dump.size()));
+    return errors.join(QLatin1Char('\n')) + QStringLiteral("\n… (journal complet : ") +
+           QString::number(dump.size()) + QStringLiteral(" octets ; fin du journal) …\n") +
+           tail;
+}
+
+} // namespace
+
+QString dwgFormatLabel(const QString& path)
+{
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return QString();
+    const QByteArray head = f.read(6);
+    if (head.size() != 6 || !head.startsWith("AC"))
+        return QString();
+    const QString code = QString::fromLatin1(head);
+    static const QHash<QString, QString> generations{
+        {QStringLiteral("AC1009"), QStringLiteral("R11/R12")},
+        {QStringLiteral("AC1012"), QStringLiteral("R13")},
+        {QStringLiteral("AC1014"), QStringLiteral("R14")},
+        {QStringLiteral("AC1015"), QStringLiteral("2000")},
+        {QStringLiteral("AC1018"), QStringLiteral("2004")},
+        {QStringLiteral("AC1021"), QStringLiteral("2007")},
+        {QStringLiteral("AC1024"), QStringLiteral("2010")},
+        {QStringLiteral("AC1027"), QStringLiteral("2013")},
+        {QStringLiteral("AC1032"), QStringLiteral("2018")},
+    };
+    const auto it = generations.constFind(code);
+    if (it == generations.constEnd())
+        return code;
+    return QStringLiteral("%1 (%2)").arg(code, it.value());
+}
+
+QString dwgCauseLine(const QString& rawLog)
+{
+    const QStringList lines = rawLog.split(QLatin1Char('\n'));
+    auto firstWith = [&lines](const QString& prefix) -> QString {
+        for (const QString& line : lines) {
+            const QString t = line.trimmed();
+            if (t.startsWith(prefix, Qt::CaseInsensitive))
+                return t.mid(prefix.size()).trimmed();
+        }
+        return QString();
+    };
+    QString cause = firstWith(QStringLiteral("ERROR:"));
+    if (cause.isEmpty())
+        cause = firstWith(QStringLiteral("Warning:"));
+    if (cause.isEmpty()) {
+        for (const QString& line : lines) {
+            if (!line.trimmed().isEmpty()) {
+                cause = line.trimmed();
+                break;
+            }
+        }
+    }
+    if (cause.endsWith(QLatin1Char('.')))
+        cause.chop(1);
+    // One line: a converter can wrap its own log lines.
+    cause.replace(QLatin1Char('\n'), QLatin1Char(' '));
+    if (cause.size() > 160)
+        cause = cause.left(157) + QStringLiteral("...");
+    return cause;
+}
+
+QString dwgUnreadableMessage(const QString& formatLabel, const QString& cause)
+{
+    const QString format =
+        formatLabel.isEmpty() ? QStringLiteral("This DWG")
+                              : QStringLiteral("This %1 DWG").arg(formatLabel);
+    const QString why =
+        cause.isEmpty() ? QStringLiteral("no cause was reported by the converter")
+                        : cause;
+    // Remedy order is the project's decision (2026-12-07): a newer LibreDWG is
+    // the temporary fix for the formats 0.13.3 mangles; a DXF re-export is the
+    // fallback when the drawing itself is damaged. See docs/DWG.md.
+    return QStringLiteral(
+               "%1 is not readable by %2: %3. "
+               "Install a newer LibreDWG (dwg2dxf 0.13.3 is the current one; "
+               "several 2004+ drawings need a more recent build), or re-export "
+               "the drawing as DXF from AutoCAD (File > Save As > DXF) and open "
+               "that — vikiCAD reads DXF natively. See docs/DWG.md.")
+        .arg(format, dwgConverterProduct(), why);
+}
+
+namespace {
+
+// The one DWG refusal every channel reports (CLI `import`/`open`, File > Open):
+// the raw converter log never becomes the message, it becomes `detail`.
+DxfImportResult dwgRefusal(const QString& formatLabel, const QString& cause,
+                           const QString& detail)
+{
+    DxfImportResult result;
+    result.error = dwgUnreadableMessage(formatLabel, cause);
+    result.detail = cappedDetail(detail);
+    return result;
+}
+
+// AC1032 (2018+) DWGs are beyond libdxfrw's reader. Fall back to GNU
+// LibreDWG's dwg2dxf converter when it is installed (PATH or ~/.local/bin).
+DxfImportResult importDwgViaLibredwg(const QString& path,
+                                     const QString& formatLabel,
+                                     const QString& reason)
+{
+    const QString tool = findDwg2dxfTool();
+    if (tool.isEmpty())
+        return dwgRefusal(formatLabel,
+                          QStringLiteral("the dwg2dxf fallback converter "
+                                         "(GNU LibreDWG) is not installed"),
+                          reason);
+
     QTemporaryDir tmp;
     const QString dxfPath = tmp.filePath(QStringLiteral("converted.dxf"));
     QProcess proc;
     proc.start(tool, {QStringLiteral("-y"), QStringLiteral("-o"), dxfPath, path});
-    if (!proc.waitForFinished(120000) || proc.exitCode() != 0 ||
-        !QFile::exists(dxfPath)) {
-        result.error =
-            QStringLiteral("dwg2dxf conversion failed: %1")
-                .arg(QString::fromLocal8Bit(proc.readAllStandardError()).left(300));
+    const bool finished = proc.waitForFinished(120000);
+    // Read the dump ONCE: readAllStandardError drains the pipe, so a second call
+    // in a later branch would return nothing (measured: the "unparsable DXF"
+    // refusal published a detail with no converter log at all).
+    const QString log = QString::fromLocal8Bit(proc.readAllStandardError());
+    if (!finished || proc.exitCode() != 0) {
+        return dwgRefusal(formatLabel, dwgCauseLine(log),
+                          log + QLatin1Char('\n') + reason);
+    }
+    if (!QFile::exists(dxfPath))
+        return dwgRefusal(formatLabel,
+                          QStringLiteral("dwg2dxf reported success but wrote no "
+                                         "DXF"),
+                          reason);
+
+    // No "final EOF marker" test here, on purpose: dwg2dxf 0.13.3 does not write
+    // one at all on some files. Measured 2026-12-07 on `papineau -marie-anne.dwg`
+    // (healthy 8,9 Mo DWG): 1 059 978 o, sections HEADER/CLASSES/TABLES/BLOCKS,
+    // ends on `0/ENDSEC`, and the very same converter writes `0/EOF` on
+    // `info_index_carto_1000-1.dwg`. Requiring the marker refused a file the
+    // converter had decoded, so the completeness of the DXF is judged by the
+    // reader that actually has to consume it (importDxf below), not by a byte
+    // pattern that LibreDWG only sometimes emits.
+    DxfImportResult converted = importDxf(dxfPath);
+    if (!converted.ok) {
+        // Replace the temp-path parse error with the same actionable sentence,
+        // and keep BOTH diagnoses in detail: the converter's own dump and the
+        // reader's refusal.
+        DxfImportResult result = dwgRefusal(
+            formatLabel,
+            QStringLiteral("the DXF LibreDWG converted from it could not be "
+                           "parsed"),
+            log + QLatin1Char('\n') + converted.error);
         return result;
     }
-    DxfImportResult converted = importDxf(dxfPath);
-    if (converted.ok)
-        converted.skippedTypes.append(QStringLiteral("via-dwg2dxf"));
+    converted.skippedTypes.append(QStringLiteral("via-dwg2dxf"));
     return converted;
 }
 
@@ -800,6 +980,7 @@ DxfImportResult importDwgViaLibredwg(const QString& path, const QString& reason)
 
 DxfImportResult importDwg(const QString& path)
 {
+    const QString formatLabel = dwgFormatLabel(path);
     Builder builder;
     dwgR reader(path.toUtf8().constData());
     if (!reader.read(&builder, /*ext=*/true)) {
@@ -807,7 +988,7 @@ DxfImportResult importDwg(const QString& path)
             QStringLiteral("libdxfrw cannot read this DWG (2018+ format or "
                            "damaged) [dwg error %1]")
                 .arg(int(reader.getError()));
-        return importDwgViaLibredwg(path, reason);
+        return importDwgViaLibredwg(path, formatLabel, reason);
     }
     return finish(builder);
 }

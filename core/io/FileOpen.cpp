@@ -102,6 +102,7 @@ OpenFileResult openFileAnyRaw(const QString& path)
         DxfImportResult imp = ends(".dwg") ? importDwg(path) : importDxf(path);
         if (!imp.ok) {
             r.error = imp.error;
+            r.detail = imp.detail;
             return r;
         }
         r.document = std::move(imp.document);
