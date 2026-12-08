@@ -719,6 +719,55 @@ Les cinq cas de §2.5 et les deux succès sur DXF tronqué sont le vrai défaut 
 Ce critère-là ne dépend d'aucun palier : il peut être livré **avant** eux, sur le chemin actuel
 (libdxfrw + `dwg2dxf`), et il est le seul qui protège Lex dès demain matin.
 
+### 5.1 Preuve en grandeur réelle — tentative du 2026-12-08 (carte `t_2fdef30b`)
+
+Lex a demandé une preuve sur un DWG de plusieurs GiB **réellement rempli**, les fichiers
+creux de 4/5 GiB de la carte `t_c6917a30` ne jugeant que le garde-fou. **Aucun tel fichier
+n'existe sur les disques montés** : le plus gros DWG de la machine est `A-15 et A-20.dwg`
+(593,6 Mo, déjà au banc). La voie synthétique a donc été tentée sur ZMedia avec
+LibreDWG 0.15 (`dxf2dwg --as r2018` — **pas** r2000 : le lecteur natif R2000 garde tout le
+fichier en mémoire, plafond interne 128 Mo, alors que R2018 est le conteneur sectionné lu
+en flux et classé `native` par `vikicad-cli dwg-route`).
+
+**Le goulet est le convertisseur, pas vikiCAD.** Le coût suit le nombre de **sommets**
+avec une croissance superlinéaire, et le ratio DXF→DWG s'effondre à mesure que le fichier
+grandit (les pages sont de plus en plus compressibles) :
+
+| Sommets | DXF | DWG R2018 | `dxf2dwg` | RSS convertisseur | Ratio DWG/DXF |
+|---|---|---|---|---|---|
+| 200 000 (LINE uniques) | 12,4 Mo | 4,1 Mo | 333 s | 223 Mo | 0,32 |
+| 10 000 000 (100 × LWPOLYLINE) | 234 Mo | 98 Mo | 79,5 s | 510 Mo | 0,42 |
+| 25 000 000 | 610 Mo | 219 Mo | 547 s | 1 283 Mo | 0,36 |
+| 36 000 000 | 886 Mo | 306 Mo | 1 123 s | 1 880 Mo | 0,35 |
+| 56 000 000 | 1,35 GiB | **aucun artefact** | > 1 200 s (arrêt) | 1,9 Go | — |
+| 512 000 000 (`giant-poly.dxf`, 11 GiB) | 11 GiB | **aucun artefact** | > 3 645 s (arrêt) | 3,0 Go | — |
+
+La recherche de géométries en doublon est un piège supplémentaire : 94 M LINE de
+coordonnées identiques (`giant.dxf`, 5 GiB) n'ont toujours rien écrit après 23 min.
+
+**Ce qui est prouvé malgré tout.** Le DWG réellement rempli de 219 Mo (`step-poly.dwg`,
+250 000 LWPOLYLINE) s'ouvre **nativement** : `dwg-route` → `native` / `AC1032 (2018)` ;
+`import` → rc=0, **250 000 entités**, `elapsedMs=17 476` (17,48 s dans le message), RSS
+**917 Mo** (`/usr/bin/time`), section objets de **241 737 014 octets décompressés en 8 141
+pages**, 0 entité sautée, 0 conversion. C'est la première preuve CLI sur un DWG synthétique
+rempli, et elle montre que le lecteur tient une section de 242 Mo sans la charger d'un bloc.
+
+**Le modèle 1,8 × taille est corrigé pour ce type de fichier.** Ici le RSS mesuré est
+**4,18 × la taille du fichier** (917 Mo / 219 Mo) — la table d'objets de 250 003 handles et
+la section décompressée coûtent plus que le fichier compressé. Le budget de 21,8 Go
+n'admettrait donc qu'un DWG d'environ **5,2 Go** de cette nature, pas 12 Go comme annoncé
+au §5. Le budget lui-même reste juste (le refus est chiffré), c'est le **coefficient** qui
+doit être réévalué sur un vrai plan dense : 1,8× venait des plans du coffre (peu d'entités,
+grosse géométrie), 4,2× vient d'un plan à 250 000 objets. Les deux bornages (section ≤ 4 GiB,
+table d'objets ≤ budget/4) restent les garde-fous qui font le vrai travail ; le coefficient
+n'est qu'une estimation préalable.
+
+**Conclusion de la carte.** La preuve > 4 GiB en grandeur réelle n'a **pas** pu être livrée :
+fabriquer un tel DWG avec LibreDWG 0.15 demanderait plusieurs heures de conversion pour un
+fichier final compressé à ~0,3× du DXF. Elle reste conditionnée à un vrai fichier de Lex ;
+le chemin exact d'un tel DWG suffit, et il passera avant toute fabrication. Le banc `tests/dwg`
+et le garde-fou mémoire ne sont pas affaiblis : la preuve livrée ici est le DWG rempli de 219 Mo
+et la mesure du coefficient réel.
 
 ---
 

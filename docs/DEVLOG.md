@@ -4,6 +4,42 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — DWG-GEANT : preuve en grandeur réelle tentée, modèle de RSS corrigé (carte `t_2fdef30b`)
+
+**Mandat.** Suite de `t_c6917a30` : Lex demande l'ouverture d'un DWG de plusieurs GiB
+**réellement rempli**, pas un fichier creux. Inventaire fait : aucun DWG > 1 GiB sur les
+disques montés (max `A-15 et A-20.dwg`, 593,6 Mo, déjà au banc). Deux voies, dans l'ordre :
+fichier de Lex (aucun disponible), puis fabrication synthétique sur ZMedia.
+
+**Ce qui a été fait.** Génération de DXF de LWPOLYLINE à sommets uniques, conversion
+LibreDWG 0.15 `--as r2018` (format sectionné, seul que le lecteur natif ouvre en flux —
+`--as r2000` garderait tout le fichier en mémoire, plafond interne 128 Mo). Mesures brutes :
+
+- 10 M sommets : DXF 234 Mo → DWG 98 Mo en **79,5 s / 510 Mo RSS** ;
+- 25 M : DXF 610 Mo → DWG 219 Mo en **547 s / 1 283 Mo RSS** ;
+- 36 M : DXF 886 Mo → DWG 306 Mo en **1 123 s / 1 880 Mo RSS** ;
+- 56 M et 512 M sommets : **aucun artefact** après 20 et 61 min (arrêts décidés, 1,9 et 3,0 Go RSS) ;
+- piège nommé : 94 M LINE de coordonnées identiques (DXF 5 GiB) → rien après 23 min.
+
+**Preuve livrée malgré l'absence de DWG > 4 GiB.** `step-poly.dwg` (219 Mo, 250 000
+LWPOLYLINE, entièrement rempli) : `dwg-route` → `native` / AC1032 ; `import` rc=0,
+**250 000 entités**, `elapsedMs=17 476`, **917 Mo RSS** mesurés, section objets de
+241 737 014 octets décompressés en 8 141 pages, 0 entité sautée, 0 convertisseur.
+
+**Information métrique qui change le modèle.** Le RSS est ici **4,18 × la taille du fichier**
+(917/219 Mo), contre 1,8× mesuré sur les plans du coffre. Un DWG dense de 5 GiB demanderait
+~21 Go, soit tout le budget de 21,8 Go — la conclusion « 12 Go admis » de `t_c6917a30` ne
+tient que pour les plans à grosse géométrie et peu d'objets. Le coefficient d'estimation est
+donc à réévaluer sur un vrai plan dense ; le budget et ses bornes (section ≤ 4 GiB, table
+d'objets ≤ budget/4) restent inchangés, et le refus reste chiffré. Rien n'est affaibli dans
+le banc `tests/dwg`.
+
+**Reste ouvert.** La preuve > 4 GiB est conditionnée à un vrai DWG de Lex : le chemin exact
+suffit et passera avant toute fabrication. Détail complet et tableau des ratios dans
+`docs/DWG_NATIF.md` §5.1. Artefacts sur `/run/media/lex/ZMedia/dwg-geant/`, rien sur `/mnt/ssd120`.
+
+---
+
 ## 2026-12-08 — DWG-SEUILS : le garde-fou du lecteur natif devient un budget mémoire (carte `t_c6917a30`) ✅
 
 **Mandat.** Décision de Lex : le plafond de 1 GiB est acceptable pour l'**affichage** dans
