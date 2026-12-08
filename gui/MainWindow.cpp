@@ -1529,6 +1529,35 @@ bool MainWindow::hasPcb3d() const
     return m_occtView && m_occtView->hasPcb3d();
 }
 
+int MainWindow::documentSolidCount() const
+{
+    if (!m_doc)
+        return 0;
+    int n = 0;
+    for (const EntityId id : m_doc->drawOrder())
+        if (dynamic_cast<const SolidEntity*>(m_doc->entity(id)))
+            ++n;
+    return n;
+}
+
+void MainWindow::revealSolid3d()
+{
+    // Called only when a command actually ADDED a solid. Switching on the
+    // mere presence of one would yank the pane away on a refused EXTRUDE in
+    // a document that already has a body.
+    if (is3dView() || documentSolidCount() == 0)
+        return;
+    setView3D(true); // keeps the button, the chip, the title and `query ui` in step
+    // The camera can still be the one left by a PREVIOUS document/view: without
+    // a fit the new solid sits off-screen and the "3D reveal" is an empty grey
+    // pane (measured on the ux1 before/after captures).
+    if (m_occtView)
+        m_occtView->fitView();
+    m_commandBar->appendHistory(QStringLiteral(
+        "3D model — orbit: drag; pan: middle-drag; zoom: wheel. Toggle the 3D "
+        "button for the 2D view."));
+}
+
 bool MainWindow::documentIsSolidsOnly() const
 {
     if (!m_doc)
@@ -1570,7 +1599,17 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
     }
     if (method == QLatin1String("exec")) {
         const QString line = params[QStringLiteral("line")].toString();
+        const QString key = line.section(QLatin1Char(' '), 0, 0).toUpper();
+        const bool extrudeLine = key == QLatin1String("EXTRUDE") ||
+                                 key == QLatin1String("EXT");
+        const int solidsBefore = documentSolidCount();
         const auto r = m_processor->submit(line, /*strict=*/true);
+        // SOLID-UX1 — IPC has the same one-gesture contract as the Solids menu:
+        // a successful EXTRUDE leaves the document in the 3D pane. Do this
+        // synchronously so the NEXT `query ui` reads the new pane, not a
+        // queued timer's future state.
+        if (extrudeLine && documentSolidCount() > solidsBefore)
+            revealSolid3d();
         // Command output (INSPECT listings, MEASURE results...) goes back to
         // the agent too — capture before refreshPromptAndMessages drains it
         // into the command-bar history.
@@ -3849,6 +3888,16 @@ void MainWindow::adoptDocument(std::unique_ptr<Document> doc)
 
 void MainWindow::onCommandEntered(const QString& line)
 {
+    // SOLID-UX1 — EXTRUDE is the 2D→3D gesture. Watch the solid count across
+    // the submission: it may complete several prompts later (height, mode,
+    // Enter), so both the starting line AND an already-active EXTRUDE count.
+    const bool extrudeActive =
+        m_processor->hasActiveCommand() &&
+        QLatin1String(m_processor->activeCommand()->name()) == QLatin1String("EXTRUDE");
+    const QString key = line.section(QLatin1Char(' '), 0, 0).toUpper();
+    const bool extrudeLine = key == QLatin1String("EXTRUDE") ||
+                             key == QLatin1String("EXT");
+    const int solidsBefore = documentSolidCount();
     if (line.isEmpty()) {
         if (m_processor->hasActiveCommand()) {
             m_processor->provideInput(InputValue::makeFinish());
@@ -3860,6 +3909,9 @@ void MainWindow::onCommandEntered(const QString& line)
         }
         refreshPromptAndMessages();
         m_canvas->update();
+        if ((extrudeActive || m_lastCommand == QLatin1String("EXTRUDE")) &&
+            documentSolidCount() > solidsBefore)
+            revealSolid3d();
         return;
     }
     const bool startsCommand = !m_processor->hasActiveCommand();
@@ -3874,6 +3926,9 @@ void MainWindow::onCommandEntered(const QString& line)
     // to toggle the view off and on again — but only rebuild if they actually
     // changed the document.
     sync3DView();
+    if ((extrudeActive || extrudeLine) &&
+        documentSolidCount() > solidsBefore)
+        revealSolid3d();
     // Give the focus back to the drawing view: leaving it in the command bar
     // made its QLineEdit swallow Ctrl+Z as a TEXT undo (so "undo didn't
     // work"), and typing forwards to the bar from either view anyway.

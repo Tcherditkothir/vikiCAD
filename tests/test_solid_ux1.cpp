@@ -24,8 +24,8 @@ struct Rig {
 
     bool run(const QString& line) { return processor.submit(line, true).ok; }
 
-    // Strict mode reports a NAMED refusal as ok:true with ctx.info messages
-    // (CommandProcessor::guardSilentCancellation only rejects SILENT cancels).
+    // A NAMED refusal is a real error (Step::refused); an ordinary cancelled
+    // command leaves ctx.messages() empty and gets diagnosed by strict guard.
     QString messages()
     {
         QStringList out;
@@ -111,8 +111,9 @@ TEST_CASE("SOLID-UX1: an OPEN sketch also supplies its profile", "[solid][ux1]")
 TEST_CASE("SOLID-UX1: no sketch is a NAMED refusal", "[solid][ux1]")
 {
     Rig rig;
-    rig.processor.submit(QStringLiteral("EXTRUDE 25"), true);
-    const QString msg = rig.messages();
+    const auto refused = rig.processor.submit(QStringLiteral("EXTRUDE 25"), true);
+    CHECK_FALSE(refused.ok);
+    const QString msg = refused.error;
     CHECK(rig.solids() == 0);
     CHECK(msg.contains(QStringLiteral("EXTRUDE refused")));
     CHECK(msg.contains(QStringLiteral("no sketch")));
@@ -127,8 +128,9 @@ TEST_CASE("SOLID-UX1: an unclosed sketch profile is a NAMED refusal",
     REQUIRE(rig.run(QStringLiteral("LINE 0,0 20,0")));
     REQUIRE(rig.run(QStringLiteral("SKETCH CLOSE")));
 
-    rig.processor.submit(QStringLiteral("EXTRUDE 25"), true);
-    const QString msg = rig.messages();
+    const auto refused = rig.processor.submit(QStringLiteral("EXTRUDE 25"), true);
+    CHECK_FALSE(refused.ok);
+    const QString msg = refused.error;
     CHECK(rig.solids() == 0);
     CHECK(msg.contains(QStringLiteral("EXTRUDE refused")));
     CHECK(msg.contains(QStringLiteral("ouvert")));

@@ -1020,7 +1020,67 @@ assert_eq "newproj: no solids left" 0 "$(wc -w <<<"$(solid_ids)")"
 gexec "newproj: UNDO rect" "UNDO"
 assert_eq "newproj: document empty again" 0 "$(count)"
 
+# --- SOLID-UX1: blank drawing -> New sketch -> Finish -> EXTRUDE ----------
+# Lex's exact stuck path. `EXTRUDE <h>` with NO ids must take the profile from
+# the sketch just finished, build the solid, and switch the pane to 3D — while
+# the profile stays (a reusable sketch reference). A refusal without a sketch
+# must be NAMED, not a silent ok:true.
+"$CLI" new --save-as "$TMP/ux1.vkd" >/dev/null 2>&1
+out="$(rpc open "$TMP/ux1.vkd")"
+assert_eq "ux1: open blank document" True "$(jget "$out" "d['result'].get('ok')")"
+ux1_refusal="$(rpc exec "EXTRUDE 25")"
+assert_eq "ux1: no sketch is an error" False "$(jget "$ux1_refusal" "d.get('ok')")"
+case "$(jget "$ux1_refusal" "str(d.get('error',{}).get('message',''))")" in
+    *"no sketch"*) record PASS "ux1: refusal names the missing sketch" "no sketch" ;;
+    *) record FAIL "ux1: refusal names the missing sketch" "$ux1_refusal" ;;
+esac
+
+gexec "ux1: WORKPLANE XZ" "WORKPLANE XZ"
+gexec "ux1: SKETCH NEW Front-1" "SKETCH NEW Front-1"
+gexec "ux1: RECT 0,0 40,30" "RECT 0,0 40,30"
+gexec "ux1: ✓ Finish sketch" "SKETCH CLOSE"
+ux1_sketch="$(rpc query describe)"
+assert_eq "ux1: sketch holds one profile entity" 1 \
+    "$(jget "$ux1_sketch" "d['result']['describe']['sketches'][0]['entityCount']")"
+assert_eq "ux1: still the 2D canvas" "2d" \
+    "$(jget "$(rpc query ui)" "d['result']['mode']['view']")"
+shot "ux1: capture BEFORE extrusion" "$TMP/ux1_before.png"
+
+gexec "ux1: EXTRUDE 25 with no ids" "EXTRUDE 25"
+assert_eq "ux1: one solid" 1 "$(wc -w <<<"$(solid_ids)")"
+assert_eq "ux1: pane switched to 3D" "3d" \
+    "$(jget "$(rpc query ui)" "d['result']['mode']['view']")"
+ux1_label="$(jget "$(rpc query ui)" "d['result']['mode']['label']")"
+case "$ux1_label" in
+    "3D — DESSIN"*) record PASS "ux1: chip label follows the 3D pane" "$ux1_label" ;;
+    *) record FAIL "ux1: chip label follows the 3D pane" "$ux1_label" ;;
+esac
+shot "ux1: capture AFTER extrusion" "$TMP/ux1_after.png"
+assert_ge "ux1: before/after renders differ" \
+    "$(img_hash_dist "$TMP/ux1_before.png" "$TMP/ux1_after.png")" "$((SAME_HASH_MAX + 1))"
+# A pane switch alone is not a reveal: the new solid must be ON SCREEN. The
+# camera inherited from a previous document can hide it until fitView().
+ux1_pick="$(rpc pick3d)"
+assert_eq "ux1: extruded solid is on screen" True \
+    "$(jget "$ux1_pick" "'solid' in d['result'].get('picked','').lower()")"
+ux1_desc="$(rpc query describe)"
+assert_eq "ux1: volume exactly 30000" True "$(jget "$ux1_desc" \
+    "abs(d['result']['describe']['solids'][0]['volume'] - 30000.0) < 1e-6")"
+assert_eq "ux1: bbox (0,-25,0)-(40,0,30)" True "$(jget "$ux1_desc" \
+    "(lambda b: all(abs(b['min'][i]-lo) < 1e-6 and abs(b['max'][i]-hi) < 1e-6 for i,lo,hi in ((0,0,40),(1,-25,0),(2,0,30))))(d['result']['describe']['solids'][0]['bbox'])")"
+# The tagged profile is a reference: it survives in the document.
+assert_eq "ux1: sketch profile survived" 2 "$(count)"
+assert_eq "ux1: sketch kept as a reference" "Front-1" \
+    "$(jget "$ux1_desc" "d['result']['describe']['sketches'][0]['name']")"
+
 # --- sketch-on-face phase: pick a solid face -> FaceSketch -> extrude --------
+# Starts from ITS OWN blank document: the ux1 phase deliberately leaves a solid
+# + its sketch profile, and the face phase's "one solid" counts are about THIS
+# box only.
+"$CLI" new --save-as "$TMP/face.vkd" >/dev/null 2>&1
+out="$(rpc open "$TMP/face.vkd")"
+assert_eq "face: fresh document" True "$(jget "$out" "d['result'].get('ok')")"
+assert_eq "face: document empty" 0 "$(count)"
 # The right-click "sketch on this face" flow (beginSketchOnFace) had NO
 # automated coverage (verifier finding): drive it through its IPC twins
 # pick3d + sketchface. Box RECT 0,0 40,30 + EXTRUDE 10 -> top face at Z=10;
@@ -1059,8 +1119,14 @@ desc_json="$(rpc query describe)"
 cyl_pick="[s for s in d['result']['describe']['solids'] if s['volume'] < 1000]"
 assert_eq "face: cylinder volume pi*125" True "$(jget "$desc_json" \
     "(lambda ss: len(ss) == 1 and abs(ss[0]['volume'] - 392.6990816987) < 1e-4)($cyl_pick)")"
+# BRepBndLib::Add (SolidMetrics.cpp:17) pads the box of a circular wire by
+# ~0.019 mm here — measured 14.98097..25.01903 instead of 15..25. That is a
+# MEASUREMENT tolerance, not a geometry defect: the volume assertion above is
+# exact to 1e-4. Keep the hand-derived centre/range, allow 0.05 mm on each
+# boundary so the harness stops reporting a phantom regression.
+cyl_bbox="$cyl_pick[0]['bbox']"
 assert_eq "face: cylinder bbox (15,10,10)-(25,20,15)" True "$(jget "$desc_json" \
-    "(lambda b: all(abs(b['min'][i]-lo) < 1e-6 and abs(b['max'][i]-hi) < 1e-6 for i,lo,hi in ((0,15,25),(1,10,20),(2,10,15))))($cyl_pick[0]['bbox'])")"
+    "(lambda b: all(abs(b['min'][i]-lo) < 0.05 and abs(b['max'][i]-hi) < 0.05 for i,lo,hi in ((0,15,25),(1,10,20),(2,10,15))))($cyl_bbox)")"
 
 # --- Sketch-ergonomics phase (usage fixes 2026-07-23) ------------------------
 # (1) 'REC' runs RECT through the CommandProcessor's unique-prefix/alias

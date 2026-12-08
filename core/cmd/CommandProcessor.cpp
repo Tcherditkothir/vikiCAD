@@ -142,11 +142,19 @@ CommandProcessor::Result CommandProcessor::drive(Step step)
         finishCommand(false);
         return {};
     case Step::State::Cancelled:
-        // Remember WHERE the command gave up (issue #12): strict mode turns an
-        // unexplained cancellation into an error instead of a silent ok:true.
+        // A named refusal is an ERROR, not a silent cancellation: keep the
+        // command's own reason for the caller (CLI error, IPC error, GUI
+        // "! ..." line). Ordinary cancellation still feeds issue #12's guard.
         m_cancelPrompt = m_currentRequest.prompt;
         m_cancelCommand = m_active ? QLatin1String(m_active->name()) : QString();
         finishCommand(true);
+        if (!step.refusal.isEmpty()) {
+            // The command explained itself: its reason IS the result. Do not
+            // let guardSilentCancellation replace it with the generic wording.
+            m_cancelPrompt.clear();
+            m_cancelCommand.clear();
+            return {false, step.refusal, false, {}};
+        }
         return {true, {}, false, {}};
     case Step::State::Continue:
         m_cancelPrompt.clear();

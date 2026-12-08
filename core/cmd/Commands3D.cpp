@@ -207,7 +207,10 @@ public:
             m_stage = 3;
             if (!m_ids.empty())
                 return build(ctx);
-            return useSketchProfile(ctx);
+            // Do NOT resolve a sketch here: the SAME line may still carry
+            // explicit ids (EXTRUDE 20 SYMMETRIC 1); they are fed at stage 3.
+            return Step::cont(InputKind::EntitySet,
+                              QStringLiteral("Select profile entities:"));
         case 2: // target solid (Join/Cut only)
             if (v.kind == InputValue::Kind::EntityRef)
                 m_target = v.entityRef;
@@ -218,7 +221,9 @@ public:
             m_stage = 3;
             if (!m_ids.empty())
                 return build(ctx);
-            return useSketchProfile(ctx);
+            // Same as above: keep the profile stage for ids later on the line.
+            return Step::cont(InputKind::EntitySet,
+                              QStringLiteral("Select profile entities:"));
         case 3: // profile entities
             switch (v.kind) {
             case InputValue::Kind::EntitySet:
@@ -299,29 +304,26 @@ private:
             info = &sketches.back();
 
         if (!info) {
-            ctx.info(QStringLiteral(
+            return Step::refused(QStringLiteral(
                 "EXTRUDE refused: no sketch is open — draw a closed profile "
                 "with Solids > New sketch then EXTRUDE, or give profile ids "
                 "(EXTRUDE <h> <id>)"));
-            return Step::cancelled();
         }
         std::vector<EntityId> ids = ctx.doc().sketchEntities(info->id);
         if (ids.empty()) {
-            ctx.info(QStringLiteral(
+            return Step::refused(QStringLiteral(
                 "EXTRUDE refused: sketch '%1' (#%2) has no geometry — draw a "
                 "closed profile in it first").arg(info->name).arg(info->id));
-            return Step::cancelled();
         }
         // Check the closure HERE so the refusal names the sketch. build() runs
         // the same wire check again, but its generic message has no sketch name.
         const auto wires = solidops::wiresFromEntities(ctx.doc(), ids, info->plane);
         if (!wires.ok) {
-            ctx.info(QStringLiteral(
+            return Step::refused(QStringLiteral(
                 "EXTRUDE refused: sketch '%1' (#%2) profile is not closed: %3")
-                         .arg(info->name)
-                         .arg(info->id)
-                         .arg(wires.message));
-            return Step::cancelled();
+                                     .arg(info->name)
+                                     .arg(info->id)
+                                     .arg(wires.message));
         }
         m_ids = std::move(ids);
         ctx.info(QStringLiteral("EXTRUDE: using sketch '%1' (#%2, %3 entities)")
