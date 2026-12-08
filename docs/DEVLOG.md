@@ -4,6 +4,18 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — NEW-KINDS : Nouveau schéma / Nouvelle carte, avec jumeaux CLI et IPC (carte `t_839cde4f`) ✅
+
+**Mandat.** Lex : « oui, fais le car ce n'est pas du tout intuitif ». `Ctrl+N` ne savait créer qu'un document vierge affiché `DESSIN` : aucun chemin du menu Fichier ne produisait un schéma ou une carte sans passer par un fichier externe.
+
+**Ce qui change.** `Document` porte un `docKind` (clé canonique `schematic` / `pcb`, vide = non déclaré) que `pcb::sideOf()` lit EN AMONT des tags d'entités : une seule source pour le chip, le titre, `query ui.mode.doc`, la réponse CLI et la réponse IPC. `pcb::sideFromDocKey()` est l'inverse de `modeDocKey()`, dans le même fichier. `core/doc/NewDocument.cpp` est l'unique routine de création typée : le menu `File ▸ New Schematic` / `New PCB`, `vikicad-cli new --kind …` et `connect new …` l'appellent tous, puis `MainWindow::newDocumentTab()` ouvre un NOUVEL onglet sans toucher au document courant (aucune modale, règle t_f8cdf536 / coredump 3246119 intacte). Le type survit à un aller-retour `.vkd` (méta `doc_kind`) ; les importeurs `.SchDoc`/`.PcbDoc`/KiCad/EAGLE le déclarent depuis leur décision d'import. `Ctrl+N` crée toujours un `DESSIN` ; le champ n'est pas journalisé et n'ajoute aucune entité factice. Deux libellés de menu anglais alignés sur la barre `&File` (le chip dit `SCHÉMA`/`PCB`), et `query ui` publie `windowTitle` car la barre de titre n'existe pas sous Xvfb sans gestionnaire de fenêtres.
+
+**Preuve brute.** `cmake --build build/debug -j12` rc=0. Suite complète **984 cas · 980 verts · 4 sautés · 29 040 assertions · rc=0** (avant : 981 · 977 · 4 · 28 993). Tests ciblés : Catch2 `new typed documents*` 43 assertions / 2 cas, `Ctrl+N still*` 4 assertions ; `tests/gui/test_new_kinds.cpp` **5/5** (vrais QAction du menu déclenchés, `connect new` avec `mode` + `documentDigest`, Ctrl+N réel). CLI réel : `new --kind schematic --exec DESCRIBE` → `"mode":"schematic"`, `new --kind pcb` → `"mode":"pcb"`, `new` nu → `"mode":"drawing"`, `--kind board` → `E_ARGS` nommé rc=1. GUI réelle sous Xvfb (socket/unité dédiées, MainPID = propriétaire du socket) : `connect new schematic` → `mode=schematic`, `label=SCHÉMA`, onglet 2, `documentDigest=e3b0c442…` ; `connect new pcb` → `mode=pcb`, `label=PCB`, onglet 3 ; `query ui` → `mode.doc` schematic/pcb/drawing et `windowTitle` concordants ; captures `/tmp/newkinds-proof/schematic-window.png` et `pcb-window.png` avec le chip lisible. `gui-smoke.sh` **585/585 checks, rc=0**. Piège mesuré : un `QTest::keyClick` de Ctrl+N envoyé avant que l'activation de la fenêtre ait été traitée ne déclenche rien (1 onglet au lieu de 2) ; un `processEvents()` après `activateWindow()` rend le test stable.
+
+**Livraison.** Branche `bigb/new-doc-kinds`, commit `bdec875` poussé tôt ; table des menus/jumeaux ajoutée à `docs/AGENT.md` §1b.
+
+---
+
 ## 2026-12-08 — SOLID-UX1 : le chemin 2D→3D depuis un document vierge aboutit (carte `t_e1d5a45c`) ✅
 
 **Mandat.** Lex : « pour passer de 2D à 3D le extrude ne fonctionne pas ou pas bien … bref je n'y suis pas parvenue ». Chemin annoncé : `Solids ▸ New sketch ▸ plan`, tracer, `✓ Finish sketch`, `EXTRUDE` — aucun solide visible.
