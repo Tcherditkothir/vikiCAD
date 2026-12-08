@@ -63,8 +63,10 @@ maintenant son contenu. `TEMPLATE COMPLET YVES REV.6.dwg` (10,5 Mo), qui tuait l
 -marie-anne.dwg` **68 671** et `info_index_carto_1000-1.dwg` **1 792**, identiques à avant. Parité
 type par type sur `A-30 ET RTE 116.dwg` (AC1032) contre le DXF de `dwg2dxf` 0.15 : **exacte** pour
 les 7 types mappés (`LINE` 2 972, `LWPOLYLINE` 1 571, `ARC` 30, `CIRCLE` 2, `SPLINE` 323, `TEXT`
-113, `MTEXT` 29). Build `cmake --build build/debug -j12` rc=0 ; suite **961 cas · 957 verts ·
-4 sautés · 28 365 assertions · 0 échec** (1 cas neuf, 2 cas dont le contrat a changé).
+113, `MTEXT` 29). Build `cmake --build build/debug -j12` rc=0 ; suite **962 cas · 958 verts ·
+4 sautés · 28 391 assertions · 0 échec** (1 cas neuf, 2 cas dont le contrat a changé), mesurée sur
+`main` après fusion de `bigb/dwg-natif-c1b` (C1b, carte `t_5b790a79`) — les comptes R2004 sont
+identiques avant et après cette fusion (A-30 5 728, `YVES` 14 881, `montreal` 1 654 971).
 
 **Pièges mesurés, tous payés une fois.**
 - **La borne du décompresseur n'est pas la taille de section** : une page de 1 055 o produit
