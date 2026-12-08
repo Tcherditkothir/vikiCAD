@@ -134,6 +134,11 @@ private:
     // empty" fab files) — surfaced in the IPC "open" reply, mirroring the
     // CLI "import" JSON. Cleared on every loadFile().
     QStringList m_openWarnings;
+    // What the last DXF/DWG import published, so the IPC "open" reply carries
+    // the SAME numbers as the CLI `open`/`import` JSON (dispatch, generation,
+    // reader, entity count, wall time, summary line): the GUI's headless face
+    // must not be poorer than its command bar. Cleared on every loadFile().
+    QJsonObject m_lastDxfOpen;
     // Why the last open failed, verbatim (a multi-file selection refused by
     // name, a parse error...). The IPC "open" reply carries it instead of the
     // generic "could not open" line, so a headless caller reads the SAME

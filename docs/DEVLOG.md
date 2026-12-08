@@ -4,6 +4,56 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — DWG-C4 : le lecteur natif entre dans le produit — un seul aiguillage, messages, plafond, banc (carte `t_d9cd5e9e`) ✅
+
+**Mandat.** Palier d'intégration du chantier DWG : faire entrer la lecture native dans le produit et
+**retirer la dépendance obligatoire à LibreDWG** — un seul point qui décide `natif | convertisseur`,
+des messages qui nomment la version et les compteurs (et refusent un document vide), un plafond qui
+refuse au lieu de figer, des temps et une RSS publiés par fichier du corpus.
+
+**Livré.**
+
+1. **L'aiguillage unique** (`core/io/DwgRoute.{h,cpp}`). La table des versions existait en trois
+   endroits — la liste de support du lecteur natif, les libellés de génération de `DxfImporter`, et,
+   hors de l'arbre, le choix du convertisseur dans le plugin Obsidian. Elle n'existe plus qu'une
+   fois : `dwgRoute()` lit les six octets de signature et rend `natif`, `convertisseur` (avec la
+   raison mesurée du refus natif, AC1018 nommé) ou `refus` (pas de signature DWG, remède fourni).
+   `importDwg` la consulte, `DwgReader::run()` ne tient plus sa propre liste, `dwgFormatLabel`
+   délègue, et le CLI expose la décision par un verbe dédié : `vikicad-cli dwg-route FILE.dwg`
+   (six octets, aucun import). C'est ce que le plugin appelle désormais (`src/dwgRoute.ts`, dépôt
+   `vikicad-obsidian`) au lieu de décider lui-même.
+2. **Les messages** (`dxfImportSummary`, une seule copie). La phrase de succès sert le CLI (`open`,
+   `import`), la barre de commandes de la GUI et la réponse IPC `open` : « Imported 1 654 971
+   entities from `…/Fond de plan montreal.dwg` — AC1027 (2013) read by the native reader in
+   15.13 s ». Les champs `dwgVersion`, `reader` et `elapsedMs` sont publiés en JSON par `open` et
+   `import`. Un DWG dont **aucun** objet n'est mappé est un **refus** nommant les types (jamais un
+   `ok:true` avec 0 entité) ; un dessin réellement vide le dit. Le refus réordonne les remèdes :
+   **réexport DXF depuis AutoCAD d'abord** (le `.dxf` voisin est nommé quand il existe — mesuré
+   0/896 dans le corpus), un LibreDWG plus récent ensuite.
+3. **Le plafond** : le lecteur natif refuse **par nom, avant de lire une page**, tout fichier
+   au-delà de 1 GiB (`VIKICAD_DWG_MAX_MB` pour l'ajuster), et le refus est **final**
+   (`DwgNativeResult::fatal`) : la chaîne convertisseurs n'est pas retentée (10 Go de plus mesurés
+   sur 520 Mo, pas moins). Le temps de lecture est publié dans le rapport (`elapsedMs`).
+4. **Le banc** `scripts/dwg-c4-bench.sh` (un fichier à la fois, `/usr/bin/time -f '%e %M'`) et la
+   preuve GUI `scripts/dwg-gui-open.sh` (fenêtre réelle sur socket d'instance, `xvfb-run`).
+
+**Mesures (debug, 2026-12-08).** Les trois fichiers du coffre de Lex s'ouvrent **nativement** :
+
+| Fichier | Taille | Entités | Nommées | Import | Mur | RSS | GUI |
+|---|---|---|---|---|---|---|---|
+| `Fond de plan montreal.dwg` | 72,0 Mo | 1 654 971 | 56 | 15,13 s | 25,37 s | 452 Mo | **19 s** |
+| `Fond de plan montreal Natacha.dwg` | 496,3 Mo | 1 701 | 0 | 20,36 s | 20,43 s | 821 Mo | **41 s** |
+| `… Natacha - Update 1.dwg` | 545,4 Mo | 828 | 0 | 19,67 s | 19,74 s | 887 Mo | **33 s** |
+
+Contrôles de non-régression : `A-15 et A-20.dwg` (593,6 Mo) **334 287 entités, 0 nommée**, 25,31 s /
+1 087 Mo (référence 0.15) ; `papineau` 68 671 ; `info_index` 1 792 ; `TEMPLATE COMPLET YVES` 15 295 +
+887 ; `COMMANDE DE PANNEAUX` 2 586 + 78 (avant C4 : **0 entité, `ok:true`**). Le seuil de temps de
+§5 pour `montreal` (≤ 15 s) n'est pas tenu — 25,4 s — et reste nommé comme le seul critère ouvert.
+
+**Suite** : 970 cas · 966 verts · 4 sautés · **28 520 assertions** · 0 échec (5 cas neufs : la
+décision d'aiguillage par signature, le résumé qui ne tait pas un dessin vide, le plafond refusé par
+nom, la publication version/lecteur/temps, et le message de refus avec `.dxf` voisin).
+
 ## 2026-12-08 — DWG-C3 : conteneur R2007 (pages Reed-Solomon), handles 64 bits, rapport d'objets inconnus (carte `t_c3acd69a`) ✅
 
 **Mandat.** Palier P3 de `docs/DWG_NATIF.md` : lire nativement R2007 (AC1021-AC1023), dont le

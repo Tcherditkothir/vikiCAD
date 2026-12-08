@@ -1,26 +1,44 @@
 # DWG dans vikiCAD — chaîne, refus, limites mesurées
 
 Ce document dit comment vikiCAD lit un `.dwg`, ce qu'il refuse, et pourquoi. Les
-chiffres viennent de mesures du 2026-12-07 sur les DWG réels du coffre de Lex
-(`Concepts Variables/11-TPlants/DATA/exemples/Autocad_donnees/base de donnee`).
+chiffres viennent de mesures des 2026-12-07 et 2026-12-08 sur les DWG réels du
+coffre de Lex (`Concepts Variables/11-TPlants/DATA/exemples/Autocad_donnees/base
+de donnee`). La note de conception du lecteur natif est `docs/DWG_NATIF.md` ;
+celle-ci décrit la chaîne telle qu'elle est **livrée**.
 
 ## La chaîne
 
-1. **libdxfrw** (lecteur DWG de LibreCAD, dans `third_party/`) essaie le fichier
-   en premier : il couvre R14 → 2015 et rend les entités directement.
-2. Si libdxfrw échoue (format 2018+, fichier abîmé), **GNU LibreDWG** entre en
-   jeu par son convertisseur `dwg2dxf` (0.13.3 dans l'image système ; le plugin
-   Obsidian utilise une 0.15 construite dans `~/vikicad-deps/install-0.15`).
-3. Le DXF produit repasse par le lecteur DXF de vikiCAD (`importDxf`), qui est
-   le seul juge de sa lisibilité.
+Depuis DWG-C4 (2026-12-08), **un seul point décide** quel lecteur prend un DWG :
+`dwgRoute()` (`core/io/DwgRoute.cpp`), qui lit les six octets de signature. Le
+CLI (`vikicad-cli dwg-route`), la GUI (`File > Open`) et le plugin Obsidian
+(qui appelle le verbe) lisent tous cette décision — il n'y a pas de seconde
+table des versions.
 
-Un DWG que les deux voies refusent est **refusé**, avec une phrase actionnable :
-génération lue dans la signature (`AC1027 (2013)`), convertisseur nommé avec sa
-version, cause tirée du journal, puis les remèdes — un LibreDWG plus récent
-d'abord (décision du 2026-12-07 : c'est la solution temporaire), un réexport DXF
-depuis AutoCAD ensuite. Le journal brut (des milliers de lignes) n'est jamais la
-phrase : il est publié à part, en `error.detail` dans le JSON du CLI, et sur le
-journal du processus côté GUI.
+1. **Lecteur natif** (`core/io/DwgNativeReader.cpp`) pour R2000 (AC1015), R2007
+   (AC1021-AC1023), R2010-R2018 (AC1024/AC1027/AC1032) : aucun processus, aucun
+   DXF intermédiaire, un refus nommé par page corrompue, et une **lecture
+   bornée** (budget de taille de fichier, `VIKICAD_DWG_MAX_MB` pour l'ajuster).
+2. **Chaîne historique** pour les autres générations (AC1018, R13/R14) et pour
+   tout fichier que le lecteur natif refuse sans que le refus soit final :
+   **libdxfrw** (lecteur DWG de LibreCAD, dans `third_party/`, R14 → 2015) puis
+   **GNU LibreDWG** par son convertisseur `dwg2dxf` (0.13.3 dans l'image
+   système ; le plugin Obsidian pointe une 0.15 construite dans
+   `~/vikicad-deps/install-0.15`). Le DXF produit repasse par le lecteur DXF de
+   vikiCAD, seul juge de sa lisibilité.
+
+Un DWG que le lecteur natif et la chaîne refusent est **refusé**, avec une phrase
+actionnable : génération lue dans la signature (`AC1027 (2013)`), cause tirée du
+journal, puis les remèdes — un réexport DXF depuis AutoCAD d'abord (le `.dxf`
+voisin est nommé quand il existe), un LibreDWG plus récent ensuite (décision
+DWG-C4 du 2026-12-08, elle remplace l'ordre inverse du 2026-12-07). Le journal
+brut (des milliers de lignes) n'est jamais la phrase : il est publié à part, en
+`error.detail` dans le JSON du CLI, et sur le journal du processus côté GUI.
+
+Un **succès** nomme ce qui a lu le fichier : « Imported 68 671 entities from
+`papineau -marie-anne.dwg` — AC1027 (2013) read by the native reader in 0.78 s ».
+La même phrase sort du CLI, de la barre de commandes de la GUI et de la réponse
+IPC. Un DWG dont aucun objet n'a été mappé est un **refus** (les types sont
+nommés), jamais un `ok:true` avec un document vide.
 
 ## Le garde-fou des comptes corrompus
 

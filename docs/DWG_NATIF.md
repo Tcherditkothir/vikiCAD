@@ -508,6 +508,71 @@ Le banc de la note §2.7 rend donc **9 882 entités, type par type identiques au
 rendait 8 741 sans un mot. `AC1018` (R2004) reste **refusé par nom** : même conteneur, ni l'en-tête
 d'objet R2007 ni celui de 2010, aucun fichier de test.
 
+#### État au 2026-12-08 — P4 (intégration) livré (carte `t_d9cd5e9e`, `docs/DEVLOG.md`)
+
+**Le lecteur entre dans le produit par un seul point.** `core/io/DwgRoute.{h,cpp}`
+tient la seule table des versions et la seule décision : `natif` (AC1015,
+AC1021-AC1023, AC1024, AC1027, AC1032), `convertisseur` (AC1018 et les
+générations plus anciennes, avec la raison mesurée du refus natif) ou `refus`
+(pas de signature DWG). `importDwg` la consulte, le lecteur natif ne garde plus
+sa propre liste, `dwgFormatLabel` délègue, et le CLI expose la décision par un
+verbe dédié — `vikicad-cli dwg-route FILE.dwg`, six octets lus, aucun import :
+
+```json
+{"ok":true,"result":{"version":"AC1027","generation":"2013","label":"AC1027 (2013)",
+ "reader":"native","native":true,"line":"AC1027 (2013) -> native reader",
+ "reason":"decoded by the in-tree reader: no DXF is written and no converter process is started"}}
+```
+
+C'est ce que lit le plugin Obsidian (`src/dwgRoute.ts`) : il ne tient aucune
+table des versions, il ne décide ni la lisibilité ni le refus. `refused` arrête
+tout, sans lancer un convertisseur.
+
+**Messages.** Une seule phrase de succès (`dxfImportSummary`, `DxfImporter.cpp`)
+sert le CLI (`open`, `import`), la barre de commandes de la GUI et la réponse IPC
+`open` : « Imported 1 654 971 entities from `…/Fond de plan montreal.dwg` —
+AC1027 (2013) read by the native reader in 15.13 s ». Le rapport d'import publie
+`dwgVersion`, `reader`, `elapsedMs` et les mêmes champs arrivent en JSON. Un DWG
+dont tous les objets sont d'un type non mappé est un **refus** nommant les types ;
+un dessin réellement vide le dit au lieu de se taire. Le refus, lui, garde la
+cause nommée et réordonne les remèdes : **réexport DXF depuis AutoCAD d'abord**
+(le `.dxf` voisin est nommé quand il existe, mesuré 0/896 dans le corpus), un
+LibreDWG plus récent ensuite. Cet ordre remplace celui du 2026-12-07 (C1), parce
+que la voie primaire n'est plus le convertisseur.
+
+**Perf — plafond et temps publiés.** Le lecteur natif refuse **par nom, avant de
+lire une page**, tout fichier au-delà de son budget (1 GiB par défaut,
+`VIKICAD_DWG_MAX_MB` pour l'ajuster) : c'est le « pas de gel » du critère §5 — le
+refus est **final** (`DwgNativeResult::fatal`), la chaîne convertisseurs n'est pas
+retentée (elle coûterait 10 Go de plus, pas moins). Le temps de lecture est publié
+dans le rapport (`elapsedMs`) et sur la dernière ligne des messages.
+
+Banc rejouable `scripts/dwg-c4-bench.sh` (binaire **debug**, un fichier à la fois,
+`/usr/bin/time -f '%e %M'`, chiffres du 2026-12-08) :
+
+| Fichier | Taille | Version | Lecteur | Entités | Nommées | Import | Mur | RSS |
+|---|---|---|---|---|---|---|---|---|
+| `info_index_carto_1000-1.dwg` | 1,3 Mo | AC1027 | natif | 1 792 | 0 | 0,09 s | 0,19 s | 62 Mo |
+| `papineau -marie-anne.dwg` | 8,5 Mo | AC1027 | natif | 68 671 | 0 | 0,77 s | 1,30 s | 77 Mo |
+| `TEMPLATE COMPLET YVES REV.6.dwg` | 10,0 Mo | AC1027 | natif | 15 295 | 887 | 0,28 s | 0,44 s | 69 Mo |
+| `COMMANDE DE PANNEAUX.dwg` | 34,6 Mo | AC1032 | natif | 2 586 | 78 | 0,76 s | 0,82 s | 99 Mo |
+| `Fond de plan montreal.dwg` | 72,0 Mo | AC1027 | natif | **1 654 971** | 56 | 15,13 s | 25,37 s | 452 Mo |
+| `Fond de plan montreal Natacha.dwg` | 496,3 Mo | AC1032 | natif | 1 701 | 0 | 20,36 s | 20,43 s | 821 Mo |
+| `… Natacha - Update 1.dwg` | 545,4 Mo | AC1032 | natif | 828 | 0 | 19,67 s | 19,74 s | 887 Mo |
+| `A-15 et A-20.dwg` | 593,6 Mo | AC1032 | natif | **334 287** | 0 | 25,31 s | 29,29 s | 1 087 Mo |
+
+Les trois fichiers du coffre de Lex (`montreal`, `Natacha`, `Natacha - Update 1`)
+s'ouvrent donc **nativement**, sans convertisseur, dans la limite du budget §5
+(≤ 2 Go) ; `A-15 et A-20`, le plus gros du corpus, rend ses 334 287 entités
+(référence 0.15) en 25,3 s / 1 087 Mo. Le temps de `montreal` reste au-dessus du
+seuil de 15 s de §5 (25,4 s) : c'est le seul critère non tenu, et il est nommé.
+
+**Preuve GUI** (`scripts/dwg-gui-open.sh`, fenêtre réelle pilotée par IPC sur un
+socket d'instance, `xvfb-run`, binaire debug) : `montreal` **19 s** /
+1 654 971 entités, `Natacha` **41 s** / 1 701, `Natacha - Update 1` **33 s** / 828,
+`papineau` **2 s** / 68 671 — chaque ouverture répond avec sa génération, son
+lecteur et sa phrase de succès.
+
 ### Palier P2 — conteneur R2004 étendu (AC1018 → AC1032) : les 451 fichiers du corpus
 
 Sections DWG à décoder :
