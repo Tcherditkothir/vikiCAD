@@ -52,6 +52,7 @@ add_executable(vikicad-tests
     test_clipboard.cpp
     test_params.cpp
     test_sketch.cpp
+    test_solid_ux1.cpp
     test_feature_tree.cpp
     test_feature_params.cpp
     test_standard_views.cpp

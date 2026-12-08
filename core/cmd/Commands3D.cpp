@@ -207,8 +207,7 @@ public:
             m_stage = 3;
             if (!m_ids.empty())
                 return build(ctx);
-            return Step::cont(InputKind::EntitySet,
-                              QStringLiteral("Select profile entities:"));
+            return useSketchProfile(ctx);
         case 2: // target solid (Join/Cut only)
             if (v.kind == InputValue::Kind::EntityRef)
                 m_target = v.entityRef;
@@ -219,8 +218,7 @@ public:
             m_stage = 3;
             if (!m_ids.empty())
                 return build(ctx);
-            return Step::cont(InputKind::EntitySet,
-                              QStringLiteral("Select profile entities:"));
+            return useSketchProfile(ctx);
         case 3: // profile entities
             switch (v.kind) {
             case InputValue::Kind::EntitySet:
@@ -232,7 +230,7 @@ public:
                 m_ids.push_back(v.entityRef);
                 return Step::cont(InputKind::EntitySet, QStringLiteral("Select profiles:"));
             case InputValue::Kind::Finish:
-                return m_ids.empty() ? Step::cancelled() : build(ctx);
+                return m_ids.empty() ? useSketchProfile(ctx) : build(ctx);
             default:
                 return Step::cancelled();
             }
@@ -286,6 +284,51 @@ private:
             if (const SketchInfo* info = ctx.doc().sketchById(commonSketch))
                 plane = info->plane;
         return plane;
+    }
+
+    // SOLID-UX1 — the one-gesture path: `EXTRUDE <h>` with NO ids uses the
+    // sketch the user just finished. ✓ Finish closes the sketch (activeSketch
+    // becomes 0) but keeps its tagged entities, so fall back on the newest
+    // sketch in the registry. Every refusal is NAMED: quiet cancellation was
+    // what made the 2D→3D path look broken in the GUI and in headless CLI.
+    Step useSketchProfile(CommandContext& ctx)
+    {
+        const std::vector<SketchInfo>& sketches = ctx.doc().sketches();
+        const SketchInfo* info = ctx.doc().sketchById(ctx.doc().activeSketch());
+        if (!info && !sketches.empty())
+            info = &sketches.back();
+
+        if (!info) {
+            ctx.info(QStringLiteral(
+                "EXTRUDE refused: no sketch is open — draw a closed profile "
+                "with Solids > New sketch then EXTRUDE, or give profile ids "
+                "(EXTRUDE <h> <id>)"));
+            return Step::cancelled();
+        }
+        std::vector<EntityId> ids = ctx.doc().sketchEntities(info->id);
+        if (ids.empty()) {
+            ctx.info(QStringLiteral(
+                "EXTRUDE refused: sketch '%1' (#%2) has no geometry — draw a "
+                "closed profile in it first").arg(info->name).arg(info->id));
+            return Step::cancelled();
+        }
+        // Check the closure HERE so the refusal names the sketch. build() runs
+        // the same wire check again, but its generic message has no sketch name.
+        const auto wires = solidops::wiresFromEntities(ctx.doc(), ids, info->plane);
+        if (!wires.ok) {
+            ctx.info(QStringLiteral(
+                "EXTRUDE refused: sketch '%1' (#%2) profile is not closed: %3")
+                         .arg(info->name)
+                         .arg(info->id)
+                         .arg(wires.message));
+            return Step::cancelled();
+        }
+        m_ids = std::move(ids);
+        ctx.info(QStringLiteral("EXTRUDE: using sketch '%1' (#%2, %3 entities)")
+                     .arg(info->name)
+                     .arg(info->id)
+                     .arg(qlonglong(m_ids.size())));
+        return build(ctx);
     }
 
     Step build(CommandContext& ctx)
