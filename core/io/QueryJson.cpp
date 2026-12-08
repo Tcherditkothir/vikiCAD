@@ -230,6 +230,18 @@ QJsonObject describeJson(const Document& doc)
                                   {QStringLiteral("counts"), byType}});
     }
     out[QStringLiteral("layers")] = layers;
+
+    // Import provenance: `unknownObjects` is the list the DWG work exists to
+    // publish — every object the reader met and did not place, with its
+    // population — and `import` carries the rest of the report (container,
+    // object map size, per-type placement). Both are absent on a document that
+    // did not come from an importer, so nothing changes for a native drawing.
+    if (doc.hasImportReport()) {
+        const QJsonObject report = doc.importReport();
+        out[QStringLiteral("unknownObjects")] =
+            report.value(QStringLiteral("unknownObjects")).toArray();
+        out[QStringLiteral("import")] = report;
+    }
     return out;
 }
 

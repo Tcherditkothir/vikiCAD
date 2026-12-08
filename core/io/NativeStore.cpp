@@ -249,6 +249,12 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
     // The PCB design model (net classes + design rules) of an imported board:
     // one compact JSON object, so a saved .vkd carries the rules with the
     // drawing and PCBRULES / PCBDRC work on it without the .PcbDoc.
+    // The import report travels with the drawing: `query --describe` answers
+    // `unknownObjects` from it without re-importing the source file.
+    if (doc.hasImportReport())
+        putMeta("import_report",
+                QString::fromUtf8(QJsonDocument(doc.importReport())
+                                      .toJson(QJsonDocument::Compact)));
     if (doc.hasPcbDesign())
         putMeta("pcb_design",
                 QString::fromUtf8(QJsonDocument(doc.pcbDesign()).toJson(QJsonDocument::Compact)));
@@ -518,7 +524,11 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
             }
             else if (key == QLatin1String("active_sketch"))
                 activeSketch = value.toLongLong();
-            else if (key == QLatin1String("pcb_design")) {
+            else if (key == QLatin1String("import_report")) {
+                const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
+                if (jd.isObject())
+                    doc->setImportReport(jd.object());
+            } else if (key == QLatin1String("pcb_design")) {
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())
                     doc->setPcbDesign(jd.object());

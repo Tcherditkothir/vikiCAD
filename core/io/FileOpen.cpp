@@ -110,6 +110,11 @@ OpenFileResult openFileAnyRaw(const QString& path)
         r.imported = imp.imported;
         r.skipped = imp.skipped;
         r.skippedTypes = imp.skippedTypes;
+        // The importer's provenance travels on the document itself: a .vkd
+        // saved from this import answers `query --describe`'s `unknownObjects`
+        // without the source file.
+        if (!imp.importReport.isEmpty())
+            r.document->setImportReport(imp.importReport);
         for (const Layer& l : r.document->layers())
             r.layers.append(l.name);
         QString msg = QStringLiteral("Imported %1 entities from %2")

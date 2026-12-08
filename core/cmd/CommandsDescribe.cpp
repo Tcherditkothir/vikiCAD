@@ -84,6 +84,34 @@ void describe(CommandContext& ctx, EntityId only)
                  .arg(d[QStringLiteral("entityCount")].toInteger())
                  .arg(d[QStringLiteral("layerCount")].toInteger()));
 
+    // Import provenance, stated in one line: which container was read and every
+    // object the reader met and did not place, with its population. The same
+    // list is `unknownObjects` in `query --describe` (queryjson::describeJson),
+    // so the text and JSON views cannot drift apart.
+    if (doc.hasImportReport()) {
+        const QJsonObject rep = doc.importReport();
+        QString line = QStringLiteral("import: %1 %2, %3 objects in the map, "
+                                      "%4 placed, %5 left out")
+                           .arg(rep[QStringLiteral("format")].toString(),
+                                rep[QStringLiteral("container")].toString())
+                           .arg(rep[QStringLiteral("objectsInMap")].toInteger())
+                           .arg(rep[QStringLiteral("placed")].toInteger())
+                           .arg(rep[QStringLiteral("unknownTotal")].toInteger());
+        const QJsonArray unknown =
+            rep[QStringLiteral("unknownObjects")].toArray();
+        if (unknown.isEmpty()) {
+            line += QStringLiteral(" (no unknown object)");
+        } else {
+            QStringList named;
+            for (const QJsonValue v : unknown)
+                named << QStringLiteral("%1 %2")
+                             .arg(v.toObject()[QStringLiteral("count")].toInt())
+                             .arg(v.toObject()[QStringLiteral("type")].toString());
+            line += QStringLiteral(": ") + named.join(QStringLiteral(", "));
+        }
+        ctx.info(line);
+    }
+
     for (const QJsonValue sv : d[QStringLiteral("solids")].toArray()) {
         const QJsonObject s = sv.toObject();
         const EntityId id = EntityId(s[QStringLiteral("id")].toInteger());
