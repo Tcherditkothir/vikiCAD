@@ -4,6 +4,44 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-08 — DWG-SEUILS : le garde-fou du lecteur natif devient un budget mémoire (carte `t_c6917a30`) ✅
+
+**Mandat.** Décision de Lex : le plafond de 1 GiB est acceptable pour l'**affichage** dans
+Obsidian, **inacceptable pour l'ouverture dans vikiCAD** — « c'est spécifiquement pour les gros
+fichiers que nous avons fait cela », puis « pas 4 Go ! on a des plus gros fichiers que cela ! ».
+
+**Ce qui change** (`core/io/DwgNativeReader.cpp`) :
+1. **Plus de plafond en taille de fichier.** Le garde-fou est un **budget mémoire** : 70 % de la RAM
+   (`/proc/meminfo`) comparé au coût estimé `1,8 × taille` (modèle mesuré : 496 Mo → 821 Mo RSS,
+   594 Mo → 1 087 Mo). Sur cette machine : 31,2 Go de RAM → budget **21,8 Go**, donc un DWG de
+   ~12 Go est admis.
+2. `VIKICAD_DWG_MAX_MB` devient un **budget absolu** (même grandeur que le défaut), plus un plafond
+   de fichier.
+3. **Les bornes internes suivent la machine** : une section décompressée ≤ moitié du budget (plafond
+   dur 4 GiB), table d'objets ≤ quart du budget — au lieu des 900 Mo et 4 M entrées figés.
+4. **Refus chiffré** : taille du fichier, coût estimé, budget, et la valeur à donner à
+   `VIKICAD_DWG_MAX_MB` pour forcer l'ouverture.
+5. **Deux politiques séparées** écrites dans `docs/DWG.md` : budget mémoire du lecteur vikiCAD ≠
+   budget d'affichage du plugin Obsidian (inchangé).
+
+**Preuves (2026-12-08, binaire debug)**
+- `[dwg]` : 27 cas · 26 verts · 1 sauté · 678 assertions · 0 échec, dont le cas neuf « the guard is
+  a memory budget, not a file-size ceiling » (5 GiB creux avec budget 16 Go → **pas** de refus
+  budget ; 4 GiB creux avec le budget par défaut → **pas** de refus budget).
+- Suite complète : 975 cas · 971 verts · 4 sautés · **28 925 assertions** · 0 échec (179,8 s).
+- CLI sur `geant.dwg` (DWG creux de 5 GiB) : budget par défaut → plus de refus de taille (l'erreur
+  porte sur le conteneur, pas sur le budget) ; `VIKICAD_DWG_MAX_MB=1000` → refus nommé « 5120,0 Mo ;
+  coûte 9,0 Go ; budget 1000 Mo ; passez au-dessus de 9216 Mo » ; `vikicad-cli dwg-route` → `native`.
+- RAM/budget constatés : `MemTotal 31,2 Go → budget 70 % = 21,8 Go`.
+
+**Ce qui n'est pas prouvé, et pourquoi.** Aucun DWG réel de plus de 1 GiB n'existe sur la machine (le
+plus gros du corpus fait 594 Mo) : la preuve porte sur la **politique** (fichiers creux de 4 et
+5 GiB admis par le garde-fou, refus chiffré quand le budget est forcé à la baisse) et sur la
+non-régression du corpus. Un DWG réel de plusieurs GiB demanderait un DXF de ~15-20 Go pour être
+fabriqué ; c'est une carte séparée si Lex veut la preuve en grandeur réelle.
+
+
+
 ## 2026-12-08 — DWG-C5 : le banc de non-régression du corpus, et la clôture du chantier DWG (carte `t_10e37acc`) ✅
 
 **Mandat.** Dernière carte du chantier (c) : le banc qui empêche la régression (un DWG versionné par

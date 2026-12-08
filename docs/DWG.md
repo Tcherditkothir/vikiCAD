@@ -16,8 +16,12 @@ table des versions.
 
 1. **Lecteur natif** (`core/io/DwgNativeReader.cpp`) pour R2000 (AC1015), R2007
    (AC1021-AC1023), R2010-R2018 (AC1024/AC1027/AC1032) : aucun processus, aucun
-   DXF intermédiaire, un refus nommé par page corrompue, et une **lecture
-   bornée** (budget de taille de fichier, `VIKICAD_DWG_MAX_MB` pour l'ajuster).
+   DXF intermédiaire, un refus nommé par page corrompue, et une **lecture bornée
+   par un budget mémoire** (70 % de la RAM par défaut, `VIKICAD_DWG_MAX_MB` pour
+   fixer une valeur absolue) — jamais par une taille de fichier arbitraire.
+   Le budget d'**affichage** du plugin Obsidian (`vikicad-obsidian`, plafond de
+   DXF préparé) est une politique séparée : il protège le renderer d'Obsidian,
+   pas le lecteur DWG de vikiCAD, et les deux ne se règlent pas au même endroit.
 2. **Chaîne historique** pour les autres générations (AC1018, R13/R14) et pour
    tout fichier que le lecteur natif refuse sans que le refus soit final :
    **libdxfrw** (lecteur DWG de LibreCAD, dans `third_party/`, R14 → 2015) puis

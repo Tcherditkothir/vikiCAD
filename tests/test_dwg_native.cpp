@@ -530,3 +530,46 @@ TEST_CASE("a DWG past the reader's budget is refused by name, not frozen",
     REQUIRE_FALSE(r.detail.contains(QStringLiteral("ERROR:")));
     REQUIRE_FALSE(r.skippedTypes.contains(QStringLiteral("via-dwg2dxf")));
 }
+
+TEST_CASE("the guard is a memory budget, not a file-size ceiling", "[dwg][native][c4]")
+{
+    // Décision de Lex, 2026-12-08: a fixed GiB cap blocked the very files the
+    // native reader exists for. With a budget large enough, a file past the old
+    // 1 GiB ceiling is *not* refused by the budget any more — it goes on to be
+    // parsed (and fails here only because the body is sparse nonsense).
+    struct BudgetGuard {
+        ~BudgetGuard() { qunsetenv("VIKICAD_DWG_MAX_MB"); }
+    } guard;
+    qputenv("VIKICAD_DWG_MAX_MB", "16384"); // 16 GiB budget
+
+    QTemporaryDir dir;
+    REQUIRE(dir.isValid());
+    const QString path = dir.filePath(QStringLiteral("big.dwg"));
+    {
+        QFile f(path);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write("AC1027");
+        REQUIRE(f.resize(5LL * 1024 * 1024 * 1024)); // 5 GiB sparse, past 1 GiB
+    }
+
+    const DwgNativeResult native = importDwgNative(path);
+    // Whatever happens next, it is NOT the budget sentence: 5 GiB x 1.8 = 9 GiB
+    // fits a 16 GiB budget, as a 31 GiB workstation's default budget would.
+    INFO(native.error.toStdString());
+    REQUIRE_FALSE(native.error.contains(QStringLiteral("budget of")));
+    REQUIRE_FALSE(native.detail.contains(QStringLiteral("VIKICAD_DWG_MAX_MB overrides")));
+
+    // And with the default budget on this machine (70 % of RAM), a 4 GiB file is
+    // admitted too: the ceiling that used to be 1 GiB no longer exists.
+    qunsetenv("VIKICAD_DWG_MAX_MB");
+    const QString four = dir.filePath(QStringLiteral("four.dwg"));
+    {
+        QFile f(four);
+        REQUIRE(f.open(QIODevice::WriteOnly));
+        f.write("AC1027");
+        REQUIRE(f.resize(4LL * 1024 * 1024 * 1024));
+    }
+    const DwgNativeResult def = importDwgNative(four);
+    INFO(def.error.toStdString());
+    REQUIRE_FALSE(def.error.contains(QStringLiteral("budget of")));
+}
