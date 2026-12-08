@@ -905,19 +905,41 @@ quint64 DwgReader::resolveHandle(const Handle& h, quint64 self) const
 
 void DwgReader::skipEed(Bits& d)
 {
-    // EED: BS size, H appid, then `size` bytes; a zero size ends the list.
-    // Measured on the R2000 bench: the payload starts at the byte after the
-    // handle (the chain keeps a sub-byte offset otherwise), and one block is
-    // all the corpus uses. A record whose real prefix differs by a couple of
-    // bits is recovered by the table decoders' alignment self-check, which
-    // re-reads the record and keeps the attempt that closes on the handle
-    // stream — so a wrong guess here can never corrupt geometry silently.
-    const quint16 size = d.bs();
-    if (d.failed() || !size)
-        return;
-    readHandle(d);
-    const qint64 aligned = d.pos() + ((8 - d.pos() % 8) % 8);
-    d.seek(aligned + qint64(size) * 8);
+    // EED: a *list* of blocks, each [BS size][H appid][size*8 bits of payload],
+    // terminated by a zero-size BS (LibreDWG decode.c dwg_decode_eed). Two
+    // measured facts decide this loop, both read off LibreDWG 0.15's own trace
+    // of the 10 Mo band:
+    //  - the payload is a raw *bit* run, not a byte run: it starts at the bit
+    //    the handle left the stream on (the C1b objects carried a 3-byte block
+    //    starting mid-byte), so `size` bytes are `size * 8` bits and no
+    //    alignment happens;
+    //  - a record can carry several blocks (3 on the failing HATCHes), and a
+    //    record with none still ends with the zero-size BS, which belongs to
+    //    the prefix and must be consumed.
+    // Skipping only the first block, or byte-aligning the payload, left the
+    // data start inside the EED with a handful of bits before the handle
+    // stream: that is the C1b defect (HATCH/ATTDEF_UNDECODED).
+    for (int guard = 0; guard < 64; ++guard) {
+        if (d.pos() >= d.end()) {
+            d.fail();
+            return;
+        }
+        const quint16 size = d.bs();
+        if (d.failed())
+            return;
+        if (!size)
+            return; // zero-size block: end of the EED list
+        readHandle(d);
+        if (d.failed())
+            return;
+        const qint64 payload = qint64(size) * 8;
+        if (d.pos() + payload > d.end()) {
+            d.fail(); // a bogus size: fail the record, never run past it
+            return;
+        }
+        d.seek(d.pos() + payload);
+    }
+    d.fail();
 }
 
 bool DwgReader::openObject(qint64 offset, Obj& o)
@@ -967,13 +989,13 @@ bool DwgReader::entityPrologue(Obj& o, EntCommon& e)
     o.handleStart = handleStart;
     o.selfHandle = self.value;
     o.h = Bits(m_data, handleStart, o.d.end());
-    // The EED prefix length differs by a couple of bits between records with
-    // and without an EED payload (measured on the R2000 bench); the entity
-    // decoders try these alignments and keep the one whose data stream closes
-    // on the handle stream.
-    e.dataStarts = {beforeEed,             eedEnd - 4, eedEnd - 2,
-                    eedEnd,                eedEnd + 2, eedEnd + 4,
-                    eedEnd + 6};
+    // The EED prefix is now skipped exactly (see skipEed), so the position it
+    // leaves is the record's data start. The small window around it stays as a
+    // safety net for a record whose EED is not what the spec says, and comes
+    // *after* `eedEnd` so that the exact candidate wins a slack tie.
+    e.dataStarts = {eedEnd,                eedEnd + 2, eedEnd - 2,
+                    eedEnd + 4,            eedEnd - 4, eedEnd + 6,
+                    beforeEed};
     return true;
 }
 
@@ -1463,6 +1485,9 @@ bool DwgReader::decodeAttDefWrapper(Obj& o, EntCommon& e)
 bool DwgReader::decodeAttrib(Obj& o, EntCommon& e, bool isDef)
 {
     // ATTRIB and ATTDEF share the TEXT layout, then tag/flags (+ prompt).
+    // Both carry a text string here: ATTRIB's value, ATTDEF's default value.
+    // C1 skipped the ATTDEF one, which shifted every following field and left
+    // the record short of the handle stream — the other half of the C1b defect.
     const quint8 dataflags = o.d.rc();
     if (!(dataflags & 0x01))
         o.d.rd(); // elevation
@@ -1481,7 +1506,7 @@ bool DwgReader::decodeAttrib(Obj& o, EntCommon& e, bool isDef)
     const double height = o.d.rd();
     if (!(dataflags & 0x10))
         o.d.rd(); // width factor
-    const QString value = isDef ? QString() : readString(o.d);
+    const QString text = readString(o.d); // value (ATTRIB) / default (ATTDEF)
     if (!(dataflags & 0x20))
         o.d.bs(); // generation
     if (!(dataflags & 0x40))
@@ -1489,26 +1514,23 @@ bool DwgReader::decodeAttrib(Obj& o, EntCommon& e, bool isDef)
     if (!(dataflags & 0x80))
         o.d.bs(); // vertical alignment
     const QString tag = readString(o.d);
-    if (!isDef)
-        o.d.bs(); // field length
+    o.d.bs();     // field length
     o.d.rc();     // flags
-    if (isDef) {
+    if (isDef)
         readString(o.d); // prompt
-    }
     readHandle(o.h); // style
     if (o.d.failed())
         return false;
-    (void)value;
     if (isDef) {
         place(std::make_unique<AttDefEntity>(Vec2d{ins.x, ins.y}, height, tag,
-                                             QString()),
+                                             text),
               e, QStringLiteral("ATTDEF"));
     } else {
         // INSERT attributes are not merged into their block reference yet; the
         // value is visible text, so it is kept as text rather than dropped.
         place(std::make_unique<TextEntity>(Vec2d{ins.x, ins.y}, height,
                                            rotation * kPi / 180.0,
-                                           decodeTextSymbols(value)),
+                                           decodeTextSymbols(text)),
               e, QStringLiteral("ATTRIB"));
     }
     return true;
