@@ -678,6 +678,29 @@ GUI the same flow is Solids → New sketch → Top/Front/Right (or right-click
 empty space in the 3D view); it auto-creates `PlaneSketch-N` through the
 same commands.
 
+**The one gesture:** `EXTRUDE <h>` with **no ids** is the normal path. It takes
+its profile from the open sketch, or — after `✓ Finish sketch` / `SKETCH CLOSE`
+— from the newest sketch of the document. The profile entities are KEPT as a
+reusable sketch reference. In the GUI, a successful extrusion switches to the
+3D pane and fits the new solid on screen; the chip, window title and
+`query ui.mode` all read `3d`. No entity has to be picked between Finish and
+EXTRUDE. Supplying explicit ids (`EXTRUDE <h> <id>`) still works unchanged.
+
+Bare `SKETCH` only **lists** sketches: it does not open one. A headless bench
+of the blank-document path must open a sketch explicitly:
+
+```sh
+$CLI new --exec "WORKPLANE XZ" --exec "SKETCH NEW Front-1" \
+         --exec "RECT 0,0 40,30" --exec "SKETCH CLOSE" \
+         --exec "EXTRUDE 25" --exec "INSPECT 2" --save-as bracket.vkd
+```
+
+Refusals are named ERRORS (`ok:false`, JSON `error.message`) and build nothing:
+`EXTRUDE refused: no sketch is open — … Solids > New sketch …`, `EXTRUDE
+refused: sketch '<name>' (#id) profile is not closed: …`. Read `messages` on
+success (`EXTRUDE: using sketch 'Front-1' (#1, 1 entities)`, `solid 2 created
+(height 25)`); `ok:true` alone never proves an extrusion happened.
+
 In the GUI, right-clicking a **closed extrudable profile** in the 3D view
 (sketch curve, circle, closed polyline — the same `wiresFromEntities`
 criterion the EXTRUDE command applies) offers **Extrude…** before Move: a

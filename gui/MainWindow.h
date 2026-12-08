@@ -423,6 +423,11 @@ private:
     // and froze the GUI on real STEP parts.
     void sync3DView();
     bool m_docDirty3d = false;
+    int documentSolidCount() const;
+    // SOLID-UX1 — a successful EXTRUDE is the 2D→3D transition. The sketch
+    // profile is KEPT as a reusable reference, so documentIsSolidsOnly() is
+    // false and no existing path switches the pane. Reveal it explicitly.
+    void revealSolid3d();
     // Issue #6: the 3D sync triggered by an IPC exec runs on a zero-delay
     // single-shot timer so the RPC reply never waits on the (potentially
     // expensive) refreshFrom rebuild; m_ipc3dSyncPending coalesces a burst

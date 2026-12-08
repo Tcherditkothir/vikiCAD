@@ -61,6 +61,13 @@ struct Step {
     // ok:true — the .vks trap).
     bool repush = false;
 
+    // A command's own REFUSAL: state Cancelled plus a named reason. The
+    // processor returns it as an ERROR (ok:false + error), unlike an ordinary
+    // cancellation which stays silent and is only diagnosed by strict mode.
+    // Commands that can legitimately refuse (no profile, bad target...) must
+    // say WHY in one place the caller can read — CLI, IPC and GUI alike.
+    QString refusal;
+
     static Step cont(InputKind kind, const QString& prompt)
     {
         Step s;
@@ -79,6 +86,13 @@ struct Step {
     {
         Step s;
         s.state = State::Cancelled;
+        return s;
+    }
+    static Step refused(const QString& reason)
+    {
+        Step s;
+        s.state = State::Cancelled;
+        s.refusal = reason;
         return s;
     }
 };
