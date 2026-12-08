@@ -246,6 +246,10 @@ bool NativeStore::save(const Document& doc, const QString& path, QString& error)
     putMeta("workplane", planeToString(documentWorkplane(doc)));
     // The currently-open sketch survives save/load (0 = none).
     putMeta("active_sketch", QString::number(doc.activeSketch()));
+    // A new typed document keeps its kind across save/load: a sheet or a board
+    // with no entities yet is still that side when reopened.
+    if (doc.hasDocKind())
+        putMeta("doc_kind", doc.docKind());
     // The PCB design model (net classes + design rules) of an imported board:
     // one compact JSON object, so a saved .vkd carries the rules with the
     // drawing and PCBRULES / PCBDRC work on it without the .PcbDoc.
@@ -524,6 +528,8 @@ std::unique_ptr<Document> NativeStore::load(const QString& path, QString& error)
             }
             else if (key == QLatin1String("active_sketch"))
                 activeSketch = value.toLongLong();
+            else if (key == QLatin1String("doc_kind"))
+                doc->setDocKind(value);
             else if (key == QLatin1String("import_report")) {
                 const QJsonDocument jd = QJsonDocument::fromJson(value.toUtf8());
                 if (jd.isObject())

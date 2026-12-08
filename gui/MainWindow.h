@@ -80,6 +80,12 @@ public:
     //
     // Returns false only when NOTHING was opened.
     bool openPaths(const QStringList& paths, OpenMode mode = OpenMode::NewTab);
+    // NEW TYPED DOCUMENTS (card t_839cde4f): `kind` is a canonical mode key
+    // ("schematic" | "pcb"). File > New Schematic/PCB, `connect new KIND` and
+    // the CLI `new --kind` all build through newDocument() and open a NEW TAB;
+    // the open document is never discarded. Returns the tab index, or -1 with
+    // the reason in `m_lastOpenError` when the kind is refused.
+    int newDocumentTab(const QString& kind);
 
 protected:
     // t_59a9787d — Lex: « le drag-drop en sch… ça marche juste pas ». Qt was

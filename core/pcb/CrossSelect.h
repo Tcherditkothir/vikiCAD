@@ -88,6 +88,10 @@ QStringList designatorsOf(const Document& doc, const std::vector<EntityId>& ids)
 enum class DocSide { None, Sheet, Board };
 DocSide sideOf(const Document& doc);
 const char* sideName(DocSide side); // "none" | "sheet" | "board"
+// Inverse of modeDocKey() for the DECLARED kind (Document::docKind()). "drawing"
+// and anything unknown answer None, so the entity-tag inference still decides.
+// Bundle this with sideOf(): no caller may map a mode key to a side on its own.
+DocSide sideFromDocKey(const QString& key);
 
 // THE MODE, IN ONE WORD (card t_dbb9537f). Lex: "I can't tell which mode I am
 // in (2D, schematic, PCB, 3D)". The answer is a pure function of what the

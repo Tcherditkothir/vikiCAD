@@ -115,8 +115,26 @@ QStringList designatorsOf(const Document& doc, const std::vector<EntityId>& ids)
 
 // --------------------------------------------------------------- E5 — the link
 
+DocSide sideFromDocKey(const QString& key)
+{
+    // Paired with modeDocKey() below: one table in each direction, both in this
+    // file. A foreign/legacy key is not a side — the caller falls back to tags.
+    if (key == QLatin1String(modeDocKey(DocSide::Sheet)))
+        return DocSide::Sheet;
+    if (key == QLatin1String(modeDocKey(DocSide::Board)))
+        return DocSide::Board;
+    return DocSide::None;
+}
+
 DocSide sideOf(const Document& doc)
 {
+    // A declared kind (a document born from File > New Schematic/PCB, or one
+    // read back from a .vkd) says what the document IS even while it is EMPTY.
+    // The tag inference below stays the source for every older document and
+    // every import, which names its side through the `sch.*` / `pcb.*` tags.
+    // One reader, so no second mode model can drift from this one.
+    if (const DocSide declared = sideFromDocKey(doc.docKind()); declared != DocSide::None)
+        return declared;
     bool sch = false;
     for (const EntityId id : doc.drawOrder()) {
         const Entity* e = doc.entity(id);

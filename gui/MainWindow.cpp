@@ -50,6 +50,7 @@
 #include "Version.h"
 #include "canvas/CanvasWidget.h"
 #include "cmd/Keymap.h"
+#include "doc/NewDocument.h"
 #ifdef VIKICAD_HAS_DXF
 #include "io/DwgExporter.h"
 #include "io/DxfExporter.h"
@@ -482,7 +483,20 @@ MainWindow::MainWindow()
         connect(act, &QAction::triggered, this, [this, on] { setView3D(on); });
     }
     auto* fileMenu = menuBar()->addMenu(QStringLiteral("&File"));
-    fileMenu->addAction(QStringLiteral("&New"), QKeySequence::New, this, &MainWindow::newFile);
+    QAction* newAct = fileMenu->addAction(QStringLiteral("&New"), QKeySequence::New,
+                                          this, &MainWindow::newFile);
+    // Like Undo/Redo and the tab chords: an ApplicationShortcut fires even
+    // when a dock (command bar, panel) holds the focus. Proven by a real
+    // Ctrl+N in tests/gui/test_new_kinds.cpp.
+    newAct->setShortcutContext(Qt::ApplicationShortcut);
+    // t_839cde4f — a sheet or a board from nothing, in the same menu. English
+    // labels match the rest of the &File bar; the chip names the result
+    // SCHÉMA / PCB. Both are SHELLS: no file picker, no modal (coredump 3246119),
+    // just the shared newDocumentTab() routine behind `new --kind` / `connect new`.
+    fileMenu->addAction(QStringLiteral("New &Schematic"), this,
+                        [this] { newDocumentTab(QStringLiteral("schematic")); });
+    fileMenu->addAction(QStringLiteral("New &PCB"), this,
+                        [this] { newDocumentTab(QStringLiteral("pcb")); });
     fileMenu->addAction(QStringLiteral("&Open..."), QKeySequence::Open, this,
                         &MainWindow::openFile);
     // t_1e902acf — File > Open recent: a sub-menu rebuilt each time it is
@@ -1981,6 +1995,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // the keymap table, so a rebind shows up here too).
             result[QStringLiteral("tabs")] = tabsJson();
             result[QStringLiteral("activeTab")] = m_activeTab;
+            // The window title is NOT capturable under Xvfb without a window
+            // manager (there is no decoration to grab). Publish it here so a
+            // harness reads the SAME title the chip and the canvas caption
+            // derive from pcb::modeLabel().
+            result[QStringLiteral("windowTitle")] = windowTitle();
             // The bar appears with the SECOND document (see updateTabBar): a
             // harness asserts the surface exists instead of reading pixels.
             result[QStringLiteral("tabBarVisible")] =
@@ -1993,6 +2012,28 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             result[QStringLiteral("tabKeys")] = tabKeys;
         }
         return result;
+    }
+    if (method == QLatin1String("new")) {
+        // `connect new schematic|pcb` — the IPC twin of File > New Schematic/PCB
+        // and `new --kind`. The SAME newDocumentTab() routine opens the tab,
+        // and the reply carries the mode from the SAME sideOf() the chip reads.
+        const QString newKind = params.value(QStringLiteral("kind")).toString();
+        const int index = newDocumentTab(newKind);
+        if (index < 0)
+            return {{QStringLiteral("error"),
+                     m_lastOpenError.isEmpty() ? QStringLiteral("new needs schematic or pcb")
+                                               : m_lastOpenError}};
+        return {{QStringLiteral("ok"), true},
+                {QStringLiteral("mode"),
+                 QLatin1String(pcb::modeDocKey(pcb::sideOf(*m_doc)))},
+                {QStringLiteral("label"), currentModeLabel()},
+                {QStringLiteral("tab"), index},
+                {QStringLiteral("entityCount"), qint64(m_doc->entityCount())},
+                {QStringLiteral("documentDigest"),
+                 queryjson::documentDigest(*m_doc)},
+                {QStringLiteral("message"), m_lastOpenMessage.isEmpty()
+                                                ? currentModeLabel()
+                                                : m_lastOpenMessage}};
     }
     if (method == QLatin1String("open")) {
         // One path, or a "paths" array — the IPC face of File>Open's
@@ -4876,8 +4917,30 @@ void MainWindow::newFile()
     // t_f8cdf536 — a NEW document opens a TAB: nothing is discarded, so the
     // unsaved-changes guard has nothing to guard (the open document keeps its
     // tab). Ctrl+N used to replace the document; that is the defect this card
-    // removes.
+    // removes. The bare document has NO declared kind: sideOf() says DESSIN.
     openDocumentTab(std::make_unique<Document>(), QString());
+}
+
+int MainWindow::newDocumentTab(const QString& kind)
+{
+    m_lastOpenError.clear();
+    NewDocumentResult made = newDocument(kind);
+    if (!made.document) {
+        m_lastOpenError = made.error;
+        m_commandBar->appendHistory(QStringLiteral("! new: %1").arg(made.error));
+        statusBar()->showMessage(made.error, 8000);
+        return -1;
+    }
+    const pcb::DocSide side = pcb::sideOf(*made.document);
+    const QString label = pcb::modeLabel(side, false);
+    const int index = openDocumentTab(std::move(made.document), QString());
+    const QString line = QStringLiteral("nouveau %1 — onglet %2")
+                             .arg(label)
+                             .arg(index + 1);
+    m_lastOpenMessage = line;
+    m_commandBar->appendHistory(line);
+    statusBar()->showMessage(line, 8000);
+    return index;
 }
 
 void MainWindow::openFile()

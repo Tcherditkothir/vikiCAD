@@ -21,7 +21,9 @@
 
 #include "Version.h"
 #include "cmd/CommandProcessor.h"
+#include "doc/NewDocument.h"
 #include "doc/SelectionSet.h"
+#include "pcb/CrossSelect.h"
 #ifdef VIKICAD_HAS_DXF
 #include "io/DwgExporter.h"
 #include "io/DxfExporter.h"
@@ -82,7 +84,10 @@ int printUsage(FILE* out)
     std::fprintf(out,
         "usage:\n"
         "  vikicad-cli --version\n"
-        "  vikicad-cli new  [--exec \"CMD ...\"]... [--run script.vks] --save-as OUT.vkd\n"
+        "  vikicad-cli new  [--kind schematic|pcb] [--exec \"CMD ...\"]... [--run script.vks] --save-as OUT.vkd\n"
+        "              (a typed new document is EMPTY and carries its kind in the\n"
+        "               .vkd; --kind is the CLI twin of File > New Schematic/PCB\n"
+        "               and `connect new schematic|pcb`; no --kind = DESSIN)\n"
         "  vikicad-cli open FILE.vkd [--exec \"CMD ...\"]... [--run script.vks]\n"
         "              [--save] [--save-as OUT.vkd]\n"
         "              (File>Open dispatch: also .dxf/.dwg/.step/.igs/.stl,\n"
@@ -266,7 +271,33 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
         preMessages = loaded.messages;
         importedDoc = loaded.kind != QLatin1String("vkd");
     } else {
-        doc = std::make_unique<Document>();
+        // `new --kind schematic|pcb` — a NEW TYPED document from the same core
+        // routine the File>New actions and `connect new KIND` call. No --kind
+        // is the unchanged Ctrl+N behaviour: a bare DESSIN document.
+        QString kind;
+        for (int i = 0; i < args.size();) {
+            if (args[i] == QLatin1String("--kind")) {
+                if (i + 1 >= args.size())
+                    return emitError(QStringLiteral("E_ARGS"),
+                                     QStringLiteral("--kind needs schematic or pcb"));
+                kind = args[i + 1];
+                args.removeAt(i);
+                args.removeAt(i);
+            } else if (args[i].startsWith(QLatin1String("--kind="))) {
+                kind = args[i].mid(7);
+                args.removeAt(i);
+            } else {
+                ++i;
+            }
+        }
+        if (kind.isEmpty()) {
+            doc = std::make_unique<Document>();
+        } else {
+            NewDocumentResult made = newDocument(kind);
+            if (!made.document)
+                return emitError(QStringLiteral("E_ARGS"), made.error);
+            doc = std::move(made.document);
+        }
     }
 
     SelectionSet selection;
@@ -347,6 +378,10 @@ int cmdNewOrOpen(const QString& verb, QStringList args)
     QJsonObject result;
     result[QStringLiteral("executed")] = executed;
     result[QStringLiteral("entityCount")] = qint64(doc->entityCount());
+    // The SAME pure function the GUI chip, the title and `query ui.mode.doc`
+    // read — no verb may answer a different mode for the same document.
+    result[QStringLiteral("mode")] =
+        QLatin1String(pcb::modeDocKey(pcb::sideOf(*doc)));
     if (!savedTo.isEmpty())
         result[QStringLiteral("savedTo")] = savedTo;
     // Issue #14: the successful save names the container it wrote, so a reply
@@ -893,7 +928,7 @@ int cmdConnect(const QStringList& args)
                                         "save|screenshot|view3d|viewdir|pick3d|"
                                         "export|insertstep|sketchface|anim|companion|pick2d|"
                                         "nets|drc|boardsetup|ruleinspector|drop|tab|recent|"
-                                        "library"));
+                                        "new|library"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -938,6 +973,10 @@ int cmdConnect(const QStringList& args)
     QJsonObject params;
     if (method == QLatin1String("exec") && rest.size() > 1)
         params[QStringLiteral("line")] = QStringList(rest.mid(1)).join(QLatin1Char(' '));
+    // `connect new schematic|pcb` — the IPC twin of File > New Schematic/PCB
+    // and `new --kind`. One positional kind; a refusal is answered by name.
+    else if (method == QLatin1String("new") && rest.size() > 1)
+        params[QStringLiteral("kind")] = rest[1];
     // t_1e902acf — `connect recent [show|hide|clear]` : pop the File>Open
     // recent sub-menu (non-modal), hide it, or clear the list. No argument =
     // the raw list (same as `query recent`).
