@@ -392,9 +392,13 @@ bandes 10,7 et 28,1 Mo à 5 217/5 760 et 14 948/15 324 entités modèle avec cal
 bande 98,8 Mo à 1 666 852 entités en 28,5 s / 450 Mo. **Au-delà de 128 Mo le lecteur refuse par un
 message nommé** (le fichier et la carte d'objets tiennent en mémoire : 618,5 Mo coûtait 8,2 Go) — la
 lecture en flux est le travail de P2. Restent hors P1, nommés et comptés : `SPLINE`, `POLYLINE_3D`,
-`SOLID`, `WIPEOUT`, `IMAGE`, `REGION`, `VIEWPORT`, `DIMENSION` (P2 par la note C0), plus deux défauts
-mesurés à instruire — `HATCH` et `ATTDEF` non décodés sur les bandes 10,7 et 28,1 Mo (987/1 130 et
-662/662 objets), et l'absence de `$INSUNITS` (millimètres par défaut, comme le chemin DXF).
+`SOLID`, `WIPEOUT`, `IMAGE`, `REGION`, `VIEWPORT`, `DIMENSION` (P2 par la note C0), plus l'absence de
+`$INSUNITS` (millimètres par défaut, comme le chemin DXF). Les deux défauts mesurés en C1 sur `HATCH` et
+`ATTDEF` (987/1 130 et 662/662 perdus sur les bandes 10,7 et 28,1 Mo) sont **corrigés** en C1b : l'`EED`
+est une liste de blocs dont le payload est un courant de bits (et non un bloc unique aligné sur l'octet),
+et l'`ATTDEF` porte un `default_value` que le décodeur sautait. Mesure après correction sur ces deux
+bandes : 1 130/1 130 `HATCH` et 662/662 `ATTDEF` (10,7 Mo), 1 207/1 207 et 602/602 (28,1 Mo), aucun
+`*_UNDECODED`.
 
 
 #### État au 2026-12-07 — P2 livré (carte `t_1f178994`, `docs/DEVLOG.md`)

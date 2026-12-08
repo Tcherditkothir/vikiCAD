@@ -5,6 +5,8 @@
 #include <QFile>
 #include <QTemporaryDir>
 
+#include "doc/Annotations.h"
+#include "doc/Block.h"
 #include "io/DwgNativeReader.h"
 #include "io/DxfImporter.h"
 
@@ -202,4 +204,65 @@ TEST_CASE("a truncated R2000 file is refused in bounded time", "[dwg][native]")
     } else {
         REQUIRE_FALSE(r.error.isEmpty());
     }
+}
+
+TEST_CASE("native R2000 reader decodes HATCH and ATTDEF behind a multi-block EED",
+          "[dwg][native]")
+{
+    // Fixture: tests/golden/dwg/native-eed.dwg (5,4 Ko, AC1015), written by GNU
+    // LibreDWG 0.15's dxf2dwg from native-eed.dxf, kept beside it. It carries
+    // the two records the C1 reader lost (DWG-C1b):
+    //   - a HATCH whose EED holds *two* blocks (3 and 12 bytes), a boundary of
+    //     lines plus one arc, and an ANSI31 pattern scaled 25;
+    //   - an ATTDEF with a default value ("A-01") and a prompt.
+    // C1 answered imported 0 / skipped 2 with HATCH_UNDECODED and
+    // ATTDEF_UNDECODED on this very file: the EED skip stopped after the first
+    // block with a byte-aligned payload, and the ATTDEF decoder skipped its
+    // default-value string, so neither record closed on its handle stream.
+    const QString path = goldenDwg("native-eed.dwg");
+    REQUIRE(QFile::exists(path));
+    REQUIRE(dwgNativeVersion(path) == QLatin1String("AC1015"));
+
+    const DwgNativeResult r = importDwgNative(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.error.isEmpty());
+    REQUIRE(r.imported == 2);
+    REQUIRE(r.skipped == 0);
+    REQUIRE(r.skippedTypes.isEmpty());
+    REQUIRE(r.typeCounts.value(QStringLiteral("HATCH")) == 1);
+    REQUIRE(r.typeCounts.value(QStringLiteral("ATTDEF")) == 1);
+    REQUIRE(r.document != nullptr);
+    REQUIRE(r.document->entityCount() == 2);
+
+    // Neither record fell back to layer 0: a data start inside the EED also
+    // cost the layer of both entities.
+    REQUIRE(r.document->layerByName(QStringLiteral("HACHURE")) != nullptr);
+    REQUIRE(r.document->layerByName(QStringLiteral("CART")) != nullptr);
+
+    const HatchEntity* hatch = nullptr;
+    const AttDefEntity* attdef = nullptr;
+    for (const EntityId id : r.document->drawOrder()) {
+        const Entity* e = r.document->entity(id);
+        if (const auto* h = dynamic_cast<const HatchEntity*>(e))
+            hatch = h;
+        else if (const auto* a = dynamic_cast<const AttDefEntity*>(e))
+            attdef = a;
+    }
+    REQUIRE(hatch != nullptr);
+    REQUIRE(attdef != nullptr);
+    REQUIRE(hatch->pattern == QLatin1String("ANSI31"));
+    REQUIRE(hatch->scale == Approx(25.0).margin(1e-9));
+    REQUIRE(hatch->rings.size() == 1);
+    // 4 lines + the arc's own polyline: the arc must have been walked, not
+    // dropped, so the ring is far longer than the 5 boundary edges.
+    REQUIRE(hatch->rings[0].size() > 10);
+    const BBox2d hb = hatch->bounds();
+    REQUIRE(hb.min.x == Approx(0.0).margin(1e-6));
+    REQUIRE(hb.max.x == Approx(5000.0).margin(1.0)); // the arc reaches x = 5000
+    REQUIRE(hb.max.y == Approx(2000.0).margin(1e-6));
+
+    REQUIRE(attdef->tag() == QLatin1String("REPERE"));
+    REQUIRE(attdef->defaultValue() == QLatin1String("A-01"));
+    REQUIRE(attdef->height() == Approx(120.0).margin(1e-9));
+    REQUIRE(attdef->position().x == Approx(2000.0).margin(1e-9));
 }
