@@ -53,7 +53,7 @@ namespace viki {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
-constexpr int kMaxObjects = 4 * 1000 * 1000;
+constexpr int kMaxObjectsFloor = 4 * 1000 * 1000;
 // Above this, palier P1's "whole file in RAM + full object map" model stops
 // being defensible (measured: 460 Mo RSS for 75 Mo, 8,2 Go for 520 Mo). The
 // refusal is named and immediate; palier P2 replaces it with a streaming map.
@@ -63,24 +63,74 @@ constexpr qint64 kMaxInMemoryBytes = 128LL * 1024 * 1024;
 // once into a buffer of its declared size. The cap is the memory budget of
 // docs/DWG_NATIF.md §5 (RSS ≤ 2 Go on the 496-594 Mo drawings: a 652 Mo
 // object section plus its 8,4 M-entry map fits with room to spare).
-constexpr qint64 kMaxSectionBytes = 900LL * 1024 * 1024;
 
-// Ceiling on the FILE size of the sectioned container (paliers P2/P3). The
-// reader holds the object section (≤ kMaxSectionBytes) and its map (≤
-// kMaxObjects), so a drawing past this is refused *before* a page is read
-// instead of pushing the machine into swap: measured 1 113 Mo RSS on the
-// 622 Mo `A-15 et A-20.dwg`, the largest drawing of the corpus
-// (docs/DWG_NATIF.md §5). `VIKICAD_DWG_MAX_MB` overrides the ceiling — for the
-// suite, and for a workstation with less RAM than the 2 Go budget of §5.
-constexpr qint64 kMaxFileBytes = 1024LL * 1024 * 1024;
+// Ceiling on one DECOMPRESSED SECTION (paliers P2/P3), not on the file: the
+// point of the native reader is to open big drawings (décision de Lex,
+// 2026-12-08). The budget is a memory budget (docs/DWG_NATIF.md §5): the reader
+// keeps one section plus its page buffer, measured at 1.6-1.8x the file size on
+// the corpus (496 Mo -> 821 Mo RSS, 594 Mo -> 1 087 Mo). By default the budget
+// is 70 % of the machine's RAM, so a 31 GiB workstation admits a ~12 GiB file
+// and refuses a 30 GiB one with the numbers — a fixed GiB cap said nothing about
+// the hardware and blocked the very files this reader exists for.
+// `VIKICAD_DWG_MAX_MB` pins an absolute budget (the suite uses it; a smaller
+// workstation can lower it).
+constexpr double kRssPerFileByte = 1.8;
+constexpr double kRamBudgetFraction = 0.70;
+constexpr qint64 kMinBudgetBytes = 1536LL * 1024 * 1024;
+constexpr qint64 kMaxSectionCap = 4LL * 1024 * 1024 * 1024;
 
-qint64 maxDwgFileBytes()
+qint64 totalRamBytes()
+{
+    QFile mem(QStringLiteral("/proc/meminfo"));
+    if (!mem.open(QIODevice::ReadOnly))
+        return 0;
+    // procfs reports size 0, so QFile::atEnd() is true right after open: read
+    // until readLine() returns nothing rather than looping on atEnd().
+    while (true) {
+        const QByteArray line = mem.readLine();
+        if (line.isEmpty())
+            return 0;
+        if (!line.startsWith("MemTotal:"))
+            continue;
+        const QList<QByteArray> parts = line.simplified().split(' ');
+        if (parts.size() < 2)
+            return 0;
+        bool ok = false;
+        const qint64 kb = parts.at(1).toLongLong(&ok);
+        return ok && kb > 0 ? kb * 1024 : 0;
+    }
+}
+
+qint64 dwgMemoryBudgetBytes()
 {
     bool ok = false;
     const int mb = qEnvironmentVariableIntValue("VIKICAD_DWG_MAX_MB", &ok);
     if (ok && mb > 0)
         return qint64(mb) * 1024 * 1024;
-    return kMaxFileBytes;
+    const qint64 ram = totalRamBytes();
+    const qint64 budget = ram > 0 ? qint64(double(ram) * kRamBudgetFraction) : kMinBudgetBytes;
+    return std::max<qint64>(budget, kMinBudgetBytes);
+}
+
+qint64 estimatedDwgRssBytes(qint64 fileBytes)
+{
+    return qint64(double(fileBytes) * kRssPerFileByte);
+}
+
+// Two buffers live at once (the section and its page buffer), so one section may
+// take at most half the budget; the 4 GiB bound stops a corrupt header from
+// asking for a terabyte.
+qint64 maxSectionBytes()
+{
+    return std::min<qint64>(kMaxSectionCap, dwgMemoryBudgetBytes() / 2);
+}
+
+// The object map is {handle, offset} pairs (16 bytes each), bounded by the budget
+// too: 4 M entries was 64 Mo, but a multi-GiB drawing legitimately holds tens of
+// millions of objects.
+qint64 maxObjectEntries()
+{
+    return std::max<qint64>(qint64(kMaxObjectsFloor), dwgMemoryBudgetBytes() / 4 / 16);
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,12 +1200,13 @@ bool R2004Container::readSection(int index, QByteArray* out, QString* why)
         *out = QByteArray();
         return true;
     }
-    if (d->size > kMaxSectionBytes) {
+    if (d->size > maxSectionBytes()) {
         *why = QStringLiteral("section %1 declares %2 Mo decompressed, above "
-                              "the %3 Mo the reader keeps in memory")
+                              "the %3 Mo a single section may take (half the "
+                              "memory budget, VIKICAD_DWG_MAX_MB to raise it)")
                    .arg(d->name)
                    .arg(d->size / (1024.0 * 1024.0), 0, 'f', 1)
-                   .arg(kMaxSectionBytes / (1024.0 * 1024.0), 0, 'f', 0);
+                   .arg(maxSectionBytes() / (1024.0 * 1024.0), 0, 'f', 0);
         return false;
     }
     if (d->pages.isEmpty()) {
@@ -1172,12 +1223,12 @@ bool R2004Container::readSection(int index, QByteArray* out, QString* why)
                            qint64(d->pages.size()) * qint64(d->maxDecomp),
                            qint64(d->size)) +
                        1024;
-    if (cap > kMaxSectionBytes + 1024) {
+    if (cap > maxSectionBytes() + 1024) {
         *why = QStringLiteral("section %1 needs a %2 Mo page buffer, above the "
-                              "%3 Mo the reader keeps in memory")
+                              "%3 Mo a single section may take")
                    .arg(d->name)
                    .arg(cap / (1024.0 * 1024.0), 0, 'f', 1)
-                   .arg(kMaxSectionBytes / (1024.0 * 1024.0), 0, 'f', 0);
+                   .arg(maxSectionBytes() / (1024.0 * 1024.0), 0, 'f', 0);
         return false;
     }
     out->resize(int(cap));
@@ -2149,12 +2200,13 @@ bool R2007Container::readSection(int index, QByteArray* out, QString* why)
         *out = QByteArray();
         return true;
     }
-    if (d->size > kMaxSectionBytes) {
+    if (d->size > maxSectionBytes()) {
         *why = QStringLiteral("section %1 declares %2 Mo decompressed, above "
-                              "the %3 Mo the reader keeps in memory")
+                              "the %3 Mo a single section may take (half the "
+                              "memory budget, VIKICAD_DWG_MAX_MB to raise it)")
                    .arg(d->name)
                    .arg(d->size / (1024.0 * 1024.0), 0, 'f', 1)
-                   .arg(kMaxSectionBytes / (1024.0 * 1024.0), 0, 'f', 0);
+                   .arg(maxSectionBytes() / (1024.0 * 1024.0), 0, 'f', 0);
         return false;
     }
     if (d->pages.isEmpty()) {
@@ -2830,9 +2882,9 @@ bool DwgReader::parseObjectMap()
             if (offset <= 0 || offset >= m_bytes.size())
                 break;
             m_objMap.append({handle, offset});
-            if (m_objMap.size() > kMaxObjects) {
+            if (m_objMap.size() > maxObjectEntries()) {
                 m_notes << QStringLiteral("object map over %1 entries")
-                               .arg(kMaxObjects);
+                               .arg(maxObjectEntries());
                 return false;
             }
         }
@@ -4889,26 +4941,38 @@ DwgNativeResult DwgReader::runImpl()
                        version == QLatin1String("AC1032");
     const bool r2007 = version >= QLatin1String("AC1021") &&
                        version <= QLatin1String("AC1023");
-    // Perf ceiling (docs/DWG_NATIF.md §5, "Perf"): a drawing past the reader's
-    // budget is refused by name, immediately, instead of being read into swap
-    // or handed to a converter that would cost ten gigabytes. The refusal is
-    // FINAL (`fatal`): the fallback chain is not a way to make a 2 Go file fit.
+    // Memory budget (docs/DWG_NATIF.md §5): the guard is RAM, not a GiB cap —
+    // the point of this reader is to open big drawings (décision de Lex,
+    // 2026-12-08). The measured model costs 1.6-1.8x the file size; the budget is
+    // 70 % of the machine's RAM (VIKICAD_DWG_MAX_MB pins it). A 31 GiB
+    // workstation opens a ~12 GiB drawing and refuses a 30 GiB one with the
+    // numbers. The refusal is FINAL (`fatal`): the converter chain is not a way
+    // to make an oversized drawing fit, it costs ten gigabytes more.
     const qint64 fileBytes = QFileInfo(m_path).size();
-    const qint64 capBytes = maxDwgFileBytes();
-    if (fileBytes > capBytes) {
+    const qint64 budgetBytes = dwgMemoryBudgetBytes();
+    const qint64 needBytes = estimatedDwgRssBytes(fileBytes);
+    const QString budgetLabel =
+        budgetBytes >= 1024LL * 1024 * 1024
+            ? QStringLiteral("%1 Go").arg(budgetBytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
+            : QStringLiteral("%1 Mo").arg(budgetBytes / (1024.0 * 1024.0), 0, 'f', 0);
+    if (needBytes > budgetBytes) {
         result.fatal = true;
         result.error = QStringLiteral(
-                           "this %1 DWG is %2 Mo, past the native reader's "
-                           "budget of %3 Mo (docs/DWG_NATIF.md §5); opening it "
-                           "would cost several GB of RAM and freeze the "
-                           "session, so it is refused instead")
+                           "this %1 DWG is %2 Mo; reading it costs about %3 Go of "
+                           "RAM on the measured 1.8x model, past the native "
+                           "reader's budget of %4 (docs/DWG_NATIF.md §5) — refused "
+                           "by name instead of pushing the session into swap")
                            .arg(route.label())
                            .arg(fileBytes / (1024.0 * 1024.0), 0, 'f', 1)
-                           .arg(capBytes / (1024.0 * 1024.0), 0, 'f', 0);
+                           .arg(needBytes / (1024.0 * 1024.0 * 1024.0), 0, 'f', 1)
+                           .arg(budgetLabel);
         result.detail = QStringLiteral(
-            "ceiling: %1 Mo (VIKICAD_DWG_MAX_MB overrides it); measured RSS "
-            "model of §5: 1,1 Go on a 622 Mo drawing")
-                            .arg(capBytes / (1024.0 * 1024.0), 0, 'f', 0);
+                            "budget: %1 = 70 % of the machine's RAM; "
+                            "VIKICAD_DWG_MAX_MB overrides it (set it above %2 Mo "
+                            "to force this file)")
+                            .arg(budgetLabel)
+                            .arg(qint64(double(fileBytes) * kRssPerFileByte /
+                                        (1024.0 * 1024.0)));
         return result;
     }
     m_r2004 = r2004 || r2007;

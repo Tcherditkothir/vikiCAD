@@ -540,12 +540,21 @@ cause nommée et réordonne les remèdes : **réexport DXF depuis AutoCAD d'abor
 LibreDWG plus récent ensuite. Cet ordre remplace celui du 2026-12-07 (C1), parce
 que la voie primaire n'est plus le convertisseur.
 
-**Perf — plafond et temps publiés.** Le lecteur natif refuse **par nom, avant de
-lire une page**, tout fichier au-delà de son budget (1 GiB par défaut,
-`VIKICAD_DWG_MAX_MB` pour l'ajuster) : c'est le « pas de gel » du critère §5 — le
+**Perf — budget mémoire et temps publiés.** Le garde-fou n'est plus une taille de
+fichier mais un **budget mémoire** (décision de Lex, 2026-12-08 : « on a des plus
+gros fichiers que cela ») : 70 % de la RAM de la machine par défaut, comparé au
+coût estimé par le modèle mesuré **1,8 × la taille du fichier** (496 Mo → 821 Mo
+RSS, 594 Mo → 1 087 Mo). Sur cette machine (31,2 Go de RAM → budget 21,8 Go) un
+DWG de 12 Go est admis ; un fichier dont le coût estimé dépasse le budget est
+refusé **par nom, avant de lire une page**, avec sa taille, le besoin estimé, le
+budget et la variable `VIKICAD_DWG_MAX_MB` (qui fixe un budget absolu en Mo). Le
 refus est **final** (`DwgNativeResult::fatal`), la chaîne convertisseurs n'est pas
-retentée (elle coûterait 10 Go de plus, pas moins). Le temps de lecture est publié
-dans le rapport (`elapsedMs`) et sur la dernière ligne des messages.
+retentée (elle coûterait 10 Go de plus, pas moins). Une section décompressée est
+bornée à la moitié du budget (plafond dur 4 GiB) et la table d'objets au quart du
+budget, donc les deux suivent la machine au lieu d'un 900 Mo figé. Le temps de
+lecture est publié dans le rapport (`elapsedMs`) et sur la dernière ligne des
+messages. Le budget d'**affichage** du plugin Obsidian est une politique distincte
+(voir `docs/DWG.md`) : elle ne bouge pas.
 
 Banc rejouable `scripts/dwg-c4-bench.sh` (binaire **debug**, un fichier à la fois,
 `/usr/bin/time -f '%e %M'`, chiffres du 2026-12-08) :
