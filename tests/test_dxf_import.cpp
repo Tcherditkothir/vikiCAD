@@ -553,6 +553,10 @@ TEST_CASE("DWG import: a 2013 plan is read, within a bounded time", "[dxf][dwg][
           rep.value(QStringLiteral("placed")).toInteger() +
               rep.value(QStringLiteral("unknownTotal")).toInteger() +
               rep.value(QStringLiteral("blockOwnedEntities")).toInteger() +
+              // Block content is placed in a BlockDef, not in the document:
+              // it is accounted for separately from `placed` (décision de Lex,
+              // 2026-12-12, option B).
+              rep.value(QStringLiteral("blockEntitiesInstantiated")).toInteger() +
               rep.value(QStringLiteral("objectsWithoutGeometry")).toInteger() +
               rep.value(QStringLiteral("tableRecords")).toInteger() +
               rep.value(QStringLiteral("mergedObjects")).toInteger());
@@ -593,6 +597,10 @@ TEST_CASE("DWG import: the plan that used to kill both readers is read natively"
           rep.value(QStringLiteral("placed")).toInteger() +
               rep.value(QStringLiteral("unknownTotal")).toInteger() +
               rep.value(QStringLiteral("blockOwnedEntities")).toInteger() +
+              // Block content is placed in a BlockDef, not in the document:
+              // it is accounted for separately from `placed` (décision de Lex,
+              // 2026-12-12, option B).
+              rep.value(QStringLiteral("blockEntitiesInstantiated")).toInteger() +
               rep.value(QStringLiteral("objectsWithoutGeometry")).toInteger() +
               rep.value(QStringLiteral("tableRecords")).toInteger() +
               rep.value(QStringLiteral("mergedObjects")).toInteger());

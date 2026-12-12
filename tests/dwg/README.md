@@ -50,6 +50,9 @@ GNU LibreDWG 0.15 `dxf2dwg --as rNNNN` :
 | `versions-r2010.dwg` | AC1024 (R2010) | natif | 2 | 0 |
 | `versions-r2013.dwg` | AC1027 (R2013) | natif | 2 | 0 |
 | `versions-r2018.dwg` | AC1032 (R2018) | natif | 1 | 1 (`ATTDEF_UNDECODED`) |
+| `native-blocks.dwg` | AC1027 (R2013) | natif | 3 (+2 entités de bloc) | 0 |
+
+`native-blocks.dwg` (7 529 o) vient de `native-eed.dxf` augmenté d'un `BLOCK_RECORD` et d'un bloc `CADRAGE` (2 LINE) référencé par un INSERT, réécrit par LibreDWG 0.15 `--as r2013`. Il échouait avant l'arbitrage B du 2026-12-12 (0 entité de bloc) et prouve depuis que l'INSERT dessine les deux segments de sa définition. Le plafond d'instanciation se teste avec `VIKICAD_DWG_BLOCK_MAX=1` (refus nommé, aucun rendu partiel).
 
 Deux écarts **connus et figés**, expliqués dans `docs/DWG_NATIF.md` §6 :
 

@@ -14,6 +14,7 @@
 #include "io/DxfImporter.h"
 #include "io/NativeStore.h"
 #include "io/QueryJson.h"
+#include "render/Primitives.h"
 
 using namespace viki;
 using Catch::Approx;
@@ -632,4 +633,116 @@ TEST_CASE("the default-mode refusal says 70 % of RAM and names the real free RAM
     REQUIRE(native.error.contains(QStringLiteral("RAM free")));
     REQUIRE(native.detail.contains(QStringLiteral("MemAvailable:")));
     REQUIRE(native.error.contains(QStringLiteral("VIKICAD_DWG_MAX_MB=")));
+}
+
+// Décision de Lex, 2026-12-12 (option B): a DWG draws the block definitions an
+// INSERT references, up to 1 000 000 block-owned entities, and refuses by name
+// beyond that. These cases pin the fix without naming the signalment file:
+// the portable fixture carries one named block with two LINE and one INSERT.
+TEST_CASE("native R2013 instantiates the block definitions an INSERT references",
+          "[dwg][native][blocks]")
+{
+    const QString path = goldenDwg("native-blocks.dwg");
+    REQUIRE(QFile::exists(path));
+    const DwgNativeResult r = importDwgNative(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.error.isEmpty());
+    // Before the fix: 3 entities placed, 0 block entities, 4 counted and
+    // skipped. After: the two LINE live in the definition, not in model space.
+    REQUIRE(r.imported == 3);
+    REQUIRE(r.document != nullptr);
+    REQUIRE(r.document->entityCount() == 3);
+    const BlockDef* def = r.document->blockByName(QStringLiteral("CADRAGE"));
+    REQUIRE(def != nullptr);
+    REQUIRE(def->entities.size() == 2);
+
+    const QJsonObject rep = r.report;
+    CHECK(rep.value(QStringLiteral("blockReferencedDefinitions")).toInt() == 1);
+    // The budget counts the BLOCK/ENDBLK markers too (4 entities in the
+    // referenced definition); only the two LINE are actually placed.
+    CHECK(rep.value(QStringLiteral("blockEntitiesToInstantiate")).toInt() == 4);
+    CHECK(rep.value(QStringLiteral("blockEntitiesInstantiated")).toInt() == 2);
+    CHECK(rep.value(QStringLiteral("blockInstantiationCeiling")).toInt() ==
+          1000000);
+    CHECK(rep.value(QStringLiteral("blockOwnedEntities")).toInt() == 0);
+    CHECK(r.detail.contains(QStringLiteral("block-owned entities instantiated")));
+
+    // What the user actually sees: the INSERT emits the definition's lines,
+    // not the 4x4 mm marker of a broken reference.
+    const InsertEntity* ins = nullptr;
+    for (const EntityId id : r.document->drawOrder()) {
+        const Entity* e = r.document->entity(id);
+        if (e && e->typeName() == QLatin1String("insert")) {
+            ins = dynamic_cast<const InsertEntity*>(e);
+            break;
+        }
+    }
+    REQUIRE(ins != nullptr);
+    CHECK(ins->blockName == QStringLiteral("CADRAGE"));
+    RenderContext ctx;
+    ctx.doc = r.document.get();
+    PrimitiveList prims;
+    ins->buildPrimitives(ctx, prims);
+    CHECK(prims.strokes.size() == 2);
+}
+
+TEST_CASE("a drawing past the block ceiling is refused by name, never partly drawn",
+          "[dwg][native][blocks]")
+{
+    struct EnvGuard {
+        ~EnvGuard() { qunsetenv("VIKICAD_DWG_BLOCK_MAX"); }
+    } guard;
+    // The variable may only LOWER the arbitrated ceiling; on this fixture a
+    // limit of 1 makes the two referenced block entities cross it.
+    qputenv("VIKICAD_DWG_BLOCK_MAX", "1");
+    const QString path = goldenDwg("native-blocks.dwg");
+
+    const DwgNativeResult r = importDwgNative(path);
+    REQUIRE_FALSE(r.ok);
+    REQUIRE(r.fatal);
+    REQUIRE(r.document == nullptr);
+    INFO(r.error.toStdString());
+    CHECK(r.error.contains(path));
+    CHECK(r.error.contains(QStringLiteral("exceeds the block-instantiation ceiling")));
+    CHECK(r.error.contains(QStringLiteral("2 entities")));
+    CHECK(r.error.contains(QStringLiteral("limit of 1")));
+    CHECK(r.error.contains(QStringLiteral("partial plan")));
+
+    // FINAL: the public dispatch must not fall through to the lossy converter
+    // chain and quietly show a different drawing instead of the refusal.
+    const DxfImportResult d = importDwg(path);
+    REQUIRE_FALSE(d.ok);
+    REQUIRE(d.document == nullptr);
+    CHECK(d.error.contains(QStringLiteral("block-instantiation ceiling")));
+}
+
+TEST_CASE("the real YVES plan instantiates its INSERT-referenced blocks",
+          "[dwg][native][blocks][ref]")
+{
+    const QString path = dwgRefFile(QStringLiteral(
+        "FICHIER INSTALLATION CAD/TEMPLATE COMPLET YVES REV.6.dwg"));
+    if (!QFile::exists(path))
+        SKIP("real DWG reference folder not present on this machine");
+    REQUIRE(QFileInfo(path).size() == 10536104);
+
+    const DwgNativeResult r = importDwgNative(path);
+    REQUIRE(r.ok);
+    REQUIRE(r.document != nullptr);
+    // The top-level drawing is unchanged: block content is not counted as
+    // document entities (the DXF builder follows the same rule).
+    REQUIRE(r.imported == 15295);
+    REQUIRE(r.document->entityCount() == 15295);
+
+    const QJsonObject rep = r.report;
+    CHECK(rep.value(QStringLiteral("blockReferencedDefinitions")).toInt() > 300);
+    CHECK(rep.value(QStringLiteral("blockEntitiesToInstantiate")).toInt() > 10000);
+    CHECK(rep.value(QStringLiteral("blockEntitiesInstantiated")).toInt() > 10000);
+    CHECK(rep.value(QStringLiteral("blockInstantiationCeiling")).toInt() ==
+          1000000);
+    int filled = 0;
+    for (const auto& b : r.document->blocks())
+        if (!b->entities.empty())
+            ++filled;
+    CHECK(filled > 300);
+    CHECK(r.detail.contains(QStringLiteral("block-owned entities instantiated")));
 }

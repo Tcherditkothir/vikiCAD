@@ -1,6 +1,6 @@
 {
  "frozen": "2026-12-08",
- "note": "Frozen by the DWG-C5 bench: every number here was measured once through the product (vikicad-cli import --save-as, then query --describe) and is asserted by tests/test_dwg_corpus.cpp. Change a number only with the measurement that justifies it. See tests/dwg/README.md and docs/DWG_NATIF.md §6.",
+ "note": "Frozen by the DWG-C5 bench: every number here was measured once through the product (vikicad-cli import --save-as, then query --describe) and is asserted by tests/test_dwg_corpus.cpp. Change a number only with the measurement that justifies it. See tests/dwg/README.md and docs/DWG_NATIF.md §6. The YVES and COMMANDE rows were re-frozen 2026-12-12 after the option-B block-instantiation fix (named losses rose because block content is now decoded; extents shrank because orphan-INSERT marker boxes no longer dominate; top-level entities and contentDigest are unchanged).",
  "vaultRoot": "/mnt/ssd120/ConceptsVariables/Concepts Variables/11-TPlants/DATA/exemples/Autocad_donnees/base de donnee",
  "fixtures": [
   {
@@ -390,12 +390,13 @@
    "route": "native",
    "reader": "native",
    "entities": 15295,
-   "named": 887,
+   "named": 1810,
    "namedTypes": [
     "DIMENSION_ALIGNED",
     "DIMENSION_LINEAR",
     "HATCH_UNDECODED",
     "LEADER",
+    "POLYLINE_DEGENERATE",
     "REGION",
     "SOLID",
     "VIEWPORT"
@@ -457,6 +458,10 @@
    ],
    "unknownObjects": [
     {
+     "count": 994,
+     "type": "HATCH_UNDECODED"
+    },
+    {
      "count": 352,
      "type": "DIMENSION_LINEAR"
     },
@@ -465,15 +470,11 @@
      "type": "LEADER"
     },
     {
-     "count": 83,
-     "type": "HATCH_UNDECODED"
-    },
-    {
-     "count": 38,
+     "count": 46,
      "type": "REGION"
     },
     {
-     "count": 37,
+     "count": 40,
      "type": "SOLID"
     },
     {
@@ -483,15 +484,24 @@
     {
      "count": 4,
      "type": "VIEWPORT"
+    },
+    {
+     "count": 1,
+     "type": "POLYLINE_DEGENERATE"
     }
    ],
    "container": "R2004",
    "format": "AC1027",
+   "blockReferencedDefinitions": 404,
+   "blockEntitiesToInstantiate": 15189,
+   "blockEntitiesInstantiated": 13831,
+   "blockOwnedEntities": 9134,
+   "blockInstantiationCeiling": 1000000,
    "bounds": [
-    -5262950.425775268,
-    -6417847.904025043,
-    6249459.533015933,
-    1604064.275753655
+    -3516965.2288868087,
+    -2492389.3952611387,
+    68188.78113982486,
+    334125.47834654525
    ],
    "boundsMargin": 0.001,
    "contentDigest": "c2b01f7c5729771db1b3ef5bf7eca6bc6baa6bb800d838620ba3c8da11403b8d"
@@ -505,9 +515,11 @@
    "route": "native",
    "reader": "native",
    "entities": 2586,
-   "named": 78,
+   "named": 1550,
    "namedTypes": [
+    "ATTDEF_UNDECODED",
     "HATCH_UNDECODED",
+    "POLYLINE_DEGENERATE",
     "REGION",
     "SOLID",
     "VIEWPORT"
@@ -618,12 +630,20 @@
    ],
    "unknownObjects": [
     {
-     "count": 47,
+     "count": 1436,
      "type": "HATCH_UNDECODED"
     },
     {
-     "count": 28,
+     "count": 61,
+     "type": "ATTDEF_UNDECODED"
+    },
+    {
+     "count": 46,
      "type": "REGION"
+    },
+    {
+     "count": 4,
+     "type": "SOLID"
     },
     {
      "count": 2,
@@ -631,16 +651,21 @@
     },
     {
      "count": 1,
-     "type": "SOLID"
+     "type": "POLYLINE_DEGENERATE"
     }
    ],
    "container": "R2004",
    "format": "AC1032",
+   "blockReferencedDefinitions": 472,
+   "blockEntitiesToInstantiate": 62782,
+   "blockEntitiesInstantiated": 60776,
+   "blockOwnedEntities": 249320,
+   "blockInstantiationCeiling": 1000000,
    "bounds": [
-    -4858251.830082167,
-    -40069.23067815343,
-    688602.0356811127,
-    5328663.076801269
+    -2228263.701958449,
+    0.02763105268718391,
+    472887.376832926,
+    5009290.501259088
    ],
    "boundsMargin": 0.001,
    "contentDigest": "0f26008e6e7cbb77259aeeed5e6512d881d13ba5d705364b58420279a0c2478f"
