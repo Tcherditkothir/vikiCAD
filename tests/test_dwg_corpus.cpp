@@ -222,6 +222,18 @@ void verifyRow(const QJsonObject& row, const QString& path, bool save)
                 row.value(QStringLiteral("container")).toString());
         REQUIRE(imp.importReport.value(QStringLiteral("format")).toString() == signature);
     }
+    // Block policy is part of the frozen contract of a row that carries it:
+    // the drawing's INSERT-referenced definitions and their entities must stay
+    // materialised, and the ceiling must stay the arbitrated one.
+    for (const char* key : {"blockReferencedDefinitions",
+                            "blockEntitiesToInstantiate",
+                            "blockEntitiesInstantiated", "blockOwnedEntities",
+                            "blockInstantiationCeiling"}) {
+        const QString k = QLatin1String(key);
+        if (row.contains(k))
+            REQUIRE(imp.importReport.value(k).toInteger() ==
+                    row.value(k).toInteger());
+    }
 
     if (!save)
         return;

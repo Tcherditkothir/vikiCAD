@@ -79,6 +79,14 @@ constexpr double kRamBudgetFraction = 0.70;
 constexpr qint64 kMinBudgetBytes = 1536LL * 1024 * 1024;
 constexpr qint64 kMaxSectionCap = 4LL * 1024 * 1024 * 1024;
 
+// Décision de Lex, 2026-12-12 (option B of the DWG block note): instantiate
+// block-owned entities for the block definitions an INSERT actually references,
+// but never beyond this many entities. A drawing over the ceiling is REFUSED by
+// name (`fatal`), never rendered partially in silence. The two 500 Mo plans of
+// the corpus carry 8,4-8,7 M block entities, so an unbounded materialisation
+// would trade a bounded refusal for an OOM.
+constexpr int kMaxBlockEntitiesToInstantiate = 1000 * 1000;
+
 // One lookup of /proc/meminfo, shared by the budget and by the refusal text:
 // the sentence must quote the RAM the machine actually has, not the budget
 // derived from it. Returns 0 when procfs cannot be read (non-Linux, sandbox).
@@ -122,6 +130,19 @@ bool memoryBudgetOverridden()
     bool ok = false;
     const int mb = qEnvironmentVariableIntValue("VIKICAD_DWG_MAX_MB", &ok);
     return ok && mb > 0;
+}
+
+// Palier P2 block ceiling (décision de Lex, 2026-12-12): 1 000 000 entities.
+// A variable may LOWER it — constrained machines and the small fixture that
+// proves the named refusal — but never raise it, so the arbitrated default is
+// the one every production file is judged against.
+int blockInstantiationCeiling()
+{
+    bool ok = false;
+    const int n = qEnvironmentVariableIntValue("VIKICAD_DWG_BLOCK_MAX", &ok);
+    if (!ok || n <= 0)
+        return kMaxBlockEntitiesToInstantiate;
+    return std::min(n, kMaxBlockEntitiesToInstantiate);
 }
 
 // One label for every byte count in the refusal, so file size, RSS estimate,
@@ -2392,6 +2413,24 @@ private:
     bool decodeMText(Obj& o, EntCommon& e);
     bool decodeSpline(Obj& o, EntCommon& e);
     bool decodeInsert(Obj& o, EntCommon& e);
+    // The pure parse of an INSERT: resolves the block header and the geometry
+    // without touching the document. `decodeInsert` places the entity,
+    // `probeInsert` only records the referenced block name.
+    struct InsertData {
+        QString blockName;
+        Vec2d position;
+        double rotation = 0.0;
+        double scaleX = 1.0;
+        double scaleY = 1.0;
+    };
+    bool parseInsert(Obj& o, EntCommon& e, InsertData& out);
+    bool probeInsert(Obj& o, EntCommon& e);
+    // Palier P2 block policy, decided BEFORE any geometry is materialised:
+    // learn which named definitions an INSERT references and count the
+    // block-owned entities that would be instantiated. Past the ceiling the
+    // reader refuses by name instead of rendering a partial drawing.
+    bool blockOwnedEntity(Obj& o, EntCommon& e, QString& ownerName);
+    void prepareBlockInstantiation();
     bool decodeAttrib(Obj& o, EntCommon& e, bool isDef);
     bool decodeAttribWrapper(Obj& o, EntCommon& e);
     bool decodeAttDefWrapper(Obj& o, EntCommon& e);
@@ -2436,6 +2475,13 @@ private:
     int m_mergedObjects = 0;              // VERTEX_2D/SEQEND taken into a polyline
     int m_blockOwned = 0;                 // entities owned by a block, counted
     QHash<QString, int> m_blockOwnedTypes; // …and per type
+    // Palier P2 block instantiation (décision de Lex, 2026-12-12): the named
+    // definitions an INSERT references, the entities that will be materialised
+    // and the ceiling verdict, all known before the first block entity decodes.
+    QSet<QString> m_referencedBlocks;
+    int m_blockToInstantiate = 0;
+    int m_blockCeiling = blockInstantiationCeiling();
+    QString m_insertProbeName;
     QStringList m_containerNotes;
     // A refusal the reader must state itself (corrupt page, unsupported
     // container) rather than let the fallback chain answer instead.
@@ -3516,13 +3562,24 @@ void DwgReader::place(std::unique_ptr<Entity> e, const EntCommon& common,
         color.rgb = NativeBuilder::aciToRgb(common.colorIndex);
     }
     e->setColor(color);
-    m_b.count(type);
 
     // Route by owner handle: the model-space block header is the document,
     // a named block header is that block's definition, paper space and the
     // anonymous *D…/*U… blocks hold no model geometry (the DXF path drops them
     // too — but here they are counted before being dropped).
     const QString owner = m_blockNames.value(common.owner);
+    // Block content is not a document entity: the DXF builder places it in the
+    // BlockDef without incrementing `imported`, and both readers must agree or
+    // a corpus row's entityCount would stop matching its imported counter.
+    BlockDef* def = nullptr;
+    if (!owner.isEmpty() && !owner.startsWith(QLatin1Char('*')))
+        def = m_b.doc->blockByName(owner);
+    if (def) {
+        def->entities.push_back(std::move(e));
+        ++m_b.blockEntities;
+        return;
+    }
+    m_b.count(type);
     if (owner.compare(QStringLiteral("*Model_Space"), Qt::CaseInsensitive) == 0) {
         m_b.doc->restoreEntity(std::move(e), m_b.doc->nextId());
         m_b.doc->setNextId(m_b.doc->nextId() + 1);
@@ -3545,10 +3602,6 @@ void DwgReader::place(std::unique_ptr<Entity> e, const EntCommon& common,
             m_b.doc->setNextId(m_b.doc->nextId() + 1);
         }
         return;
-    }
-    if (BlockDef* def = m_b.doc->blockByName(owner)) {
-        def->entities.push_back(std::move(e));
-        ++m_b.blockEntities;
     }
 }
 
@@ -3936,7 +3989,7 @@ bool DwgReader::decodeMText(Obj& o, EntCommon& e)
     return true;
 }
 
-bool DwgReader::decodeInsert(Obj& o, EntCommon& e)
+bool DwgReader::parseInsert(Obj& o, EntCommon& e, InsertData& out)
 {
     const P3 ins = read3BD(o.d);
     double sx = 1.0, sy = 1.0;
@@ -3974,16 +4027,38 @@ bool DwgReader::decodeInsert(Obj& o, EntCommon& e)
             readHandle(o.h); // seqend
         }
     }
-    auto entity = std::make_unique<InsertEntity>();
-    entity->blockName = m_blockNames.value(blockHeader);
-    entity->position = Vec2d{ins.x, ins.y};
-    entity->rotation = rotation;
-    entity->scale = sx;
-    entity->scaleY = sy;
-    if (entity->blockName.isEmpty()) {
+    out.blockName = m_blockNames.value(blockHeader);
+    out.position = Vec2d{ins.x, ins.y};
+    out.rotation = rotation;
+    out.scaleX = sx;
+    out.scaleY = sy;
+    return true;
+}
+
+bool DwgReader::probeInsert(Obj& o, EntCommon& e)
+{
+    InsertData data;
+    if (!parseInsert(o, e, data))
+        return false;
+    m_insertProbeName = data.blockName;
+    return true;
+}
+
+bool DwgReader::decodeInsert(Obj& o, EntCommon& e)
+{
+    InsertData data;
+    if (!parseInsert(o, e, data))
+        return false;
+    if (data.blockName.isEmpty()) {
         m_b.skip(QStringLiteral("INSERT_WITHOUT_BLOCK"));
         return true;
     }
+    auto entity = std::make_unique<InsertEntity>();
+    entity->blockName = data.blockName;
+    entity->position = data.position;
+    entity->rotation = data.rotation;
+    entity->scale = data.scaleX;
+    entity->scaleY = data.scaleY;
     place(std::move(entity), e, QStringLiteral("INSERT"));
     return true;
 }
@@ -4703,6 +4778,88 @@ QString DwgReader::typeName(int type) const
     return QStringLiteral("TYPE_%1").arg(type);
 }
 
+// Is this entity owned by a BLOCK_HEADER rather than by model/paper space?
+// The probe is the same closure-driven one the main pass uses: an entity whose
+// prologue cannot be trusted must never silently become block content.
+bool DwgReader::blockOwnedEntity(Obj& o, EntCommon& e, QString& ownerName)
+{
+    if (!m_r2004 || !isEntityType(o.type))
+        return false;
+    if (!entityPrologue(o, e) || e.dataStarts.isEmpty())
+        return false;
+    if (!openEntityAt(o, e, e.dataStarts.first()))
+        return false;
+    const bool drawingContent =
+        e.entmode != 0 ||
+        (e.entmode == 0 && e.owner == m_modelSpaceHeader) ||
+        (e.entmode == 0 && e.owner == m_paperSpaceHeader);
+    if (drawingContent)
+        return false;
+    ownerName = m_blockNames.value(e.owner);
+    // Anonymous owners (*Model_Space, *Paper_Space, *D…/*U…) are block content
+    // too: place() has no BlockDef for them, so they stay counted-and-skipped
+    // rather than being decoded and dropped after incrementing `imported`.
+    return true;
+}
+
+void DwgReader::prepareBlockInstantiation()
+{
+    if (!m_r2004)
+        return;
+    // (a) Which definitions does an INSERT actually reference? Every INSERT of
+    // the object map counts, including one nested inside a block: a nested
+    // reference is part of the graph the renderer will walk. A dry parse keeps
+    // the document untouched at this stage.
+    for (const auto& entry : m_objMap) {
+        Obj o;
+        if (!openObject(entry.second, o) || o.type != T_INSERT)
+            continue;
+        EntCommon e;
+        if (!entityPrologue(o, e))
+            continue;
+        m_insertProbeName.clear();
+        if (decodeEntityAuto(o, e, &DwgReader::probeInsert) &&
+            !m_insertProbeName.isEmpty() &&
+            !m_insertProbeName.startsWith(QLatin1Char('*')))
+            m_referencedBlocks.insert(m_insertProbeName);
+    }
+    m_insertProbeName.clear();
+
+    // (b) How many block-owned entities would be materialised? The verdict is
+    // taken BEFORE the first one decodes, so a file over the ceiling never
+    // leaves a partial drawing on screen. Counting stops at the first excess.
+    for (const auto& entry : m_objMap) {
+        Obj o;
+        if (!openObject(entry.second, o))
+            continue;
+        Obj probe = o;
+        EntCommon pe;
+        QString owner;
+        if (!blockOwnedEntity(probe, pe, owner))
+            continue;
+        // Anonymous owners have no BlockDef to instantiate into; leaving them
+        // out of the budget keeps it equal to the entities actually placed.
+        if (owner.isEmpty() || owner.startsWith(QLatin1Char('*')) ||
+            !m_referencedBlocks.contains(owner))
+            continue;
+        if (++m_blockToInstantiate > m_blockCeiling) {
+            m_namedRefusal = true;
+            m_refusal = QStringLiteral(
+                            "%1: %2 exceeds the block-instantiation ceiling: "
+                            "%3 entities belong to the %4 block definitions "
+                            "referenced by an INSERT, past the limit of %5. "
+                            "Refusing by name instead of drawing a partial "
+                            "plan; VIKICAD_DWG_BLOCK_MAX can only lower the "
+                            "limit (décision de Lex, 2026-12-12)")
+                            .arg(m_version, m_path)
+                            .arg(m_blockToInstantiate)
+                            .arg(m_referencedBlocks.size())
+                            .arg(m_blockCeiling);
+            return;
+        }
+    }
+}
+
 void DwgReader::decodeObjects()
 {
     // Pass 1: tables and block headers, so layers and block names exist before
@@ -4736,6 +4893,13 @@ void DwgReader::decodeObjects()
         Q_UNUSED(ok)
     }
 
+    // Décision de Lex, 2026-12-12 (option B): decide the block policy now that
+    // pass 1 has named the block headers, but BEFORE the first geometry entity
+    // decodes. Over the ceiling this is a FINAL refusal: no partial drawing.
+    prepareBlockInstantiation();
+    if (m_namedRefusal)
+        return;
+
     // Pass 2: geometry, in file order. Every entity is decoded through
     // decodeEntityAuto, which tries the few plausible EED alignments and keeps
     // the one whose data stream closes on the handle stream.
@@ -4750,31 +4914,20 @@ void DwgReader::decodeObjects()
         const QString name = typeName(o.type);
         EntCommon e;
         bool ok = true;
-        if (m_r2004 && isEntityType(o.type)) {
-            // Block policy of palier P2 (docs/DWG_NATIF.md §5, "Blocs"): a
-            // block-owned entity is COUNTED by type and NOT instantiated. The
-            // corpus carries 8,4-8,7 M block entities on the two 500 Mo
-            // drawings; materialising them would cost gigabytes without ever
-            // being drawn. Paper space is counted apart. The reading tells
-            // which case it is without decoding any geometry.
-            Obj probe = o;
-            EntCommon pe;
-            if (entityPrologue(probe, pe) && !pe.dataStarts.isEmpty() &&
-                openEntityAt(probe, pe, pe.dataStarts.first())) {
-                // Model space (entmode 2) and paper space (entmode 1) are both
-                // drawing content; only an entity that names a block header
-                // (entmode 0) is block content, and that is what the policy
-                // leaves unexpanded.
-                const bool drawingContent =
-                    pe.entmode != 0 ||
-                    (pe.entmode == 0 && pe.owner == m_modelSpaceHeader) ||
-                    (pe.entmode == 0 && pe.owner == m_paperSpaceHeader);
-                if (!drawingContent) {
-                    ++m_blockOwned;
-                    ++m_blockOwnedTypes[name];
-                    continue;
-                }
-            }
+        // Palier P2 block policy (décision de Lex, 2026-12-12): only the
+        // definitions an INSERT references are materialised, into their
+        // BlockDef by place(). The others are counted by type and named in the
+        // report. The 1 000 000 ceiling was checked BEFORE any geometry was
+        // decoded (prepareBlockInstantiation), so this pass cannot leave a
+        // partial drawing behind.
+        Obj probe = o;
+        EntCommon pe;
+        QString owner;
+        if (blockOwnedEntity(probe, pe, owner) &&
+            !m_referencedBlocks.contains(owner)) {
+            ++m_blockOwned;
+            ++m_blockOwnedTypes[name];
+            continue;
         }
         switch (o.type) {
         case T_LAYER: case T_STYLE: case T_LTYPE: case T_BLOCK_HEADER:
@@ -4933,6 +5086,13 @@ QJsonObject DwgReader::buildReport(const QString& version) const
     report[QStringLiteral("mappedObjects")] = placed;
 
     report[QStringLiteral("blockOwnedEntities")] = m_blockOwned;
+    // The block policy, as numbers: which definitions an INSERT references,
+    // how many of their entities were instantiated, and the ceiling that was
+    // checked before the first one was decoded (décision de Lex, 2026-12-12).
+    report[QStringLiteral("blockReferencedDefinitions")] = m_referencedBlocks.size();
+    report[QStringLiteral("blockEntitiesToInstantiate")] = m_blockToInstantiate;
+    report[QStringLiteral("blockEntitiesInstantiated")] = m_b.blockEntities;
+    report[QStringLiteral("blockInstantiationCeiling")] = m_blockCeiling;
     return report;
 }
 
@@ -5073,6 +5233,17 @@ DwgNativeResult DwgReader::runImpl()
         return result;
     }
     decodeObjects();
+    if (m_namedRefusal) {
+        // The block ceiling was crossed between pass 1 and pass 2: no geometry
+        // was decoded, so there is nothing partial to publish. FINAL refusal.
+        result.fatal = true;
+        result.error = m_refusal;
+        result.detail = m_containerNotes.join(QLatin1Char('\n'));
+        if (m_trace)
+            fprintf(stderr, "native DWG block ceiling refusal: %s\n",
+                    result.error.toUtf8().constData());
+        return result;
+    }
     noteModelSpace();
 
     // Model units: the corpus is millimetres, and the DXF path defaults to mm
@@ -5107,22 +5278,32 @@ DwgNativeResult DwgReader::runImpl()
                     .arg(m_b.ignoredObjects)
                     .arg(m_b.blockEntities)
                     .arg(m_b.paperSpaceEntities);
-    if (m_r2004 && m_blockOwned > 0) {
-        // The block policy, stated with its numbers: what was left unexpanded
-        // and in which types, so "0 block entity drawn" is never silent.
-        QStringList top;
-        QList<QPair<int, QString>> sorted;
-        for (auto it = m_blockOwnedTypes.constBegin();
-             it != m_blockOwnedTypes.constEnd(); ++it)
-            sorted.append({-it.value(), it.key()});
-        std::sort(sorted.begin(), sorted.end());
-        for (int i = 0; i < sorted.size() && i < 12; ++i)
-            top << QStringLiteral("%1 %2").arg(-sorted[i].first).arg(sorted[i].second);
-        messages << QStringLiteral("%1 block-owned entities counted, not "
-                                   "instantiated (policy of palier P2; top "
-                                   "types: %2)")
-                        .arg(m_blockOwned)
-                        .arg(top.join(QStringLiteral(", ")));
+    if (m_r2004) {
+        // The block policy, stated with its numbers (décision de Lex,
+        // 2026-12-12): what was materialised for the INSERTs, and what was
+        // counted but not instantiated because no INSERT references it.
+        if (m_b.blockEntities > 0)
+            messages << QStringLiteral("%1 block-owned entities instantiated "
+                                       "into %2 block definitions referenced "
+                                       "by an INSERT (ceiling %3)")
+                            .arg(m_b.blockEntities)
+                            .arg(m_referencedBlocks.size())
+                            .arg(m_blockCeiling);
+        if (m_blockOwned > 0) {
+            QStringList top;
+            QList<QPair<int, QString>> sorted;
+            for (auto it = m_blockOwnedTypes.constBegin();
+                 it != m_blockOwnedTypes.constEnd(); ++it)
+                sorted.append({-it.value(), it.key()});
+            std::sort(sorted.begin(), sorted.end());
+            for (int i = 0; i < sorted.size() && i < 12; ++i)
+                top << QStringLiteral("%1 %2").arg(-sorted[i].first).arg(sorted[i].second);
+            messages << QStringLiteral("%1 block-owned entities counted, not "
+                                       "instantiated (no INSERT references "
+                                       "their block; top types: %2)")
+                            .arg(m_blockOwned)
+                            .arg(top.join(QStringLiteral(", ")));
+        }
     }
     if (m_b.decodeErrors > 0)
         messages << QStringLiteral("%1 objects could not be decoded")
