@@ -4,6 +4,18 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-12 — DWG-RENDER-YVES : les blocs référencés par INSERT sont enfin dessinés (carte `t_780db066`) ✅
+
+**Mandat.** Lex signale que `TEMPLATE COMPLET YVES REV.6.dwg` (10 536 104 o, AC1027) s'ouvre avec un rendu « pas bien du tout » alors que l'aperçu Obsidian montre le plan. Diagnostic : le lecteur natif comptait **24 323 entités de blocs** et ne les instanciait pas (politique de P2), donc les INSERT n'avaient qu'un repère 4×4 mm. La décision d'architecture étant réservée à Lex, une note chiffrée a été posée sur la carte (A sans borne, B sous budget, C LibreDWG, D à la demande) ; Lex a tranché **B** : instancier depuis les données natives tous les blocs référencés par un INSERT, plafond **1 000 000 d'entités de blocs**, au-delà **refus nommé et explicite**, jamais un rendu partiel silencieux.
+
+**Ce qui change.** `core/io/DwgNativeReader.cpp` : `prepareBlockInstantiation()` tourne entre les deux passes de `decodeObjects()` — une fois les en-têtes de blocs nommés, mais avant le premier décodage géométrique. Elle collecte les noms référencés par les INSERT (y compris imbriqués), compte les entités à matérialiser, et pose un refus `fatal` si le plafond est dépassé ; `VIKICAD_DWG_BLOCK_MAX` ne peut que l'abaisser (borne de test et machine contrainte). La passe 2 laisse désormais ces entités atteindre `place()`, qui les range dans le `BlockDef` proper, exactement comme le constructeur DXF. Le contenu de bloc n'entre pas dans `imported` (sinon `entityCount() == imported` cesserait de tenir) : il est publié comme `blockEntitiesInstantiated`, avec `blockReferencedDefinitions`, `blockEntitiesToInstantiate`, `blockOwnedEntities` et `blockInstantiationCeiling` dans le rapport. `decodeInsert` est refactoré en `parseInsert` (lecture pure, géométrie conservée) + `place`, pour que le même décodeur serve au relevé des références et à l'import. Fixture versionnée `tests/golden/dwg/native-blocks.dwg` (7 529 o, AC1027, 1 bloc `CADRAGE` / 2 LINE / 1 INSERT, dérivée de `native-eed.dxf` par LibreDWG 0.15).
+
+**Preuve brute.** Test rouge avant correctif (`git stash` du seul lecteur) : `vikicad-tests "[blocks]"` → **5 cas · 2 verts · 3 rouges · 34 assertions vertes · 8 rouges**, rc=42. Après : **5 cas · 61 assertions · rc=0** ; fixture : 3 entités document + **2 entités de bloc**, 1 définition référencée, l'INSERT émet 2 strokes. Suite complète **`987 cas · 983 verts · 4 sautés · 29 089 assertions · rc=0`**, build `cmake --build build/debug -j12` rc=0 (aucun cas vert→rouge ; les 4 sautés sont les références absentes d'une machine). Sur le vrai YVES : `entityCount`/`imported` **15 295** (inchangé), **13 831 entités instanciées dans 404 définitions**, 9 134 non référenées comptées, lecture **581 ms**, `contentDigest` inchangé `c2b01f7c5729771db1b3ef5bf7eca6bc6baa6bb800d838620ba3c8da11403b8d` ; bornes passent de `[-5,26 M,-6,42 M]..[6,25 M,1,60 M]` à `[-3,52 M,-2,49 M]..[68 k,334 k]` — les anciennes étaient dominées par les repères d'INSERT orphelins. `COMMANDE DE PANNEAUX` : 60 776 entités instanciées (sous le plafond). Refus nommé de bout en bout avec `VIKICAD_DWG_BLOCK_MAX=1` : `ok:false`, `fatal`, `document=nullptr`, message nommant chemin, compte et limite, sans repli LibreDWG. Capture GUI réelle (socket/unité dédiés, `TMPDIR=/tmp`, Xvfb) : `gui-dwg-native-proof.sh` **4/4**, un seul INSERT importé et l'image montre l'L à deux segments de son bloc, pas un repère. Le banc DWG re-figé (`tests/dwg/corpus.json`, lignes YVES et COMMANDE) porte les nouveaux noms et bornes ; l'invariant comptable de `test_dxf_import.cpp` gagne le terme `blockEntitiesInstantiated` sans relâcher d'assertion : `[dwg]` **31 cas · 30 verts · 1 sauté · 754 assertions**.
+
+**Livraison.** Branche `bigb/dwg-render-template-complet`, commit `47aa9c6` (lecteur + tests + corpus) poussé tôt, puis le commit de documentation qui suit ; PR GitHub fusionnée, `origin/main` vérifié. Décision Lex consignée sur la carte et dans `docs/DWG_NATIF.md` §5.
+
+---
+
 ## 2026-12-08 — NEW-KINDS : Nouveau schéma / Nouvelle carte, avec jumeaux CLI et IPC (carte `t_839cde4f`) ✅
 
 **Mandat.** Lex : « oui, fais le car ce n'est pas du tout intuitif ». `Ctrl+N` ne savait créer qu'un document vierge affiché `DESSIN` : aucun chemin du menu Fichier ne produisait un schéma ou une carte sans passer par un fichier externe.
@@ -391,7 +403,8 @@ de test** ; il est donc **refusé par nom**, comme la note l'exige, et non lu au
 3. **Politique de blocs de P2, appliquée et publiée** : une entité possédée par un `BLOCK_HEADER`
    est **comptée par type et non instanciée** (8 392 753 objets sur `Natacha`, 8 733 445 sur
    `A-15`), l'espace objet **et l'espace papier** sont placés (le chemin DXF montre les deux). Les
-   deux options chiffrées (instancier, ou exposer les blocs à la demande) restent à Lex.
+   deux options chiffrées (instancier, ou exposer les blocs à la demande) restaient à Lex —
+   **arbitrage le 2026-12-12 (option B)**, voir l'entrée DWG-RENDER-YVES ci-dessus.
 4. Le **détail du lecteur remonte enfin à l'utilisateur** : `FileOpen.cpp` et `cli/main.cpp`
    publiaient les compteurs et jetaient la diagnose. Chaque import dit maintenant le conteneur lu, le
    nombre d'objets de la carte, les types nommés **avec leur population**, et le compte de blocs

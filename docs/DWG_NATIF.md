@@ -424,11 +424,7 @@ refusé par nom. P3 ne disparaît pas : il reste vide de client, comme la note C
    de types : `LWPOLYLINE` (vertex ids 2010b), `VERTEX_2D` (id), `POLYLINE_2D/3D` (`num_owned`),
    `INSERT` (`num_owned` + vecteur d'attributs), `MTEXT` (hauteur de rectangle R2007, fond R2004,
    bloc annotatif **R2018**), `SPLINE` (nœuds + points de contrôle, les deux branches).
-3. **politique de blocs de P2, appliquée et comptée** : les entités possédées par un `BLOCK_HEADER`
-   sont **comptées par type et non instanciées** (8,4 M sur `Natacha` — les matérialiser coûterait
-   des gigaoctets sans jamais être dessinées) ; l'espace objet **et** l'espace papier sont placés
-   (le chemin DXF montre les deux). La décision d'instancier ou non les blocs reste à Lex : la carte
-   publie les deux options chiffrées, elle ne tranche pas.
+3. **politique de blocs de P2, appliquée et comptée (arbitrage Lex du 2026-12-12, option B)** : les entités possédées par un `BLOCK_HEADER` dont **un `INSERT` référence la définition** sont instanciées dans ce `BlockDef` (le dessin de YVES vit dans ses blocs : **13 831** entités rendues dans 404 définitions). Le plafond est **1 000 000 d'entités de blocs** (`VIKICAD_DWG_BLOCK_MAX` peut seulement l'abaisser) ; au-delà le lecteur **refuse nommément** (`fatal`, aucun rendu partiel, aucun repli vers LibreDWG). Les entités des blocs non référencés restent comptées par type et non instanciées ; l'espace objet **et** l'espace papier sont placés (le chemin DXF montre les deux). Les grandes lignes du corpus (8,4-8,7 M d'entités de blocs) restent donc refusées/ inchangées au lieu de finir en OOM. Le contenu de bloc n'est pas compté dans `imported` (le lecteur DXF suit la même règle) mais dans `blockEntitiesInstantiated` du rapport.
 4. **plafonds** : section ≤ 900 Mo (`kMaxSectionBytes`), carte d'objets ≤ 64 M d'entrées, refus
    nommés. Aucun fichier du corpus n'approche : le plus gros demande 715 Mo de section d'objets.
 
