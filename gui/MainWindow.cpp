@@ -2,6 +2,7 @@
 
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QDateTime>
 #include <QDir>
 #include <QDockWidget>
 #include <QDragEnterEvent>
@@ -17,6 +18,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QSysInfo>
 #include <QLabel>
 #include <QKeySequence>
 #include <QMenu>
@@ -80,6 +82,7 @@
 #include "panels/DrcPanel.h"
 #include "panels/NetPanel.h"
 #include "panels/LibraryPanel.h"
+#include "panels/PasserellePanel.h"
 #include "panels/RuleInspectorPanel.h"
 #include "panels/PropertiesPanel.h"
 #include "pcb/Inspect.h"
@@ -322,6 +325,35 @@ MainWindow::MainWindow()
     tabifyDockWidget(inspectorDock, netDock);
     tabifyDockWidget(netDock, drcDock);
     tabifyDockWidget(drcDock, libraryDock);
+
+    // PASSERELLE (t_45cbcfde) — a session with the dessinateur agent from INSIDE
+    // the window: live context block, commands through the ONE CommandProcessor
+    // (undoable), and GitHub issues on Tcherditkothir/vikiCAD. One more tab of
+    // the right dock strip, so the `right docks tabified (subset)` invariant holds.
+    m_passerellePanel = new PasserellePanel(this);
+    auto* passerelleDock = new QDockWidget(QStringLiteral("Passerelle"), this);
+    passerelleDock->setObjectName(QStringLiteral("passerelleDock"));
+    passerelleDock->setWidget(m_passerellePanel);
+    passerelleDock->setFeatures(QDockWidget::DockWidgetMovable |
+                                QDockWidget::DockWidgetFloatable |
+                                QDockWidget::DockWidgetClosable);
+    addDockWidget(Qt::RightDockWidgetArea, passerelleDock);
+    tabifyDockWidget(libraryDock, passerelleDock);
+    {
+        PasserellePanel::Host passerelleHost;
+        passerelleHost.contextText = [this] { return passerelleContextText(); };
+        passerelleHost.rpc = [this](const QString& method, const QJsonObject& params) {
+            return handleRpc(method, params);
+        };
+        m_passerellePanel->setHost(passerelleHost);
+        connect(m_passerellePanel, &PasserellePanel::feedback, this,
+                [this](const QString& line) { m_commandBar->appendHistory(line); });
+        connect(passerelleDock, &QDockWidget::visibilityChanged, this,
+                [this](bool visible) {
+                    if (visible && m_passerellePanel)
+                        m_passerellePanel->refreshContextPreview();
+                });
+    }
 
     // The cross-probe, wired once: a tree row asks the window for a gesture, the
     // window performs it on the board AND on the sheet when the link is open.
@@ -675,6 +707,11 @@ MainWindow::MainWindow()
     if (inspectorDockRef) {
         QAction* a = inspectorDockRef->toggleViewAction();
         a->setText(QStringLiteral("&Effective rules"));
+        viewMenu0->addAction(a);
+    }
+    if (auto* pdock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"))) {
+        QAction* a = pdock->toggleViewAction();
+        a->setText(QStringLiteral("&Passerelle"));
         viewMenu0->addAction(a);
     }
     for (const char* name : {"netDock", "drcDock"}) {
@@ -1817,6 +1854,11 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             // the resolved trio and the document that Place will act on.
             result[QStringLiteral("library")] = m_libraryPanel ? m_libraryPanel->stateJson()
                                                                : QJsonObject{};
+            // PASSERELLE — the agent dock's own state: transport, profile or
+            // endpoint (never the key VALUE), running/status/elapsed, transcript,
+            // context preview and the last issue URL.
+            result[QStringLiteral("passerelle")] =
+                m_passerellePanel ? m_passerellePanel->stateJson() : QJsonObject{};
             // LIB-14 — the last library drop as a WORDS line the command bar
             // shows, so `query ui` and the `drop` verb cannot describe the same
             // gesture differently. Empty before any drop.
@@ -2617,6 +2659,75 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         return {{QStringLiteral("error"),
                  QStringLiteral("anim wants action load|frame|play|stop|"
                                 "clear|status")}};
+    }
+    if (method == QLatin1String("passerelle")) {
+        // PASSERELLE (t_45cbcfde) — drive the dock through the SAME slots the
+        // widgets call: choose the transport/profile/endpoint, build the live
+        // context preview, send a message, start a new session, grab a PNG.
+        // `fake:true` installs the in-process echo backend (no hermes, no
+        // network, no gh) so a harness proves the wiring with no external call.
+        if (!m_passerellePanel)
+            return {{QStringLiteral("error"), QStringLiteral("no Passerelle panel")}};
+        if (params.contains(QStringLiteral("transport"))) {
+            if (!m_passerellePanel->setTransportChecked(
+                    params.value(QStringLiteral("transport")).toString()))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("transport must be hermes or endpoint")}};
+        }
+        if (params.contains(QStringLiteral("profile")))
+            m_passerellePanel->setProfile(
+                params.value(QStringLiteral("profile")).toString());
+        if (params.contains(QStringLiteral("session")))
+            m_passerellePanel->setSessionName(
+                params.value(QStringLiteral("session")).toString());
+        if (params.contains(QStringLiteral("baseUrl")))
+            m_passerellePanel->setBaseUrl(
+                params.value(QStringLiteral("baseUrl")).toString());
+        if (params.contains(QStringLiteral("model")))
+            m_passerellePanel->setModel(params.value(QStringLiteral("model")).toString());
+        if (params.contains(QStringLiteral("apiKeyEnv")))
+            m_passerellePanel->setApiKeyEnv(
+                params.value(QStringLiteral("apiKeyEnv")).toString());
+        if (params.contains(QStringLiteral("joinContext")))
+            m_passerellePanel->setJoinContext(
+                params.value(QStringLiteral("joinContext")).toBool(true));
+        if (params.value(QStringLiteral("newSession")).toBool(false))
+            m_passerellePanel->startNewSession();
+        if (params.value(QStringLiteral("fake")).toBool(false))
+            m_passerellePanel->useFakeBackend();
+        if (params.value(QStringLiteral("show")).toBool(false)) {
+            if (auto* dock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"))) {
+                dock->show();
+                dock->raise();
+            }
+        }
+        if (params.value(QStringLiteral("context")).toBool(false))
+            m_passerellePanel->refreshContextPreview();
+        if (params.contains(QStringLiteral("send")))
+            m_passerellePanel->submitMessage(
+                params.value(QStringLiteral("send")).toString());
+        if (params.value(QStringLiteral("resend")).toBool(false))
+            m_passerellePanel->resendLastMessage();
+        if (params.contains(QStringLiteral("capture"))) {
+            const QString path = params.value(QStringLiteral("capture")).toString();
+            QSize want(params.value(QStringLiteral("width")).toInt(560),
+                       params.value(QStringLiteral("height")).toInt(720));
+            QWidget* dock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"));
+            if (dock)
+                dock->show();
+            if (!capturePanel(m_passerellePanel, dock, path, want))
+                return {{QStringLiteral("error"),
+                         QStringLiteral("cannot write %1").arg(path)}};
+            return {{QStringLiteral("ok"), true},
+                    {QStringLiteral("savedTo"), path},
+                    {QStringLiteral("passerelle"), m_passerellePanel->stateJson()}};
+        }
+        QJsonObject reply{{QStringLiteral("ok"), true},
+                          {QStringLiteral("passerelle"),
+                           m_passerellePanel->stateJson()}};
+        if (params.value(QStringLiteral("context")).toBool(false))
+            reply[QStringLiteral("context")] = m_passerellePanel->contextPreviewText();
+        return reply;
     }
     return {{QStringLiteral("error"), QStringLiteral("unknown method: %1").arg(method)}};
 }
@@ -3822,6 +3933,110 @@ QJsonArray MainWindow::tabsJson() const
         });
     }
     return out;
+}
+
+QString MainWindow::passerelleContextText()
+{
+    QStringList lines;
+    lines << QStringLiteral("## Contexte vikiCAD (vivant, %1)")
+                 .arg(QDateTime::currentDateTime().toString(Qt::ISODate));
+    lines << QStringLiteral("hôte: %1 · fenêtre: %2")
+                 .arg(QSysInfo::machineHostName(), windowTitle());
+    lines << QStringLiteral("mode: %1 · vue: %2")
+                 .arg(currentModeLabel(),
+                      is3dView() ? QStringLiteral("3D") : QStringLiteral("2D"));
+    const QString socketName = RpcServer::socketName();
+    QString cli = QCoreApplication::applicationDirPath() +
+                  QStringLiteral("/../cli/vikicad-cli");
+    const QFileInfo cliInfo(cli);
+    if (cliInfo.exists() && cliInfo.isExecutable())
+        cli = cliInfo.canonicalFilePath();
+    else
+        cli = QStandardPaths::findExecutable(QStringLiteral("vikicad-cli"));
+    if (cli.isEmpty())
+        cli = QStringLiteral("vikicad-cli");
+    lines << QStringLiteral(
+                 "socket IPC: VIKICAD_SOCKET=%1 (QLocalServer ; le nom relatif se "
+                 "résout sous TMPDIR — pour piloter cette fenêtre : TMPDIR=/tmp "
+                 "VIKICAD_SOCKET=%1 %2 connect ping)")
+                 .arg(socketName, cli);
+    lines << QStringLiteral("binaire CLI: %1").arg(cli);
+    lines << QStringLiteral(
+                 "piloter la fenêtre: TMPDIR=/tmp VIKICAD_SOCKET=%1 %2 connect exec "
+                 "\"...\" (même CommandProcessor que la barre de commandes — une "
+                 "transaction, UNDO l'annule) · query describe · screenshot /tmp/x.png")
+                 .arg(socketName, cli);
+    lines << QStringLiteral(
+                 "issues GitHub: dépôt %1 (gh authentifié, compte Tcherditkothir) — "
+                 "gh issue create --repo %1 --title \"...\" --body \"...\" ; jamais de "
+                 "secret dans une issue")
+                 .arg(passerelleIssueRepo());
+
+    const QJsonArray tabs = tabsJson();
+    lines << QStringLiteral("onglets: %1 · actif=%2").arg(tabs.size()).arg(m_activeTab);
+    for (const QJsonValue& v : tabs) {
+        const QJsonObject t = v.toObject();
+        const QString path = t.value(QStringLiteral("path")).toString();
+        lines << QStringLiteral("  - [%1]%2 %3 · %4 · %5 · mode=%6 · entités=%7")
+                     .arg(t.value(QStringLiteral("index")).toInt())
+                     .arg(t.value(QStringLiteral("active")).toBool()
+                              ? QStringLiteral(" (actif)")
+                              : QString())
+                     .arg(path.isEmpty() ? QStringLiteral("(non enregistré)") : path)
+                     .arg(t.value(QStringLiteral("title")).toString())
+                     .arg(t.value(QStringLiteral("modified")).toBool()
+                              ? QStringLiteral("modifié")
+                              : QStringLiteral("propre"))
+                     .arg(t.value(QStringLiteral("mode")).toString())
+                     .arg(t.value(QStringLiteral("entities")).toInt());
+    }
+    if (m_doc) {
+        lines << QStringLiteral("document actif: %1 · mode=%2 · entités=%3 · digest=%4")
+                     .arg(tabCaption(m_activeTab), currentModeLabel())
+                     .arg(m_doc->entityCount())
+                     .arg(queryjson::documentDigest(*m_doc));
+    } else {
+        lines << QStringLiteral("document actif: aucun");
+    }
+
+    QStringList selParts;
+    if (m_doc) {
+        const auto ids = m_selection.ids();
+        int shown = 0;
+        for (const EntityId id : ids) {
+            if (shown >= 12) {
+                selParts << QStringLiteral("… +%1").arg(int(ids.size()) - shown);
+                break;
+            }
+            ++shown;
+            QString part = QStringLiteral("id=%1").arg(qint64(id));
+            if (const Entity* e = m_doc->entity(id)) {
+                part += QStringLiteral(" type=%1").arg(QString::fromLatin1(e->typeName()));
+                const QString role = e->extra().value(QStringLiteral("pcb.role")).toString();
+                if (!role.isEmpty())
+                    part += QStringLiteral(" role=%1").arg(role);
+                const QString comp = e->extra().value(QStringLiteral("pcb.comp")).toString();
+                if (!comp.isEmpty())
+                    part += QStringLiteral(" comp=%1").arg(comp);
+                const QString net = e->extra().value(QStringLiteral("pcb.net")).toString();
+                if (!net.isEmpty())
+                    part += QStringLiteral(" net=%1").arg(net);
+            }
+            selParts << part;
+        }
+    }
+    lines << QStringLiteral("sélection: %1 id(s)%2")
+                 .arg(int(m_selection.size()))
+                 .arg(selParts.isEmpty()
+                          ? QString()
+                          : QStringLiteral(" — ") + selParts.join(QStringLiteral("; ")));
+
+    const QStringList log = m_commandBar ? m_commandBar->historyTail(20) : QStringList();
+    lines << QStringLiteral("journal (dernières %1 lignes de la barre de commandes):")
+                 .arg(log.size());
+    for (const QString& line : log)
+        lines << QStringLiteral("  > %1").arg(line);
+    return lines.join(QLatin1Char('\n'));
 }
 
 void MainWindow::installWindowShortcuts()

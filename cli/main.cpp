@@ -928,7 +928,7 @@ int cmdConnect(const QStringList& args)
                                         "save|screenshot|view3d|viewdir|pick3d|"
                                         "export|insertstep|sketchface|anim|companion|pick2d|"
                                         "nets|drc|boardsetup|ruleinspector|drop|tab|recent|"
-                                        "new|library"));
+                                        "new|library|passerelle"));
     // rest[0] is the METHOD (the old code read args.first()); --timeout may
     // appear anywhere (connect open FILE --timeout 900 or before the method).
     QStringList rest = args;
@@ -1181,6 +1181,53 @@ int cmdConnect(const QStringList& args)
             }
             else if (w == QLatin1String("capture") && i + 1 < rest.size())
                 params[QStringLiteral("capture")] = rest[++i];
+        }
+    }
+
+    // PASSERELLE (t_45cbcfde) — the agent dock: `passerelle [show] [transport
+    // hermes|endpoint] [profile NAME] [session NAME] [base-url URL] [model NAME]
+    // [api-key-env VAR] [context [on|off]] [new-session] [fake] [capture PATH]
+    // [send TEXT...]`. `fake` installs the in-process echo backend.
+    else if (method == QLatin1String("passerelle")) {
+        for (int i = 1; i < rest.size(); ++i) {
+            const QString w = rest[i];
+            if (w == QLatin1String("show"))
+                params[QStringLiteral("show")] = true;
+            else if (w == QLatin1String("fake"))
+                params[QStringLiteral("fake")] = true;
+            else if (w == QLatin1String("new-session"))
+                params[QStringLiteral("newSession")] = true;
+            else if (w == QLatin1String("resend"))
+                params[QStringLiteral("resend")] = true;
+            else if (w == QLatin1String("context")) {
+                if (i + 1 < rest.size() &&
+                    (rest[i + 1] == QLatin1String("on") ||
+                     rest[i + 1] == QLatin1String("off"))) {
+                    params[QStringLiteral("joinContext")] =
+                        rest[i + 1] == QLatin1String("on");
+                    ++i;
+                } else {
+                    params[QStringLiteral("context")] = true;
+                }
+            } else if (w == QLatin1String("transport") && i + 1 < rest.size())
+                params[QStringLiteral("transport")] = rest[++i];
+            else if (w == QLatin1String("profile") && i + 1 < rest.size())
+                params[QStringLiteral("profile")] = rest[++i];
+            else if (w == QLatin1String("session") && i + 1 < rest.size())
+                params[QStringLiteral("session")] = rest[++i];
+            else if (w == QLatin1String("base-url") && i + 1 < rest.size())
+                params[QStringLiteral("baseUrl")] = rest[++i];
+            else if (w == QLatin1String("model") && i + 1 < rest.size())
+                params[QStringLiteral("model")] = rest[++i];
+            else if (w == QLatin1String("api-key-env") && i + 1 < rest.size())
+                params[QStringLiteral("apiKeyEnv")] = rest[++i];
+            else if (w == QLatin1String("capture") && i + 1 < rest.size())
+                params[QStringLiteral("capture")] = rest[++i];
+            else if (w == QLatin1String("send")) {
+                params[QStringLiteral("send")] =
+                    QStringList(rest.mid(i + 1)).join(QLatin1Char(' '));
+                break;
+            }
         }
     }
 

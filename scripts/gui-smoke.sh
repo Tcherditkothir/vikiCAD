@@ -247,6 +247,7 @@ systemctl --user reset-failed "$UNIT" 2>/dev/null
 systemd-run --user --unit="$UNIT" --collect \
     --setenv=QT_QPA_PLATFORM=xcb \
     --setenv=VIKICAD_SOCKET="$VIKICAD_SOCKET" \
+    --setenv=VIKICAD_PASSERELLE_PREFS="$TMP/passerelle.json" \
     ${DISPLAY:+--setenv=DISPLAY="$DISPLAY"} \
     ${XAUTHORITY:+--setenv=XAUTHORITY="$XAUTHORITY"} \
     "$GUI" >/dev/null 2>&1 || die gui-start "systemd-run failed"
@@ -300,7 +301,7 @@ assert_eq "ui: tool tab strip present" \
 # an ADDED panel now shows up as a count and a list that moved in the PASS
 # detail instead of a false red. Limit: `query ui` publishes only the tabified
 # strip, so a dock parked in a SECOND right-side area cannot be detected here.
-EXPECTED_DOCKS="Assembly,Board Setup,DRC,Effective rules,Layers,Nets,Properties"
+EXPECTED_DOCKS="Assembly,Board Setup,DRC,Effective rules,Layers,Nets,Passerelle,Properties"
 missing_docks="$(jget "$ui_json" \
     "','.join(x for x in \"$EXPECTED_DOCKS\".split(',') if x not in d['result']['tabbedDocks'])")"
 observed_docks="$(jget "$ui_json" "','.join(sorted(d['result']['tabbedDocks']))")"
@@ -334,6 +335,46 @@ assert_eq "ui: mode.companion is closed" "False" \
     "$(jget "$ui_json" "d['result']['mode']['companion']['open']")"
 assert_ge "ui: the mode chip has a clickable rect" \
     "$(jget "$ui_json" "d['result']['modeChipRect']['w']")" 30
+
+# --- Passerelle dock (t_45cbcfde) -------------------------------------------
+# The agent session dock: raise it, build the LIVE context block (window, tabs,
+# document, socket, CLI, journal), send through the in-process FAKE backend
+# (no hermes process, no network, no gh), read the state back from
+# `query ui.passerelle`, then capture the open dock with the context displayed.
+pass_json="$(rpc passerelle show context)"
+assert_eq "passerelle: dock raised (ok)" "True" \
+    "$(jget "$pass_json" "d['result'].get('ok')")"
+assert_eq "passerelle: contexte vivant (titre + onglets + socket + CLI)" "True" \
+    "$(jget "$pass_json" "all(k in d['result'].get('context','') for k in ('## Contexte vikiCAD','onglets:','document actif:','digest=','sélection:','journal (dernières','VIKICAD_SOCKET=','vikicad-cli','Tcherditkothir/vikiCAD'))")"
+assert_eq "passerelle: le socket du contexte est celui du run" "True" \
+    "$(jget "$pass_json" "('VIKICAD_SOCKET=' + __import__('os').environ['VIKICAD_SOCKET'] + ' ') in d['result'].get('context','')")"
+prof="$(jget "$pass_json" "(d['result']['passerelle'].get('profiles') or ['bigb-dessinateur-trafic'])[0]")"
+send_json="$(rpc passerelle fake transport hermes profile "$prof" send "Bonjour depuis gui-smoke")"
+assert_eq "passerelle: préférences dans le fichier du run, pas chez Lex" "True" \
+    "$(test -f "$TMP/passerelle.json" && echo True || echo False)"
+assert_eq "passerelle: faux hermes répond dans le transcript" "True" \
+    "$(jget "$send_json" "'Agent: [fake hermes]' in '\\n'.join(d['result']['passerelle']['transcript'])")"
+assert_eq "passerelle: le contexte a été joint au run" "True" \
+    "$(jget "$send_json" "'contexte=oui' in '\\n'.join(d['result']['passerelle']['transcript'])")"
+assert_eq "passerelle: état prêt après réponse" "ready" \
+    "$(jget "$send_json" "d['result']['passerelle']['status']")"
+end_json="$(rpc passerelle transport endpoint base-url http://127.0.0.1:9/v1 model smoke api-key-env "" context off send "Salut endpoint")"
+assert_eq "passerelle: faux endpoint répond dans le transcript" "True" \
+    "$(jget "$end_json" "'Agent: [fake endpoint]' in '\\n'.join(d['result']['passerelle']['transcript'])")"
+assert_eq "passerelle: contexte non joint quand la case est décochée" "True" \
+    "$(jget "$end_json" "'contexte=non' in '\\n'.join(d['result']['passerelle']['transcript'])")"
+ui_json="$(rpc query ui)"
+assert_eq "passerelle: query ui publie l'état du panneau" "endpoint" \
+    "$(jget "$ui_json" "d['result']['passerelle']['transport']")"
+rpc passerelle context on >/dev/null
+cap_json="$(rpc passerelle show context capture "$TMP/passerelle-dock.png")"
+assert_eq "passerelle: capture du dock" "True" \
+    "$(jget "$cap_json" "d['result'].get('ok')")"
+if [[ -s "$TMP/passerelle-dock.png" ]]; then
+    record PASS "passerelle: PNG non vide" "$(stat -c%s "$TMP/passerelle-dock.png") bytes"
+else
+    record FAIL "passerelle: PNG non vide" "missing $TMP/passerelle-dock.png"
+fi
 
 # --- 2D phase ---------------------------------------------------------------
 assert_eq "2d: fresh document empty" 0 "$(count)"
