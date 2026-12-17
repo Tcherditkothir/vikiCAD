@@ -92,6 +92,7 @@ to listen and says so in the command bar.
 | `sketchface` | `$CLI connect sketchface` | start a sketch on the currently selected face (pick3d a face first) |
 | `insertstep` | `$CLI connect insertstep other.step` | additive STEP **or STL** import as an assembly component (the verb name predates STL). The reply names every inserted solid: `inserted[{id,name,triangles}]` + `triangles` total — the mesh triangle count is your MESH2SOLID cost estimate (sewing ≈ one face per triangle, 20k cap); the 3D refresh runs AFTER the reply (deferred, coalesced — issue #7). A heavy mesh may still need a raised wait window (§1c) or the offline `import` |
 | `anim` | `$CLI connect anim load pose.json avatar.json [chain.json]` | drive the Timeline dock: `load` (chain resolves like §8 unless given), `frame N` (scrub), `play` / `stop`, `clear`, `status` (JSON state: loaded/frames/frame/playing/keyframes) |
+| `passerelle` | `$CLI connect passerelle [show] [context] [transport hermes\|endpoint] [profile NAME] [session NAME] [base-url URL] [model NAME] [api-key-env VAR] [context on\|off] [new-session] [fake] [capture PATH] [send TEXT...]` | drive the « Passerelle » agent dock (t_45cbcfde) through the SAME slots its widgets call and return its own state (`passerelle`). `context` builds and returns the LIVE context block (title, tabs, active document `mode`/entities/digest, selection, view, last 20 command-bar lines, `VIKICAD_SOCKET` name, `vikicad-cli` path, GitHub target). `fake` installs an in-process echo backend (no `hermes` process, no network, no `gh`) so a harness proves the wiring. `query ui.passerelle` publishes the same state (transport, profile/session or baseUrl/model/`apiKeyEnv` + `apiKeyPresent` — never the key value —, `running`/`status`/`elapsedMs`, transcript, `contextPreview`, `lastIssueUrl`). Preferences live in `~/.config/VikiCAD/passerelle.json` (`VIKICAD_PASSERELLE_PREFS` overrides for harnesses). Offline failures are NAMED in the status (`profil inconnu`, `hermes absent du PATH`, `hermes code de sortie N`, `clé d'environnement absente: VAR`, `HTTP N`, `endpoint injoignable`) with no modal and no blocking of the GUI thread; the message stays in the transcript and `resend` / the Réessayer button retries it |
 
 Everything registered in the single CommandProcessor is available through
 BOTH channels — a command that works in `--exec` works in `connect exec`
@@ -124,6 +125,61 @@ wiring — that File>Open still asks for a multi-selection and hands it to
 | View > Board view, Zoom… | `connect exec "BOARDVIEW TOP"`, `ZOOM …` |
 | File > Preferences… | **no command**: the dialog writes `~/.config/VikiCAD/prefs.json` and `shortcuts.json`, which an agent edits directly (applied at the next start) |
 | Route (menu), every keyboard shortcut | `KEYS` lists the table, `KEYS <action>` one row; the file is `~/(config)/VikiCAD/keymap.json`, re-read with `KEYS RELOAD` |
+
+#### 1b.1 Passerelle — the agent dock (`t_45cbcfde`)
+
+The right-hand dock strip carries one more tab, **« Passerelle »**: a session with
+the dessinateur agent from inside vikiCAD. Lex's ruling (2026-12-17) is **two
+transports**, chosen by a combo box in the dock:
+
+- **Profil Hermes** (default profile `bigb-dessinateur-trafic`, list read from
+  `~/.hermes/profiles/`, `VIKICAD_HERMES_PROFILES_DIR` overrides for harnesses).
+  Each message runs
+  `hermes -p <profil> chat --continue <session> --create-if-missing --query-file - --oneshot -Q --format text`
+  with the prompt on **stdin** (never shell-interpreted). Default session
+  `vikicad-passerelle`; « Nouvelle session » starts a timestamped thread
+  (`vikicad-passerelle-YYYYMMDD-HHMMSS-msz`). One run at a time (Envoyer is
+  disabled while a message is in flight; 300 s ceiling, then the process is
+  stopped by name). The agent already owns a terminal: the context block gives
+  it the socket name and the `vikicad-cli` path, so it drives this very window
+  with `connect exec` (one transaction, Ctrl+Z) and opens issues itself with
+  `gh issue create --repo Tcherditkothir/vikiCAD`.
+- **Endpoint OpenAI-compatible** — asynchronous `POST <baseUrl>/chat/completions`
+  (`QNetworkAccessManager`, never blocking the GUI thread). The key is read from
+  the environment variable **named** by `apiKeyEnv` (`apiKeyEnv` empty = no
+  Authorization header, e.g. local llama-server); its value never enters
+  `passerelle.json`, the transcript, a log or the request body's text. Three
+  native tools are advertised and executed inside vikiCAD (max **8** iterations
+  per message): `vikicad_exec {command}` (same `CommandProcessor` as the command
+  bar → its journal echoes `> command`, one undo), `vikicad_query {kind,x?,y?}`
+  (`describe`/`ui`/`bounds`/`entities`/`digest`/`pick`…), and
+  `github_issue_create {title, body, labels?}` (`QProcess` `gh issue create
+  --repo Tcherditkothir/vikiCAD`, arguments as a LIST, never via shell; the URL
+  returned by `gh` is validated against the repo and shown in the transcript and
+  `lastIssueUrl`). Every tool call and its result are visible in the transcript.
+
+**Context block** — built **at send time** from the live window (not the cached
+preview) unless « Joindre le contexte » is unchecked: window title, host, mode
+(2D/3D), `VIKICAD_SOCKET` name and how to call the CLI against it, the
+`vikicad-cli` path, the GitHub target/account, every tab (index, active, path,
+title, modified, mode, entities), the active document (mode, entity count,
+digest), the selection (ids + role/comp/net summary, capped at 12), and the last
+20 lines of the command-bar journal. The same text is shown in the dock's
+« contexte » preview so Lex can read what will be sent.
+
+**Preferences** — `~/.config/VikiCAD/passerelle.json` (transport, profile,
+session, baseUrl, model, apiKeyEnv, joinContext). No secret ever lands there;
+`VIKICAD_PASSERELLE_PREFS` redirects the file for tests/gui-smoke. Offline/failure
+cases name their reason in the status label (no modal): `profil inconnu`,
+`hermes absent du PATH`, `hermes code de sortie N: <stderr>`, `clé
+d'environnement absente: VAR`, `HTTP N: <body>`, `endpoint injoignable: <err>`,
+`délai dépassé`; the message stays in the transcript and « Réessayer »
+(`resend`) retries it.
+
+**Proof** — `tests/gui/test_passerelle.cpp` runs both transports against
+injected fake backends (no network, no `gh`, no `hermes` process) plus the real
+`MainWindow` over the `passerelle` IPC verb; `scripts/gui-smoke.sh` drives the
+dock with `fake`, checks the context and captures `passerelle-dock.png`.
 
 ### 1c. The reply wait window: `--timeout` / `VIKICAD_CONNECT_TIMEOUT`
 

@@ -14,6 +14,7 @@ add_library(vikicad_gui STATIC
     panels/NetPanel.cpp
     panels/DrcPanel.cpp
     panels/LibraryPanel.cpp
+    panels/PasserellePanel.cpp
     panels/PropertiesPanel.cpp
     panels/AssemblyPanel.cpp
     panels/TimelinePanel.cpp

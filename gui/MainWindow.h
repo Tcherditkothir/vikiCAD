@@ -39,6 +39,7 @@ class RuleInspectorPanel;
 class NetPanel;
 class DrcPanel;
 class LibraryPanel;
+class PasserellePanel;
 class LayerPanel;
 class PropertiesPanel;
 class AssemblyPanel;
@@ -280,6 +281,11 @@ private:
     bool tabModified(int index) const;
     QString tabCaption(int index) const;
     QJsonArray tabsJson() const; // `query ui` -> tabs:[{index,active,path,title,modified,mode}]
+    // PASSERELLE — the LIVE context block the « Passerelle » dock prefixes to a
+    // message (built at send time from this window, never a stale copy): title,
+    // tabs, active document (mode/count/digest), selection, view, the last lines
+    // of the command-bar journal, the IPC socket name and the vikicad-cli path.
+    QString passerelleContextText();
     // A keymap "window" row (doc.tab.next/prev/close): the table owns the chord,
     // this runs the effect. Installed by installWindowShortcuts().
     void installWindowShortcuts();
@@ -357,6 +363,7 @@ private:
     NetPanel* m_netPanel = nullptr;  // M10: the nets/components tree (live index)
     DrcPanel* m_drcPanel = nullptr;  // M10: the clickable DRC list
     LibraryPanel* m_libraryPanel = nullptr; // LIB-13: the native library browser
+    PasserellePanel* m_passerellePanel = nullptr; // PASSERELLE: agent session dock
     PropertiesPanel* m_propsPanel = nullptr;
     AssemblyPanel* m_assemblyPanel = nullptr;
     TimelinePanel* m_timelinePanel = nullptr;
