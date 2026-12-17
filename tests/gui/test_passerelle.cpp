@@ -318,11 +318,12 @@ void TestPasserelle::hermesOfflineReasonsAreNamed()
     QVERIFY(panel.transcriptText().contains(QStringLiteral("Lex: premier")));
     QVERIFY(panel.transcriptText().contains(QStringLiteral("! profil inconnu")));
 
-    // 2. hermes absent from PATH (override points at a missing binary)
+    // 2. hermes absent from PATH: no injected runner, the resolved binary is
+    // missing. The failure is named BEFORE any process spawn.
     panel.setProfile(QStringLiteral("alpha"));
+    panel.setHermesRunner(nullptr);
     panel.setHermesProgram(QStringLiteral("/nonexistent/bin/hermes-passerelle"));
     panel.submitMessage(QStringLiteral("deuxieme"));
-    QCOMPARE(calls, 0);
     state = panel.stateJson();
     QCOMPARE(state.value(QStringLiteral("status")).toString(), QStringLiteral("error"));
     QVERIFY2(state.value(QStringLiteral("lastError")).toString().contains(
@@ -330,7 +331,6 @@ void TestPasserelle::hermesOfflineReasonsAreNamed()
              qPrintable(state.value(QStringLiteral("lastError")).toString()));
 
     // 3. exit code != 0: the reason names the code and the stderr tail
-    panel.setHermesProgram(QStringLiteral("/bin/false"));
     panel.setHermesRunner([&](const QStringList&, const QByteArray&,
                               std::function<void(bool, int, const QByteArray&,
                                                  const QByteArray&)> done) {

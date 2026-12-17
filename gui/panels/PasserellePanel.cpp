@@ -857,18 +857,6 @@ void PasserellePanel::sendViaHermes(const QString& userText, const QString& cont
         return;
     }
 
-    QString program;
-    if (!m_hermesProgramOverride.isEmpty()) {
-        program = m_hermesProgramOverride;
-    } else {
-        program = resolveHermesProgram();
-    }
-    const QFileInfo progInfo(program);
-    if (program.isEmpty() || !progInfo.exists() || !progInfo.isExecutable()) {
-        failRun(QStringLiteral("hermes absent du PATH"));
-        return;
-    }
-
     const QStringList args{QStringLiteral("-p"), profile,
                            QStringLiteral("chat"),
                            QStringLiteral("--continue"), m_session,
@@ -880,6 +868,8 @@ void PasserellePanel::sendViaHermes(const QString& userText, const QString& cont
                            QStringLiteral("## Message de Lex\n") + userText;
     const QByteArray stdinData = prompt.toUtf8();
 
+    // An injected runner REPLACES the process launch (tests, and the `fake`
+    // harness backend) — it must not depend on a `hermes` binary being installed.
     if (m_hermesRunner) {
         auto runner = m_hermesRunner;
         runner(args, stdinData,
@@ -887,6 +877,18 @@ void PasserellePanel::sendViaHermes(const QString& userText, const QString& cont
                    m_timeoutTimer->stop();
                    onHermesFinished(ok, code, out, err);
                });
+        return;
+    }
+
+    QString program;
+    if (!m_hermesProgramOverride.isEmpty()) {
+        program = m_hermesProgramOverride;
+    } else {
+        program = resolveHermesProgram();
+    }
+    const QFileInfo progInfo(program);
+    if (program.isEmpty() || !progInfo.exists() || !progInfo.isExecutable()) {
+        failRun(QStringLiteral("hermes absent du PATH"));
         return;
     }
 
