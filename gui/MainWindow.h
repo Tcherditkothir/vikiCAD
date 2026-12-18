@@ -286,6 +286,17 @@ private:
     // tabs, active document (mode/count/digest), selection, view, the last lines
     // of the command-bar journal, the IPC socket name and the vikicad-cli path.
     QString passerelleContextText();
+    // PASSERELLE (t_7076f11d) — the ONE slot that brings the agent dock to the
+    // front (show + raise). The status-bar button, View ▸ Passerelle
+    // (Ctrl+Shift+P), `connect passerelle show` and the PASSERELLE command all
+    // end here.
+    void showPasserelleDock();
+    // PASSERELLE (t_7076f11d) — is the dock the one the window SHOWS? A
+    // tabified QDockWidget keeps isVisible() true behind another tab (measured
+    // on Qt 6.10: dock->isVisible() == true on a fresh window while Properties
+    // is the front tab). What the user sees is the dock strip's current tab, so
+    // the answer comes from the QTabBar that carries the « Passerelle » label.
+    bool passerelleDockShown() const;
     // A keymap "window" row (doc.tab.next/prev/close): the table owns the chord,
     // this runs the effect. Installed by installWindowShortcuts().
     void installWindowShortcuts();
@@ -364,6 +375,7 @@ private:
     DrcPanel* m_drcPanel = nullptr;  // M10: the clickable DRC list
     LibraryPanel* m_libraryPanel = nullptr; // LIB-13: the native library browser
     PasserellePanel* m_passerellePanel = nullptr; // PASSERELLE: agent session dock
+    QToolButton* m_passerelleButton = nullptr;    // t_7076f11d: status-bar one-click access
     PropertiesPanel* m_propsPanel = nullptr;
     AssemblyPanel* m_assemblyPanel = nullptr;
     TimelinePanel* m_timelinePanel = nullptr;

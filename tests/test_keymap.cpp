@@ -276,3 +276,68 @@ TEST_CASE("KEYS prints the table, names the action, and carries the load errors"
 
     Keymap::setActivePath(QString());
 }
+
+// ------------------------------------------------- Passerelle dock (t_7076f11d)
+
+namespace {
+// A ViewHook whose only wired operation is the dock request: headless commands
+// prove the PASSERELLE command asks the view for the dock and nothing else.
+struct DockHook : ViewHook {
+    QString requested;
+    void zoomExtents() override {}
+    bool showDock(const QString& id) override
+    {
+        requested = id;
+        return true;
+    }
+};
+} // namespace
+
+TEST_CASE("PASSERELLE asks the view for the agent dock and names a headless refusal",
+         "[keymap][e6][cmd]")
+{
+    Keymap::setActivePath(QString());
+    const Keymap map = Keymap::builtin();
+    const KeyBinding* row = map.find(QStringLiteral("view.passerelle"));
+    REQUIRE(row != nullptr);
+    CHECK(row->chord == QLatin1String("Ctrl+Shift+P"));
+    CHECK(row->status == KeyStatus::Implemented);
+    CHECK(row->group == QLatin1String("View"));
+    CHECK(row->installedBy == QLatin1String("mainwindow"));
+
+    // With a view: the hook receives "passerelle" and the command says so; no
+    // document change, so the digest before and after is the same empty one.
+    {
+        Document doc;
+        SelectionSet selection;
+        DockHook hook;
+        CommandContext ctx(doc, selection, &hook);
+        CommandProcessor processor(ctx);
+        registerBuiltinCommands(processor);
+        ctx.clearMessages();
+        const auto r = processor.submit(QStringLiteral("PASSERELLE"), /*strict=*/true);
+        CHECK(r.ok);
+        CHECK(hook.requested == QLatin1String("passerelle"));
+        bool said = false;
+        for (const QString& m : ctx.messages())
+            if (m.contains(QStringLiteral("Passerelle dock raised")))
+                said = true;
+        CHECK(said);
+        CHECK(doc.entityCount() == 0);
+    }
+    // Headless (no ViewHook): the refusal is NAMED — never a silent no-op.
+    {
+        Document doc;
+        SelectionSet selection;
+        CommandContext ctx(doc, selection, nullptr);
+        CommandProcessor processor(ctx);
+        registerBuiltinCommands(processor);
+        ctx.clearMessages();
+        processor.submit(QStringLiteral("PASSERELLE"), /*strict=*/true);
+        bool named = false;
+        for (const QString& m : ctx.messages())
+            if (m.contains(QStringLiteral("no window is attached")))
+                named = true;
+        CHECK(named);
+    }
+}

@@ -497,6 +497,11 @@ MainWindow::MainWindow()
     for (const KeyBinding& b : Keymap::active().bindings()) {
         if (b.group != QLatin1String("View"))
             continue;
+        // t_7076f11d — the Passerelle entry is the dock's own toggle action
+        // (built below with its check mark); skip the generic row here so the
+        // chord is claimed by ONE action (two on one chord fire neither).
+        if (b.action == QLatin1String("view.passerelle"))
+            continue;
         if (b.status == KeyStatus::Gap) {
             QAction* act = viewMenu0->addAction(
                 QStringLiteral("%1\t%2").arg(b.label, b.altiumChord));
@@ -712,6 +717,25 @@ MainWindow::MainWindow()
     if (auto* pdock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"))) {
         QAction* a = pdock->toggleViewAction();
         a->setText(QStringLiteral("&Passerelle"));
+        // t_7076f11d — the chord comes from the keymap TABLE (view.passerelle),
+        // never hard-coded here: KEYS prints it, the collision test guards it,
+        // and `query ui.menus` publishes what the window really installed.
+        if (const KeyBinding* kb =
+                Keymap::active().find(QStringLiteral("view.passerelle"));
+            kb && !kb->chord.isEmpty()) {
+            a->setShortcut(QKeySequence(kb->chord));
+            a->setShortcutContext(Qt::ApplicationShortcut);
+            a->setToolTip(kb->note);
+        }
+        // The toggle alone only calls show(): on a tabified strip that brings
+        // the dock back WITHOUT making its tab current (measured on Qt 6.10:
+        // the neighbour tab stays in front). Raising after a CHECKED trigger is
+        // what the IPC verb always did; here it is shared by the menu and the
+        // keyboard chord.
+        connect(a, &QAction::triggered, this, [this](bool checked) {
+            if (checked)
+                showPasserelleDock();
+        });
         viewMenu0->addAction(a);
     }
     for (const char* name : {"netDock", "drcDock"}) {
@@ -958,6 +982,21 @@ MainWindow::MainWindow()
     m_modeChip->setMenu(m_modeMenu);
     statusBar()->addPermanentWidget(m_modeChip);
 
+    // PASSERELLE (t_7076f11d) — Lex: « je ne vois rien de différent en ouvrant
+    // vikicad ». The agent dock was the 9th tab of the 505 px right strip, every
+    // label elided to « Pa… », with no button, no shortcut and no command. One
+    // visible action whose label is never truncated: the status-bar button calls
+    // the same show()+raise() slot as the View menu toggle and the IPC verb.
+    m_passerelleButton = new QToolButton(this);
+    m_passerelleButton->setObjectName(QStringLiteral("passerelleButton"));
+    m_passerelleButton->setText(QStringLiteral("Passerelle"));
+    m_passerelleButton->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    m_passerelleButton->setToolTip(QStringLiteral(
+        "Ouvrir le dock Passerelle (session avec l'agent dessinateur) — Ctrl+Shift+P"));
+    statusBar()->addPermanentWidget(m_passerelleButton);
+    connect(m_passerelleButton, &QToolButton::clicked, this,
+            &MainWindow::showPasserelleDock);
+
     const auto makeToggle = [this](const QString& text, bool checked,
                                    const std::function<void(bool)>& fn) {
         auto* btn = new QToolButton(this);
@@ -1049,6 +1088,16 @@ MainWindow::MainWindow()
     // E6: the canvas context menu runs a command (Ctrl+W, Ctrl+M, SNAP TOGGLE) — it
     // goes through the same entry point as a typed line, history and prompt included.
     connect(m_canvas, &CanvasWidget::commandRequested, this, &MainWindow::onCommandEntered);
+    // PASSERELLE (t_7076f11d) — the PASSERELLE command asks the ViewHook (the
+    // canvas) to bring a dock forward; the docks belong to the window, so the
+    // handler lands on the same slot the button and the menu toggle call.
+    m_canvas->setDockHandler([this](const QString& id) {
+        if (id == QLatin1String("passerelle")) {
+            showPasserelleDock();
+            return true;
+        }
+        return false;
+    });
     // Type on the canvas -> characters land in the command bar (empty text
     // = Enter with nothing active = repeat last command).
     connect(m_canvas, &CanvasWidget::typed, this, [this](const QString& text) {
@@ -1856,9 +1905,23 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                                                                : QJsonObject{};
             // PASSERELLE — the agent dock's own state: transport, profile or
             // endpoint (never the key VALUE), running/status/elapsed, transcript,
-            // context preview and the last issue URL.
-            result[QStringLiteral("passerelle")] =
-                m_passerellePanel ? m_passerellePanel->stateJson() : QJsonObject{};
+            // context preview and the last issue URL. t_7076f11d adds `visible`
+            // (is the window SHOWING the dock right now?) and `action` (the
+            // status-bar button's label and visibility), so a harness proves a
+            // fresh window starts closed and one action brings it to the front.
+            {
+                QJsonObject passerelleState =
+                    m_passerellePanel ? m_passerellePanel->stateJson() : QJsonObject{};
+                if (auto* pdock =
+                        findChild<QDockWidget*>(QStringLiteral("passerelleDock")))
+                    passerelleState[QStringLiteral("visible")] = passerelleDockShown();
+                passerelleState[QStringLiteral("action")] = QJsonObject{
+                    {QStringLiteral("label"),
+                     m_passerelleButton ? m_passerelleButton->text() : QString()},
+                    {QStringLiteral("visible"),
+                     m_passerelleButton && m_passerelleButton->isVisible()}};
+                result[QStringLiteral("passerelle")] = passerelleState;
+            }
             // LIB-14 — the last library drop as a WORDS line the command bar
             // shows, so `query ui` and the `drop` verb cannot describe the same
             // gesture differently. Empty before any drop.
@@ -2695,12 +2758,8 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
             m_passerellePanel->startNewSession();
         if (params.value(QStringLiteral("fake")).toBool(false))
             m_passerellePanel->useFakeBackend();
-        if (params.value(QStringLiteral("show")).toBool(false)) {
-            if (auto* dock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"))) {
-                dock->show();
-                dock->raise();
-            }
-        }
+        if (params.value(QStringLiteral("show")).toBool(false))
+            showPasserelleDock();
         if (params.value(QStringLiteral("context")).toBool(false))
             m_passerellePanel->refreshContextPreview();
         if (params.contains(QStringLiteral("send")))
@@ -3933,6 +3992,35 @@ QJsonArray MainWindow::tabsJson() const
         });
     }
     return out;
+}
+
+// PASSERELLE (t_7076f11d) — show AND raise the agent dock. One slot behind every
+// entry point: the status-bar « Passerelle » button, View ▸ Passerelle
+// (Ctrl+Shift+P), `connect passerelle show` and the PASSERELLE command. Qt's
+// show() alone leaves a tabified dock behind the current tab on some styles, so
+// raise() is part of the gesture.
+void MainWindow::showPasserelleDock()
+{
+    if (auto* dock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"))) {
+        dock->show();
+        dock->raise();
+    }
+}
+
+bool MainWindow::passerelleDockShown() const
+{
+    auto* dock = findChild<QDockWidget*>(QStringLiteral("passerelleDock"));
+    if (!dock || dock->isHidden())
+        return false;
+    if (dock->isFloating())
+        return dock->isVisible();
+    for (const QTabBar* bar : findChildren<QTabBar*>()) {
+        for (int i = 0; i < bar->count(); ++i) {
+            if (bar->tabText(i) == dock->windowTitle())
+                return bar->currentIndex() == i;
+        }
+    }
+    return false;
 }
 
 QString MainWindow::passerelleContextText()

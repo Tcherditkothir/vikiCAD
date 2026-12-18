@@ -336,6 +336,27 @@ assert_eq "ui: mode.companion is closed" "False" \
 assert_ge "ui: the mode chip has a clickable rect" \
     "$(jget "$ui_json" "d['result']['modeChipRect']['w']")" 30
 
+# --- Passerelle reachable on a FRESH window (t_7076f11d) --------------------
+# Lex: « je ne vois rien de différent en ouvrant vikicad ». The dock was the 9th
+# tab of the 505 px right strip (all labels elided to « Pa… »), reachable only
+# through View ▸ Passerelle (no chord) or the IPC `show` verb — and the capture
+# that used to prove it called `show` itself. This block runs BEFORE any
+# `passerelle show`: the fresh window reports the dock NOT shown, a visible
+# action labelled « Passerelle » (status-bar button, full text), the View entry
+# carrying the keymap's chord, then ONE action — the PASSERELLE command — must
+# bring the dock to the front on its own.
+fresh_json="$(rpc query ui)"
+assert_eq "passerelle: fermée à l'ouverture d'une fenêtre neuve" "False" \
+    "$(jget "$fresh_json" "bool(d['result'].get('passerelle',{}).get('visible'))")"
+assert_eq "passerelle: bouton « Passerelle » visible dans la barre d'état" "Passerelle/True" \
+    "$(jget "$fresh_json" "(str(d['result']['passerelle'].get('action',{}).get('label')) + '/' + str(d['result']['passerelle'].get('action',{}).get('visible')))")"
+assert_eq "passerelle: View ▸ Passerelle porte le raccourci de la table" "Ctrl+Shift+P" \
+    "$(jget "$fresh_json" "([e.get('shortcut') for m in d['result']['menus'] if m['title']=='&View' for e in m['entries'] if 'Passerelle' in e['text']] or [''])[0]")"
+gexec "passerelle: commande PASSERELLE" "PASSERELLE"
+fresh_after="$(rpc query ui)"
+assert_eq "passerelle: accessible sur fenêtre neuve (PASSERELLE ouvre le dock sans show préalable)" "True" \
+    "$(jget "$fresh_after" "bool(d['result']['passerelle'].get('visible'))")"
+
 # --- Passerelle dock (t_45cbcfde) -------------------------------------------
 # The agent session dock: raise it, build the LIVE context block (window, tabs,
 # document, socket, CLI, journal), send through the in-process FAKE backend
