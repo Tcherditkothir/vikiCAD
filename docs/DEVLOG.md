@@ -4,6 +4,35 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-19 — REBUILD-RELEASE : le sélecteur de fichiers de PR #28 est dans le binaire release (carte `t_c0b3f48a`) ✅
+
+**Mandat.** Le lanceur de Lex (`~/.local/bin/vikicad` → `build/release/gui/vikicad`) datait du 2026-12-18 19:47 (release de PR #27) : il précédait PR #28 (`bigb/ouvrir-fichier`, merge `b18be92` sur `origin/main`) qui a livré OUVRIR-FICHIER dans le debug. Reconstruire le release et prouver le correctif **sur le binaire release**, sans toucher au code.
+
+**État de départ.** `git fetch origin && git status -sb` propre ; `HEAD = origin/main = b18be92c61e39c9c178a9b0fdd869060d03a4176` ; `git merge-base --is-ancestor b18be92 HEAD` vrai ; `core/io/DialogDirs.cpp`, `gui/FileDialog.cpp`, `scripts/open-dialog-proof.sh` présents ; entrée DEVLOG OUVRIR-FICHIER du 2026-12-19 en tête ; aucun `vikicad` résiduel (`pgrep -x vikicad` vide). Les anciens binaires release étaient datés 2026-12-18 19:47–19:48.
+
+**Rebuild release.** `cmake --build build/release -j12` → **rc=0, 0 erreur**, 56 cibles recompilées (dont la NOUVELLE cible `vikicad-gui-open-dialog-tests`, régénérée par le cache release). Mtimes et sha256 :
+
+- `build/release/gui/vikicad` — 12 349 104 o · 2026-12-19 07:56 · `b7a4ce8d695d955390734c27491609267bf3e63941e30fdfe7a7b2913e6a816c`
+- `build/release/cli/vikicad-cli` — 10 693 608 o · 2026-12-19 07:55 · `ad5149510c1d9c5a970af9ec1e77f4e62ea525d7ee03a906a22cf85aa7ab3f3c`
+- `build/release/tests/vikicad-tests` — 21 457 568 o · 2026-12-19 07:55 · `7b0704340bb9afa1179e18de4228a3f57a0ee00b3720fde12d0d2b43b7b3899f`
+- `build/release/tests/gui/vikicad-gui-open-dialog-tests` — 12 417 976 o · 2026-12-19 07:56 · `eaee479f23cc80690a6b1a9e3bd814afae35285fcb2c8cce93b7b7125a225510`
+
+**Preuve brute — tests release.** Suite complète `./build/release/tests/vikicad-tests` : **996 cas · 917 verts · 79 sautés · 16 198 assertions passées · 0 échec**, rc=0 (les 79 sautés = kits S5M0 absents). `QT_QPA_PLATFORM=offscreen ./build/release/tests/gui/vikicad-gui-open-dialog-tests` : **6 passed, 0 failed, 1 skipped**, rc=0 (le skip = `screenshotOfTheRealDialog` sans `VIKICAD_DIALOG_SHOT`), dont `queryUiPublishesOpenDialogStateAndPlaces`, `realQtFileDialogOpensOnStartDirWithReadablePlaces`, `realQtFileDialogSidebarNavigatesAndShowsGotoPath`.
+
+**Preuve brute — IPC sur le binaire release (fenêtre neuve).** Unité systemd `--user --collect` éphémère `vikicad-rel-od-3827557`, `VIKICAD_SOCKET=vikicad-rel-od-3827557`, `TMPDIR=/tmp`, `VIKICAD_RECENT`/`VIKICAD_DIALOG_DIRS`/`VIKICAD_PASSERELLE_PREFS` redirigés dans `/tmp/vikicad-rel-od-env.rJecMq/`, sous `xvfb-run -a env QT_QPA_PLATFORM=xcb build/release/gui/vikicad` ; `MainPID 3827566`, processus `vikicad` pid 3827600, `readlink /proc/3827600/exe` → `/home/lex/projects/vikiCAD/build/release/gui/vikicad`, `lstart Sat Dec 19 07:59:13 2026`, socket `/tmp/vikicad-rel-od-3827557` possédé par pid 3827600.
+- Fixture créée par le CLI release : `vikicad-cli new --exec "WORKPLANE XZ" --exec "SKETCH" --exec "RECT 0,0 40,30" --save-as /tmp/vikicad-rel-od-env.rJecMq/fixture/piece-release.vkd` (73 728 o, 1 entité).
+- `connect ping` → `{"ok":true,"result":{"pong":true}}`.
+- `connect open /tmp/vikicad-rel-od-env.rJecMq/fixture/piece-release.vkd` → `{"ok":true,"result":{"ok":true}}`.
+- `connect query openDialog` (et `openDialog` dans `query ui`, 15 101 o) → `startDir: "/tmp/vikicad-rel-od-env.rJecMq/fixture"` (= dossier du fichier ouvert), `docDir` identique, `recentDir` identique, `kind: "open"`, `lastDir: ""` (prefs vierges redirigées, aucun dossier accepté encore), `places` = `MODELS — /mnt/models` · `Media_and_Games_SSD — /mnt/models489` · `LSB — /mnt/ssd120` · `ssd240-data — /mnt/ssd240-data` (rôle `volume`) · `Accueil — /home/lex` · `Document — vikicad-rel-od-env.rJecMq/fixture`.
+- Capture PNG du vrai dialogue Qt par le binaire release (`vikicad-gui-open-dialog-tests screenshotOfTheRealDialog`, `VIKICAD_DIALOG_SHOT_DOC` = fixture) : `release-open-dialog-fixture.png`, 1120 × 700, 53 569 o, sha256 `d8b52a130829f4c4a5cfa1f7653a2afe4c1ac9e52d03fabe6a9f2104bd2cd539` — dossier courant `/tmp/vikicad-rel-od-env.rJecMq/fixture`, fichier `piece-release.vkd` listé, sidebar `MODELS — /mnt/models`, `Media_and_Games_SSD — /mnt/models489`, `LSB — /mnt/ssd120`, `ssd240-data — /mnt/ssd240-data`, `Accueil — /home/lex`, `Document — …/fixture`, bouton `Aller au chemin… (Ctrl+L)`. Seconde capture sur `/mnt/ssd120/x.vkd` : `release-open-dialog-ssd120.png`, 68 930 o, sha256 `8ac1f98952f9c9e38f9a4f0bf578bef04c6c67ecaee83ecfa894575f55d4b08b` — **identique octet pour octet à la capture debug de la carte `t_a27ebb22`** (même rendu sur release).
+- Unité `inactive` après `systemctl --user stop`, `pgrep -x vikicad` vide, aucune fenêtre de Lex touchée.
+
+**Pièges mesurés.** (1) `--exec "EXTRUDE 25"` échoue sur `new` avec `no sketch is open` : la commande `SKETCH` seule démarre un plan mais pas un sketch nommé (`SKETCH New <name>`) — la fixture de preuve reste valide avec 1 entité. (2) `screenshotOfTheRealDialog` asserte `rowCount > 0` sur le dossier photographié : un dossier de fixture vide fait échouer la capture pour une bonne raison (rien à montrer) ; avec la fixture `.vkd` dans le dossier, la capture passe. (3) `VIKICAD_SOCKET` relatif se résout sous `TMPDIR` : le CLI est lancé avec `TMPDIR=/tmp` pour joindre le socket systemd. (4) Ne pas nommer deux captures du même script avec le même fichier de sortie — la seconde écraserait la première.
+
+**Livraison.** Entrée DEVLOG seule (aucun code touché), branche `bigb/rebuild-release-ouvrir-fichier`, PR GitHub (jamais de push direct sur `main`). **À faire par Lex : fermer puis relancer sa fenêtre vikiCAD** — un processus déjà lancé garde l'ancien inode.
+
+---
+
 ## 2026-12-19 — OUVRIR-FICHIER : File ▸ Open s'ouvre au bon dossier, avec les disques montés dans les lieux, un rendu lisible et des tests isolés (carte `t_a27ebb22`) ✅
 
 **Mandat.** Lex, 2026-12-18 soir : « ouvrir un fichier c'est encore tres galere... j'arrive meme pas a trouver le chemin pour mon hd ! l'outil de nav ne rend pas bien la chose et il s'ouvre toujours a la base (plutot qua l'endroit des derniers fichiers ouvert) ». Mesures du constat : `AA_DontUseNativeDialogs` posé (coredump 3246119 — le natif KDE/KIO reste hors périmètre), les 13 appels `QFileDialog` passaient `{}` (cwd du processus = « la base »), aucune sidebar de lieux, et `~/.config/VikiCAD/recent.json` pollué par 15/15 entrées de tests GUI `vikicad-gui-*` (dont 14 disparues), donc `File ▸ Open recent` sans aucun fichier réel.
