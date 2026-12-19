@@ -4,6 +4,27 @@ Journal de développement. Une entrée par session de travail significative ; un
 
 ---
 
+## 2026-12-18 — REBUILD-RELEASE : la Passerelle en un geste est dans le binaire release (carte `t_b2a00918`) ✅
+
+**Mandat.** Le lanceur de Lex (`~/.local/bin/vikicad` → `build/release/gui/vikicad`) datait du 2026-12-17 21:46 (`sha256 15bb5eb2…`, HEAD `7913b42` / PR #25) : il précédait PR #26 (`bigb/passerelle-ux`, bouton « Passerelle » dans la barre d'état, `View ▸ Passerelle` = `Ctrl+Shift+P`, commande `PASSERELLE`, `query ui.passerelle.visible`). Sur ce release, `exec PASSERELLE` répondait encore `E_RPC unknown command: PASSERELLE`. Après fusion de PR #26 (`a4f33fa` sur `origin/main`, head `73b8281`), `main` local synchronisé, arbre propre, aucun vikicad résiduel : reconstruction du release en incrémental et preuve **sur le binaire release**, aucune modification du code de PR #26.
+
+**Ce qui est livré.** `cmake --build build/release -j12` rc=0, 0 erreur, 177 cibles (la cible `vikicad-gui-passerelle-tests` régénérée par le cache release). Binaires release relinkés, sha256 : `build/release/gui/vikicad` 12 250 944 o · 2026-12-18 19:47:54 · `32e63f3e2570f643ac174c245fb5692ac766f4b2bbe4e7e783269ae75af349a0` ; `build/release/cli/vikicad-cli` 10 649 880 o · 19:47:07 · `2bb092cc199d3b3cc14b9b09f90963ddfe96b2511e1035b8484851b4416bbbb4` ; `build/release/tests/vikicad-tests` 21 320 608 o · 19:47:55 · `ffd7d5c0e043dd12e18c7e811ff7591ff86a2f04c03f3f12d438e30edc7d9c0f` ; `build/release/tests/gui/vikicad-gui-passerelle-tests` 12 484 544 o · 19:48:03 · `81d9932c7dc914f32f324f3f2fa4456912d31f3839261d179557116f40ba0370`.
+
+**Preuve brute — tests release.** `vikicad-gui-passerelle-tests` **15 passed, 0 failed, 0 skipped** (996 ms, rc=0, dont `freshWindowPasserelleIsOneActionAway`). Suite complète release : **988 cas · 909 verts · 79 sautés · 16 059 assertions passées · 0 échec**, rc=0 — mêmes compteurs que le debug du 2026-12-18 (les 79 sautés = kits S5M0 dont les liens `~/computer/{pcb,pcbdoc,sch}-ref` sont cassés depuis le 2026-12-18, hors périmètre).
+
+**Preuve brute — IPC sur le binaire release (fenêtre neuve).** Unité systemd `--user --collect` éphémère `vikicad-rel-ux-3630310`, `VIKICAD_SOCKET=vikicad-rel-ux-3630310`, `TMPDIR=/tmp`, `VIKICAD_PASSERELLE_PREFS` dans le scratch, `xvfb-run -a env QT_QPA_PLATFORM=xcb` ; `MainPID 3630314` = propriétaire du socket, `/proc/3630314/exe` → `/home/lex/projects/vikiCAD/build/release/gui/vikicad`, `lstart Fri Dec 18 19:48:42 2026` ; `connect ping` → `{"ok":true,"result":{"pong":true}}`.
+- `connect query ui` sur fenêtre neuve (aucun `show` préalable) : `passerelle.visible == false`, `passerelle.action == {"label":"Passerelle","visible":true}`, menu `&View` → entrée `{"enabled":true,"shortcut":"Ctrl+Shift+P","text":"&Passerelle"}`, `tabbedDocks` = 9 onglets dont `Passerelle`, `Properties` devant.
+- `connect exec PASSERELLE` → `{"ok":true,"result":{"entityCount":0,"messages":["Passerelle dock raised"],"ok":true}}` ; puis `query ui` → `passerelle.visible == true` (action inchangée).
+- `connect exec "KEYS view.passerelle"` → `chord : Ctrl+Shift+P`, `scope : whole window`, `status : implemented`, `installed : mainwindow`.
+- Captures pleine fenêtre (`connect screenshot <png> window`, 1506 × 860) : `/tmp/vikicad-rel-ux-proof/01-fresh-window.png` 84 136 o sha256 `c651ccc3ca1e488ff99628a6119ba39cc15bb85db020899db4f04073ccd4acf3` — bouton « Passerelle » **lisible en entier** dans la barre d'état (entre `DESSIN ▾` et `SNAP`), `Properties` devant ; `/tmp/vikicad-rel-ux-proof/02-passerelle-open.png` 135 419 o sha256 `328c185121a1ed0b7e6013d9ff5ddd9aeb81482ec88195c6597b73e96c479364` — dock « Passerelle » au premier plan, journal `Passerelle dock raised`.
+- Unité `inactive` après `systemctl --user stop`, 0 processus vikicad résiduel, aucune fenêtre de Lex touchée ; `build/debug` intact.
+
+**Pièges mesurés.** (1) `VIKICAD_SOCKET` relatif se résout sous `$TMPDIR` : le CLI doit être lancé avec `TMPDIR=/tmp` pour joindre le socket du GUI systemd (`/tmp/<nom>`). (2) `query ui.menus` n'est pas une sous-requête : les menus vivent dans la clé `menus` de `query ui` (liste `{title, entries}`) — c'est là que se lit le raccourci de `View ▸ Passerelle`. (3) Le build release a recompilé 177 cibles car le cache datait d'avant PR #25/#26 (en-têtes partagés modifiés), d'où des mtimes neufs sur les 4 binaires.
+
+**Livraison.** Entrée DEVLOG seule (aucun code touché), branche `bigb/rebuild-release-passerelle-ux`, PR GitHub (jamais de push direct sur `main`). **À faire par Lex : fermer puis relancer sa fenêtre vikiCAD** — un processus déjà lancé garde l'ancien inode.
+
+---
+
 ## 2026-12-18 — PASSERELLE-UX : la Passerelle est visible et atteignable en UN geste (carte `t_7076f11d`) ✅
 
 **Mandat.** Lex, 2026-12-18 18:12 : « je ne vois rien de différent en ouvrant vikicad sur bigb ». Le binaire était le bon (release `15bb5eb2…`, `~/.local/bin/vikicad` pointe dessus), `query ui` publiait bien les 9 `tabbedDocks` dont `Passerelle`, mais la capture pleine fenêtre montrait la réalité : le dock « Passerelle » était le **9ᵉ onglet** du strip droit de 505 px, tous les libellés éllipsés (`La… Pro… … Pa…`), `Properties` devant, aucun raccourci sur `View ▸ Passerelle`, aucun bouton, aucune commande — seuls le menu sans combinaison et l'IPC `connect passerelle show` y menaient, et le `capture` du harnais appelait `show` lui-même (la preuve ne prouvait pas l'accessibilité depuis une fenêtre neuve).
