@@ -66,6 +66,16 @@ public:
         return false;
     }
     virtual bool objectSnapEnabled() const { return true; }
+    // PASSERELLE (t_7076f11d) — bring a named window dock to the front (show +
+    // raise). A dock is a VIEW, never a document edit: no transaction, no undo
+    // step, nothing persisted. `id` is the dock's stable name ("passerelle").
+    // The null hook (CLI, tests) answers false so the command names the absence
+    // of a window instead of pretending something happened.
+    virtual bool showDock(const QString& id)
+    {
+        (void)id;
+        return false;
+    }
 
 };
 

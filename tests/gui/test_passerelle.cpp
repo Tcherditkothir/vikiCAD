@@ -23,9 +23,11 @@
 
 #include <QtTest>
 
+#include <QAction>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QDir>
+#include <QDockWidget>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
@@ -33,10 +35,15 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QMenu>
+#include <QMenuBar>
 #include <QProcess>
+#include <QTabBar>
 #include <QTemporaryDir>
+#include <QToolButton>
 
 #include "MainWindow.h"
+#include "cmd/Keymap.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "io/NativeStore.h"
@@ -117,6 +124,7 @@ private slots:
     void ghIssueArgsAreAListNeverAShellString();
     void ipcVerbDrivesDockAndQueryUiPublishesIt();
     void mainWindowPanelToolCallGoesThroughTheOneCommandProcessorAndUndoes();
+    void freshWindowPasserelleIsOneActionAway();
 
 private:
     QJsonObject rpc(const QString& method, const QJsonObject& params = {});
@@ -1031,6 +1039,112 @@ void TestPasserelle::mainWindowPanelToolCallGoesThroughTheOneCommandProcessorAnd
     // ...and ONE Ctrl+Z (UNDO) takes it away: it went through the one journal.
     QVERIFY(exec(QStringLiteral("UNDO")).value(QStringLiteral("ok")).toBool());
     QCOMPARE(entities().size(), before);
+}
+
+// PASSERELLE-UX (t_7076f11d) — Lex: « je ne vois rien de différent en ouvrant
+// vikicad ». The agent dock was the 9th tab of the 505 px right strip, elided
+// to « Pa… », reachable only through View ▸ Passerelle (no chord) or the IPC
+// verb. This case is the fresh-window proof: the dock starts CLOSED, `query ui`
+// says so, and EACH one-action path brings it to the front WITHOUT any prior
+// `passerelle show`:
+//   (a) the status-bar « Passerelle » button (full label, never elided) — clicked;
+//   (b) View ▸ Passerelle carrying Ctrl+Shift+P read from the keymap table —
+//       pressed for real on the window;
+//   (c) the PASSERELLE command through the ONE CommandProcessor — `exec`.
+// Properties stays the front tab until one of those actions runs.
+void TestPasserelle::freshWindowPasserelleIsOneActionAway()
+{
+    resetPrefs();
+    MainWindow window;
+    window.show();
+    QCoreApplication::processEvents();
+
+    auto* dock = window.findChild<QDockWidget*>(QStringLiteral("passerelleDock"));
+    QVERIFY(dock != nullptr);
+    auto* button = window.findChild<QToolButton*>(QStringLiteral("passerelleButton"));
+    QVERIFY(button != nullptr);
+    // What the user SEES is the dock strip's current tab (a tabified
+    // QDockWidget keeps isVisible() true behind another tab on Qt 6.10).
+    auto shown = [this] {
+        return ui().value(QStringLiteral("passerelle")).toObject()
+            .value(QStringLiteral("visible")).toBool();
+    };
+    auto frontTab = [&window] {
+        for (const QTabBar* bar : window.findChildren<QTabBar*>())
+            for (int i = 0; i < bar->count(); ++i)
+                if (bar->tabText(i) == QLatin1String("Passerelle"))
+                    return bar->tabText(bar->currentIndex());
+        return QString();
+    };
+
+    // (a) fresh window: Properties is in front, the dock is NOT shown, and
+    // `query ui` publishes both the state and the visible action.
+    QCOMPARE(frontTab(), QStringLiteral("Properties"));
+    QCOMPARE(shown(), false);
+    QJsonObject pstate = ui().value(QStringLiteral("passerelle")).toObject();
+    const QJsonObject action = pstate.value(QStringLiteral("action")).toObject();
+    QCOMPARE(action.value(QStringLiteral("label")).toString(),
+             QStringLiteral("Passerelle"));
+    QCOMPARE(action.value(QStringLiteral("visible")).toBool(), true);
+    QCOMPARE(button->text(), QStringLiteral("Passerelle"));
+    QVERIFY(button->isVisible());
+    // The label is NOT truncated: the button asks for at least its full text.
+    QVERIFY(button->sizeHint().width() >=
+            button->fontMetrics().horizontalAdvance(button->text()));
+
+    // The View menu entry is « Passerelle » and carries the table's chord.
+    QAction* viewToggle = nullptr;
+    for (QAction* top : window.menuBar()->actions()) {
+        QMenu* menu = top->menu();
+        if (!menu || menu->title() != QLatin1String("&View"))
+            continue;
+        for (QAction* a : menu->actions())
+            if (a->text() == QLatin1String("&Passerelle"))
+                viewToggle = a;
+    }
+    QVERIFY(viewToggle != nullptr);
+    QCOMPARE(viewToggle->shortcut().toString(QKeySequence::PortableText),
+             QStringLiteral("Ctrl+Shift+P"));
+    const KeyBinding* kb = Keymap::active().find(QStringLiteral("view.passerelle"));
+    QVERIFY(kb != nullptr);
+    QCOMPARE(kb->chord, QStringLiteral("Ctrl+Shift+P"));
+    QCOMPARE(kb->installedBy, QStringLiteral("mainwindow"));
+
+    // (b) ONE click on the status-bar button shows + raises the dock.
+    button->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(frontTab(), QStringLiteral("Passerelle"));
+    QCOMPARE(shown(), true);
+
+    // Back to the fresh state: the next action must work from closed too.
+    dock->hide();
+    QCoreApplication::processEvents();
+    QCOMPARE(shown(), false);
+
+    // (c) the PASSERELLE command through the shared processor.
+    const QJsonObject r = exec(QStringLiteral("PASSERELLE"));
+    QStringList msgs;
+    for (const QJsonValue& v : r.value(QStringLiteral("messages")).toArray())
+        msgs << v.toString();
+    QVERIFY2(r.value(QStringLiteral("ok")).toBool(),
+             qPrintable(QString::fromUtf8(QJsonDocument(r).toJson())));
+    QVERIFY2(msgs.join(QLatin1Char('\n')).contains(QStringLiteral("Passerelle dock raised")),
+             qPrintable(msgs.join('|')));
+    QCoreApplication::processEvents();
+    QCOMPARE(frontTab(), QStringLiteral("Passerelle"));
+    QCOMPARE(shown(), true);
+
+    // (d) the chord, really pressed on the window (offscreen QPA delivers it
+    // like a user press; the View action owns it with ApplicationShortcut).
+    dock->hide();
+    QCoreApplication::processEvents();
+    QCOMPARE(shown(), false);
+    window.activateWindow();
+    QCoreApplication::processEvents();
+    QTest::keyClick(&window, Qt::Key_P, Qt::ControlModifier | Qt::ShiftModifier);
+    QCoreApplication::processEvents();
+    QCOMPARE(frontTab(), QStringLiteral("Passerelle"));
+    QCOMPARE(shown(), true);
 }
 
 QTEST_MAIN(TestPasserelle)

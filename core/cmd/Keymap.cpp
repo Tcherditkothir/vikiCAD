@@ -336,6 +336,25 @@ Keymap Keymap::builtin()
                      "same one File > Open uses; Ctrl+PgUp/Ctrl+PgDn are NOT tab keys in "
                      "Altium (400% magnification / display all objects on the PCB page)"));
 
+    // --------------------------------------- Passerelle dock (t_7076f11d)
+    // Lex: « je ne vois rien de différent en ouvrant vikicad ». The agent dock
+    // was the 9th tab of the 505 px right strip, elided to « Pa… », with no
+    // shortcut, no button and no command. Ctrl+Shift+P is vikiCAD's OWN chord
+    // (Altium has no agent dock — the altium column says so instead of
+    // inventing a combination) and it is free of every other row (the collision
+    // test scans it). Menu-owned like view.3d: the View menu installs the chord
+    // on the dock's own toggle action (MainWindow reads it from this row).
+    {
+        KeyBinding b = windowKey("view.passerelle", "Show the Passerelle agent dock",
+                                 "Ctrl+Shift+P", "View", "— (none printed)",
+                                 "vikiCAD-only: the agent dock has no Altium equivalent. "
+                                 "Chosen free of every other chord in this table; the View "
+                                 "menu toggle, the status-bar « Passerelle » button and the "
+                                 "PASSERELLE command reach the same dock.");
+        b.source = QString::fromLatin1(kUrlApp); // no Altium page prints this action
+        add(b);
+    }
+
 
     // ------------------------------------------------ PCB: global
     add(row("pcb.route.start", "Start interactive routing", "Ctrl+W", "PCBROUTE",

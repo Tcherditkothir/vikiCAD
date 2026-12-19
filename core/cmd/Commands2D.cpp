@@ -789,6 +789,31 @@ private:
     }
 };
 
+// PASSERELLE (t_7076f11d) — the « Passerelle » agent dock, reachable in ONE
+// action from the command bar exactly like from the status-bar button and
+// View ▸ Passerelle (same slot: MainWindow::showPasserelleDock). A dock is a
+// VIEW: the command asks the ViewHook to bring it forward and never touches the
+// document (no transaction, no undo step). Headless (CLI, unit test) the refusal
+// is NAMED — `ok:true` must never describe a dock nobody can see.
+class PasserelleCommand : public Command {
+public:
+    const char* name() const override { return "PASSERELLE"; }
+
+    Step start(CommandContext& ctx) override
+    {
+        if (!ctx.view() || !ctx.view()->showDock(QStringLiteral("passerelle"))) {
+            ctx.info(QStringLiteral("PASSERELLE drives the window dock: no window is attached "
+                                    "here (headless CLI). Use the GUI, View ▸ Passerelle or "
+                                    "Ctrl+Shift+P."));
+            return Step::cancelled();
+        }
+        ctx.info(QStringLiteral("Passerelle dock raised"));
+        return Step::done();
+    }
+
+    Step onInput(CommandContext&, const InputValue&) override { return Step::done(); }
+};
+
 template <typename T>
 std::unique_ptr<Command> make()
 {
@@ -808,6 +833,7 @@ void registerBuiltinCommands(CommandProcessor& p)
     p.registerCommand(&make<RedoCommand>);
     p.registerCommand(&make<GridCommand>);
     p.registerCommand(&make<GridsnapCommand>);
+    p.registerCommand(&make<PasserelleCommand>);
     p.registerCommand(&make<SnapCommand>);
     p.registerCommand(&make<ZoomCommand>, {QStringLiteral("Z")});
     registerDrawCommands2(p);

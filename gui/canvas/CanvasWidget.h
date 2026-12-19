@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <optional>
 #include <set>
 #include <vector>
@@ -53,6 +54,18 @@ public:
         return true;
     }
     bool objectSnapEnabled() const override { return m_snapSettings.enabled; }
+    // PASSERELLE (t_7076f11d) — the docks belong to the WINDOW, not the canvas:
+    // the command asks here (ViewHook) and the canvas forwards to the handler
+    // MainWindow installed, so `PASSERELLE` reaches the same slot as the menu
+    // toggle and the status-bar button. No handler = false (a bare canvas).
+    void setDockHandler(std::function<bool(const QString&)> handler)
+    {
+        m_dockHandler = std::move(handler);
+    }
+    bool showDock(const QString& id) override
+    {
+        return m_dockHandler ? m_dockHandler(id) : false;
+    }
 
     // PCB-A1 — the RATSNEST, painted as thin lines over the board: the
     // connections a net still misses. It is NOT an entity, so it is never
@@ -311,6 +324,7 @@ private:
     bool m_staticDirty = true;
 
     SnapSettings m_snapSettings;
+    std::function<bool(const QString&)> m_dockHandler; // PASSERELLE: window docks
     bool m_ortho = false;
     bool m_polar = false;
     bool m_gridSnap = false;

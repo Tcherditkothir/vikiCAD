@@ -92,7 +92,7 @@ to listen and says so in the command bar.
 | `sketchface` | `$CLI connect sketchface` | start a sketch on the currently selected face (pick3d a face first) |
 | `insertstep` | `$CLI connect insertstep other.step` | additive STEP **or STL** import as an assembly component (the verb name predates STL). The reply names every inserted solid: `inserted[{id,name,triangles}]` + `triangles` total — the mesh triangle count is your MESH2SOLID cost estimate (sewing ≈ one face per triangle, 20k cap); the 3D refresh runs AFTER the reply (deferred, coalesced — issue #7). A heavy mesh may still need a raised wait window (§1c) or the offline `import` |
 | `anim` | `$CLI connect anim load pose.json avatar.json [chain.json]` | drive the Timeline dock: `load` (chain resolves like §8 unless given), `frame N` (scrub), `play` / `stop`, `clear`, `status` (JSON state: loaded/frames/frame/playing/keyframes) |
-| `passerelle` | `$CLI connect passerelle [show] [context] [transport hermes\|endpoint] [profile NAME] [session NAME] [base-url URL] [model NAME] [api-key-env VAR] [context on\|off] [new-session] [fake] [capture PATH] [send TEXT...]` | drive the « Passerelle » agent dock (t_45cbcfde) through the SAME slots its widgets call and return its own state (`passerelle`). `context` builds and returns the LIVE context block (title, tabs, active document `mode`/entities/digest, selection, view, last 20 command-bar lines, `VIKICAD_SOCKET` name, `vikicad-cli` path, GitHub target). `fake` installs an in-process echo backend (no `hermes` process, no network, no `gh`) so a harness proves the wiring. `query ui.passerelle` publishes the same state (transport, profile/session or baseUrl/model/`apiKeyEnv` + `apiKeyPresent` — never the key value —, `running`/`status`/`elapsedMs`, transcript, `contextPreview`, `lastIssueUrl`). Preferences live in `~/.config/VikiCAD/passerelle.json` (`VIKICAD_PASSERELLE_PREFS` overrides for harnesses). Offline failures are NAMED in the status (`profil inconnu`, `hermes absent du PATH`, `hermes code de sortie N`, `clé d'environnement absente: VAR`, `HTTP N`, `endpoint injoignable`) with no modal and no blocking of the GUI thread; the message stays in the transcript and `resend` / the Réessayer button retries it |
+| `passerelle` | `$CLI connect passerelle [show] [context] [transport hermes\|endpoint] [profile NAME] [session NAME] [base-url URL] [model NAME] [api-key-env VAR] [context on\|off] [new-session] [fake] [capture PATH] [send TEXT...]` | drive the « Passerelle » agent dock (t_45cbcfde) through the SAME slots its widgets call and return its own state (`passerelle`). `context` builds and returns the LIVE context block (title, tabs, active document `mode`/entities/digest, selection, view, last 20 command-bar lines, `VIKICAD_SOCKET` name, `vikicad-cli` path, GitHub target). `fake` installs an in-process echo backend (no `hermes` process, no network, no `gh`) so a harness proves the wiring. `query ui.passerelle` publishes the same state (transport, profile/session or baseUrl/model/`apiKeyEnv` + `apiKeyPresent` — never the key value —, `running`/`status`/`elapsedMs`, transcript, `contextPreview`, `lastIssueUrl`, plus t_7076f11d `visible` — the dock strip's current tab is Passerelle — and `action` = the status-bar button's `{label,visible}`). Preferences live in `~/.config/VikiCAD/passerelle.json` (`VIKICAD_PASSERELLE_PREFS` overrides for harnesses). Offline failures are NAMED in the status (`profil inconnu`, `hermes absent du PATH`, `hermes code de sortie N`, `clé d'environnement absente: VAR`, `HTTP N`, `endpoint injoignable`) with no modal and no blocking of the GUI thread; the message stays in the transcript and `resend` / the Réessayer button retries it |
 
 Everything registered in the single CommandProcessor is available through
 BOTH channels — a command that works in `--exec` works in `connect exec`
@@ -123,6 +123,7 @@ wiring — that File>Open still asks for a multi-selection and hands it to
 | File > Export…, Export > Gerber kit (directory)… | `export FILE.vkd OUT.ext` / `connect export OUT.ext [layer]` / a directory target exports the whole kit |
 | File > Save / Save As… | `connect save OUT.vkd` / `--save-as`. Save is the NATIVE store only: the dialog's non-`.vkd` filters call the export path (a STEP/DXF/STL choice exports and leaves the working file alone), and an IPC/CLI save to another extension is refused (issue #14) |
 | View > Board view, Zoom… | `connect exec "BOARDVIEW TOP"`, `ZOOM …` |
+| View > Passerelle (Ctrl+Shift+P), bouton « Passerelle » de la barre d'état, commande `PASSERELLE` | `connect exec "PASSERELLE"` — même slot (`MainWindow::showPasserelleDock`, show + raise) que le bouton et le menu ; `query ui.passerelle.visible` dit si le dock est au premier plan (`action.label`/`action.visible` = le bouton de la barre d'état) |
 | File > Preferences… | **no command**: the dialog writes `~/.config/VikiCAD/prefs.json` and `shortcuts.json`, which an agent edits directly (applied at the next start) |
 | Route (menu), every keyboard shortcut | `KEYS` lists the table, `KEYS <action>` one row; the file is `~/(config)/VikiCAD/keymap.json`, re-read with `KEYS RELOAD` |
 
@@ -176,10 +177,43 @@ d'environnement absente: VAR`, `HTTP N: <body>`, `endpoint injoignable: <err>`,
 `délai dépassé`; the message stays in the transcript and « Réessayer »
 (`resend`) retries it.
 
+**Reachable in one action (t_7076f11d).** Lex: « je ne vois rien de différent en
+ouvrant vikicad ». The dock used to be the 9th tab of the 505 px right strip
+(all nine labels elided to « Pa… »), with no shortcut, no button and no command —
+and the old gui-smoke capture called the IPC `show` verb itself, so it never
+proved accessibility from a fresh window. Now three entry points end on the
+SAME slot (`MainWindow::showPasserelleDock`, `show()` + `raise()`):
+
+- a **status-bar button labelled « Passerelle »** (objectName `passerelleButton`,
+  full text, never elided; `query ui.passerelle.action` publishes `{label,visible}`);
+- **View ▸ Passerelle**, carrying **`Ctrl+Shift+P`** read from the keymap table
+  (`view.passerelle`, menu-owned like `view.3d`; the chord is vikiCAD's own —
+  Altium has no agent dock — and the collision test guards it; the action's
+  checked-trigger also calls `raise()`, because Qt's toggle alone re-shows a
+  tabified dock BEHIND the current tab);
+- the command **`PASSERELLE`** in the command bar (`ViewHook::showDock("passerelle")`
+  → the canvas forwards to the window handler). It touches no document state —
+  no transaction, no undo step — and headless (CLI) it refuses with a NAMED
+  message (`no window is attached here`), never a silent `ok:true`.
+
+`query ui.passerelle.visible` answers what the user SEES: the dock strip's
+current tab is « Passerelle » (a tabified QDockWidget keeps `isVisible() == true`
+behind another tab on Qt 6.10 — measured on a fresh window where Properties is
+in front). Properties remains the front tab on a fresh window; the layout, the
+9-tab strip and the `EXPECTED_DOCKS` invariant are unchanged (505 px cannot hold
+nine full labels; widening the strip moves the fit zoom of every Gerber
+reference capture — the status-bar button is the never-truncated label).
+
 **Proof** — `tests/gui/test_passerelle.cpp` runs both transports against
 injected fake backends (no network, no `gh`, no `hermes` process) plus the real
-`MainWindow` over the `passerelle` IPC verb; `scripts/gui-smoke.sh` drives the
-dock with `fake`, checks the context and captures `passerelle-dock.png`.
+`MainWindow` over the `passerelle` IPC verb; its `freshWindowPasserelleIsOneActionAway`
+case proves the fresh window starts with Properties in front and `visible:false`,
+then opens the dock by EACH path without any prior `show` (button click,
+`PASSERELLE` command, real `Ctrl+Shift+P` keypress). Catch2
+`tests/test_keymap.cpp` checks the `view.passerelle` row and the headless
+refusal. `scripts/gui-smoke.sh` adds « passerelle: accessible sur fenêtre neuve
+(PASSERELLE ouvre le dock sans show préalable) » plus the button label, the View
+shortcut and then drives the dock with `fake` and captures `passerelle-dock.png`.
 
 ### 1c. The reply wait window: `--timeout` / `VIKICAD_CONNECT_TIMEOUT`
 

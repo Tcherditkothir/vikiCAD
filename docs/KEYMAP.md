@@ -221,6 +221,37 @@ de commande quand elle a le focus. `Ctrl+Alt+3` est la combinaison qu'Altium doc
 le même geste, et elle est libre : c'est elle qui est liée. `KEYS view.3d.plain` porte
 l'écart avec sa raison, et le menu View l'affiche grisé.
 
+### Ouvrir la Passerelle — `Ctrl+Shift+P` (t_7076f11d, 2026-12-18)
+
+Demande de Lex : « je ne vois rien de différent en ouvrant vikicad sur bigb ». Le dock
+« Passerelle » existait mais c'était le **9ᵉ onglet** du strip droit de 505 px, tous les
+libellés éllipsés en « Pa… », sans bouton, sans raccourci et sans commande — seul
+`View ▸ Passerelle` (témoin sans combinaison) ou l'IPC `connect passerelle show` y
+menaient.
+
+| Touche | Action | Altium | État |
+|---|---|---|---|
+| `Ctrl+Shift+P` | Ouvrir / élever le dock Passerelle (l'agent dessinateur) | — aucune : Altium n'a pas de dock agent ; la colonne dit « none printed » au lieu d'inventer une combinaison | implémenté |
+
+- La combinaison vit dans la table (`core/cmd/Keymap.cpp`, ligne `view.passerelle`) : elle est
+  **libre** de toutes les autres lignes du tableau (le test de collision la scanne),
+  `KEYS view.passerelle` l'affiche, et le menu `View ▸ Passerelle` installe ce chord sur
+  l'action témoin du dock (le menu et `query ui.menus` lisent la même valeur — pas de
+  combinaison recopiée dans le widget). Comme `view.3d` et les touches standard, la ligne
+  est **installée par le menu** (`installedBy: mainwindow`) : un rebind depuis `keymap.json`
+  est refusé en la nommant, il ne la vole pas en silence.
+- Le déclenchement de l'action témoin appelle aussi `raise()` après un `show()` : mesuré sur
+  Qt 6.10, le toggle seul ramène un dock tabifié **derrière** l'onglet courant. Le raccourci,
+  le menu, le bouton « Passerelle » de la barre d'état et la commande `PASSERELLE` finissent
+  tous sur le même slot (`MainWindow::showPasserelleDock`).
+- Pourquoi pas un onglet lisible : les neuf libellés du strip droit ne tiennent pas dans les
+  505 px du dock (chacun est éllipsé à l'ouverture, « Effective rules » et « Board Setup »
+  compris) ; élargir le strip enlève de la largeur au canevas et déplace le zoom
+  d'ajustement de toutes les captures de référence Gerber (le refdiff est sensible à ce
+  changement). L'action visible est donc le bouton de la barre d'état, libellé complet
+  « Passerelle », jamais tronqué — `Properties` reste l'onglet au premier plan à
+  l'ouverture, le strip et l'invariant `EXPECTED_DOCKS` (9 noms) sont inchangés.
+
 ### Le menu
 
 - **Route** — toutes les actions ci-dessus, avec leur combinaison dans la colonne de droite.
