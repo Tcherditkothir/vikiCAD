@@ -37,6 +37,12 @@ add_executable(vikicad-gui-recent-tests test_recent_files.cpp)
 target_link_libraries(vikicad-gui-recent-tests PRIVATE vikicad_gui Qt6::Test)
 add_test(NAME vikicad-gui-recent-tests COMMAND vikicad-gui-recent-tests)
 
+# t_a27ebb22 — OUVRIR-FICHIER: the file dialog's start folder + readable places
+# sidebar, `query ui.openDialog` state, and a real QFileDialog proof (no exec).
+add_executable(vikicad-gui-open-dialog-tests test_open_dialog.cpp)
+target_link_libraries(vikicad-gui-open-dialog-tests PRIVATE vikicad_gui Qt6::Test)
+add_test(NAME vikicad-gui-open-dialog-tests COMMAND vikicad-gui-open-dialog-tests)
+
 # t_9033f8ed — LIB-13: the native library browser, driven by the `library` IPC
 # verb: the shipped 5+2 population, incremental filter, Place -> one command
 # and one undo, and a footprint on a sheet refused by name.
@@ -62,7 +68,8 @@ add_test(NAME vikicad-gui-passerelle-tests COMMAND vikicad-gui-passerelle-tests)
 set_tests_properties(vikicad-gui-tests vikicad-gui-tabs-tests
                      vikicad-gui-new-kinds-tests
                      vikicad-gui-open-multi-tests vikicad-gui-sch-drag-tests
-                     vikicad-gui-recent-tests vikicad-gui-library-tests
+                     vikicad-gui-recent-tests vikicad-gui-open-dialog-tests
+                     vikicad-gui-library-tests
                      vikicad-gui-library-drag-tests
                      vikicad-gui-passerelle-tests
     PROPERTIES

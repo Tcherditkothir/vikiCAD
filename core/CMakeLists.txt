@@ -133,6 +133,7 @@ add_library(vikicore STATIC
     io/DwgRoute.cpp
     io/QueryJson.cpp
     io/RecentFiles.cpp
+    io/DialogDirs.cpp
     io/LibraryIndex.cpp
     io/PdfPlotter.cpp
     script/ScriptRunner.cpp

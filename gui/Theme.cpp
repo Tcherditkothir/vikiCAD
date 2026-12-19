@@ -115,6 +115,49 @@ QToolTip {
     background: #26282c; color: #dee0e3; border: 1px solid #4084d6;
     padding: 4px 6px;
 }
+
+/* OUVRIR-FICHIER (t_a27ebb22) — the QFileDialog widget browser is the only
+   file picker (native KDE/KIO crashed, coredump 3246119). Give it the same
+   dark, high-contrast surface as the docks: readable sidebar rows, selected
+   row in the accent colour, column headers, splitter and path entry. */
+QFileDialog { background: #202225; }
+QFileDialog QLabel { color: #dee0e3; }
+QFileDialog QListView, QFileDialog QTreeView {
+    background: #1a1c1e; color: #dee0e3;
+    alternate-background-color: #202225;
+    border: 1px solid #17181a;
+    selection-background-color: #4084d6; selection-color: #ffffff;
+}
+QFileDialog QListView::item, QFileDialog QTreeView::item { padding: 3px 4px; }
+QFileDialog QListView::item:selected, QFileDialog QTreeView::item:selected {
+    background: #4084d6; color: #ffffff;
+}
+QFileDialog QListView#sidebar {
+    background: #202225; border-right: 1px solid #17181a;
+    font-weight: 500;
+}
+QFileDialog QTreeView QHeaderView::section {
+    background: #26282c; color: #dee0e3;
+    border: none; border-right: 1px solid #17181a;
+    border-bottom: 1px solid #17181a; padding: 4px 6px; font-weight: 600;
+}
+QFileDialog QSplitter::handle { background: #17181a; width: 2px; }
+QFileDialog QComboBox {
+    background: #1a1c1e; border: 1px solid #33363b; border-radius: 4px;
+    padding: 3px 6px; color: #dee0e3;
+}
+QFileDialog QToolButton {
+    background: #2b2e33; border: 1px solid #3a3e44; border-radius: 4px;
+    padding: 3px; color: #dee0e3;
+}
+QFileDialog QToolButton:hover { background: #34383e; border-color: #4084d6; }
+QFileDialog QPushButton#gotoPathButton {
+    background: #2b2e33; border: 1px solid #3a3e44; border-radius: 4px;
+    padding: 4px 10px; color: #cfe3fb; text-align: left;
+}
+QFileDialog QPushButton#gotoPathButton:hover {
+    background: #34383e; border-color: #4084d6;
+}
 )css"));
 }
 

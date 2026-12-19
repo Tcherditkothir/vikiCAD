@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <vector>
 
@@ -11,6 +12,8 @@
 #include "anim/AnimClip.h"
 #include "anim/Avatar.h"
 #include "anim/Chain.h"
+#include "io/DialogDirs.h"
+#include "io/RecentFiles.h"
 #include "occview/OcctViewWidget.h" // AnimPartDisplay
 
 class QComboBox;
@@ -34,6 +37,13 @@ class TimelinePanel : public QWidget {
     Q_OBJECT
 public:
     explicit TimelinePanel(QWidget* parent = nullptr);
+
+    // OUVRIR-FICHIER (t_a27ebb22) — the host window hands its recent list,
+    // its remembered-folder store and its active-document path so the three
+    // pickers below use the SAME start-dir policy as every other dialog
+    // (standalone panels fall back to their own default store files).
+    void setFileDialogContext(const RecentFiles* recent, DialogDirStore* store,
+                              std::function<QString()> docPath = {});
 
     // Load a pose3d + avatar (chain resolved exactly like the CLI: next to
     // the pose, then ../chains/<id>.json, unless `chainPath` says
@@ -109,6 +119,21 @@ private:
     QDoubleSpinBox* m_chan[3] = {nullptr, nullptr, nullptr};
     QPushButton* m_applyBtn = nullptr;
     QPushButton* m_exportBtn = nullptr;
+    // OUVRIR-FICHIER — dialog context (host-provided, else own default files).
+    const RecentFiles* m_recent = nullptr;
+    DialogDirStore* m_dirs = nullptr;
+    std::function<QString()> m_docPath;
+    RecentFiles m_fallbackRecent;
+    DialogDirStore m_fallbackDirs;
+    const RecentFiles& dialogRecent() const
+    {
+        return m_recent ? *m_recent : m_fallbackRecent;
+    }
+    DialogDirStore& dialogDirs()
+    {
+        return m_dirs ? *m_dirs : m_fallbackDirs;
+    }
+    QString dialogDocPath() const;
 };
 
 } // namespace viki

@@ -35,6 +35,7 @@
 #include <QWidget>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "io/ClipboardIo.h"
@@ -115,6 +116,7 @@ private:
 
 void TestLibraryDrag::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-library-drag-tests"));
     qputenv("VIKICAD_SOCKET",
             QStringLiteral("vikicad-library-drag-tests-%1")
                 .arg(QCoreApplication::applicationPid())

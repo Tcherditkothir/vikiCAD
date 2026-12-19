@@ -29,6 +29,7 @@
 #include <QTemporaryDir>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "io/NativeStore.h"
@@ -78,6 +79,7 @@ private:
 
 void TestRecentFilesGui::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-recent-tests"));
     QVERIFY2(m_dir.isValid(), "temporary fixture directory");
     // Its OWN socket AND its OWN recent.json: a test must never drive a running
     // GUI nor pollute the user's config. Both stay constant across the several

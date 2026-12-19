@@ -41,6 +41,7 @@
 #include "io/StlIo.h"
 #include "io/ObjIo.h"
 #include "io/QueryJson.h"
+#include "io/RecentFiles.h"
 #include "script/ScriptRunner.h"
 #include "solid/OcctOps.h"
 
@@ -127,6 +128,9 @@ int printUsage(FILE* out)
         "  vikicad-cli import IN.step|IN.igs --save-as OUT.vkd\n"
         "  vikicad-cli import IN.stl  --save-as OUT.vkd   (mesh, ASCII or "
         "binary)\n"
+        "  vikicad-cli recent [list|clear|forget SUBSTRING]   (recent.json store\n"
+        "              through its own code: list, clear, or drop entries whose\n"
+        "              path contains SUBSTRING — never edited by hand)\n"
         "  vikicad-cli connect METHOD [ARGS...]   (talk to a running GUI)\n"
         "              [--timeout MS] (reply wait window; default 10 s, env\n"
         "              VIKICAD_CONNECT_TIMEOUT; raise for heavy open/save/export)\n"
@@ -1555,6 +1559,54 @@ int cmdAnim(const QStringList& argsIn)
 
 } // namespace
 
+int cmdRecent(const QStringList& argsIn)
+{
+    // OUVRIR-FICHIER (t_a27ebb22) — the recent-files store through its own code
+    // (never by hand): list | clear | forget SUBSTRING. `forget` drops the
+    // entries whose path contains SUBSTRING (e.g. test scratch paths leaked by
+    // a harness), keeping every real entry and its counters.
+    const QString action = argsIn.isEmpty() ? QStringLiteral("list") : argsIn.first();
+    RecentFiles rf;
+    QString error;
+    if (!rf.load(&error))
+        return emitError(QStringLiteral("E_RECENT"), error);
+    if (action == QLatin1String("list")) {
+        QJsonObject result = rf.toJson();
+        result.insert(QStringLiteral("ok"), true);
+        result.insert(QStringLiteral("path"), RecentFiles::defaultPath());
+        return emitOk(result);
+    }
+    if (action == QLatin1String("clear")) {
+        const int before = int(rf.entries().size());
+        rf.clear();
+        if (!rf.save(&error))
+            return emitError(QStringLiteral("E_RECENT"), error);
+        return emitOk(QJsonObject{{QStringLiteral("ok"), true},
+                                  {QStringLiteral("action"), action},
+                                  {QStringLiteral("removed"), before},
+                                  {QStringLiteral("count"), 0},
+                                  {QStringLiteral("path"), RecentFiles::defaultPath()}});
+    }
+    if (action == QLatin1String("forget")) {
+        if (argsIn.size() < 2 || argsIn.at(1).isEmpty())
+            return emitError(QStringLiteral("E_ARGS"),
+                             QStringLiteral("recent forget needs a path substring"));
+        const int removed = rf.forgetMatching(argsIn.at(1));
+        if (!rf.save(&error))
+            return emitError(QStringLiteral("E_RECENT"), error);
+        QJsonObject result = rf.toJson();
+        result.insert(QStringLiteral("ok"), true);
+        result.insert(QStringLiteral("action"), action);
+        result.insert(QStringLiteral("substring"), argsIn.at(1));
+        result.insert(QStringLiteral("removed"), removed);
+        result.insert(QStringLiteral("path"), RecentFiles::defaultPath());
+        return emitOk(result);
+    }
+    return emitError(QStringLiteral("E_ARGS"),
+                     QStringLiteral("unknown recent action: %1 (list|clear|forget SUBSTRING)")
+                         .arg(action));
+}
+
 int main(int argc, char** argv)
 {
     // Headless but font-capable (text metrics, PDF plotting).
@@ -1590,6 +1642,8 @@ int main(int argc, char** argv)
         return cmdConnect(args);
     if (verb == QLatin1String("anim"))
         return cmdAnim(args);
+    if (verb == QLatin1String("recent"))
+        return cmdRecent(args);
 
     return emitError(QStringLiteral("E_UNKNOWN_VERB"),
                      QStringLiteral("unknown verb: %1").arg(verb));

@@ -4,6 +4,7 @@
 # itself is main.cpp plus that library — one definition of the window.
 add_library(vikicad_gui STATIC
     MainWindow.cpp
+    FileDialog.cpp
     PreferencesDialog.cpp
     Theme.cpp
     canvas/CanvasWidget.cpp

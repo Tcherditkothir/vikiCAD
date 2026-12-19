@@ -18,6 +18,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "FileDialog.h"
 #include "anim/ForwardKinematics.h"
 
 namespace viki {
@@ -87,8 +88,26 @@ private:
 
 TimelinePanel::TimelinePanel(QWidget* parent) : QWidget(parent)
 {
+    // Standalone fallbacks: the host MainWindow injects its own stores through
+    // setFileDialogContext(); a panel built alone still reads the shared files.
+    m_fallbackRecent.load();
+    m_fallbackDirs.load();
     buildUi();
     updateEnabled();
+}
+
+void TimelinePanel::setFileDialogContext(const RecentFiles* recent,
+                                         DialogDirStore* store,
+                                         std::function<QString()> docPath)
+{
+    m_recent = recent;
+    m_dirs = store;
+    m_docPath = std::move(docPath);
+}
+
+QString TimelinePanel::dialogDocPath() const
+{
+    return m_docPath ? m_docPath() : QString();
 }
 
 void TimelinePanel::buildUi()
@@ -153,24 +172,36 @@ void TimelinePanel::buildUi()
     });
 
     connect(m_loadBtn, &QPushButton::clicked, this, [this] {
-        const QString pose = QFileDialog::getOpenFileName(
-            this, QStringLiteral("Load pose3d"),
-            m_posePath.isEmpty() ? QString()
-                                 : QFileInfo(m_posePath).path(),
-            QStringLiteral("pose3d (*.json)"));
-        if (pose.isEmpty())
+        // OUVRIR-FICHIER (t_a27ebb22) — the three pickers below go through the
+        // SAME runFileDialog() as every other dialog: remembered folder per
+        // kind, readable places sidebar, never the process cwd.
+        FileDialogRequest poseReq;
+        poseReq.kind = FileDialogKind::TimelinePose;
+        poseReq.mode = FileDialogRequest::Mode::OpenFile;
+        poseReq.title = QStringLiteral("Load pose3d");
+        poseReq.filters = QStringLiteral("pose3d (*.json)");
+        const QStringList posePicked =
+            runFileDialog(this, poseReq, dialogRecent(), dialogDirs(),
+                          m_posePath.isEmpty() ? dialogDocPath() : m_posePath);
+        if (posePicked.isEmpty() || posePicked.first().isEmpty())
             return;
+        const QString pose = posePicked.first();
         QString avatar = m_avatarPath;
         if (avatar.isEmpty()) {
             const QDir poseDir = QFileInfo(pose).dir();
             const QString hint =
                 poseDir.filePath(QStringLiteral("../avatars"));
-            avatar = QFileDialog::getOpenFileName(
-                this, QStringLiteral("Load avatar"),
-                QFileInfo::exists(hint) ? hint : poseDir.path(),
-                QStringLiteral("avatar (*.json)"));
-            if (avatar.isEmpty())
+            FileDialogRequest avatarReq;
+            avatarReq.kind = FileDialogKind::TimelineAvatar;
+            avatarReq.mode = FileDialogRequest::Mode::OpenFile;
+            avatarReq.title = QStringLiteral("Load avatar");
+            avatarReq.filters = QStringLiteral("avatar (*.json)");
+            const QStringList avatarPicked =
+                runFileDialog(this, avatarReq, dialogRecent(), dialogDirs(),
+                              QFileInfo::exists(hint) ? hint : poseDir.path());
+            if (avatarPicked.isEmpty() || avatarPicked.first().isEmpty())
                 return;
+            avatar = avatarPicked.first();
         }
         loadFiles(pose, avatar);
     });
@@ -535,11 +566,18 @@ void TimelinePanel::exportPose()
 {
     if (!m_loaded)
         return;
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export pose3d"), m_posePath,
-        QStringLiteral("pose3d (*.json)"));
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::TimelineExport;
+    req.mode = FileDialogRequest::Mode::SaveFile;
+    req.title = QStringLiteral("Export pose3d");
+    req.filters = QStringLiteral("pose3d (*.json)");
+    req.initialFileName = m_posePath.isEmpty() ? QStringLiteral("pose3d.json")
+                                               : QFileInfo(m_posePath).fileName();
+    const QStringList picked = runFileDialog(this, req, dialogRecent(), dialogDirs(),
+                                             m_posePath);
+    if (picked.isEmpty() || picked.first().isEmpty())
         return;
+    const QString path = picked.first();
     QFile out(path);
     if (!out.open(QIODevice::WriteOnly)) {
         Q_EMIT feedback(QStringLiteral("timeline: cannot write %1")

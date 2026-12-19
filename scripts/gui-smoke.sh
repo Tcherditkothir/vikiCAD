@@ -66,6 +66,11 @@ export VIKICAD_GUI_UNIT="$UNIT"
 # it under their eyes (2026-11-29).
 export VIKICAD_SOCKET="vikicad-smoke-$$"
 TMP="$(mktemp -d /tmp/vikicad-smoke.XXXXXX)"
+# OUVRIR-FICHIER (t_a27ebb22) — the harness opens documents, so it must never
+# write Lex's ~/.config/VikiCAD/recent.json or dialogdirs.json: private files in
+# the run's own temp directory, passed to the systemd unit below.
+export VIKICAD_RECENT="$TMP/recent.json"
+export VIKICAD_DIALOG_DIRS="$TMP/dialogdirs.json"
 
 # Image comparison thresholds. "Same" renders are checked with a 32x32
 # dhash (Hamming distance out of 1024 bits, measured 0 for identical GL
@@ -247,6 +252,8 @@ systemctl --user reset-failed "$UNIT" 2>/dev/null
 systemd-run --user --unit="$UNIT" --collect \
     --setenv=QT_QPA_PLATFORM=xcb \
     --setenv=VIKICAD_SOCKET="$VIKICAD_SOCKET" \
+    --setenv=VIKICAD_RECENT="$VIKICAD_RECENT" \
+    --setenv=VIKICAD_DIALOG_DIRS="$VIKICAD_DIALOG_DIRS" \
     --setenv=VIKICAD_PASSERELLE_PREFS="$TMP/passerelle.json" \
     ${DISPLAY:+--setenv=DISPLAY="$DISPLAY"} \
     ${XAUTHORITY:+--setenv=XAUTHORITY="$XAUTHORITY"} \
@@ -1047,6 +1054,23 @@ fi
 out="$(rpc open "$TMP/blank.vkd")"
 assert_eq "newproj: open blank document" True "$(jget "$out" "d['result'].get('ok')")"
 assert_eq "newproj: document empty" 0 "$(count)"
+
+# --- OUVRIR-FICHIER (t_a27ebb22): the File > Open dialog starts where the last
+# opened file lives and its places include the mounted disks under /mnt ------
+# `query ui` publishes `openDialog` = {startDir, lastDir, places:[{label,path,
+# role}], recentDirs}; the last opened document is $TMP/blank.vkd, so the start
+# folder must be $TMP — never the process cwd.
+od_json="$(rpc query ui)"
+assert_eq "opendialog: départ = dossier du dernier fichier ouvert" "$TMP" \
+    "$(jget "$od_json" "d['result']['openDialog']['startDir']")"
+assert_eq "opendialog: lieux incluent l'accueil et le dossier du document" "True" \
+    "$(jget "$od_json" "any(p['role']=='home' for p in d['result']['openDialog']['places']) and any(p['role']=='document' and p['path']=='''$TMP''' for p in d['result']['openDialog']['places'])")"
+if [[ -d /mnt/ssd120 ]]; then
+    assert_eq "opendialog: lieux incluent /mnt/ssd120 (LSB — /mnt/ssd120)" "LSB — /mnt/ssd120" \
+        "$(jget "$od_json" "([p['label'] for p in d['result']['openDialog']['places'] if p['path']=='/mnt/ssd120'] or [''])[0]")"
+else
+    record SKIP "opendialog: lieux incluent /mnt/ssd120 (absent sur cette machine)" "/mnt/ssd120 not mounted"
+fi
 
 gexec "newproj: WORKPLANE YZ" "WORKPLANE YZ"
 gexec "newproj: SKETCH NEW Start-1" "SKETCH NEW Start-1"
