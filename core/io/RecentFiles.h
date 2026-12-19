@@ -68,6 +68,13 @@ public:
     // Forget everything (the menu's "Clear list").
     void clear();
 
+    // OUVRIR-FICHIER (t_a27ebb22) — drop the entries whose path contains
+    // `substring`, keeping every other entry (order + counters). Used by
+    // `vikicad-cli recent forget SUBSTRING` to clean test-polluted paths out
+    // of a user's list through the store's own code, never by hand. Returns
+    // the number of entries removed.
+    int forgetMatching(const QString& substring);
+
     // Ordered most-recent-first (the store's own order).
     const std::vector<RecentEntry>& entries() const { return m_entries; }
 

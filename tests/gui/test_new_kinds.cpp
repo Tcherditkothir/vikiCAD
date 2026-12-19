@@ -19,6 +19,7 @@
 #include <QMenuBar>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "ipc/RpcServer.h"
 
 using namespace viki;
@@ -49,6 +50,7 @@ private:
 
 void TestNewDocKinds::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-new-kinds-tests"));
     // Its OWN socket: never drive a running GUI or another worker's harness.
     qputenv("VIKICAD_SOCKET",
             QStringLiteral("vikicad-new-kinds-tests-%1")

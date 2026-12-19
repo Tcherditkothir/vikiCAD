@@ -43,6 +43,7 @@
 #include <QToolButton>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "cmd/Keymap.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
@@ -142,6 +143,7 @@ private:
 
 void TestPasserelle::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-passerelle-tests"));
     qputenv("VIKICAD_SOCKET",
             QStringLiteral("vikicad-passerelle-tests-%1")
                 .arg(QCoreApplication::applicationPid())

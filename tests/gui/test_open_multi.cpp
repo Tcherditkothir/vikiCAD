@@ -34,6 +34,7 @@
 #include <QTemporaryDir>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "io/NativeStore.h"
@@ -123,6 +124,7 @@ private:
 
 void TestOpenMulti::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-open-multi-tests"));
     QVERIFY2(m_dir.isValid(), "temporary fixture directory");
     // Its OWN socket: a test must never drive (nor collide with) Lex's GUI nor
     // another worker's harness on the same machine.

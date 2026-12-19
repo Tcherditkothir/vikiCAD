@@ -27,6 +27,7 @@
 #include <QTemporaryDir>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
 #include "io/NativeStore.h"
@@ -79,6 +80,7 @@ private:
 
 void TestLibrary::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-library-tests"));
     qputenv("VIKICAD_SOCKET",
             QStringLiteral("vikicad-library-tests-%1")
                 .arg(QCoreApplication::applicationPid())

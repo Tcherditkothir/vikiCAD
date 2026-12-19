@@ -429,6 +429,10 @@ MainWindow::MainWindow()
     // animation module's GUI half. It only samples core/anim clips; the 3D
     // view displays the parts through its animation overlay.
     m_timelinePanel = new TimelinePanel(this);
+    // OUVRIR-FICHIER (t_a27ebb22) — the timeline's pose/avatar pickers use the
+    // SAME remembered-folder store and recent list as every other dialog.
+    m_timelinePanel->setFileDialogContext(&m_recentFiles, &m_dialogDirs,
+                                          [this] { return m_docSourcePath; });
     auto* timelineDock = new QDockWidget(QStringLiteral("Timeline"), this);
     timelineDock->setObjectName(QStringLiteral("timelineDock"));
     timelineDock->setWidget(m_timelinePanel);
@@ -1231,6 +1235,14 @@ MainWindow::MainWindow()
             m_commandBar->appendHistory(
                 QStringLiteral("! recent: %1").arg(error));
     }
+    // OUVRIR-FICHIER (t_a27ebb22) — dialogdirs.json (remembered folder per
+    // file-dialog kind + last visited folders). Missing file = empty store.
+    {
+        QString error;
+        if (!m_dialogDirs.load(&error) && !error.isEmpty())
+            m_commandBar->appendHistory(
+                QStringLiteral("! dialogdirs: %1").arg(error));
+    }
     m_recentMenu->setObjectName(QStringLiteral("recentMenu"));
     refreshModeChip(); // no document yet: the chip reads "AUCUN DOCUMENT" and is disabled
     m_commandBar->focusInput();
@@ -1796,6 +1808,12 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
         // computed `exists` flag, for a headless proof of the menu's contract.
         if (kind == QLatin1String("recent"))
             return m_recentFiles.toJson();
+        // OUVRIR-FICHIER (t_a27ebb22) — what File > Open would open on right
+        // now: {kind, startDir, lastDir, docDir, recentDir, recentDirs,
+        //   places:[{label,path,role}], lastDirs}. Drives the proof without a
+        // modal; also published inside `query ui` as `openDialog`.
+        if (kind == QLatin1String("openDialog") || kind == QLatin1String("ui.openDialog"))
+            return openDialogJson(FileDialogKind::Open);
         if (kind.isEmpty() || kind == QLatin1String("entities"))
             result[QStringLiteral("entities")] = queryjson::entitiesJson(*m_doc);
         if (kind == QLatin1String("layers"))
@@ -1879,6 +1897,9 @@ QJsonObject MainWindow::handleRpc(const QString& method, const QJsonObject& para
                 for (int i = 0; i < m_toolTabs->count(); ++i)
                     tabs.append(m_toolTabs->tabText(i));
             result[QStringLiteral("toolTabs")] = tabs;
+            // OUVRIR-FICHIER (t_a27ebb22) — the file-dialog state File > Open
+            // would use NOW (startDir, places:[{label,path,role}], lastDir).
+            result[QStringLiteral("openDialog")] = openDialogJson(FileDialogKind::Open);
             QJsonArray docks;
             if (auto* props =
                     findChild<QDockWidget*>(QStringLiteral("propsDock"))) {
@@ -2868,6 +2889,19 @@ void MainWindow::loadMousePrefs()
 }
 
 // ---------------------------------------------- t_1e902acf — recent files store
+// OUVRIR-FICHIER (t_a27ebb22) — ONE funnel for every file picker in the window:
+// shared start-dir policy, readable places sidebar, accepted folder remembered
+// per dialog kind.
+QStringList MainWindow::runFilePicker(FileDialogRequest& request)
+{
+    return runFileDialog(this, request, m_recentFiles, m_dialogDirs, m_docSourcePath);
+}
+
+QJsonObject MainWindow::openDialogJson(FileDialogKind kind) const
+{
+    return dialogStateJson(kind, m_docSourcePath, m_recentFiles, m_dialogDirs);
+}
+
 void MainWindow::recordRecentOpen(const QString& path)
 {
     if (path.isEmpty())
@@ -4565,11 +4599,15 @@ void MainWindow::openCompanionDialog()
     const QString side = m_doc && pcb::sideOf(*m_doc) == pcb::DocSide::Sheet
                              ? QStringLiteral("board (*.PcbDoc *.brd)")
                              : QStringLiteral("schematic (*.SchDoc *.sch *.vkd)");
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Open the other side beside this document"), {},
-        QStringLiteral("%1;;All files (*)").arg(side));
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::Companion;
+    req.mode = FileDialogRequest::Mode::OpenFile;
+    req.title = QStringLiteral("Open the other side beside this document");
+    req.filters = QStringLiteral("%1;;All files (*)").arg(side);
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty())
         return;
+    const QString path = picked.first();
     QString error;
     if (!openCompanion(path, error)) {
         // Straight after a file picker: a line, never a modal (coredump 3246119).
@@ -5256,9 +5294,11 @@ void MainWindow::openFile()
     // one file or a whole fab selection, and every refusal decision live in
     // openPaths() — the SAME entry point the CLI (`open A B`) and the IPC
     // (`open` with "paths") use, so the three channels cannot drift apart.
-    const QStringList paths = QFileDialog::getOpenFileNames(
-        this, QStringLiteral("Open drawing"), {},
-        QStringLiteral(
+    FileDialogRequest req;
+    req.kind = FileDialogKind::Open;
+    req.mode = FileDialogRequest::Mode::OpenFiles;
+    req.title = QStringLiteral("Open drawing");
+    req.filters = QStringLiteral(
             "All supported (*.vkd *.dxf *.dwg *.step *.stp *.igs *.iges *.stl "
             "*.brd *.sch *.lbr *.schdoc *.pcbdoc *.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
@@ -5273,7 +5313,8 @@ void MainWindow::openFile()
             "Gerber/Excellon (*.gtl *.gbl *.gts *.gbs *.gto *.gbo *.gtp *.gbp "
             "*.gko *.gm1 *.gm13 *.gm15 *.gm16 *.gpt *.gpb *.gbr *.txt *.drl "
             "*.tap);;"
-            "All files (*)"));
+            "All files (*)");
+    const QStringList paths = runFilePicker(req);
     if (paths.isEmpty())
         return;
     // t_bd5a0302 — the dialog is a SHELL: it picks paths, openPaths() decides.
@@ -5290,11 +5331,15 @@ void MainWindow::importDxfFile()
 {
 #ifdef VIKICAD_HAS_DXF
     // An import is a NEW document: it opens its own tab, nothing is discarded.
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Import DXF/DWG"), {},
-        QStringLiteral("CAD drawings (*.dxf *.dwg);;All files (*)"));
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::ImportDxf;
+    req.mode = FileDialogRequest::Mode::OpenFile;
+    req.title = QStringLiteral("Import DXF/DWG");
+    req.filters = QStringLiteral("CAD drawings (*.dxf *.dwg);;All files (*)");
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty())
         return;
+    const QString path = picked.first();
     DxfImportResult r = path.endsWith(QLatin1String(".dwg"), Qt::CaseInsensitive)
                             ? importDwg(path)
                             : importDxf(path);
@@ -5319,11 +5364,15 @@ void MainWindow::importDxfFile()
 void MainWindow::importEagleFile()
 {
     // An import is a NEW document: it opens its own tab, nothing is discarded.
-    const QString path = QFileDialog::getOpenFileName(
-        this, QStringLiteral("Import EAGLE board/schematic"), {},
-        QStringLiteral("EAGLE 6+ XML (*.brd *.sch *.lbr);;All files (*)"));
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::ImportEagle;
+    req.mode = FileDialogRequest::Mode::OpenFile;
+    req.title = QStringLiteral("Import EAGLE board/schematic");
+    req.filters = QStringLiteral("EAGLE 6+ XML (*.brd *.sch *.lbr);;All files (*)");
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty())
         return;
+    const QString path = picked.first();
     EagleImportResult r = importEagle(path);
     if (!r.ok) {
         // Same rule as every open gesture: a line, never a modal (3246119).
@@ -5352,10 +5401,14 @@ void MainWindow::importEagleFile()
 void MainWindow::openGerberKit()
 {
     // A kit is a NEW document (one layer per file): it opens its own tab.
-    const QString dir = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Open Gerber kit (fabrication output directory)"));
-    if (dir.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::GerberKit;
+    req.mode = FileDialogRequest::Mode::Directory;
+    req.title = QStringLiteral("Open Gerber kit (fabrication output directory)");
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty() || picked.first().isEmpty())
         return;
+    const QString dir = picked.first();
     loadGerberKit(dir);
 }
 
@@ -5534,11 +5587,18 @@ void MainWindow::saveFileAs()
     filters << QStringLiteral("STL mesh (*.stl)")
             << QStringLiteral("Wavefront OBJ (*.obj)");
     QString selected = filters.first();
-    QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Save drawing"), {},
-        filters.join(QStringLiteral(";;")), &selected);
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::SaveAs;
+    req.mode = FileDialogRequest::Mode::SaveFile;
+    req.title = QStringLiteral("Save drawing");
+    req.filters = filters.join(QStringLiteral(";;"));
+    req.selectedFilter = selected;
+    req.initialFileName = docBaseName() + QStringLiteral(".vkd");
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty() || picked.first().isEmpty())
         return;
+    QString path = picked.first();
+    selected = req.selectedFilter;
     static const QStringList kKnown{
         QStringLiteral("vkd"), QStringLiteral("step"), QStringLiteral("stp"),
         QStringLiteral("dxf"), QStringLiteral("dwg"), QStringLiteral("stl"),
@@ -5704,10 +5764,13 @@ void MainWindow::newSketchOffsetDialog()
 
 void MainWindow::insertStepComponent()
 {
-    const QStringList paths = QFileDialog::getOpenFileNames(
-        this, QStringLiteral("Insert STEP/STL as component(s)"), {},
-        QStringLiteral("3D parts (*.step *.stp *.stl);;STEP (*.step *.stp);;"
-                       "STL mesh (*.stl);;All files (*)"));
+    FileDialogRequest req;
+    req.kind = FileDialogKind::InsertStep;
+    req.mode = FileDialogRequest::Mode::OpenFiles;
+    req.title = QStringLiteral("Insert STEP/STL as component(s)");
+    req.filters = QStringLiteral("3D parts (*.step *.stp *.stl);;STEP (*.step *.stp);;"
+                                 "STL mesh (*.stl);;All files (*)");
+    const QStringList paths = runFilePicker(req);
     if (paths.isEmpty())
         return;
     QStringList failures;
@@ -5906,11 +5969,16 @@ void MainWindow::exportAs(const QString& kind)
         filter = QStringLiteral("STL mesh (*.stl)");
     else
         filter = QStringLiteral("Wavefront OBJ (*.obj)");
-    QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export %1").arg(kind.toUpper()), QString(),
-        filter);
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::Export;
+    req.mode = FileDialogRequest::Mode::SaveFile;
+    req.title = QStringLiteral("Export %1").arg(kind.toUpper());
+    req.filters = filter;
+    req.initialFileName = docBaseName() + QLatin1Char('.') + kind;
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty() || picked.first().isEmpty())
         return;
+    QString path = picked.first();
     if (QFileInfo(path).suffix().isEmpty())
         path += QLatin1Char('.') + kind;
     QString message;
@@ -5925,10 +5993,14 @@ void MainWindow::exportAs(const QString& kind)
 
 void MainWindow::exportGerberKitDir()
 {
-    const QString dir = QFileDialog::getExistingDirectory(
-        this, QStringLiteral("Export Gerber kit — choose a directory"));
-    if (dir.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::Export;
+    req.mode = FileDialogRequest::Mode::Directory;
+    req.title = QStringLiteral("Export Gerber kit — choose a directory");
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty() || picked.first().isEmpty())
         return;
+    const QString dir = picked.first();
     QString message;
     if (exportToPath(dir, message)) {
         m_commandBar->appendHistory(message);
@@ -5966,14 +6038,18 @@ void MainWindow::exportGerberLayerFile()
     QString ext = kitExtensionForLayer(*layer);
     if (ext.isEmpty())
         ext = QStringLiteral(".GBR");
-    const QString path = QFileDialog::getSaveFileName(
-        this, QStringLiteral("Export layer %1").arg(layerName),
-        docBaseName() + ext,
-        QStringLiteral("Fabrication files (*.gtl *.gbl *.gts *.gbs *.gto "
-                       "*.gbo *.gtp *.gbp *.gko *.gbr *.txt *.drl);;"
-                       "All files (*)"));
-    if (path.isEmpty())
+    FileDialogRequest req;
+    req.kind = FileDialogKind::Export;
+    req.mode = FileDialogRequest::Mode::SaveFile;
+    req.title = QStringLiteral("Export layer %1").arg(layerName);
+    req.filters = QStringLiteral("Fabrication files (*.gtl *.gbl *.gts *.gbs *.gto "
+                                 "*.gbo *.gtp *.gbp *.gko *.gbr *.txt *.drl);;"
+                                 "All files (*)");
+    req.initialFileName = docBaseName() + ext;
+    const QStringList picked = runFilePicker(req);
+    if (picked.isEmpty() || picked.first().isEmpty())
         return;
+    const QString path = picked.first();
     QString message;
     if (exportToPath(path, message, layerName)) {
         m_commandBar->appendHistory(message);

@@ -34,6 +34,7 @@
 #include <QUrl>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "doc/Entities.h"
 #include "doc/Document.h"
 #include "io/NativeStore.h"
@@ -153,6 +154,7 @@ private:
 
 void TestDrop::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-drop-tests"));
     QVERIFY2(m_dir.isValid(), "temporary fixture directory");
 
     // The window listens on a local socket. Give THIS run its own name: a test

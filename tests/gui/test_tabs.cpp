@@ -28,6 +28,7 @@
 #include <QTemporaryDir>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "cmd/Keymap.h"
 #include "doc/Document.h"
 #include "doc/Entities.h"
@@ -82,6 +83,7 @@ private:
 
 void TestTabs::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-tabs-tests"));
     QVERIFY2(m_dir.isValid(), "temporary fixture directory");
     // Its OWN socket: a test must never drive (or collide with) a running GUI
     // nor another worker's harness on the same machine.

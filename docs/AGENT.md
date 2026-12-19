@@ -79,7 +79,7 @@ to listen and says so in the command bar.
 | `ping` | `$CLI connect ping` | `{"pong":true}` — poll this after starting the unit |
 | `exec` | `$CLI connect exec "CIRCLE 50,50 10"` | run any command; result carries `messages` |
 | `new` | `$CLI connect new schematic` · `connect new pcb` | File > New Schematic / New PCB without a mouse: an EMPTY typed document in a NEW TAB (t_839cde4f). Reply: `mode`, `label`, `tab`, `entityCount`, `documentDigest`, `message`. `new --kind schematic|pcb` is the offline twin; both call the same `newDocument()` + `newDocumentTab()`. An unknown kind is a named error (`expected schematic or pcb`) and adds no tab. Without `--kind` the CLI still answers `mode:"drawing"` / `DESSIN` |
-| `query` | `$CLI connect query bounds` | kinds: `entities` (default), `layers`, `bounds`, `notes`, `blocks`, `layouts`, `describe` (§4), `ui`, `view`, `digest`. `view` publishes the world->screen mapping (`canvas{x,y,w,h}` in GLOBAL pixels, `center`, `pixels_per_mm`) — a headless driver clicks by world point instead of guessing pixels; `digest` is the document's identity (same value as `query FILE --digest`). `ui` also publishes `mode{doc,label,view,companion}` (the chip's own source), `windowTitle`, `tabs` and `modeChipRect` — a harness reads the mode and the title without a window-manager decoration |
+| `query` | `$CLI connect query bounds` | kinds: `entities` (default), `layers`, `bounds`, `notes`, `blocks`, `layouts`, `describe` (§4), `ui`, `view`, `digest`, `openDialog`. `openDialog` (also published inside `query ui` as `openDialog`, and reachable as `query ui.openDialog`) is the file-dialog state File > Open would use NOW — `{kind, startDir, lastDir, docDir, recentDir, recentDirs, places:[{label,path,role}], lastDirs}` (t_a27ebb22, §1b.2). `view` publishes the world->screen mapping (`canvas{x,y,w,h}` in GLOBAL pixels, `center`, `pixels_per_mm`) — a headless driver clicks by world point instead of guessing pixels; `digest` is the document's identity (same value as `query FILE --digest`). `ui` also publishes `mode{doc,label,view,companion}` (the chip's own source), `windowTitle`, `tabs` and `modeChipRect` — a harness reads the mode and the title without a window-manager decoration |
 | `open` | `$CLI connect open part.vkd` | File>Open dispatch by extension: `.vkd` `.dxf` `.dwg` `.step` `.igs` `.stl`, EAGLE `.brd`/`.sch`/`.lbr`, Altium `.SchDoc`; Gerber kit dir or lone fab file too. **Each open lands in a NEW document tab** (t_f8cdf536): the document already open stays open — see `tab` for the tab surface. **Several paths in a row are routed by CONTENT, never by cardinality** (t_bd5a0302): if EVERY member is a directory or sniffs as Gerber/Excellon, the selection is ONE kit `connect open A.GTL B.GBL` (`"paths":[...]`) — one layer per file, one undo; otherwise it is **one tab per document**, in selection order (`connect open board.vkd sheet.SchDoc` -> 2 tabs), and a member that cannot be opened is REFUSED BY NAME in the command bar while the others still open (`! unsupported file type: …`, also on the status bar) — never a modal that cancels the lot (the modal raised over the file picker's event loop is what took the process down, coredump 3246119). Two DOCUMENTS used to be sent to the Gerber kit importer purely because there were two of them. Importer warnings (e.g. valid-but-empty fab file) come back in the reply's `warnings` array, and a refusal comes back with the importer's own reason. **The reply only travels once the whole file finished loading** — on heavy documents raise the wait window first (see §1c below). The offline `open` verb takes the SAME routing (issue #11), so both channels accept the same files |
 | `tab` | `$CLI connect tab list` · `tab open FILE` · `tab activate N` · `tab close [N]` | the DOCUMENT TABS, without a mouse (t_f8cdf536). `list` returns `tabs:[{index,active,path,title,modified,mode}]` + `active`; `open FILE` is `open` with a tab-shaped reply; `activate N` switches and answers with the tab's `selection` and `view` (the centre and px/mm it came back with — a restored framing is a measured claim); `close [N]` (default: the active tab) applies the SAME unsaved-changes guard as File>Open, and **over IPC it never prompts**: a modified tab is REFUSED with `tab N (name) has unsaved changes` and nothing is discarded. Closing the last tab leaves a fresh empty document (a window always has one). `query ui` publishes the same `tabs` list, `activeTab`, `tabBarVisible`, and `tabKeys` (`{doc.tab.next, doc.tab.prev, doc.tab.close}` read from `core/cmd/Keymap.cpp`: Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+F4) |
 | `drop` | `$CLI connect drop part.vkd` | the file-manager DRAG-AND-DROP, without a mouse (t_59a9787d): the same path list `dropEvent` receives. **ONE file that is the OTHER side of the open document opens the companion pane** (a sheet dropped on a board, `query ui` -> `mode.companion.open/side/path`) instead of replacing it; anything else REPLACES the document behind the same unsaved-changes guard File>Open uses — and a SELECTION is routed by content exactly like `open` (t_bd5a0302): every member fab -> ONE kit (one layer per file, replacing the active document); otherwise the FIRST document replaces and the rest open as tabs, a refused member is named in the command bar and never cancels the drop. The reply carries the verbatim command-bar line in `message` (`drop: N fichier(s) → …`) and the new entity count; a refusal comes back as an `error` whose message is the reason (`not a VikiCAD file …`, `the open document has unsaved changes`) — the command bar always names it too. The window also accepts real drags: `setAcceptDrops(true)` + `dragEnter/dragMove/dropEvent`, the drag gate being loadFile()'s extension table (a payload with nothing openable is ignored, so the cursor says "no") |
@@ -115,7 +115,7 @@ wiring — that File>Open still asks for a multi-selection and hands it to
 | Dialog | Headless twin |
 |---|---|
 | File > New Schematic / New PCB (t_839cde4f) | `new --kind schematic` or `new --kind pcb` · `connect new schematic` or `connect new pcb` — same empty typed document, same `mode` reply; opens a NEW TAB, never replaces the current one. `Ctrl+N` / no `--kind` remains `DESSIN` |
-| File > Open (one file, a DOCUMENT multi-selection, or a fab multi-selection) | `open PATH...` / `connect open PATH...` — routed by content (t_bd5a0302) |
+| File > Open (one file, a DOCUMENT multi-selection, or a fab multi-selection) | `open PATH...` / `connect open PATH...` — routed by content (t_bd5a0302). The FILE DIALOG's own state (start folder + places) is published by `query ui.openDialog` / `query openDialog` (§1b.2) |
 | Drag a file (or a selection) from the file manager onto the window | `connect drop PATH...` — same routing, same companion rule, same guard; the drop itself is proven by `tests/gui/test_drop.cpp` (posted `QDropEvent`s) and `scripts/gui-drop-proof.sh` (IPC on the real S5M0 sheet/kit) |
 | File > Open Gerber kit… | `open DIR` / `connect open DIR` |
 | File > Import DXF/DWG…, Import EAGLE… | `open FILE.ext` (dispatch by extension) |
@@ -126,6 +126,45 @@ wiring — that File>Open still asks for a multi-selection and hands it to
 | View > Passerelle (Ctrl+Shift+P), bouton « Passerelle » de la barre d'état, commande `PASSERELLE` | `connect exec "PASSERELLE"` — même slot (`MainWindow::showPasserelleDock`, show + raise) que le bouton et le menu ; `query ui.passerelle.visible` dit si le dock est au premier plan (`action.label`/`action.visible` = le bouton de la barre d'état) |
 | File > Preferences… | **no command**: the dialog writes `~/.config/VikiCAD/prefs.json` and `shortcuts.json`, which an agent edits directly (applied at the next start) |
 | Route (menu), every keyboard shortcut | `KEYS` lists the table, `KEYS <action>` one row; the file is `~/(config)/VikiCAD/keymap.json`, re-read with `KEYS RELOAD` |
+
+#### 1b.2 File dialogs — start folder, places sidebar, remembered folders (t_a27ebb22)
+
+Every file picker in the window (File > Open, Import DXF/DWG, Import EAGLE,
+Open Gerber kit, Save As, Export / Gerber kit dir / layer file, Insert STEP,
+View > Open the other side, Timeline pose/avatar/export) is built by
+`gui/FileDialog.{h,cpp}` (`runFileDialog()`):
+
+- **Start folder** — `core/io/DialogDirs.{h,cpp}` `resolveDialogStartDir()`, in
+  this order: (a) folder of the active document when it has a path; (b) folder
+  of the most recent EXISTING `recent.json` entry (a vanished entry is skipped,
+  a directory entry — Gerber kit — is its own folder); (c) the last folder
+  ACCEPTED for THIS dialog kind; (d) `$HOME`. **Never the process cwd.**
+- **Remembered folders** — `~/.config/VikiCAD/dialogdirs.json`
+  (`$VIKICAD_DIALOG_DIRS` overrides for harnesses):
+  `{version, lastDirs:{open, import_dxf, import_eagle, gerber_kit, save_as,
+  export, insert_step, companion, timeline_pose, timeline_avatar,
+  timeline_export}, recentDirs:[… ≤ 8]}`. The accepted folder is written on
+  accept (never on cancel).
+- **Places sidebar** — readable labels painted by a delegate over Qt's own
+  `QUrlModel` (navigation unchanged): the mounted volumes under `/mnt` via
+  `QStorageInfo::displayName()` (`LSB — /mnt/ssd120`, `MODELS — /mnt/models`,
+  `Media_and_Games_SSD — /mnt/models489`, `ssd240-data — /mnt/ssd240-data`),
+  `Accueil — /home/lex`, `Document — <tail>` for the open document, and
+  `Dernier dossier — <tail>` for the MRU visited folders (full path in the
+  tooltip and in `places[].path`).
+- **Path entry** — a visible `Aller au chemin… (Ctrl+L)` button (and the
+  `Ctrl+L` chord) focuses the path entry pre-filled with the current folder.
+- **Look** — `gui/Theme.cpp` dark rules for `QFileDialog` (sidebar, items,
+  selection, headers, splitter, path entry); the Name column is 300 px wide and
+  the Date Modified column stretches.
+- **IPC state** — `query ui.openDialog` (or `query openDialog`) →
+  `{kind, startDir, lastDir, docDir, recentDir, recentDirs,
+  places:[{label,path,role}], lastDirs}`. No modal needed to read it.
+- **Isolation** — every GUI test binary redirects `VIKICAD_RECENT` and
+  `VIKICAD_DIALOG_DIRS` to a temp dir (`tests/gui/TestIsolation.h`), and
+  `scripts/gui-smoke.sh` passes its own both to the systemd unit; no test or
+  harness writes `~/.config/VikiCAD/recent.json`. `vikicad-cli recent
+  list|clear|forget SUBSTRING` edits the store through its own code.
 
 #### 1b.1 Passerelle — the agent dock (`t_45cbcfde`)
 

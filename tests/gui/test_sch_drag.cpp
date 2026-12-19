@@ -27,6 +27,7 @@
 #include <QLocalSocket>
 
 #include "MainWindow.h"
+#include "TestIsolation.h"
 #include "ipc/RpcServer.h"
 
 using namespace viki;
@@ -83,6 +84,7 @@ private:
 
 void TestSchDrag::initTestCase()
 {
+    vikitest::isolateConfigStores(QStringLiteral("vikicad-gui-sch-drag-tests"));
     // Its OWN socket: a test must never drive (or collide with) a running GUI
     // nor another worker's harness on the same machine.
     qputenv("VIKICAD_SOCKET",

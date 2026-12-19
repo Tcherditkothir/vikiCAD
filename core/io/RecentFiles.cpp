@@ -176,6 +176,19 @@ void RecentFiles::clear()
     m_entries.clear();
 }
 
+int RecentFiles::forgetMatching(const QString& substring)
+{
+    if (substring.isEmpty())
+        return 0;
+    const std::size_t before = m_entries.size();
+    m_entries.erase(std::remove_if(m_entries.begin(), m_entries.end(),
+                                   [&substring](const RecentEntry& e) {
+                                       return e.path.contains(substring);
+                                   }),
+                    m_entries.end());
+    return int(before - m_entries.size());
+}
+
 std::vector<RecentEntry> RecentFiles::frequent(int limit) const
 {
     std::vector<RecentEntry> out = m_entries;

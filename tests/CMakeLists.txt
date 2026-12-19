@@ -119,6 +119,7 @@ add_executable(vikicad-tests
     test_webp_writer.cpp
     test_offscreen_render.cpp
     test_recent_files.cpp
+    test_dialog_dirs.cpp
     test_library_index.cpp
 )
 

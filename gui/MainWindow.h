@@ -8,6 +8,8 @@
 #include <QJsonArray>
 
 #include "PreferencesDialog.h" // MousePrefs
+#include "FileDialog.h"
+#include "io/DialogDirs.h"
 #include "io/RecentFiles.h"
 #include "cmd/CommandProcessor.h"
 #include "cmd/Pcb3dView.h"
@@ -489,6 +491,14 @@ private:
     void openRecentEntry(const QString& path);
     RecentFiles m_recentFiles;
     QMenu* m_recentMenu = nullptr;
+    // OUVRIR-FICHIER (t_a27ebb22) — remembered folder per file-dialog kind
+    // (~/.config/VikiCAD/dialogdirs.json, $VIKICAD_DIALOG_DIRS override) and
+    // the ONE file-picker funnel every dialog in this window calls.
+    DialogDirStore m_dialogDirs;
+    QStringList runFilePicker(FileDialogRequest& request);
+    // `query ui.openDialog` / `query openDialog` — {startDir, lastDir, places,
+    // recentDirs, ...} for File > Open (or `kind`).
+    QJsonObject openDialogJson(FileDialogKind kind = FileDialogKind::Open) const;
     std::vector<QShortcut*> m_userShortcuts; // rebuilt when edited
 };
 
